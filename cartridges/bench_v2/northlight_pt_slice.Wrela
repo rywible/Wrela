@@ -30,11 +30,12 @@ import "phase40_watershed.Wrela" as Valley;
 
 world NorthlightPtSlice {
   index Frame = fin(1);
-  index GiCell = fin(64);
+  index GiCell = fin(2048);
 
   field surface_height[Valley__Cell] : i32 = -1632 @world;
   field lamp_power[Frame] : i32 = 256 @world;
   field exposure_tick[Frame] : i32 = 64 @world;
+  field use_ext_assets[Frame] : i32 = 1 @world;
   field gi_flux[GiCell] : i32 = 0 @world;
 
   // Northlight architectural study shell (complementary to Study WBVH1 bank 1, which owns
@@ -61,10 +62,9 @@ world NorthlightPtSlice {
     let stack = box(38, 9, 31) @ move(-159, 200, 292);
     let journal = box(36, 6, 29) @ rotor(0, 1, 0, 16) @ move(-162, 215, 286);
     let room = slab | back | ceiling | fascia | ribs;
-    // Thin mullions, desk legs, east cedar wall, oak desk edge, brass sphere & bulb are traced in exact Q12/Q4!
+    // Thin mullions, desk legs, oak desk, brass lamp, astrolabe globe, paper stack & journal are traced via WBVH2 / exact Q12!
     let glazing = west | track | reveal | ramp;
-    let props = stack | journal;
-    eval(room | glazing | props, p);
+    eval(room | glazing, p);
   }
 
   dynamics sync_surface @Valley__deep (locality: 0, rewind: none) {
@@ -77,16 +77,24 @@ world NorthlightPtSlice {
     for f: Frame {
       store exposure_tick[f] = exposure_tick[f] + 1;
     }
-    // Refresh 4x4x4 morton3d DeltaFluxGI radiance cache from live daylight + study lamp
+    // Refresh 16x8x16 (2,048-cell) morton3d DeltaFluxGI volumetric radiance cache:
+    //   local 3100K study lamp bounce + sunlit PNW forest green bounce + river sky reflection + cerulean sky dome!
     for g: GiCell {
       let gi = to_i32(g);
-      let cy = Flux__axis(gi >> 1);
-      let cz = Flux__axis(gi >> 2);
-      let sky_b = 220 + cy * 96;
-      let warm_lamp = if cz == 0 && cy <= 1 { 180 } else { 0 };
-      let gr = clamp(180 + cy * 72 + warm_lamp, 0, 1023);
-      let gg = clamp(210 + cy * 84 + ((warm_lamp * 168) >> 8), 0, 1023);
-      let gb = clamp(sky_b + ((warm_lamp * 72) >> 8), 0, 1023);
+      let cx = Holo__morton_16_8_16_x(gi);
+      let cy = Holo__morton_16_8_16_y(gi);
+      let cz = Holo__morton_16_8_16_z(gi);
+      let in_study = cx >= 6 && cx <= 9 && cz <= 2 && cy <= 2;
+      let lamp_d = abs(cx - 7) + abs(cz - 1) + cy;
+      let warm_lamp = if in_study { clamp(260 - lamp_d * 56, 48, 260) } else { 0 };
+      let in_forest = cz >= 3 && cy <= 3;
+      let forest_g = if in_forest { clamp(132 - cy * 28, 32, 132) } else { 0 };
+      let over_river = cx >= 6 && cx <= 10 && cz >= 3 && cz <= 9 && cy <= 1;
+      let river_b = if over_river { 68 } else { 0 };
+      // Golden-hour horizon warmth + crisp cerulean upper sky fill
+      let gr = clamp(152 + cy * 36 + warm_lamp + (forest_g >> 2), 0, 1023);
+      let gg = clamp(188 + cy * 44 + ((warm_lamp * 168) >> 8) + forest_g, 0, 1023);
+      let gb = clamp(248 + cy * 68 + ((warm_lamp * 68) >> 8) + river_b, 0, 1023);
       store gi_flux[g] = Flux__bands(gr, gg, gb);
     }
   }
@@ -251,7 +259,43 @@ world NorthlightPtSlice {
     )
   }
 
-  // Perturb world Q12 normal N by tangent-space PbrMeasuredAtlas detail (tnx, tny in -128..127).
+  // Unified v7 512x512 WPBR1 (tex_bilerp_rgba) + legacy 64x64 PbrMeasuredAtlas fallback sampler.
+  // u_q12, v_q12 in Q12 (4096 = 1.0 tile wrap).
+  // Returns fiber8 [r8, g8, b8, rough8, tnx_s8, tny_s8, ao8, height8].
+  step @snapshot sample_pbr_v7(pbr_a: idx<Pbr__Texel>, use_ext: i32, slot: i32,
+                               u_q12: i32, v_q12: i32) -> fiber8<i32> {
+    if use_ext != 0 {
+      let base = tex_bilerp_rgba(slot, 0, u_q12, v_q12);
+      let det = tex_bilerp_rgba(slot, 1, u_q12, v_q12);
+      pack8_i32(
+        base & 255, (base >> 8) & 255, (base >> 16) & 255, (base >> 24) & 255,
+        (det & 255) - 128, ((det >> 8) & 255) - 128, (det >> 16) & 255, (det >> 24) & 255
+      )
+    } else {
+      let p = sample_pbr_atlas_bilerp(pbr_a, slot & 3, (u_q12 << 2) & 16383, (v_q12 << 2) & 16383);
+      pack8_i32(
+        lane8_i32(p, 0), lane8_i32(p, 1), lane8_i32(p, 2), lane8_i32(p, 3),
+        lane8_i32(p, 4), lane8_i32(p, 5), 224, lane8_i32(p, 7)
+      )
+    }
+  }
+
+  // Unified WBVH2 external (1024-step, PRIM_TRI_SMOOTH) vs legacy inline WBVH1 trace/shadow dispatch.
+  step @snapshot trace_bvh(use_ext: i32, bank: i32,
+                           ox: i32, oy: i32, oz: i32,
+                           dx: i32, dy: i32, dz: i32, t_max: i32) -> fiber8<i32> {
+    if use_ext != 0 { bvh_trace_ext(bank, ox, oy, oz, dx, dy, dz, t_max) }
+    else { bvh_trace(bank, ox, oy, oz, dx, dy, dz, t_max) }
+  }
+
+  step @snapshot occ_bvh(use_ext: i32, bank: i32,
+                         ox: i32, oy: i32, oz: i32,
+                         dx: i32, dy: i32, dz: i32, t_max: i32) -> i32 {
+    if use_ext != 0 { bvh_occluded_ext(bank, ox, oy, oz, dx, dy, dz, t_max) }
+    else { bvh_occluded(bank, ox, oy, oz, dx, dy, dz, t_max) }
+  }
+
+  // Perturb world Q12 normal N by tangent-space WPBR1/PbrMeasuredAtlas detail (tnx, tny in -128..127).
   step perturb_normal_pbr_q12(nx: i32, ny: i32, nz: i32, tnx: i32, tny: i32, strength_q8: i32) -> fiber8<i32> {
     let sx = (tnx * strength_q8) >> 5;
     let sy = (tny * strength_q8) >> 5;
@@ -263,27 +307,45 @@ world NorthlightPtSlice {
     pack8_i32((wx << 12) / nlen, (wy << 12) / nlen, (wz << 12) / nlen, 0, 0, 0, 0, 0)
   }
 
-  // Look up 4x4x4 morton3d DeltaFluxGI packet at world position (x, y, z).
+  // Smooth trilinear lookup into 16x8x16 (2,048-cell) morton3d DeltaFluxGI cache (x in -8192..8192, y in -512..3584, z in -1024..15360).
   step @snapshot sample_gi_flux(gi0: idx<GiCell>, x: i32, y: i32, z: i32) -> i32 {
-    let cx = clamp((x + 2048) >> 10, 0, 3);
-    let cy = clamp((y + 512) >> 9, 0, 3);
-    let cz = clamp((z + 512) >> 11, 0, 3);
-    gi_flux[index_at(gi0, Flux__morton(cx, cy, cz))]
+    let ux = clamp(x + 8192, 0, 15359);
+    let uy = clamp(y + 512, 0, 3583);
+    let uz = clamp(z + 1024, 0, 15359);
+    let x0 = clamp(ux >> 10, 0, 14);
+    let y0 = clamp(uy >> 9, 0, 6);
+    let z0 = clamp(uz >> 10, 0, 14);
+    let fx = (ux & 1023) >> 2;
+    let fy = (uy & 511) >> 1;
+    let fz = (uz & 1023) >> 2;
+    let c000 = gi_flux[index_at(gi0, Holo__morton_16_8_16(x0,     y0,     z0))];
+    let c100 = gi_flux[index_at(gi0, Holo__morton_16_8_16(x0 + 1, y0,     z0))];
+    let c010 = gi_flux[index_at(gi0, Holo__morton_16_8_16(x0,     y0 + 1, z0))];
+    let c110 = gi_flux[index_at(gi0, Holo__morton_16_8_16(x0 + 1, y0 + 1, z0))];
+    let c001 = gi_flux[index_at(gi0, Holo__morton_16_8_16(x0,     y0,     z0 + 1))];
+    let c101 = gi_flux[index_at(gi0, Holo__morton_16_8_16(x0 + 1, y0,     z0 + 1))];
+    let c011 = gi_flux[index_at(gi0, Holo__morton_16_8_16(x0,     y0 + 1, z0 + 1))];
+    let c111 = gi_flux[index_at(gi0, Holo__morton_16_8_16(x0 + 1, y0 + 1, z0 + 1))];
+    let c00 = Flux__lerp(c000, c100, fx);
+    let c10 = Flux__lerp(c010, c110, fx);
+    let c01 = Flux__lerp(c001, c101, fx);
+    let c11 = Flux__lerp(c011, c111, fx);
+    Flux__lerp(Flux__lerp(c00, c10, fy), Flux__lerp(c01, c11, fy), fz)
   }
 
   // =========================================================================
-  // 3. Layer 1 Unified Scene Ray Queries (< 30 m WBVH1 + Study SDF + Terrain/Water + > 30 m OpticalMera)
+  // 3. Layer 1 Unified Scene Ray Queries (< 30 m WBVH1/WBVH2 + Study + Terrain/Water + > 30 m OpticalMera)
   // =========================================================================
 
-  // Golden-hour Nordic morning sun direction (unit Q12: ~(1760, 1920, 3160), len ~ 4095).
-  step sun_x() -> i32 { 1760 }
-  step sun_y() -> i32 { 1920 }
-  step sun_z() -> i32 { 3160 }
+  // Cinematic low-angle Pacific Northwest golden-hour sun direction (unit Q12: ~(2480, 1280, 3000), ~18 deg elev!).
+  step sun_x() -> i32 { 2480 }
+  step sun_y() -> i32 { 1280 }
+  step sun_z() -> i32 { 3000 }
 
-  // Direct solar irradiance at ground (linear Q12: ~+2.8 EV warm golden sunlight!).
-  step sun_rad_r() -> i32 { 29600 }
-  step sun_rad_g() -> i32 { 25200 }
-  step sun_rad_b() -> i32 { 18800 }
+  // Direct golden-hour solar irradiance at ground (linear Q12: warm amber key contrasting cool cerulean sky fill!).
+  step sun_rad_r() -> i32 { 35200 }
+  step sun_rad_g() -> i32 { 24800 }
+  step sun_rad_b() -> i32 { 14400 }
 
   // Zero-cancellation Q4 sub-pixel analytic ray-sphere intersection (0.24 mm precision -> ZERO circular moire!).
   // Returns fiber8 [hit_t_q8 (-1 miss), nx_q12, ny_q12, nz_q12, hit_t_q4, 0, 0, 0].
@@ -385,9 +447,10 @@ world NorthlightPtSlice {
     }
   }
 
-  // Exact Q12/Q4 analytic architectural primitives: 4 north steel mullions (kind=1), 2 steel desk legs (kind=2),
-  // spun antique brass survey sphere (kind=3), warm frosted tungsten bulb (kind=4), and east cedar wall (kind=5).
-  step trace_analytic_arch(ox: i32, oy: i32, oz: i32,
+  // Exact Q12/Q4 analytic architectural primitives: 4 north steel mullions (kind=1), east cedar wall (kind=5),
+  // plus legacy-mode (use_ext==0) desk legs (2), brass sphere (3), and lamp bulb (4).
+  // When use_ext != 0, museum-grade Study props (globe, lamp, legs, joinery) come directly from WBVH2 bank 1!
+  step trace_analytic_arch(use_ext: i32, ox: i32, oy: i32, oz: i32,
                            dx: i32, dy: i32, dz: i32) -> fiber8<i32> {
     if oz >= 1800 && dz >= 0 {
       pack8_i32(-1, 0, 0, 4096, 0, 0, 0, 0)
@@ -397,20 +460,27 @@ world NorthlightPtSlice {
       let b2 = pick_arch(b1, ray_box_q12(ox, oy, oz, dx, dy, dz,  -61, 0, 1048,  -53, 804, 1064), 1);
       let b3 = pick_arch(b2, ray_box_q12(ox, oy, oz, dx, dy, dz,  350, 0, 1048,  358, 804, 1064), 1);
       let b4 = pick_arch(b3, ray_box_q12(ox, oy, oz, dx, dy, dz,  701, 0, 1048,  711, 804, 1064), 1);
-      let b5 = pick_arch(b4, ray_box_q12(ox, oy, oz, dx, dy, dz, -246, 0, 148, -230, 178, 340), 2);
-      let b6 = pick_arch(b5, ray_box_q12(ox, oy, oz, dx, dy, dz,  230, 0, 148,  246, 178, 340), 2);
-      let b7 = pick_arch(b6, ray_box_q12(ox, oy, oz, dx, dy, dz,  852, 0, -584, 908, 810, 1056), 5);
-      let b8 = pick_arch(b7, ray_sphere_q4(ox, oy, oz, dx, dy, dz, 128, 250, 287, 39), 3);
-      pick_arch(b8, ray_sphere_q4(ox, oy, oz, dx, dy, dz, -138, 300, 229, 13), 4)
+      let b5 = pick_arch(b4, ray_box_q12(ox, oy, oz, dx, dy, dz,  852, 0, -584, 908, 810, 1056), 5);
+      if use_ext != 0 {
+        b5
+      } else {
+        let b6 = pick_arch(b5, ray_box_q12(ox, oy, oz, dx, dy, dz, -246, 0, 148, -230, 178, 340), 2);
+        let b7 = pick_arch(b6, ray_box_q12(ox, oy, oz, dx, dy, dz,  230, 0, 148,  246, 178, 340), 2);
+        let b8 = pick_arch(b7, ray_sphere_q4(ox, oy, oz, dx, dy, dz, 128, 250, 287, 39), 3);
+        pick_arch(b8, ray_sphere_q4(ox, oy, oz, dx, dy, dz, -138, 300, 229, 13), 4)
+      }
     }
   }
 
-  // Fast heightfield march against committed Valley bed, water surface, & > 30 m conical forest canopy.
+  // Fast heightfield march against committed Valley bed, water surface, & far-field OpticalMera conifer canopy.
+  // When use_ext != 0 (v7 WBVH2 has 120-250+ 3D trees out to 150m!), far-field canopy begins smoothly past 96m (24576 Q8m).
   // Returns fiber8 [hit_t (-1 miss), kind (1=bed, 2=water, 3=far_forest), bed_y, water_depth, 0, 0, 0, 0].
   step @snapshot march_terrain(origin: idx<Valley__Cell>,
                                ox: i32, oy: i32, oz: i32,
                                dx: i32, dy: i32, dz: i32,
-                               t_max: i32, include_water: bool) -> fiber8<i32> {
+                               t_max: i32, include_water: bool, use_ext: i32) -> fiber8<i32> {
+    let ff_start = if use_ext != 0 { 22528 } else { 7680 };
+    let ff_end = if use_ext != 0 { 43008 } else { 32768 };
     let res = repeat(max: 128, st = 16) {
       if st < 0 {
         st
@@ -428,9 +498,8 @@ world NorthlightPtSlice {
             let bed = lane8_i32(bw, 0);
             let wd = if include_water { lane8_i32(bw, 1) } else { 0 };
             let surf = bed + wd;
-            // Far-field (> 30 m = 7680 Q8 m) dense undulating Pacific Northwest conifer canopy carpet (OpticalMera > 30 m!)
-            // Physically scaled canopy envelope (~6-11 m) with gentle cluster mounds + fine serrated conifer treetops (ZERO pointy 4m pyramids!).
-            let far_tree_h = if st > 7680 && st < 32768 && wd <= 2 {
+            // Far-field undulating Pacific Northwest conifer canopy carpet (OpticalMera past explicit WBVH2 forest range!)
+            let far_tree_h = if st > ff_start && st < ff_end && wd <= 2 {
               let gx = clamp(px + 28109, 512, 64511);
               let gz = clamp(61952 - pz, 512, 64511);
               let fa = clamp(gx >> 10, 0, 62) + clamp(gz >> 10, 0, 62) * 64;
@@ -448,7 +517,7 @@ world NorthlightPtSlice {
                 let n_crown = Cinema__vnoise2_q8(gx >> 1, gz >> 1);
                 let n_spire = Cinema__vnoise2_q8(gx << 1, gz << 1);
                 let billow = clamp(168 + ((n_stand * 40) >> 8) + ((n_crown * 34) >> 8) + ((n_spire * 22) >> 8), 140, 260);
-                let edge_fade = min(clamp((st - 7680) >> 4, 0, 256), clamp((32768 - st) >> 5, 0, 256));
+                let edge_fade = min(clamp((st - ff_start) >> 4, 0, 256), clamp((ff_end - st) >> 5, 0, 256));
                 (((tc * billow) >> 8) * edge_fade) >> 8
               } else { 0 }
             } else { 0 };
@@ -514,20 +583,20 @@ world NorthlightPtSlice {
     pack8_i32(((dx * 64) << 12) / nlen, ((dy * 64) << 12) / nlen, ((dz * 64) << 12) / nlen, 0, 0, 0, 0, 0)
   }
 
-  // Fast combined shadow ray: checks MicroRiverbankPatch (bank 0) + MicroStudyTerrace (bank 1) + terrain ridge.
+  // Fast combined shadow ray: checks Valley WBVH2/1 (bank 0) + Study WBVH2/1 (bank 1) + analytic mullions + SDF roof.
   step @snapshot shadow_occluded(origin: idx<Valley__Cell>,
                                  ox: i32, oy: i32, oz: i32,
-                                 lx: i32, ly: i32, lz: i32) -> i32 {
-    let o0 = bvh_occluded(0, ox, oy, oz, lx, ly, lz, 8192);
+                                 lx: i32, ly: i32, lz: i32, use_ext: i32) -> i32 {
+    let o0 = occ_bvh(use_ext, 0, ox, oy, oz, lx, ly, lz, 24576);
     if o0 != 0 {
       1
     } else {
-      let o1 = if oz < 3200 { bvh_occluded(1, ox, oy, oz, lx, ly, lz, 4096) } else { 0 };
+      let o1 = if oz < 3200 { occ_bvh(use_ext, 1, ox, oy, oz, lx, ly, lz, 4096) } else { 0 };
       if o1 != 0 {
         1
       } else {
-        // Check analytic mullions/legs/brass sphere + architectural study roof/walls for crisp interior shadows
-        let a_hit = if oz < 1600 && oy < 860 { lane8_i32(trace_analytic_arch(ox, oy, oz, lx, ly, lz), 0) } else { -1 };
+        // Check analytic mullions + architectural study roof/walls for crisp interior shadows
+        let a_hit = if oz < 1600 && oy < 860 { lane8_i32(trace_analytic_arch(use_ext, ox, oy, oz, lx, ly, lz), 0) } else { -1 };
         if a_hit >= 6 && a_hit < 1800 {
           1
         } else {
@@ -625,26 +694,19 @@ world NorthlightPtSlice {
     let mb = clamp((if is_fir { 22 + (lane8_i32(ch, 2) >> 2) } else { 24 + (lane8_i32(ch, 2) >> 2) }) + (n_stand >> 5), 14, 72);
     let ch_cal = pack8_i32(mr, mg, mb, lane8_i32(ch, 3), lane8_i32(ch, 4), lane8_i32(ch, 5), lane8_i32(ch, 6), lane8_i32(ch, 7));
     let raw = Holo__far_field_mera_hdr_q12(ch_cal, gi_p, sun_v, 138, back_dot);
-    // Smooth Rayleigh+Mie Cascades mountain aerial perspective haze for > 30 m forested ridges
-    let haze_t = clamp((t_dist - 7680) >> 7, 0, 176);
-    let sky_h = Cinema__spectral_sky_hdr24(dx, max(128, dy), dz, sun_x(), sun_y(), sun_z(), 88, 0);
-    let sr = min(10500, lane8_i32(sky_h, 0));
-    let sg = min(13000, lane8_i32(sky_h, 1));
-    let sb = min(17200, lane8_i32(sky_h, 2));
-    let rr = lane8_i32(raw, 0) + (((sr - lane8_i32(raw, 0)) * haze_t) >> 8);
-    let rg = lane8_i32(raw, 1) + (((sg - lane8_i32(raw, 1)) * haze_t) >> 8);
-    let rb = lane8_i32(raw, 2) + (((sb - lane8_i32(raw, 2)) * haze_t) >> 8);
-    pack8_i32(max(0, rr), max(0, rg), max(0, rb), 0, 0, 0, 0, 0)
+    // Layered golden-hour valley mist + cool Cascades mountain Rayleigh perspective!
+    Cinema__aerial_mist_golden_q12(
+      lane8_i32(raw, 0), lane8_i32(raw, 1), lane8_i32(raw, 2),
+      t_dist, py, dx, dy, dz, sun_x(), sun_y(), sun_z())
   }
 
-  // Shade a single terrain bed point (with real Poly Haven PbrMeasuredAtlas river_small_rocks + moss_wood,
-  // conifer duff, lush meadow grass, and physical Lekner-Dorf wet thin-film darkening near water!).
-  // Returns fiber8 [alb_rough_packed, nx_q12, ny_q12, nz_q12, wetness_q8, 0, 0, 0].
+  // Shade a single terrain bed point with real 512x512 WPBR1 (meadow_grass_soil + river_small_rocks + granite_rock + moss_wood),
+  // measured tangent normal maps, measured AO, and physical Lekner-Dorf wet thin-film darkening near water!
+  // Returns fiber8 [alb_rough_packed, nx_q12, ny_q12, nz_q12, sflags, mat_id, wet, ao8].
   step @snapshot eval_terrain_surface(origin: idx<Valley__Cell>, pbr_a: idx<Pbr__Texel>,
-                                      px: i32, py: i32, pz: i32) -> fiber8<i32> {
+                                      use_ext: i32, px: i32, py: i32, pz: i32) -> fiber8<i32> {
     let bw = sample_bed_water(origin, px, pz);
     let wd = lane8_i32(bw, 1);
-    let w_max = lane8_i32(bw, 2);
     let a = lane8_i32(bw, 3);
     let gx = lane8_i32(bw, 4);
     let gz = lane8_i32(bw, 5);
@@ -660,45 +722,47 @@ world NorthlightPtSlice {
     let nx0 = lane8_i32(tn, 0);
     let ny0 = lane8_i32(tn, 1);
     let nz0 = lane8_i32(tn, 2);
-    // Smooth bilinear wetness & flora (ZERO 4m yellow/green checkerboard blocks!)
+    // Smooth bilinear wetness & flora (ZERO 4m checkerboard blocks!)
     let w_lin = bilerp(Valley__water[i0], Valley__water[i1], Valley__water[i2], Valley__water[i3], bu, bv);
     let wet = if wd > 0 { 256 } else { if w_lin > 0 { clamp(w_lin * 10, 0, 210) } else { 0 } };
     let duff = bilerp(Valley__conifer_duff[i0], Valley__conifer_duff[i1], Valley__conifer_duff[i2], Valley__conifer_duff[i3], bu, bv);
     let grass_v = bilerp(Valley__grass[i0], Valley__grass[i1], Valley__grass[i2], Valley__grass[i3], bu, bv);
     let moss_v = bilerp(Valley__moss[i0], Valley__moss[i1], Valley__moss[i2], Valley__moss[i3], bu, bv);
-    // Domain-warped bilinear Poly Haven PbrMeasuredAtlas (breaks up ALL periodic directional tiling on meadows!)
+    // Domain-warped 512x512 WPBR1 Poly Haven PBR sampling (breaks up ALL periodic tiling on open meadows!)
     let macro_a = Cinema__fbm2_q8(gx >> 3, gz >> 3) - 128;
     let macro_b = Cinema__fbm2_q8((gx >> 2) + 713, (gz >> 2) - 419) - 128;
     let fine = Cinema__vnoise2_q8(gx << 2, gz << 2) - 128;
-    let u_q8 = ((gx << 5) + (macro_a << 4)) & 16383;
-    let v_q8 = ((gz << 5) + (macro_b << 4)) & 16383;
-    let p_rock = sample_pbr_atlas_bilerp(pbr_a, 2, u_q8, v_q8);
-    let p_moss = sample_pbr_atlas_bilerp(pbr_a, 3, u_q8, v_q8);
-    let rock_w = if wd > 0 { 256 } else { if wet > 48 { clamp(wet + 48, 0, 256) } else { clamp((3900 - ny0) >> 2, 0, 220) } };
+    let u_q12 = ((gx * 5) + (macro_a << 2)) & 4095;
+    let v_q12 = ((gz * 5) + (macro_b << 2)) & 4095;
+    let is_steep = ny0 < 3300 && wd <= 0 && wet < 48;
+    let rock_slot = if is_steep && use_ext != 0 { 5 } else { 2 };
+    let veg_slot = if use_ext != 0 { if duff > 24 { 3 } else { 6 } } else { 3 };
+    let p_rock = sample_pbr_v7(pbr_a, use_ext, rock_slot, u_q12, v_q12);
+    let p_veg = sample_pbr_v7(pbr_a, use_ext, veg_slot, u_q12, v_q12);
+    let rock_w = if wd > 0 { 256 } else { if wet > 48 { clamp(wet + 48, 0, 256) } else { clamp((3850 - ny0) >> 2, 0, 232) } };
     let inv_rw = 256 - rock_w;
-    let r_base = (lane8_i32(p_rock, 0) * rock_w + lane8_i32(p_moss, 0) * inv_rw) >> 8;
-    let g_base = (lane8_i32(p_rock, 1) * rock_w + lane8_i32(p_moss, 1) * inv_rw) >> 8;
-    let b_base = (lane8_i32(p_rock, 2) * rock_w + lane8_i32(p_moss, 2) * inv_rw) >> 8;
-    let ro_base = max(168, (lane8_i32(p_rock, 3) * rock_w + lane8_i32(p_moss, 3) * inv_rw) >> 8);
-    // Rich organic Pacific Northwest clover/fescue/moss meadow with ZERO parallel striping!
-    let lush = if rock_w < 176 { clamp(112 + (grass_v * 3 + moss_v * 5) * 2 + (macro_a >> 1) + (macro_b >> 2), 96, 232) } else { 0 };
-    let duff_w = if rock_w < 160 { clamp(duff * 2 - (macro_a >> 2), 0, 112) } else { 0 };
-    let r1 = clamp(((r_base * (256 - lush) + (56 + (macro_b >> 3)) * lush) >> 8) + ((duff_w * 16) >> 8) + (fine >> 3), 12, 220);
-    let g1 = clamp(((g_base * (256 - lush) + (98 + (macro_a >> 3)) * lush) >> 8) - ((duff_w * 12) >> 8) + (fine >> 3), 14, 224);
-    let b1 = clamp(((b_base * (256 - lush) + (38 + (macro_b >> 4)) * lush) >> 8) - ((duff_w * 16) >> 8) + (fine >> 4), 10, 212);
+    let r_base = (lane8_i32(p_rock, 0) * rock_w + lane8_i32(p_veg, 0) * inv_rw) >> 8;
+    let g_base = (lane8_i32(p_rock, 1) * rock_w + lane8_i32(p_veg, 1) * inv_rw) >> 8;
+    let b_base = (lane8_i32(p_rock, 2) * rock_w + lane8_i32(p_veg, 2) * inv_rw) >> 8;
+    let ro_base = max(164, (lane8_i32(p_rock, 3) * rock_w + lane8_i32(p_veg, 3) * inv_rw) >> 8);
+    let ao_base = clamp((lane8_i32(p_rock, 6) * rock_w + lane8_i32(p_veg, 6) * inv_rw) >> 8, 96, 255);
+    // Rich natural PNW clover/fescue/moss/duff blending anchored by 512x512 forest_ground_04!
+    let lush = if rock_w < 176 { clamp(72 + (grass_v * 3 + moss_v * 4) * 2 + (macro_a >> 1) + (macro_b >> 2), 48, 176) } else { 0 };
+    let duff_w = if rock_w < 160 { clamp(duff * 2 - (macro_a >> 2), 0, 96) } else { 0 };
+    let r1 = clamp(((r_base * (256 - lush) + (56 + (macro_b >> 3)) * lush) >> 8) + ((duff_w * 14) >> 8) + (fine >> 4), 12, 224);
+    let g1 = clamp(((g_base * (256 - lush) + (94 + (macro_a >> 3)) * lush) >> 8) - ((duff_w * 10) >> 8) + (fine >> 4), 14, 228);
+    let b1 = clamp(((b_base * (256 - lush) + (38 + (macro_b >> 4)) * lush) >> 8) - ((duff_w * 14) >> 8) + (fine >> 4), 10, 212);
     let rf = if wet > 0 { Cinema__wet_porous_albedo_q8(r1, wet) } else { r1 };
     let gf = if wet > 0 { Cinema__wet_porous_albedo_q8(g1, wet) } else { g1 };
     let bf = if wet > 0 { Cinema__wet_porous_albedo_q8(b1, wet) } else { b1 };
     let rof = if wet > 0 { Cinema__wet_porous_rough_q8(ro_base, wet) } else { ro_base };
-    let tnx_raw = (lane8_i32(p_rock, 4) * rock_w + lane8_i32(p_moss, 4) * inv_rw) >> 8;
-    let tny_raw = (lane8_i32(p_rock, 5) * rock_w + lane8_i32(p_moss, 5) * inv_rw) >> 8;
-    // Soften directional moss_wood normal bump on grassy meadows so open slopes stay lush & unstriped!
-    let bump_t = if rock_w > 128 { 64 } else { 22 };
+    let tnx_raw = (lane8_i32(p_rock, 4) * rock_w + lane8_i32(p_veg, 4) * inv_rw) >> 8;
+    let tny_raw = (lane8_i32(p_rock, 5) * rock_w + lane8_i32(p_veg, 5) * inv_rw) >> 8;
+    let bump_t = if rock_w > 128 { 84 } else { 52 };
     let pn = perturb_normal_pbr_q12(nx0, ny0, nz0, tnx_raw, tny_raw, bump_t);
-    // CRITICAL: lane 4 is sflags bitmask (bit 2 = wet glossy), NOT raw wet (bit 3 = emissive!)
     let t_flags = if wet > 96 { 4 } else { 0 };
     pack8_i32(rf | (gf << 8) | (bf << 16) | (rof << 24),
-              lane8_i32(pn, 0), lane8_i32(pn, 1), lane8_i32(pn, 2), t_flags, 30, wet, 0)
+              lane8_i32(pn, 0), lane8_i32(pn, 1), lane8_i32(pn, 2), t_flags, 30, wet, ao_base)
   }
 
   // Subtle sepia-ink cartographic watershed contours & field-note calligraphy on the open cream desk folio.
@@ -732,16 +796,18 @@ world NorthlightPtSlice {
     }
   }
 
-  // Evaluate material albedo, roughness, normal & flags on a WBVH1 hit (bank 0 Micro or bank 1 Study),
-  // blending real Poly Haven CC0 PbrMeasuredAtlas (bilinear!) + folio survey ink + wet thin-film physics!
+  // Evaluate material albedo, roughness, normal, AO & flags on a WBVH2/WBVH1 hit (bank 0 Valley or bank 1 Study),
+  // using smooth interpolated PRIM_TRI_SMOOTH normals + exact Q12 UVs + real 512x512 WPBR1 5-map Poly Haven PBR!
   step @snapshot eval_wbvh_surface(origin: idx<Valley__Cell>, pbr_a: idx<Pbr__Texel>,
-                                   bank: i32, hit: fiber8<i32>,
+                                   use_ext: i32, bank: i32, hit: fiber8<i32>,
                                    px: i32, py: i32, pz: i32) -> fiber8<i32> {
     let prim_id = lane8_i32(hit, 1);
     let mf = lane8_i32(hit, 3);
     let mat_id = Holo__wbvh_mat_id(mf);
     let pn = lane8_i32(hit, 4);
     let base_alb = lane8_i32(hit, 5);
+    let hit_u = lane8_i32(hit, 6);
+    let hit_v = lane8_i32(hit, 7);
     let nx0 = Cinema__unpack_norm_q12_x(pn);
     let ny0 = Cinema__unpack_norm_q12_y(pn);
     let nz0 = Cinema__unpack_norm_q12_z(pn);
@@ -751,19 +817,30 @@ world NorthlightPtSlice {
     let wd = lane8_i32(bw, 1);
     let wet_h = if wd > 0 { clamp(52 - (py - w_surf), 0, 52) } else { 0 };
     let wet = if bank == 0 { (wet_h * 256) / 52 } else { 0 };
-    // Map to real Poly Haven PbrMeasuredAtlas slot (0=slab_tiles, 1=oak_wood_planks, 2=river_small_rocks, 3=moss_wood)
-    let is_study_oak = bank == 1 && mat_id == 1 && py > 160 && py < 210;
-    let is_study_slab = bank == 1 && mat_id == 0 && py <= 16;
-    let is_folio_page = bank == 1 && py >= 196 && py <= 204 && px >= -74 && px <= 56 && pz >= 150 && pz <= 238 && (base_alb & 255) > 180;
-    let is_brass_prop = bank == 1 && py > 190 && (base_alb & 255) > 150 && ((base_alb >> 24) & 255) < 92;
+    // Canonical WBVH2 mat_id (0..20) -> WPBR1 512x512 PBR slot + material classes!
+    let pbr_slot_v7 = Holo__wbvh2_pbr_slot(mat_id);
+    let is_study_oak = mat_id == 12 || (use_ext == 0 && bank == 1 && mat_id == 1 && py > 160 && py < 210);
+    let is_study_slab = (bank == 1 && mat_id == 0 && py <= 16);
+    let is_folio_page = (mat_id == 17 && py >= 195 && py <= 205 && px >= -74 && px <= 56 && pz >= 150 && pz <= 238) ||
+                        (use_ext == 0 && bank == 1 && py >= 196 && py <= 204 && px >= -74 && px <= 56 && pz >= 150 && pz <= 238 && (base_alb & 255) > 180);
+    let is_brass_prop = mat_id == 13 || mat_id == 14 || mat_id == 19 ||
+                        (use_ext == 0 && bank == 1 && py > 190 && (base_alb & 255) > 150 && ((base_alb >> 24) & 255) < 92);
+    let is_diffuser = mat_id == 16;
     let is_rock = mat_id == 5 || mat_id == 6 || (bank == 0 && mat_id == 0);
-    let is_bark_moss = (bank == 0 && (mat_id == 1 || mat_id == 3 || mat_id == 10 || mat_id == 11));
-    let use_pbr = is_study_oak || is_study_slab || is_rock || is_bark_moss;
-    let slot = if is_study_slab { 0 } else { if is_study_oak { 1 } else { if is_rock { 2 } else { 3 } } };
-    let u_q8 = if is_study_oak { (px << 7) & 16383 } else { if is_study_slab { (px << 6) & 16383 } else { ((px + py) << 7) & 16383 } };
-    let v_q8 = if is_study_oak { (pz << 7) & 16383 } else { if is_study_slab { (pz << 6) & 16383 } else { ((pz + py) << 7) & 16383 } };
-    let pbr = if use_pbr { sample_pbr_atlas_bilerp(pbr_a, slot, u_q8, v_q8) } else { pack8_i32(128, 128, 128, 160, 0, 0, 255, 128) };
-    // Blend WBVH1 scanned vertex/prim color with bilinear Poly Haven PBR map!
+    let is_bark_moss = (bank == 0 && (mat_id == 1 || mat_id == 3 || mat_id == 9 || mat_id == 10 || mat_id == 11));
+    let is_foliage = Holo__wbvh_is_translucent(mf) || mat_id == 2 || mat_id == 4 || mat_id == 7 || mat_id == 8;
+    let slot = if use_ext != 0 { pbr_slot_v7 }
+               else { if is_study_slab { 0 } else { if is_study_oak { 1 } else { if is_rock { 2 } else { if is_bark_moss { 3 } else { -1 } } } } };
+    let use_pbr = slot >= 0;
+    // Use exact barycentric PRIM_TRI_SMOOTH Q12 UVs when present; cylindrical/world Q12 UVs for tree capsules!
+    let is_bark_cap = (mat_id == 1 || mat_id == 3) && hit_v == 0;
+    let has_smooth_uv = use_ext != 0 && !is_bark_cap && (hit_u != 0 || hit_v != 0);
+    let u_q12 = if has_smooth_uv { hit_u }
+                else { if is_study_oak { px * 16 } else { if is_study_slab { px * 12 } else { (px + py) * 14 } } };
+    let v_q12 = if has_smooth_uv { hit_v }
+                else { if is_study_oak { pz * 16 } else { if is_study_slab { pz * 12 } else { (pz + py) * 14 } } };
+    let pbr = if use_pbr { sample_pbr_v7(pbr_a, use_ext, slot, u_q12, v_q12) }
+              else { pack8_i32(128, 128, 128, 160, 0, 0, 224, 128) };
     let r0 = base_alb & 255;
     let g0 = (base_alb >> 8) & 255;
     let b0 = (base_alb >> 16) & 255;
@@ -772,67 +849,86 @@ world NorthlightPtSlice {
     let pg = lane8_i32(pbr, 1);
     let pb = lane8_i32(pbr, 2);
     let pro = lane8_i32(pbr, 3);
-    let blend_w = if is_study_oak || is_study_slab { 172 } else { if is_rock || is_bark_moss { 112 } else { 0 } };
+    let ao_pbr = if use_pbr { clamp(lane8_i32(pbr, 6), 88, 255) } else { 228 };
+    // Blend 512x512 Poly Haven PBR albedo & roughness cleanly with scanned vertex/prim tint
+    let blend_w = if !use_pbr { 0 }
+                  else { if is_study_oak || is_study_slab || mat_id == 20 { 196 }
+                  else { if is_rock { 168 } else { 148 } } };
     let r1 = if blend_w > 0 { clamp((r0 * (256 - blend_w) + ((r0 * pr) >> 7) * blend_w) >> 8, 8, 248) } else { r0 };
     let g1 = if blend_w > 0 { clamp((g0 * (256 - blend_w) + ((g0 * pg) >> 7) * blend_w) >> 8, 8, 248) } else { g0 };
     let b1 = if blend_w > 0 { clamp((b0 * (256 - blend_w) + ((b0 * pb) >> 7) * blend_w) >> 8, 8, 248) } else { b0 };
-    let ro1 = if blend_w > 0 { clamp((ro0 * (256 - blend_w) + pro * blend_w) >> 8, 16, 252) } else { ro0 };
+    let ro1_raw = if blend_w > 0 { clamp((ro0 * (256 - blend_w) + pro * blend_w) >> 8, 16, 252) } else { ro0 };
+    // Keep brushed dark architectural bronze legs (mat_id=14) satin (>= 96) so they never look like chrome mirrors!
+    let ro1 = if mat_id == 14 { max(ro1_raw, 96) } else { ro1_raw };
+    // Subtle moss blanket on upward-facing granite boulders (real PNW riparian lichen/moss!)
+    let moss_cap = if bank == 0 && mat_id == 6 && ny0 > 2600 && wet < 96 { clamp((ny0 - 2600) >> 4, 0, 96) } else { 0 };
+    let r1m = if moss_cap > 0 { (r1 * (256 - moss_cap) + 64 * moss_cap) >> 8 } else { r1 };
+    let g1m = if moss_cap > 0 { (g1 * (256 - moss_cap) + 98 * moss_cap) >> 8 } else { g1 };
+    let b1m = if moss_cap > 0 { (b1 * (256 - moss_cap) + 42 * moss_cap) >> 8 } else { b1 };
     // Cartographic sepia ink & spine crease on open cream desk folio!
     let ink = if is_folio_page { folio_ink_q8(px, pz) } else { 0 };
     let gutter = if is_folio_page && abs(px + 9) <= 6 { clamp(188 + abs(px + 9) * 11, 188, 256) } else { 256 };
-    let r2 = if is_folio_page { clamp((((r1 * (256 - ink) + 64 * ink) >> 8) * gutter) >> 8, 24, 244) } else { r1 };
-    let g2 = if is_folio_page { clamp((((g1 * (256 - ink) + 46 * ink) >> 8) * gutter) >> 8, 18, 238) } else { g1 };
-    let b2 = if is_folio_page { clamp((((b1 * (256 - ink) + 34 * ink) >> 8) * gutter) >> 8, 14, 224) } else { b1 };
+    let r2 = if is_folio_page { clamp((((r1m * (256 - ink) + 64 * ink) >> 8) * gutter) >> 8, 24, 244) } else { r1m };
+    let g2 = if is_folio_page { clamp((((g1m * (256 - ink) + 46 * ink) >> 8) * gutter) >> 8, 18, 238) } else { g1m };
+    let b2 = if is_folio_page { clamp((((b1m * (256 - ink) + 34 * ink) >> 8) * gutter) >> 8, 14, 224) } else { b1m };
     let porous = Holo__wbvh_is_porous_wet(mf) || is_rock;
     let micro = Cinema__wbvh_micro_surface(r2 | (g2 << 8) | (b2 << 16) | (ro1 << 24), mat_id, porous, px, py, pz, prim_id, wet);
-    let bump_s = if is_study_oak { 52 } else { if is_rock || is_bark_moss { 104 } else { if is_study_slab { 64 } else { 0 } } };
+    let bump_s = if !use_pbr { 0 }
+                 else { if is_study_oak { 44 }
+                 else { if is_study_slab || mat_id == 20 { 64 }
+                 else { if is_rock { 96 } else { 104 } } } };
     let np = if bump_s > 0 { perturb_normal_pbr_q12(nx0, ny0, nz0, lane8_i32(pbr, 4), lane8_i32(pbr, 5), bump_s) }
              else { pack8_i32(nx0, ny0, nz0, 0, 0, 0, 0, 0) };
-    // flags_out: bit 0 = metallic brass, bit 1 = translucent foliage SSS, bit 2 = wet glossy
+    // flags_out: bit 0 = metallic/glass glossy, bit 1 = translucent foliage SSS, bit 2 = wet glossy, bit 3 = emissive diffuser!
     let out_flags = (if is_brass_prop { 1 } else { 0 }) |
-                    (if Holo__wbvh_is_translucent(mf) { 2 } else { 0 }) |
-                    (if wet > 64 { 4 } else { 0 });
-    pack8_i32(micro, lane8_i32(np, 0), lane8_i32(np, 1), lane8_i32(np, 2), out_flags, mat_id, wet, 0)
+                    (if is_foliage { 2 } else { 0 }) |
+                    (if wet > 64 { 4 } else { 0 }) |
+                    (if is_diffuser { 8 } else { 0 });
+    pack8_i32(micro, lane8_i32(np, 0), lane8_i32(np, 1), lane8_i32(np, 2), out_flags, mat_id, wet, ao_pbr)
   }
 
-  // Evaluate exact analytic architectural primitives (1=steel mullion, 2=steel desk leg, 3=brass sphere, 4=warm bulb, 5=cedar wall).
-  step eval_analytic_arch_surface(kind: i32, nx: i32, ny: i32, nz: i32, py: i32, pz: i32) -> fiber8<i32> {
+  // Evaluate exact analytic architectural primitives (1=steel mullion, 2=bronze leg, 3=brass sphere, 4=warm bulb, 5=cedar wall).
+  step @snapshot eval_analytic_arch_surface(pbr_a: idx<Pbr__Texel>, use_ext: i32,
+                                            kind: i32, nx: i32, ny: i32, nz: i32,
+                                            py: i32, pz: i32) -> fiber8<i32> {
     if kind == 4 {
-      // Warm frosted 3100K tungsten glass bulb tucked cleanly inside the emerald lamp shade (flags bit 3 = emissive!)
-      pack8_i32(255 | (214 << 8) | (142 << 16) | (28 << 24), nx, ny, nz, 8, 20, 0, 0)
+      pack8_i32(255 | (214 << 8) | (142 << 16) | (28 << 24), nx, ny, nz, 8, 20, 0, 255)
     } else {
       if kind == 3 {
-        // Silky spun antique brass survey sphere with EXACT Q4 sub-pixel normal (ZERO facets, ZERO circular moire!)
         let eq = if abs(ny) < 120 { 1 } else { 0 };
         let r = if eq != 0 { 176 } else { 224 };
         let g = if eq != 0 { 140 } else { 182 };
         let b = if eq != 0 { 74 } else { 98 };
-        pack8_i32(r | (g << 8) | (b << 16) | (22 << 24), nx, ny, nz, 1, 21, 0, 0)
+        pack8_i32(r | (g << 8) | (b << 16) | (22 << 24), nx, ny, nz, 1, 21, 0, 255)
       } else {
         if kind == 5 {
-          // Razor-crisp warm Scandinavian vertical cedar architectural paneling (exact Q12 hit -> ZERO moire!)
-          let grain = Cinema__fbm2_q8((pz << 1) + 41, py >> 2) - 128;
-          let plank_id = Cinema__hash2((pz >> 5) * 19 + 7, 13) - 128;
-          let slat = if (pz & 31) < 3 { 152 } else { 256 };
-          let r = clamp(((160 + (grain >> 3) + (plank_id >> 4)) * slat) >> 8, 28, 208);
-          let g = clamp(((116 + (grain >> 3) + (plank_id >> 4)) * slat) >> 8, 20, 168);
-          let b = clamp(((74  + (grain >> 4) + (plank_id >> 5)) * slat) >> 8, 14, 128);
-          pack8_i32(r | (g << 8) | (b << 16) | (168 << 24), nx, ny, nz, 0, 23, 0, 0)
+          // Warm Scandinavian vertical cedar paneling modulated by real 512x512 WPBR1 slot 7 (cedar_slats)!
+          let slat = if (pz & 31) < 3 { 132 } else { 256 };
+          let pbr = if use_ext != 0 { sample_pbr_v7(pbr_a, 1, 7, (py * 8) & 4095, (pz * 16) & 4095) }
+                    else { pack8_i32(156, 112, 72, 168, 0, 0, 224, 128) };
+          let r = clamp((((164 + lane8_i32(pbr, 0)) >> 1) * slat) >> 8, 24, 212);
+          let g = clamp((((116 + lane8_i32(pbr, 1)) >> 1) * slat) >> 8, 18, 172);
+          let b = clamp((((74  + lane8_i32(pbr, 2)) >> 1) * slat) >> 8, 12, 132);
+          let np = if use_ext != 0 { perturb_normal_pbr_q12(nx, ny, nz, lane8_i32(pbr, 4), lane8_i32(pbr, 5), 40) }
+                   else { pack8_i32(nx, ny, nz, 0, 0, 0, 0, 0) };
+          pack8_i32(r | (g << 8) | (b << 16) | (160 << 24),
+                    lane8_i32(np, 0), lane8_i32(np, 1), lane8_i32(np, 2), 0, 23, 0, lane8_i32(pbr, 6))
         } else {
           if kind == 1 {
-            // Razor-straight dark anodized steel window mullion
-            pack8_i32(34 | (38 << 8) | (42 << 16) | (82 << 24), nx, ny, nz, 0, 22, 0, 0)
+            // Razor-straight brushed dark anodized bronze-steel window mullion
+            pack8_i32(46 | (44 << 8) | (42 << 16) | (82 << 24), nx, ny, nz, 0, 22, 0, 240)
           } else {
-            // Razor-straight matte charcoal architectural steel desk leg
-            pack8_i32(28 | (28 << 8) | (32 << 16) | (136 << 24), nx, ny, nz, 0, 26, 0, 0)
+            // Brushed satin dark architectural bronze desk leg (warm metallic sheen, NOT flat black!)
+            pack8_i32(68 | (58 << 8) | (50 << 16) | (92 << 24), nx, ny, nz, 1, 26, 0, 240)
           }
         }
       }
     }
   }
 
-  // Evaluate material on Northlight architectural study SDF shell (bilinear limestone flagstones & warm vertical cedar wall).
-  step @snapshot eval_study_sdf_surface(pbr_a: idx<Pbr__Texel>, px: i32, py: i32, pz: i32) -> fiber8<i32> {
+  // Evaluate material on Northlight architectural study SDF shell (512x512 WPBR1 limestone flagstones & cedar ceiling).
+  step @snapshot eval_study_sdf_surface(pbr_a: idx<Pbr__Texel>, use_ext: i32,
+                                        px: i32, py: i32, pz: i32) -> fiber8<i32> {
     let n = study_sdf_normal_q12(px, py, pz);
     let nx = lane8_i32(n, 0);
     let ny = lane8_i32(n, 1);
@@ -842,33 +938,31 @@ world NorthlightPtSlice {
     let is_floor_or_ramp = py <= 10 || (abs(px - 450) <= 225 && pz >= 1560 && pz <= 2540);
     let is_ceiling = py >= 785;
     if is_mullion {
-      pack8_i32(34 | (38 << 8) | (42 << 16) | (86 << 24), nx, ny, nz, 0, 22, 0, 0)
+      pack8_i32(46 | (44 << 8) | (42 << 16) | (86 << 24), nx, ny, nz, 0, 22, 0, 240)
     } else {
       if is_east_cedar || is_ceiling {
-        // Silky warm Scandinavian vertical cedar architectural paneling (ZERO plank-end diamond moire!)
-        let grain = Cinema__fbm2_q8((pz << 1) + 41, py >> 2) - 128;
-        let plank_id = Cinema__hash2((pz >> 5) * 19 + 7, 13) - 128;
-        let slat = if is_east_cedar && ((pz & 31) < 3) { 148 } else { 256 };
-        let r = clamp(((156 + (grain >> 3) + (plank_id >> 4)) * slat) >> 8, 28, 208);
-        let g = clamp(((112 + (grain >> 3) + (plank_id >> 4)) * slat) >> 8, 20, 168);
-        let b = clamp(((72  + (grain >> 4) + (plank_id >> 5)) * slat) >> 8, 14, 128);
-        pack8_i32(r | (g << 8) | (b << 16) | (168 << 24), nx, ny, nz, 0, 23, 0, 0)
+        let pbr = sample_pbr_v7(pbr_a, use_ext, 7, (pz * 8) & 4095, (px * 8) & 4095);
+        let r = clamp((152 + lane8_i32(pbr, 0)) >> 1, 28, 208);
+        let g = clamp((108 + lane8_i32(pbr, 1)) >> 1, 20, 168);
+        let b = clamp((68  + lane8_i32(pbr, 2)) >> 1, 14, 128);
+        pack8_i32(r | (g << 8) | (b << 16) | (168 << 24), nx, ny, nz, 0, 23, 0, lane8_i32(pbr, 6))
       } else {
         if is_floor_or_ramp {
-          // Bilinear Poly Haven slab_tiles limestone flagstones (silky grout, ZERO blocky 64x64 pixel stairsteps!)
-          let pbr = sample_pbr_atlas_bilerp(pbr_a, 0, (px << 6) & 16383, (pz << 6) & 16383);
+          // Crisp 512x512 WPBR1 Poly Haven slab_tiles limestone flagstones + measured tangent normal & AO!
+          let pbr = sample_pbr_v7(pbr_a, use_ext, 0, (px * 10) & 4095, (pz * 10) & 4095);
           let gx_g = abs((px + 2048) & 127);
           let gz_g = abs((pz + 2048) & 127);
-          let grout = if gx_g < 4 || gz_g < 4 { 164 } else { 256 };
-          let r = clamp((lane8_i32(pbr, 0) * grout) >> 8, 24, 220);
-          let g = clamp((lane8_i32(pbr, 1) * grout) >> 8, 24, 218);
-          let b = clamp((lane8_i32(pbr, 2) * grout) >> 8, 22, 212);
-          let ro_s = clamp(lane8_i32(pbr, 3), 152, 236);
-          let np = perturb_normal_pbr_q12(nx, ny, nz, lane8_i32(pbr, 4), lane8_i32(pbr, 5), 32);
-          pack8_i32(r | (g << 8) | (b << 16) | (ro_s << 24), lane8_i32(np, 0), lane8_i32(np, 1), lane8_i32(np, 2), 0, 24, 0, 0)
+          let grout = if gx_g < 4 || gz_g < 4 { 156 } else { 256 };
+          let r = clamp((lane8_i32(pbr, 0) * grout) >> 8, 24, 224);
+          let g = clamp((lane8_i32(pbr, 1) * grout) >> 8, 24, 222);
+          let b = clamp((lane8_i32(pbr, 2) * grout) >> 8, 22, 216);
+          let ro_s = clamp(lane8_i32(pbr, 3), 136, 232);
+          let np = perturb_normal_pbr_q12(nx, ny, nz, lane8_i32(pbr, 4), lane8_i32(pbr, 5), 48);
+          pack8_i32(r | (g << 8) | (b << 16) | (ro_s << 24),
+                    lane8_i32(np, 0), lane8_i32(np, 1), lane8_i32(np, 2), 0, 24, 0, lane8_i32(pbr, 6))
         } else {
-          // Warm matte plaster back wall / cream paper stack
-          pack8_i32(196 | (188 << 8) | (174 << 16) | (212 << 24), nx, ny, nz, 0, 25, 0, 0)
+          // Warm matte plaster back wall
+          pack8_i32(196 | (188 << 8) | (174 << 16) | (212 << 24), nx, ny, nz, 0, 25, 0, 240)
         }
       }
     }
@@ -878,17 +972,16 @@ world NorthlightPtSlice {
   // 4. Layer 2: Secondary Bounce / Reflection Radiance Evaluator (Full 24-Stop Q12 HDR)
   // =========================================================================
 
-  // Trace one bounce/reflection ray through Micro (0) + Study (1) + planar ground bounce + 24-stop sky,
-  // returning full 24-stop linear Q12 HDR radiance [r_q12, g_q12, b_q12, hit_flag, ...].
+  // Trace one bounce/reflection ray through Valley (0) + Study (1) + ground bounce + golden-hour sky!
   step @snapshot trace_radiance_hdr24(origin: idx<Valley__Cell>, pbr_a: idx<Pbr__Texel>,
                                       gi0: idx<GiCell>,
                                       ox: i32, oy: i32, oz: i32,
                                       dx: i32, dy: i32, dz: i32,
-                                      t_max: i32, lamp_p: i32, do_shadow: i32) -> fiber8<i32> {
-    let h0 = bvh_trace(0, ox, oy, oz, dx, dy, dz, t_max);
+                                      t_max: i32, lamp_p: i32, do_shadow: i32, use_ext: i32) -> fiber8<i32> {
+    let h0 = trace_bvh(use_ext, 0, ox, oy, oz, dx, dy, dz, t_max);
     let t0 = lane8_i32(h0, 0);
     let lim1 = if t0 >= 0 { t0 } else { t_max };
-    let h1 = if oz < 3400 || dz < 0 { bvh_trace(1, ox, oy, oz, dx, dy, dz, lim1) } else { pack8_i32(-1, 0, 0, 0, 0, 0, 0, 0) };
+    let h1 = if oz < 3400 || dz < 0 { trace_bvh(use_ext, 1, ox, oy, oz, dx, dy, dz, lim1) } else { pack8_i32(-1, 0, 0, 0, 0, 0, 0, 0) };
     let t1 = lane8_i32(h1, 0);
     let use1 = t1 >= 0 && (t0 < 0 || t1 < t0);
     let best_bvh = if use1 { t1 } else { t0 };
@@ -898,7 +991,7 @@ world NorthlightPtSlice {
       let hx = ox + ((dx * best_bvh) >> 12);
       let hy = oy + ((dy * best_bvh) >> 12);
       let hz = oz + ((dz * best_bvh) >> 12);
-      let surf = eval_wbvh_surface(origin, pbr_a, bvh_bank, bvh_hit, hx, hy, hz);
+      let surf = eval_wbvh_surface(origin, pbr_a, use_ext, bvh_bank, bvh_hit, hx, hy, hz);
       let alb = lane8_i32(surf, 0);
       let nx = lane8_i32(surf, 1);
       let ny = lane8_i32(surf, 2);
@@ -910,7 +1003,7 @@ world NorthlightPtSlice {
       let ndotl_s = (nx * sun_x() + ny * sun_y() + nz * sun_z()) >> 12;
       let ndotl = max(0, ndotl_s);
       let occ = if do_shadow != 0 && ndotl > 64 {
-        bvh_occluded(0, hx + (nx >> 9), hy + (ny >> 9), hz + (nz >> 9), sun_x(), sun_y(), sun_z(), 6144)
+        occ_bvh(use_ext, 0, hx + (nx >> 9), hy + (ny >> 9), hz + (nz >> 9), sun_x(), sun_y(), sun_z(), 12288)
       } else { 0 };
       let vis = if occ != 0 { 0 } else { ndotl };
       let sss = if (sflags & 2) != 0 && ndotl_s < 0 && occ == 0 { clamp((0 - ndotl_s) >> 1, 0, 2048) } else { 0 };
@@ -920,8 +1013,16 @@ world NorthlightPtSlice {
       let ir_r = Cinema__mul_hdr_q12(sun_rad_r(), vis) + Holo__delta_flux_gi_r_q12(gi_p, sky_w) + lane8_i32(lamp, 0) + ((sss * 5) >> 1);
       let ir_g = Cinema__mul_hdr_q12(sun_rad_g(), vis) + Holo__delta_flux_gi_g_q12(gi_p, sky_w) + lane8_i32(lamp, 1) + ((sss * 7) >> 1);
       let ir_b = Cinema__mul_hdr_q12(sun_rad_b(), vis) + Holo__delta_flux_gi_b_q12(gi_p, sky_w) + lane8_i32(lamp, 2) + (sss >> 1);
-      pack8_i32(Cinema__mul_hdr_q12(ir_r, ar), Cinema__mul_hdr_q12(ir_g, ag), Cinema__mul_hdr_q12(ir_b, ab),
-                1, best_bvh, 0, 0, 0)
+      let cr = Cinema__mul_hdr_q12(ir_r, ar);
+      let cg = Cinema__mul_hdr_q12(ir_g, ag);
+      let cb = Cinema__mul_hdr_q12(ir_b, ab);
+      // Apply subtle golden mist to far reflected trees (> 16 m) so water reflections match valley atmosphere!
+      if best_bvh > 4096 {
+        let hm = Cinema__aerial_mist_golden_q12(cr, cg, cb, best_bvh, hy, dx, dy, dz, sun_x(), sun_y(), sun_z());
+        pack8_i32(lane8_i32(hm, 0), lane8_i32(hm, 1), lane8_i32(hm, 2), 1, best_bvh, 0, 0, 0)
+      } else {
+        pack8_i32(cr, cg, cb, 1, best_bvh, 0, 0, 0)
+      }
     } else {
       if dy < -48 {
         // Fast sunlit valley ground/moss bounce below horizon (real green/earth color bleeding!)
@@ -931,11 +1032,9 @@ world NorthlightPtSlice {
         let gb = clamp(920  + (Holo__delta_flux_gi_b_q12(gi_p, 110) >> 2), 400, 3400);
         pack8_i32(gr, gg, gb, 1, 2048, 0, 0, 0)
       } else {
-        // Missed all geometry -> physical Rayleigh+Mie sky (soft-clamped to atmospheric aureole so direct
-        // GGX NEE never double-counts the +8 EV singular solar disc into clipped white water boomerangs!)
-        let sky = Cinema__spectral_sky_hdr24(dx, dy, dz, sun_x(), sun_y(), sun_z(), 88, 0);
-        pack8_i32(min(22000, lane8_i32(sky, 0)), min(20000, lane8_i32(sky, 1)), min(24000, lane8_i32(sky, 2)),
-                  0, 0, 0, 0, 0)
+        // Missed all geometry -> golden-hour Rayleigh+Mie sky (without singular +8 EV solar disc so direct
+        // GGX NEE never double-counts into clipped white water boomerangs!)
+        Cinema__spectral_sky_golden_hdr24(dx, dy, dz, sun_x(), sun_y(), sun_z(), 88, 0)
       }
     }
   }
@@ -945,7 +1044,7 @@ world NorthlightPtSlice {
   // =========================================================================
 
   step @snapshot shade_water_hdr24(origin: idx<Valley__Cell>, pbr_a: idx<Pbr__Texel>,
-                                   gi0: idx<GiCell>, tick: i32, lamp_p: i32,
+                                   gi0: idx<GiCell>, tick: i32, lamp_p: i32, use_ext: i32,
                                    px: i32, py: i32, pz: i32,
                                    dx: i32, dy: i32, dz: i32, water_d: i32) -> fiber8<i32> {
     let gx = clamp(px + 28109, 512, 64511);
@@ -986,12 +1085,12 @@ world NorthlightPtSlice {
     let fres = (Cinema__fresnel_schlick_q12(cos_i, 82) * men_a) >> 8;
     let inv_f = 4096 - fres;
 
-    // 1. TRUE BVH-Raytraced Water Reflection (reflects 3D alders, leaves, boulders, study & Rayleigh+Mie sky!)
+    // 1. TRUE BVH-Raytraced Water Reflection (reflects 236 dense valley trees, boulders, study & golden sky!)
     let rv = Cinema__reflect_q12(dx, dy, dz, nx, ny, nz);
     let rdx = lane8_i32(rv, 0);
     let rdy = max(16, lane8_i32(rv, 1));
     let rdz = lane8_i32(rv, 2);
-    let refl = trace_radiance_hdr24(origin, pbr_a, gi0, px, py + 4, pz, rdx, rdy, rdz, 10240, lamp_p, 1);
+    let refl = trace_radiance_hdr24(origin, pbr_a, gi0, px, py + 4, pz, rdx, rdy, rdz, 24576, lamp_p, 1, use_ext);
     // Energy-conserving rough-water GGX solar ripple sparkle (warm golden crest glint, NEVER a clipped white sheet!)
     let sun_spec_raw = min(1400, Cinema__ggx_brdf_spec_q12(nx, ny, nz, 0 - dx, 0 - dy, 0 - dz, sun_x(), sun_y(), sun_z(), 64, 82));
     let sun_spec = (sun_spec_raw * men_a) >> 8;
@@ -999,20 +1098,20 @@ world NorthlightPtSlice {
     let rg = lane8_i32(refl, 1) + Cinema__mul_hdr_q12(sun_rad_g(), sun_spec);
     let rb = lane8_i32(refl, 2) + Cinema__mul_hdr_q12(sun_rad_b(), sun_spec);
 
-    // 2. TRUE Underwater Snell-Refracted Ray -> hits REAL submerged Poly Haven stone_01 cobbles & bed!
+    // 2. TRUE Underwater Snell-Refracted Ray -> hits REAL submerged smooth Poly Haven stone_01 cobbles & bed!
     let tdx = lane8_i32(sn, 0);
     let tdy = min(-128, lane8_i32(sn, 1));
     let tdz = lane8_i32(sn, 2);
     let d_bed_est = clamp((max(4, water_d) << 12) / max(128, 0 - tdy), 8, 512);
-    let u_bvh = bvh_trace(0, px, py - 2, pz, tdx, tdy, tdz, d_bed_est + 32);
+    let u_bvh = trace_bvh(use_ext, 0, px, py - 2, pz, tdx, tdy, tdz, d_bed_est + 32);
     let ub_t = lane8_i32(u_bvh, 0);
     let hit_u_cobble = ub_t >= 0 && ub_t <= d_bed_est + 16;
     let d_under = if hit_u_cobble { ub_t } else { d_bed_est };
     let ux = px + ((tdx * d_under) >> 12);
     let uy = py - 2 + ((tdy * d_under) >> 12);
     let uz = pz + ((tdz * d_under) >> 12);
-    let usurf = if hit_u_cobble { eval_wbvh_surface(origin, pbr_a, 0, u_bvh, ux, uy, uz) }
-                else { eval_terrain_surface(origin, pbr_a, ux, uy, uz) };
+    let usurf = if hit_u_cobble { eval_wbvh_surface(origin, pbr_a, use_ext, 0, u_bvh, ux, uy, uz) }
+                else { eval_terrain_surface(origin, pbr_a, use_ext, ux, uy, uz) };
     let ualb = lane8_i32(usurf, 0);
     let unx = lane8_i32(usurf, 1);
     let uny = lane8_i32(usurf, 2);
@@ -1021,7 +1120,7 @@ world NorthlightPtSlice {
     let uag = Cinema__srgb8_to_lin_q12((ualb >> 8) & 255);
     let uab = Cinema__srgb8_to_lin_q12((ualb >> 16) & 255);
     // Overhead branch shadow check + Emergent Cauchy Wave-Curvature Jacobian Caustics!
-    let u_occ = bvh_occluded(0, ux + (unx >> 9), uy + 6, uz + (unz >> 9), sun_x(), sun_y(), sun_z(), 6144);
+    let u_occ = occ_bvh(use_ext, 0, ux + (unx >> 9), uy + 6, uz + (unz >> 9), sun_x(), sun_y(), sun_z(), 12288);
     let undl = if u_occ != 0 { 0 } else { max(0, (unx * sun_x() + uny * sun_y() + unz * sun_z()) >> 12) };
     // Refracted exit point on water surface along sun ray -> physical wave curvature + Cauchy dispersion!
     let exit_gx = clamp(ux + ((sun_x() * max(0, py - uy)) >> 12) + 28109, 512, 64511);
@@ -1067,7 +1166,7 @@ world NorthlightPtSlice {
       px: i32, py: i32,
       hx: i32, hy: i32, hz: i32,
       dx: i32, dy: i32, dz: i32,
-      near_t: i32, hit_src: i32, lamp_p: i32,
+      near_t: i32, hit_src: i32, lamp_p: i32, use_ext: i32,
       surf: fiber8<i32>) -> fiber8<i32> {
     let alb_rough = lane8_i32(surf, 0);
     let nx = lane8_i32(surf, 1);
@@ -1103,84 +1202,87 @@ world NorthlightPtSlice {
       let b_oy = hy + (ny >> 9);
       let b_oz = hz + (nz >> 9);
       let s_occ = if ndotl > 32 || (is_sss && ndotl_s < -32) {
-        shadow_occluded(origin, b_ox, b_oy, b_oz, slx, sly, slz)
+        shadow_occluded(origin, b_ox, b_oy, b_oz, slx, sly, slz, use_ext)
       } else { 1 };
       let sun_v = if s_occ != 0 { 0 } else { ndotl };
       let dir_r = Cinema__mul_hdr_q12(sun_rad_r(), sun_v);
       let dir_g = Cinema__mul_hdr_q12(sun_rad_g(), sun_v);
       let dir_b = Cinema__mul_hdr_q12(sun_rad_b(), sun_v);
-      let sss_v = if is_sss && s_occ == 0 && ndotl_s < 0 { clamp((0 - ndotl_s) * 2 / 3, 0, 2400) } else { 0 };
-      let sss_r = Cinema__mul_hdr_q12(sun_rad_r(), sss_v) >> 1;
-      let sss_g = Cinema__mul_hdr_q12(sun_rad_g(), sss_v);
-      let sss_b = Cinema__mul_hdr_q12(sun_rad_b(), sss_v) >> 2;
+      let sss = if is_sss {
+        Cinema__foliage_sss_golden_q12(dx, dy, dz, nx, ny, nz, slx, sly, slz, sun_rad_r(), sun_rad_g(), sun_rad_b(), s_occ)
+      } else { pack8_i32(0, 0, 0, 0, 0, 0, 0, 0) };
+      let sss_r = lane8_i32(sss, 0);
+      let sss_g = lane8_i32(sss, 1);
+      let sss_b = lane8_i32(sss, 2);
 
       // 2. Warm Tungsten Study Lamp NEE (inside/near study z < 1200)
       let lamp = if hz < 1200 && lamp_p > 0 { Cinema__study_lamp_nee_q12(hx, hy, hz, nx, ny, nz, lamp_p) }
                  else { pack8_i32(0, 0, 0, 0, 4096, 0, 8192, 0) };
       let l_occ = if lane8_i32(lamp, 0) > 0 {
-        bvh_occluded(1, b_ox, b_oy, b_oz, lane8_i32(lamp, 3), lane8_i32(lamp, 4), lane8_i32(lamp, 5), max(4, lane8_i32(lamp, 6) - 18))
+        occ_bvh(use_ext, 1, b_ox, b_oy, b_oz, lane8_i32(lamp, 3), lane8_i32(lamp, 4), lane8_i32(lamp, 5), max(4, lane8_i32(lamp, 6) - 22))
       } else { 0 };
       let l_r = if l_occ != 0 { 0 } else { lane8_i32(lamp, 0) };
       let l_g = if l_occ != 0 { 0 } else { lane8_i32(lamp, 1) };
       let l_b = if l_occ != 0 { 0 } else { lane8_i32(lamp, 2) };
 
-      // 3. Physical 2-Bounce Indirect GI + Sharp Metallic/Wet Glossy Reflection (firefly-clamped diffuse!)
-      let do_refl = is_metal || (is_wet && rough < 64 && near_t < 4096);
+      // 3. Physical 2-Bounce Indirect GI + Sharp Metallic/Wet Glossy Reflection
+      // Only mirror-reflect low-roughness metals (brass/glass < 72) & glossy wet surfaces; satin brushed bronze (rough >= 72) uses GGX!
+      let do_refl = (is_metal && rough < 72) || (is_wet && rough < 64 && near_t < 4096);
       let hs_dir = Cinema__sample_hemi_cos_q12(nx, ny, nz, u2, u3);
       let rv_dir = Cinema__reflect_q12(dx, dy, dz, nx, ny, nz);
       let bdx = if do_refl { lane8_i32(rv_dir, 0) } else { lane8_i32(hs_dir, 0) };
       let bdy = if do_refl { lane8_i32(rv_dir, 1) } else { lane8_i32(hs_dir, 1) };
       let bdz = if do_refl { lane8_i32(rv_dir, 2) } else { lane8_i32(hs_dir, 2) };
-      let bounce_hit = trace_radiance_hdr24(origin, pbr_a, gi0, b_ox, b_oy, b_oz, bdx, bdy, bdz, 8192, lamp_p, 1);
+      let bounce_hit = trace_radiance_hdr24(origin, pbr_a, gi0, b_ox, b_oy, b_oz, bdx, bdy, bdz, 12288, lamp_p, 1, use_ext);
       // Clamp diffuse indirect bounce radiance to eliminate 1-spp solar-disc fireflies while preserving full 24-stop speculars!
       let b_ir_r = min(24000, lane8_i32(bounce_hit, 0));
       let b_ir_g = min(24000, lane8_i32(bounce_hit, 1));
       let b_ir_b = min(24000, lane8_i32(bounce_hit, 2));
       let gi_p = sample_gi_flux(gi0, hx, hy, hz);
-      let sky_w = clamp(80 + ((ny + 4096) >> 5), 40, 220);
-      let ind_r = if do_refl { Holo__delta_flux_gi_r_q12(gi_p, sky_w) }
-                  else { ((b_ir_r * 218) >> 8) + ((Holo__delta_flux_gi_r_q12(gi_p, sky_w) * 38) >> 8) };
-      let ind_g = if do_refl { Holo__delta_flux_gi_g_q12(gi_p, sky_w) }
-                  else { ((b_ir_g * 218) >> 8) + ((Holo__delta_flux_gi_g_q12(gi_p, sky_w) * 38) >> 8) };
-      let ind_b = if do_refl { Holo__delta_flux_gi_b_q12(gi_p, sky_w) }
-                  else { ((b_ir_b * 218) >> 8) + ((Holo__delta_flux_gi_b_q12(gi_p, sky_w) * 38) >> 8) };
+      let ao_tex = if lane8_i32(surf, 7) > 0 { lane8_i32(surf, 7) } else { 224 };
+      let ao_soft = Cinema__soft_contact_ao_q8(ao_tex, ny);
+      let sky_w = clamp(88 + ((ny + 4096) >> 5), 48, 232);
+      // Blend Sobol 2-bounce GI with trilinear 16x8x16 DeltaFluxGI + soft contact AO (eliminates harsh black grass contact shadows!)
+      let raw_ind_r = if do_refl { Holo__delta_flux_gi_r_q12(gi_p, sky_w) }
+                      else { ((b_ir_r * 196) >> 8) + ((Holo__delta_flux_gi_r_q12(gi_p, sky_w) * 60) >> 8) };
+      let raw_ind_g = if do_refl { Holo__delta_flux_gi_g_q12(gi_p, sky_w) }
+                      else { ((b_ir_g * 196) >> 8) + ((Holo__delta_flux_gi_g_q12(gi_p, sky_w) * 60) >> 8) };
+      let raw_ind_b = if do_refl { Holo__delta_flux_gi_b_q12(gi_p, sky_w) }
+                      else { ((b_ir_b * 196) >> 8) + ((Holo__delta_flux_gi_b_q12(gi_p, sky_w) * 60) >> 8) };
+      let ind_r = Cinema__mul_hdr_q8(raw_ind_r, ao_soft);
+      let ind_g = Cinema__mul_hdr_q8(raw_ind_g, ao_soft);
+      let ind_b = Cinema__mul_hdr_q8(raw_ind_b, ao_soft);
 
       let ir_r = dir_r + sss_r + l_r + ind_r;
       let ir_g = dir_g + sss_g + l_g + ind_g;
       let ir_b = dir_b + sss_b + l_b + ind_b;
 
       // 4. Sharp Direct GGX Specular + Metallic/Wet Glossy Reflection (packed in e7 RGB9E4!)
-      let f0 = if is_metal { 2800 } else { if is_wet { 112 } else { 148 } };
+      let f0 = if is_metal { if rough < 72 { 2800 } else { 1200 } } else { if is_wet { 112 } else { 148 } };
       let ggx_s = if s_occ == 0 && (is_metal || is_wet || rough < 140) {
         Cinema__ggx_brdf_spec_q12(nx, ny, nz, 0 - dx, 0 - dy, 0 - dz, slx, sly, slz, max(rough, 28), f0)
       } else { 0 };
       let sp_r0 = Cinema__mul_hdr_q12(sun_rad_r(), ggx_s);
       let sp_g0 = Cinema__mul_hdr_q12(sun_rad_g(), ggx_s);
       let sp_b0 = Cinema__mul_hdr_q12(sun_rad_b(), ggx_s);
-      let refl_f = if is_metal { 2400 } else { if do_refl { Cinema__fresnel_schlick_q12(max(0, 0 - ((dx * nx + dy * ny + dz * nz) >> 12)), f0) } else { 0 } };
+      let refl_f = if do_refl && is_metal { 2200 } else { if do_refl { Cinema__fresnel_schlick_q12(max(0, 0 - ((dx * nx + dy * ny + dz * nz) >> 12)), f0) } else { 0 } };
       let ar_m = if is_metal { Cinema__srgb8_to_lin_q12(alb_rough & 255) } else { 4096 };
       let ag_m = if is_metal { Cinema__srgb8_to_lin_q12((alb_rough >> 8) & 255) } else { 4096 };
       let ab_m = if is_metal { Cinema__srgb8_to_lin_q12((alb_rough >> 16) & 255) } else { 4096 };
       let sp_r = sp_r0 + (if do_refl { Cinema__mul_hdr_q12(Cinema__mul_hdr_q12(lane8_i32(bounce_hit, 0), refl_f), ar_m) } else { 0 });
       let sp_g = sp_g0 + (if do_refl { Cinema__mul_hdr_q12(Cinema__mul_hdr_q12(lane8_i32(bounce_hit, 1), refl_f), ag_m) } else { 0 });
       let sp_b = sp_b0 + (if do_refl { Cinema__mul_hdr_q12(Cinema__mul_hdr_q12(lane8_i32(bounce_hit, 2), refl_f), ab_m) } else { 0 });
-      // Unified Rayleigh atmospheric perspective haze on distant valley terrain (> 30 m -> matches far-field forest seamlessly!)
-      let ter_haze = if hit_src == 4 && near_t > 7680 { clamp((near_t - 7680) >> 7, 0, 176) } else { 0 };
-      if ter_haze > 0 {
+      // Seamless C0 continuous golden-hour valley mist + cool Cascades Rayleigh depth past 16 m (4096 Q8 m)!
+      let do_mist = (hit_src == 4 || hit_src == 1) && near_t > 4096;
+      if do_mist {
         let ar_t = Cinema__srgb8_to_lin_q12(alb_rough & 255);
         let ag_t = Cinema__srgb8_to_lin_q12((alb_rough >> 8) & 255);
         let ab_t = Cinema__srgb8_to_lin_q12((alb_rough >> 16) & 255);
         let cr_t = Cinema__mul_hdr_q12(ir_r, ar_t) + sp_r;
         let cg_t = Cinema__mul_hdr_q12(ir_g, ag_t) + sp_g;
         let cb_t = Cinema__mul_hdr_q12(ir_b, ab_t) + sp_b;
-        let sky_h = Cinema__spectral_sky_hdr24(dx, max(128, dy), dz, sun_x(), sun_y(), sun_z(), 88, 0);
-        let sr = min(10500, lane8_i32(sky_h, 0));
-        let sg = min(13000, lane8_i32(sky_h, 1));
-        let sb = min(17200, lane8_i32(sky_h, 2));
-        let hr = cr_t + (((sr - cr_t) * ter_haze) >> 8);
-        let hg = cg_t + (((sg - cg_t) * ter_haze) >> 8);
-        let hb = cb_t + (((sb - cb_t) * ter_haze) >> 8);
-        pack8_i32(max(0, hr), max(0, hg), max(0, hb), 0, Cinema__pack_norm_q9(nx, ny, nz), near_t, 107, 0)
+        let hm = Cinema__aerial_mist_golden_q12(cr_t, cg_t, cb_t, near_t, hy, dx, dy, dz, sun_x(), sun_y(), sun_z());
+        pack8_i32(lane8_i32(hm, 0), lane8_i32(hm, 1), lane8_i32(hm, 2), 0, Cinema__pack_norm_q9(nx, ny, nz), near_t, 107, 0)
       } else {
         let sharp_e7 = Cinema__hdr24_pack(sp_r, sp_g, sp_b);
         let edge_id = ((hit_src * 32 + mat_id) << 1);
@@ -1216,6 +1318,7 @@ world NorthlightPtSlice {
 
     let lamp_p = lamp_power[fr0];
     let tick = exposure_tick[fr0];
+    let use_ext = use_ext_assets[fr0];
 
     let t_sdf_raw = if oz < 3600 || dz < 0 {
       to_i32(sdf_raymarch(photoreal,
@@ -1223,25 +1326,24 @@ world NorthlightPtSlice {
         vec3(clamp(to_fix16(dx >> 4), -256, 256), clamp(to_fix16(dy >> 4), -256, 256), clamp(to_fix16(dz >> 4), -256, 256)),
         48))
     } else { -1 };
-    // Exact Q12/Q4 analytic architectural primitives: 4 mullions (1), 2 desk legs (2), brass sphere (3), lamp bulb (4).
-    let hit_arch = trace_analytic_arch(ox, oy, oz, dx, dy, dz);
+    let hit_arch = trace_analytic_arch(use_ext, ox, oy, oz, dx, dy, dz);
     let t_arch = lane8_i32(hit_arch, 0);
     let arch_kind = lane8_i32(hit_arch, 1);
-    let lim_b1 = if t_sdf_raw >= 0 { t_sdf_raw + 12 } else { 36864 };
-    let hit_b1 = if oz < 3600 || dz < 0 { bvh_trace(1, ox, oy, oz, dx, dy, dz, lim_b1) }
+    let max_dist = if use_ext != 0 { 45056 } else { 36864 };
+    let lim_b1 = if t_sdf_raw >= 0 { t_sdf_raw + 12 } else { max_dist };
+    let hit_b1 = if oz < 3600 || dz < 0 { trace_bvh(use_ext, 1, ox, oy, oz, dx, dy, dz, lim_b1) }
                  else { pack8_i32(-1, 0, 0, 0, 0, 0, 0, 0) };
     let t_b1 = lane8_i32(hit_b1, 0);
-    // Analytic survey sphere (kind=3) cleanly overrides faceted BVH proxy; mullions/legs/bulb win when closer than BVH/SDF!
-    let arch_beats_b1 = t_arch >= 0 && (t_b1 < 0 || (if arch_kind == 3 { t_arch <= t_b1 + 12 } else { t_arch < t_b1 }));
+    let arch_beats_b1 = t_arch >= 0 && (t_b1 < 0 || (if use_ext == 0 && arch_kind == 3 { t_arch <= t_b1 + 12 } else { t_arch < t_b1 }));
     let arch_beats_sdf = t_arch >= 0 && (t_sdf_raw < 0 || t_arch <= t_sdf_raw + 4);
     let arch_wins = arch_beats_b1 && arch_beats_sdf;
     let s_is_b1 = !arch_wins && t_b1 >= 0 && (t_sdf_raw < 0 || t_b1 <= t_sdf_raw + 2);
     let best_s = if arch_wins { t_arch } else { if s_is_b1 { t_b1 } else { t_sdf_raw } };
-    let lim_b0 = if best_s >= 0 { best_s } else { 36864 };
-    let hit_b0 = bvh_trace(0, ox, oy, oz, dx, dy, dz, lim_b0);
+    let lim_b0 = if best_s >= 0 { best_s } else { max_dist };
+    let hit_b0 = trace_bvh(use_ext, 0, ox, oy, oz, dx, dy, dz, lim_b0);
     let t_b0 = lane8_i32(hit_b0, 0);
     let lim_ter = if t_b0 >= 0 { t_b0 } else { lim_b0 };
-    let hit_ter = march_terrain(origin, ox, oy, oz, dx, dy, dz, lim_ter, true);
+    let hit_ter = march_terrain(origin, ox, oy, oz, dx, dy, dz, lim_ter, true, use_ext);
     let t_ter = lane8_i32(hit_ter, 0);
 
     let near_t = if t_ter >= 0 { t_ter } else { if t_b0 >= 0 { t_b0 } else { best_s } };
@@ -1251,7 +1353,7 @@ world NorthlightPtSlice {
                   else { 0 } } };
 
     if hit_src == 0 {
-      let sky = Cinema__spectral_sky_hdr24(dx, dy, dz, sun_x(), sun_y(), sun_z(), 88, 0);
+      let sky = Cinema__spectral_sky_golden_hdr24(dx, dy, dz, sun_x(), sun_y(), sun_z(), 88, 1);
       pack8_i32(lane8_i32(sky, 0), lane8_i32(sky, 1), lane8_i32(sky, 2),
                 0, Cinema__pack_norm_q9(0, 4096, 0), -1, 1, 0)
     } else {
@@ -1261,7 +1363,7 @@ world NorthlightPtSlice {
       let ter_kind = lane8_i32(hit_ter, 1);
 
       if hit_src == 4 && ter_kind == 2 {
-        let wat = shade_water_hdr24(origin, pbr_a, gi0, tick, lamp_p, hx, hy, hz, dx, dy, dz, lane8_i32(hit_ter, 3));
+        let wat = shade_water_hdr24(origin, pbr_a, gi0, tick, lamp_p, use_ext, hx, hy, hz, dx, dy, dz, lane8_i32(hit_ter, 3));
         pack8_i32(lane8_i32(wat, 0), lane8_i32(wat, 1), lane8_i32(wat, 2),
                   0, lane8_i32(wat, 3), near_t, 101, 0)
       } else {
@@ -1273,11 +1375,11 @@ world NorthlightPtSlice {
           let is_wbvh = hit_src == 1 || hit_src == 2;
           let wbvh_bank = if hit_src == 2 { 1 } else { 0 };
           let wbvh_hit = if hit_src == 2 { hit_b1 } else { hit_b0 };
-          let surf = if is_wbvh { eval_wbvh_surface(origin, pbr_a, wbvh_bank, wbvh_hit, hx, hy, hz) }
-                     else { if hit_src == 5 { eval_analytic_arch_surface(arch_kind, lane8_i32(hit_arch, 2), lane8_i32(hit_arch, 3), lane8_i32(hit_arch, 4), hy, hz) }
-                     else { if hit_src == 3 { eval_study_sdf_surface(pbr_a, hx, hy, hz) }
-                     else { eval_terrain_surface(origin, pbr_a, hx, hy, hz) } } };
-          shade_solid_gbuf(origin, pbr_a, gi0, px, py, hx, hy, hz, dx, dy, dz, near_t, hit_src, lamp_p, surf)
+          let surf = if is_wbvh { eval_wbvh_surface(origin, pbr_a, use_ext, wbvh_bank, wbvh_hit, hx, hy, hz) }
+                     else { if hit_src == 5 { eval_analytic_arch_surface(pbr_a, use_ext, arch_kind, lane8_i32(hit_arch, 2), lane8_i32(hit_arch, 3), lane8_i32(hit_arch, 4), hy, hz) }
+                     else { if hit_src == 3 { eval_study_sdf_surface(pbr_a, use_ext, hx, hy, hz) }
+                     else { eval_terrain_surface(origin, pbr_a, use_ext, hx, hy, hz) } } };
+          shade_solid_gbuf(origin, pbr_a, gi0, px, py, hx, hy, hz, dx, dy, dz, near_t, hit_src, lamp_p, use_ext, surf)
         }
       }
     }
