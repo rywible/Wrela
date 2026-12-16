@@ -280,6 +280,129 @@ pub struct SessionEventDto {
     pub payload: serde_json::Value,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VillageZoneDto {
+    pub id: String,
+    pub label: String,
+    pub center_mm: [i32; 3],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resident_id: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resident_name: Option<String>,
+}
+
+/// Strictly non-privileged checkpoint persistence summary (zero weights or private beliefs).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResidentCheckpointSummaryDto {
+    pub resident_id: u32,
+    pub resident_name: String,
+    pub path: String,
+    pub loaded_from_disk: bool,
+    pub learned_params: usize,
+    pub heard_vocab_size: usize,
+    pub teaching_turns: usize,
+    pub sleep_cycles: u64,
+    pub state_hash_hex: String,
+    pub kbank_bytes: usize,
+    pub checkpoint_bytes: usize,
+}
+
+/// Observable physical resident-to-resident acoustic exchange record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResidentExchangeDto {
+    pub tick: u64,
+    pub speaker_resident_id: u32,
+    pub speaker_name: String,
+    pub listener_resident_id: u32,
+    pub listener_name: String,
+    pub emitted_transcript: String,
+    pub received_transcript: String,
+    pub distance_mm: i64,
+    pub wall_transmission_permille: u32,
+    pub received_energy_uj: u64,
+    pub heard: bool,
+    pub listener_reply_transcript: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScrollShelfSummaryDto {
+    pub slot_count: u32,
+    pub occupied_slots: u32,
+    pub last_event: String,
+}
+
+/// Strictly non-privileged village overview returned by `GET /api/village`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VillageInfoDto {
+    pub ok: bool,
+    pub mode: String,
+    pub cartridge: String,
+    pub tick: u64,
+    pub human_zone: String,
+    pub zones: Vec<VillageZoneDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkpoint_dir: Option<String>,
+    pub checkpoints: Vec<ResidentCheckpointSummaryDto>,
+    pub recent_exchanges: Vec<ResidentExchangeDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scroll_shelf: Option<ScrollShelfSummaryDto>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatterRequest {
+    #[serde(default)]
+    pub speaker_resident_id: Option<u32>,
+    #[serde(default)]
+    pub rounds: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatterResponse {
+    pub ok: bool,
+    pub tick: u64,
+    pub rounds_executed: u32,
+    pub exchanges: Vec<ResidentExchangeDto>,
+    pub residents: Vec<ResidentPublicStateDto>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointRequest {
+    #[serde(default)]
+    pub dir: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointResponse {
+    pub ok: bool,
+    pub action: String,
+    pub tick: u64,
+    pub dir: String,
+    pub checkpoints: Vec<ResidentCheckpointSummaryDto>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScrollRequest {
+    /// `"list"`, `"read"`, or `"write"`.
+    pub action: String,
+    #[serde(default)]
+    pub slot: Option<u32>,
+    #[serde(default)]
+    pub payload: Option<Vec<i32>>,
+    #[serde(default)]
+    pub resident_id: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScrollResponse {
+    pub ok: bool,
+    pub tick: u64,
+    pub action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slot: Option<u32>,
+    pub payload: Vec<i32>,
+    pub shelf: ScrollShelfSummaryDto,
+}
+
 /// Structured HTTP API errors returned by a [`DialogueSessionBackend`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ApiError {
@@ -301,6 +424,46 @@ pub trait DialogueSessionBackend: Send {
     fn point_human(&mut self, req: PointRequest) -> Result<PointResponse, ApiError>;
     fn talk(&mut self, req: TalkRequest) -> Result<TalkResponse, ApiError>;
     fn sleep(&mut self, req: SleepRequest) -> Result<SleepResponse, ApiError>;
+
+    fn get_village_info(&self) -> VillageInfoDto {
+        let st = self.get_state();
+        VillageInfoDto {
+            ok: true,
+            mode: "single_room".to_string(),
+            cartridge: "DialogueFrontier.Wrela".to_string(),
+            tick: st.tick,
+            human_zone: "study_room".to_string(),
+            zones: Vec::new(),
+            checkpoint_dir: None,
+            checkpoints: Vec::new(),
+            recent_exchanges: Vec::new(),
+            scroll_shelf: None,
+        }
+    }
+
+    fn chatter(&mut self, _req: ChatterRequest) -> Result<ChatterResponse, ApiError> {
+        Err(ApiError::BadRequest(
+            "resident-to-resident chatter requires multi-resident village mode".to_string(),
+        ))
+    }
+
+    fn save_checkpoints(&mut self, _req: CheckpointRequest) -> Result<CheckpointResponse, ApiError> {
+        Err(ApiError::BadRequest(
+            "checkpoint persistence is not enabled on this backend".to_string(),
+        ))
+    }
+
+    fn load_checkpoints(&mut self, _req: CheckpointRequest) -> Result<CheckpointResponse, ApiError> {
+        Err(ApiError::BadRequest(
+            "checkpoint persistence is not enabled on this backend".to_string(),
+        ))
+    }
+
+    fn scroll_shelf(&mut self, _req: ScrollRequest) -> Result<ScrollResponse, ApiError> {
+        Err(ApiError::BadRequest(
+            "WaveScroll shelf requires multi-resident village mode".to_string(),
+        ))
+    }
 }
 
 struct ServerShared {
@@ -356,8 +519,8 @@ impl DialogueSessionServer {
                     match listener.accept() {
                         Ok((stream, _peer)) => {
                             let _ = stream.set_nonblocking(false);
-                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
                             let shared_req = Arc::clone(&shared);
                             handle_connection(stream, &shared_req);
                         }
@@ -442,12 +605,17 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<Mutex<ServerShared>>) {
                     "endpoints": [
                         "GET /api/health",
                         "GET /api/state",
+                        "GET /api/village",
                         "GET /api/events?since=0",
                         "POST /api/move",
                         "POST /api/look",
                         "POST /api/point",
                         "POST /api/talk",
-                        "POST /api/sleep"
+                        "POST /api/chatter",
+                        "POST /api/sleep",
+                        "POST /api/scroll",
+                        "POST /api/checkpoint/save",
+                        "POST /api/checkpoint/load"
                     ]
                 }),
             );
@@ -455,6 +623,10 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<Mutex<ServerShared>>) {
         ("GET", "/api/state") => {
             let state = shared.lock().unwrap().backend.get_state();
             let _ = write_json_response(&mut stream, 200, "OK", &state);
+        }
+        ("GET", "/api/village") => {
+            let info = shared.lock().unwrap().backend.get_village_info();
+            let _ = write_json_response(&mut stream, 200, "OK", &info);
         }
         ("GET", "/api/events") => {
             let since = parse_since_query(query);
@@ -581,6 +753,111 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<Mutex<ServerShared>>) {
                 }
             }
         }
+        ("POST", "/api/chatter") => {
+            let req = if body.is_empty() {
+                Ok(ChatterRequest::default())
+            } else {
+                serde_json::from_slice::<ChatterRequest>(&body)
+            };
+            match req {
+                Ok(req) => {
+                    let mut guard = shared.lock().unwrap();
+                    match guard.backend.chatter(req) {
+                        Ok(resp) => {
+                            guard.push_event(
+                                resp.tick,
+                                "chatter",
+                                serde_json::to_value(&resp).unwrap_or(serde_json::Value::Null),
+                            );
+                            let _ = write_json_response(&mut stream, 200, "OK", &resp);
+                        }
+                        Err(err) => {
+                            let _ = write_api_error(&mut stream, err);
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = write_api_error(&mut stream, ApiError::BadRequest(e.to_string()));
+                }
+            }
+        }
+        ("POST", "/api/checkpoint/save") => {
+            let req = if body.is_empty() {
+                Ok(CheckpointRequest::default())
+            } else {
+                serde_json::from_slice::<CheckpointRequest>(&body)
+            };
+            match req {
+                Ok(req) => {
+                    let mut guard = shared.lock().unwrap();
+                    match guard.backend.save_checkpoints(req) {
+                        Ok(resp) => {
+                            guard.push_event(
+                                resp.tick,
+                                "checkpoint",
+                                serde_json::to_value(&resp).unwrap_or(serde_json::Value::Null),
+                            );
+                            let _ = write_json_response(&mut stream, 200, "OK", &resp);
+                        }
+                        Err(err) => {
+                            let _ = write_api_error(&mut stream, err);
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = write_api_error(&mut stream, ApiError::BadRequest(e.to_string()));
+                }
+            }
+        }
+        ("POST", "/api/checkpoint/load") => {
+            let req = if body.is_empty() {
+                Ok(CheckpointRequest::default())
+            } else {
+                serde_json::from_slice::<CheckpointRequest>(&body)
+            };
+            match req {
+                Ok(req) => {
+                    let mut guard = shared.lock().unwrap();
+                    match guard.backend.load_checkpoints(req) {
+                        Ok(resp) => {
+                            guard.push_event(
+                                resp.tick,
+                                "checkpoint",
+                                serde_json::to_value(&resp).unwrap_or(serde_json::Value::Null),
+                            );
+                            let _ = write_json_response(&mut stream, 200, "OK", &resp);
+                        }
+                        Err(err) => {
+                            let _ = write_api_error(&mut stream, err);
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = write_api_error(&mut stream, ApiError::BadRequest(e.to_string()));
+                }
+            }
+        }
+        ("POST", "/api/scroll") => match serde_json::from_slice::<ScrollRequest>(&body) {
+            Ok(req) => {
+                let mut guard = shared.lock().unwrap();
+                match guard.backend.scroll_shelf(req) {
+                    Ok(resp) => {
+                        guard.push_event(
+                            resp.tick,
+                            "scroll",
+                            serde_json::to_value(&resp).unwrap_or(serde_json::Value::Null),
+                        );
+                        let _ = write_json_response(&mut stream, 200, "OK", &resp);
+                    }
+                    Err(err) => {
+                        let _ = write_api_error(&mut stream, err);
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = write_api_error(&mut stream, ApiError::BadRequest(e.to_string()));
+            }
+        },
         _ => {
             let _ = write_json_response(
                 &mut stream,
