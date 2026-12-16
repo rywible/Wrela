@@ -1082,4 +1082,118 @@ module CinemaFilm {
       }
     }
   }
+
+  // --- 11. Phase 42 v7: Cinematic Golden-Hour Atmosphere, Layered Valley Mist & Backlit Foliage SSS ---
+  // Golden-hour Pacific Northwest sky (low-angle warm amber sun + deep cerulean zenith fill + sunlit clouds).
+  step spectral_sky_golden_hdr24(dx_q12: i32, dy_q12: i32, dz_q12: i32,
+                                 sx_q12: i32, sy_q12: i32, sz_q12: i32,
+                                 vapour: i32, include_disc: i32) -> fiber8<i32> {
+    let dx = dx_q12 >> 4;
+    let dy = dy_q12 >> 4;
+    let dz = dz_q12 >> 4;
+    let sx = sx_q12 >> 4;
+    let sz = sz_q12 >> 4;
+    let elev = clamp(dy, 0, 256);
+    let m_view = min(1500, 60000 / (elev + 36));
+    let m_sun = 440;
+    let cos_t_q12 = clamp((dx_q12 * sx_q12 + dy_q12 * sy_q12 + dz_q12 * sz_q12) >> 12, -4096, 4096);
+    let cos_t = cos_t_q12 >> 4;
+    let ray_phase = 196 + (((cos_t * cos_t) >> 8) * 188 >> 8);
+    let g_dot = max(0, 4096 - cos_t_q12);
+    // Warm honey-gold Mie forward aureole + wide atmospheric glow
+    let mie_core = exp_neg_q12(min(2800, g_dot * 2));
+    let mie_wide = exp_neg_q12(min(2800, g_dot >> 2));
+    let mie_phase = clamp(44 + ((mie_wide * 196) >> 12) + ((mie_core * 480) >> 12), 0, 760);
+    let is_disc = if g_dot <= 2 { 1 } else { 0 };
+    let corona = (exp_neg_q12(min(2800, g_dot * 16)) * 64) >> 4;
+    let sun_disk_q12 = if include_disc != 0 {
+      (if g_dot <= 1 { 524288 } else { if g_dot <= 3 { 140000 } else { 0 } }) + corona
+    } else {
+      min(6400, corona)
+    };
+    let mie_tau = clamp(34 + (vapour >> 3), 26, 96);
+    // Layered golden-hour Nordic cumulus/cirrus clouds with warm lit undersides
+    let inv_e = min(1500, 26000 / (elev + 34));
+    let cu = (dx * inv_e) >> 6;
+    let cv = (dz * inv_e) >> 6;
+    let c_warp = fbm2_q8(cu >> 1, cv >> 1) - 128;
+    let c_raw = fbm2_q8(cu + c_warp, cv - (c_warp >> 1));
+    let c_fade = clamp((elev - 8) * 5, 0, 256);
+    let cloud_alpha = (clamp((c_raw - 138) * 3, 0, 188) * c_fade) >> 8;
+    let c_sun = fbm2_q8(cu + (sx >> 2) + c_warp, cv + (sz >> 2) - (c_warp >> 1));
+    let cloud_lit = clamp(220 + ((c_raw - c_sun) * 3) + min(280, mie_phase >> 2), 120, 520);
+    // Warm golden horizon band tapering sharply into crisp cerulean zenith!
+    let hor = clamp(156 - elev * 2, 0, 156);
+    let sun_fwd = clamp((cos_t + 128) >> 1, 32, 256);
+    let h_warm = ((hor * 7) >> 3) + ((hor * sun_fwd) >> 9);
+    let h_mid = ((hor * 4) >> 3) + ((hor * sun_fwd) >> 10);
+    let h_cool = (hor * 2) >> 3;
+    let rr = sky24_band( 56, 16, m_view, m_sun, ray_phase, mie_phase, mie_tau, sun_disk_q12, cloud_alpha, cloud_lit, h_warm);
+    let gg = sky24_band(116, 15, m_view, m_sun, ray_phase, mie_phase, mie_tau, sun_disk_q12, cloud_alpha, cloud_lit, h_mid);
+    let bb = sky24_band(242,  4, m_view, m_sun, ray_phase, mie_phase, mie_tau, sun_disk_q12, cloud_alpha, cloud_lit, h_cool);
+    // Deep cerulean zenith richness (cool blue fill contrasting warm golden sunlight!)
+    let zen_b = clamp(236 + (elev >> 2), 236, 292);
+    let zen_r = clamp(252 - (elev >> 3), 212, 252);
+    let zen_g = clamp(244 - (elev >> 4), 224, 244);
+    pack8_i32(mul_hdr_q8(rr, zen_r), mul_hdr_q8(gg, zen_g), mul_hdr_q8(bb, zen_b),
+              is_disc, 0, 0, 0, 0)
+  }
+
+  // Height-dependent clear golden-hour valley mist + cool Cascades Rayleigh depth (C0 continuous from 16 m = 4096 Q8 m!).
+  // Calibrated for crisp clear Pacific Northwest golden-hour air: ~10% at 40m, ~28% at 80m, ~52% at 150m (NEVER white-out fog!).
+  step aerial_mist_golden_q12(r_q12: i32, g_q12: i32, b_q12: i32,
+                              t_dist_q8: i32, hit_y_q8: i32,
+                              dx_q12: i32, dy_q12: i32, dz_q12: i32,
+                              sx_q12: i32, sy_q12: i32, sz_q12: i32) -> fiber8<i32> {
+    if t_dist_q8 <= 4096 {
+      pack8_i32(r_q12, g_q12, b_q12, 0, 0, 0, 0, 0)
+    } else {
+      let d_far = max(0, t_dist_q8 - 4096);
+      // Gentle height-dependent valley mist (slightly richer low in river basin, crystal clear on upper ridges)
+      let low_w = clamp(220 - max(0, (hit_y_q8 + 128) >> 4), 72, 220);
+      // True atmospheric extinction (d_far >> 8 -> 1.0 unit = 1m; ~0.004/m clear PNW mountain air!)
+      let ext_arg = min(1400, ((d_far >> 7) * (44 + (low_w >> 2))) >> 8);
+      let trans_q12 = exp_neg_q12(ext_arg);
+      let mist_a = clamp((4096 - trans_q12) >> 4, 0, 152);
+      let cos_s = clamp((dx_q12 * sx_q12 + dy_q12 * sy_q12 + dz_q12 * sz_q12) >> 12, -4096, 4096);
+      let sun_g = clamp((cos_s + 2048) >> 4, 0, 256);
+      // Warm amber-gold Mie forward glow toward sun blending into cool slate-cerulean Cascades mountain air!
+      let mr = clamp(4200 + ((sun_g * 5200) >> 8) + ((low_w * 900) >> 8), 3200, 11800);
+      let mg = clamp(5400 + ((sun_g * 3200) >> 8) + ((low_w * 500) >> 8), 4000, 11200);
+      let mb = clamp(8800 + ((sun_g * 600) >> 8) - ((low_w * 400) >> 8), 5800, 11800);
+      let or = r_q12 + (((mr - r_q12) * mist_a) >> 8);
+      let og = g_q12 + (((mg - g_q12) * mist_a) >> 8);
+      let ob = b_q12 + (((mb - b_q12) * mist_a) >> 8);
+      pack8_i32(max(0, or), max(0, og), max(0, ob), mist_a, 0, 0, 0, 0)
+    }
+  }
+
+  // Enhanced translucent backlit foliage chlorophyll SSS (golden-hour sunlit leaves, needles, ferns & sedges!).
+  // Returns fiber8 [sss_r_q12, sss_g_q12, sss_b_q12, 0, 0, 0, 0, 0].
+  step foliage_sss_golden_q12(dx_q12: i32, dy_q12: i32, dz_q12: i32,
+                              nx_q12: i32, ny_q12: i32, nz_q12: i32,
+                              sx_q12: i32, sy_q12: i32, sz_q12: i32,
+                              sun_r: i32, sun_g: i32, sun_b: i32,
+                              occluded: i32) -> fiber8<i32> {
+    // View-aligned forward scatter through thin leaves/needles (peaks when looking toward low golden sun!)
+    let v_dot_l = clamp((dx_q12 * sx_q12 + dy_q12 * sy_q12 + dz_q12 * sz_q12) >> 12, 0, 4096);
+    let fwd2 = (v_dot_l * v_dot_l) >> 12;
+    let ndl = (nx_q12 * sx_q12 + ny_q12 * sy_q12 + nz_q12 * sz_q12) >> 12;
+    let back_wrap = clamp((1024 - ndl) >> 1, 0, 2048);
+    // Even partially shadowed interior crowns carry soft multi-scattered canopy transmission (1/4 weight)
+    let vis_w = if occluded == 0 { 256 } else { 56 };
+    let gain = ((((back_wrap * 160) >> 8) + ((fwd2 * 220) >> 8)) * vis_w) >> 8;
+    let sr = mul_hdr_q12(sun_r, (gain * 156) >> 8);
+    let sg = mul_hdr_q12(sun_g, (gain * 248) >> 8);
+    let sb = mul_hdr_q12(sun_b, (gain * 54) >> 8);
+    pack8_i32(sr, sg, sb, 0, 0, 0, 0, 0)
+  }
+
+  // Soft multi-bounce contact AO: blends measured WPBR1 AO (0..255) with hemisphere sky fill
+  // so crevices stay grounded while grass/sedge bases never crush to harsh pure black!
+  step soft_contact_ao_q8(ao_tex_q8: i32, ny_q12: i32) -> i32 {
+    let sky_h = clamp(168 + ((ny_q12 * 88) >> 12), 112, 256);
+    let ao_c = clamp(96 + ((clamp(ao_tex_q8, 0, 255) * 160) >> 8), 96, 256);
+    clamp((ao_c * sky_h) >> 8, 92, 256)
+  }
 }
