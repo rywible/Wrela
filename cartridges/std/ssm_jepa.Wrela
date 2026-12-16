@@ -1,0 +1,106 @@
+// Phase 41 (Sec 4.4.5) Pure-Integer Zero-Text SsmJepaPrior Module.
+// WHT-8 + E8-quantized sensory encoder, S4-bounded ordered selective SSM
+// (0 <= A_q15 <= 32700), pure-integer EMA target encoder with carried
+// remainder, multi-horizon latent predictor, doubled Huber loss, and
+// zero-text / non-collapse certificate checks. Runs strictly inside
+// BlanketScope on raw 24D sensorium packets with zero word or pixel heads.
+module SsmJepa {
+  // E8-inspired integer lattice quantization step (rounds to nearest even/odd
+  // half-grid bin with bounded saturation in [-2048, 2047]).
+  step e8_quantize_lane(x: i32) -> i32 {
+    let c = clamp(x, -8192, 8191);
+    clamp((c + (if c >= 0 { 2 } else { -2 })) >> 2, -2048, 2047)
+  }
+
+  // Encode raw leech24 sensorium packet (WHT-8 visual lanes 0..7 + depth/flags)
+  // into a compact 8-lane latent vector without predicting pixels or text.
+  step encode_sensorium_8(sample: leech24) -> fiber8<i32> {
+    let d = clamp(lane24(sample, 8), -512, 512);
+    let fl = lane24(sample, 14) & 15;
+    pack8_i32(
+      e8_quantize_lane(lane24(sample, 0) + (d >> 1)),
+      e8_quantize_lane(lane24(sample, 1) - (d >> 2)),
+      e8_quantize_lane(lane24(sample, 2) + (fl << 4)),
+      e8_quantize_lane(lane24(sample, 3) - (fl << 3)),
+      e8_quantize_lane(lane24(sample, 4) + (lane24(sample, 0) >> 2)),
+      e8_quantize_lane(lane24(sample, 5) - (lane24(sample, 1) >> 2)),
+      e8_quantize_lane(lane24(sample, 6) + (lane24(sample, 2) >> 2)),
+      e8_quantize_lane(lane24(sample, 7) - (lane24(sample, 3) >> 2)))
+  }
+
+  // Provenance and S4 range certificate check (rejects out-of-range A_q15,
+  // text-contaminated corpora, or collapsed constant encoders).
+  step prior_cert_ok(a_q15: i32, text_tokens: i32, var_proxy: i32) -> bool {
+    a_q15 >= 0 && a_q15 <= 32700 && text_tokens == 0 && var_proxy > 0
+  }
+
+  // S4-bounded ordered selective SSM lane step: sat16(floor(A*h/32768) + floor(B*u/32768)).
+  // Strictly enforces 0 <= A_q15 <= 32700 with widened i32 intermediates.
+  step ssm_lane_step(h: i32, u: i32, a_q15: i32, b_q15: i32) -> i32 {
+    let a = clamp(a_q15, 0, 32700);
+    let b = clamp(b_q15, -32700, 32700);
+    let rec = (clamp(h, -32768, 32767) * a) >> 15;
+    let drv = (clamp(u, -32768, 32767) * b) >> 15;
+    clamp(rec + drv, -32768, 32767)
+  }
+
+  // Pure-integer arithmetic floor division by 256 (towards -infinity) for EMA carry.
+  step floor_div256(num: i32) -> i32 {
+    num >> 8
+  }
+
+  // Pure-integer EMA target encoder update with exact per-parameter remainder:
+  //   xi_new  = xi + floor((theta - xi + rem) / 256)
+  //   rem_new = (theta - xi + rem) - 256 * floor((theta - xi + rem) / 256)
+  step ema_step_xi(xi: i32, theta: i32, rem: i32) -> i32 {
+    let diff = clamp(theta, -32768, 32767) - clamp(xi, -32768, 32767) + clamp(rem, 0, 255);
+    clamp(xi + floor_div256(diff), -32768, 32767)
+  }
+
+  step ema_step_rem(xi: i32, theta: i32, rem: i32) -> i32 {
+    let diff = clamp(theta, -32768, 32767) - clamp(xi, -32768, 32767) + clamp(rem, 0, 255);
+    diff - (floor_div256(diff) << 8)
+  }
+
+  // Multi-horizon latent predictor P_phi(h_t, action, horizon_k in {1, 4, 16})
+  // with online rank-8 residual adapter weight w_res_q12.
+  step predict_latent_k(h: i32, action: i32, w_res_q12: i32, a_q15: i32, k: i32) -> i32 {
+    let pred_a = clamp(a_q15, 24576, 32700);
+    let act_drv = if action == 8 { 16 } else { if action == 4 { -16 } else { (action & 7) << 1 } };
+    let base1 = ssm_lane_step(h, act_drv, pred_a, 4096);
+    let base4 = ssm_lane_step(base1, act_drv, pred_a, 6144);
+    let base16 = ssm_lane_step(base4, act_drv, pred_a, 8192);
+    let raw = if k <= 1 { base1 } else { if k <= 4 { base4 } else { base16 } };
+    let res = (clamp(w_res_q12, -4096, 4096) * clamp(h, -2048, 2047)) >> 12;
+    clamp(raw + res, -32768, 32767)
+  }
+
+  // Online straight-through residual adapter update inside BlanketScope (stop-grad on target).
+  step adapt_residual_q12(w_res_q12: i32, pred_z: i32, target_z: i32, h: i32) -> i32 {
+    let err = clamp(target_z - pred_z, -1024, 1024);
+    let grad = (err * clamp(h, -512, 512)) >> 10;
+    clamp(w_res_q12 + clamp(grad, -64, 64), -4096, 4096)
+  }
+
+  // Doubled Huber integer loss: e^2 if |e| <= delta, else 2*delta*|e| - delta^2.
+  step huber_doubled(err: i32, delta: i32) -> i32 {
+    let d = clamp(delta, 1, 1024);
+    let ae = clamp(abs(err), 0, 4096);
+    if ae <= d { ae * ae } else { 2 * d * ae - d * d }
+  }
+
+  // Non-collapse spread witness across an 8-lane latent fiber (0 iff constant/collapsed).
+  step latent_spread(z: fiber8<i32>) -> i32 {
+    let l0 = lane8_i32(z, 0);
+    let l1 = lane8_i32(z, 1);
+    let l2 = lane8_i32(z, 2);
+    let l3 = lane8_i32(z, 3);
+    let l4 = lane8_i32(z, 4);
+    let l5 = lane8_i32(z, 5);
+    let l6 = lane8_i32(z, 6);
+    let l7 = lane8_i32(z, 7);
+    let lo = min(min(min(l0, l1), min(l2, l3)), min(min(l4, l5), min(l6, l7)));
+    let hi = max(max(max(l0, l1), max(l2, l3)), max(max(l4, l5), max(l6, l7)));
+    hi - lo
+  }
+}

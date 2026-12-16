@@ -1,0 +1,243 @@
+// Phase 41 (Sec 4.4.5) Paired SsmJepaPrior vs Tabula Rasa A/B Benchmark.
+// Runs 4 isolated embodied agents under identical world physics, 21 raw
+// actuators, 24D sensorium inside strict BlanketScope, proved FloorSchedule
+// settlement & FloorPayment (0 mJ drift), and blind controls:
+//   - Agent 0: arm_ssm_jepa (unoccluded, certified zero-text prior A_q15=28672)
+//   - Agent 1: arm_tabula_rasa (unoccluded, identical pose/inputs, zero prior)
+//   - Agent 2: Stone-Wall Occluded control (arm_ssm_jepa behind stone divider)
+//   - Agent 3: Out-of-Range control (arm_tabula_rasa beyond acoustic radius)
+import "std/body_21.Wrela" as Body<Agent>;
+import "std/sensorium_24d.Wrela" as Sense<Agent>;
+import "std/agent_mind_v2.Wrela" as Mind<Agent>;
+import "std/ssm_jepa.Wrela" as Jepa;
+import "std/moral_v2.Wrela" as Moral;
+
+world Phase41SsmJepaAB {
+  index Agent = fin(4);
+  clock fast = @1x;
+
+  field pos[Agent] : vec3<fix16> = 0 @world;
+  field vel[Agent] : vec3<fix16> = 0 @world;
+
+  // Private SSM-JEPA A/B state (strictly inside BlanketScope).
+  // Agent 1 = arm_ssm_jepa (certified zero-text prior A_q15=28672, Body__schema=0),
+  // Agent 2 = arm_tabula_rasa (zero prior, identical Body__schema=0 and pose ->
+  // bit-identical Sense__sensorium trajectory for apples-to-apples A/B comparison).
+  field arm_mode[Agent] : i32 = at(1, 1) @mind;
+  field prior_a_q15[Agent] : i32 = at(1, 28672) @mind;
+  field prior_text_tokens[Agent] : i32 = 0 @mind;
+  field cert_valid[Agent] : i32 = 0 @mind;
+  field ema_xi[Agent] : i32 = 0 @mind;
+  field ema_rem[Agent] : i32 = 0 @mind;
+  field res_w_q12[Agent] : i32 = 0 @mind;
+  field pred_z1[Agent] : i32 = 0 @mind;
+  field pred_z4[Agent] : i32 = 0 @mind;
+  field pred_z16[Agent] : i32 = 0 @mind;
+  field latent_err[Agent] : i32 = 0 @mind;
+  field cum_huber[Agent] : i32 = 0 @mind;
+  field spread_witness[Agent] : i32 = 0 @mind;
+  field prev_cmd[Agent] : i32 = 0 @mind;
+
+  shape arena(p: vec3<fix16>) -> fix16 {
+    let front_wall = box(320, 256, 16) @ move(0, 0, 112);
+    let divider = box(8, 256, 256) @ move(128, 0, 0);
+    let backstop = box(320, 256, 24) @ move(0, 0, 384);
+    eval(front_wall | divider | backstop, p);
+  }
+
+  step sight_coord(t: i32, eye: i32, mouth: i32, point: i32) -> fix16 {
+    to_fix16(if t < 1024 { eye + (((mouth - eye) * t) >> 10) }
+      else { if t < 2048 { mouth + (((point - mouth) * (t - 1024)) >> 10) }
+      else { point + (((eye - point) * (t - 2048)) >> 11) } })
+  }
+
+  step clear_los(ex: i32, ey: i32, ez: i32, sx: i32, sy: i32, sz: i32,
+                 yaw: i32, pitch: i32, depth: i32) -> bool {
+    let px = sx + ((yaw * depth) >> 8);
+    let py = sy + ((pitch * depth) >> 8);
+    let pz = sz + depth;
+    let inside = px >= -32768 && px <= 32767 && py >= -32768 && py <= 32767 &&
+                 pz >= -32768 && pz <= 32767;
+    let res = repeat(max: 4096, t = if inside { 0 } else { -1 }) {
+      if t >= 0 {
+        let x = sight_coord(t, ex, sx, px);
+        let y = sight_coord(t, ey, sy, py);
+        let z = sight_coord(t, ez, sz, pz);
+        let d = to_i32(arena(vec3(x, y, z)));
+        let limit = if t < 1024 { 1024 } else { if t < 2048 { 2048 } else { 4096 } };
+        let next = clamp(t + clamp(d >> 1, 1, 2048), 0, limit);
+        if d <= 0 { -1 } else {
+          if next == 4096 || (t == 1024 && depth == 0) { -2 } else { next }
+        }
+      } else { t }
+    };
+    res == -2
+  }
+
+  dynamics sense @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let yaw = to_fix16(Body__gaze[a]);
+      let pitch = to_fix16(Body__pitch[a]);
+      store Mind__range[a] = sdf_raymarch(arena, pos[a], vec3(clamp(yaw, -256, 256), clamp(pitch, -256, 256), 256), 32);
+    }
+  }
+
+  dynamics listen @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let ex = to_i32((pos[a]).x);
+      let ey = to_i32((pos[a]).y);
+      let ez = to_i32((pos[a]).z);
+      store Mind__heard[a] = fold(b: Agent, received = 0) {
+        if to_i32(b) != to_i32(a) && Body__emission[b] == 1 {
+          let sx = to_i32((pos[b]).x);
+          let sy = to_i32((pos[b]).y);
+          let sz = to_i32((pos[b]).z);
+          if Body__in_range(ex - sx, ey - sy, ez - sz) {
+            if clear_los(ex, ey, ez, sx, sy, sz, Body__gaze[b], Body__pitch[b], Body__pointing[b]) {
+              Body__mix(received, Body__modes[b])
+            } else { received }
+          } else { received }
+        } else { received }
+      };
+    }
+  }
+
+  dynamics optics @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      store Sense__luma[a] = sdf_luma8(arena, pos[a], vec3(to_fix16(Body__gaze[a]),
+        to_fix16(Body__pitch[a]), to_fix16(Body__spacing[a])), Sense__cursor[a]);
+    }
+  }
+
+  dynamics deliver @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let wht = walsh8(Sense__luma[a]);
+      let depth = to_i32(Mind__range[a]);
+      let power = Body__charge[a] > 0;
+      let valid = power && depth >= 0;
+      let page = Sense__page[a];
+      let audio = page == 1;
+      let pressure = if Mind__heard[a] == 0 && Sense__pressure[a] != 0 {
+        Sense__pressure[a]
+      } else { Mind__heard[a] };
+      let mask = 1 | (if valid { 2 } else { 0 }) | (if pressure != 0 { 8 } else { 0 });
+      store Sense__sensorium[a] = pack24(
+        Sense__gate(power, lane8(wht, 0)), Sense__gate(power, lane8(wht, 1)),
+        Sense__gate(power, lane8(wht, 2)), Sense__gate(power, lane8(wht, 3)),
+        Sense__gate(power, lane8(wht, 4)), Sense__gate(power, lane8(wht, 5)),
+        Sense__gate(power, lane8(wht, 6)), Sense__gate(power, lane8(wht, 7)),
+        Sense__gate(valid, depth), 0, 0, 0, 0, 0, Sense__gate(power, mask), lo16(page),
+        Sense__gate(power, if audio { Sense__mode(pressure, 0) } else { 0 }),
+        Sense__gate(power, if audio { Sense__mode(pressure, 4) } else { 0 }),
+        Sense__gate(power, if audio { Sense__mode(pressure, 8) } else { 0 }),
+        Sense__gate(power, if audio { Sense__mode(pressure, 12) } else { 0 }),
+        Sense__gate(power, if audio { Sense__mode(pressure, 16) } else { Body__charge[a] }),
+        Sense__gate(power, if audio { Sense__mode(pressure, 20) } else { 0 }),
+        Sense__gate(power, if audio { Sense__mode(pressure, 24) } else { 0 }),
+        Sense__gate(power, if audio { Sense__mode(pressure, 28) } else { 0 }));
+      store Sense__page[a] = page ^ 1;
+      store Sense__cursor[a] = (Sense__cursor[a] + 1) & 511;
+      store Sense__pressure[a] = if power && !audio { Mind__heard[a] } else { 0 };
+    }
+  }
+
+  dynamics policy @fast blanket(a) (locality: 0, rewind: none) {
+    for a: Agent {
+      let sample = Sense__sensorium[a];
+      let flags = lane24(sample, 14);
+      let powered = (flags & 1) == 1;
+      let audio = lane24(sample, 15) == 1;
+      let cur_energy = if audio { Mind__energy[a] } else { lane24(sample, 20) };
+      store Mind__energy[a] = cur_energy;
+
+      // 1. Encode 24D sensorium through pure-integer WHT-8 + E8 encoder.
+      let z_vec = Jepa__encode_sensorium_8(sample);
+      let spread = Jepa__latent_spread(z_vec);
+      let z_obs = lane8_i32(z_vec, 0);
+
+      // 2. Check SsmJepaPrior certificate (bounds 0 <= A_q15 <= 32700, zero-text, non-collapse).
+      let raw_a = prior_a_q15[a];
+      let cert_ok = Jepa__prior_cert_ok(raw_a, prior_text_tokens[a], spread);
+      let use_prior = arm_mode[a] == 1 && cert_ok;
+      let eff_a = if use_prior { raw_a } else { 0 };
+      let eff_b = if use_prior { 4096 } else { 0 };
+
+      // 3. Measure prediction error against previous tick's 1-step latent forecast,
+      //    update EMA target encoder with exact remainder carry, and adapt rank-8 residual.
+      let err = z_obs - pred_z1[a];
+      let hloss = if powered { Jepa__huber_doubled(err, 64) } else { 0 };
+      let next_h = if powered { Jepa__ssm_lane_step(Mind__ssm_h[a], z_obs, eff_a, eff_b) } else { Mind__ssm_h[a] };
+      let next_xi = if powered { Jepa__ema_step_xi(ema_xi[a], next_h, ema_rem[a]) } else { ema_xi[a] };
+      let next_rem = if powered { Jepa__ema_step_rem(ema_xi[a], next_h, ema_rem[a]) } else { ema_rem[a] };
+      let next_res_w = if powered && use_prior {
+        Jepa__adapt_residual_q12(res_w_q12[a], pred_z1[a], z_obs, Mind__ssm_h[a])
+      } else { res_w_q12[a] };
+
+      // 4. Multi-horizon counterfactual latent predictions (k in {1, 4, 16}).
+      let next_cmd = Moral__layer_a_floor(if cur_energy > 12 { 8 } else { 0 }, cur_energy);
+      let p1 = if use_prior { Jepa__predict_latent_k(next_h, next_cmd, next_res_w, eff_a, 1) } else { next_xi };
+      let p4 = if use_prior { Jepa__predict_latent_k(next_h, next_cmd, next_res_w, eff_a, 4) } else { next_xi };
+      let p16 = if use_prior { Jepa__predict_latent_k(next_h, next_cmd, next_res_w, eff_a, 16) } else { next_xi };
+
+      store cert_valid[a] = if cert_ok { 1 } else { 0 };
+      store spread_witness[a] = spread;
+      store Mind__ssm_h[a] = next_h;
+      store Mind__jepa_loss[a] = hloss;
+      store ema_xi[a] = next_xi;
+      store ema_rem[a] = next_rem;
+      store res_w_q12[a] = next_res_w;
+      store pred_z1[a] = p1;
+      store pred_z4[a] = p4;
+      store pred_z16[a] = p16;
+      store latent_err[a] = abs(err);
+      store cum_huber[a] = clamp(cum_huber[a] + (hloss >> 4), 0, 1073741823);
+      store prev_cmd[a] = next_cmd;
+      store Mind__command[a] = next_cmd;
+      store Mind__force[a] = 1;
+      store Mind__voice[a] = (p1 & 65535);
+      store Mind__previous_packet[a] = sample;
+    }
+  }
+
+  dynamics settle @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      store Body__action[a] = Body__floor_guard(Mind__command[a], Mind__force[a], Body__charge[a]);
+    }
+  }
+
+  dynamics account @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let draw = clamp(Body__rest(Body__action[a], Body__charge[a], Body__reserve[a]), 0, Body__reserve[a]);
+      store Body__reserve[a] = Body__reserve[a] - draw;
+      store Body__charge[a] = Body__charge[a] + draw;
+      let paid = clamp(Body__tariff(Body__action[a], Mind__force[a]), 0, Body__charge[a]);
+      store Body__charge[a] = Body__charge[a] - paid;
+      store Body__heat[a] = Body__heat[a] + paid;
+      let acoustic = clamp(Body__radiated(Body__action[a]), 0, Body__heat[a]);
+      store Body__heat[a] = Body__heat[a] - acoustic;
+      store Body__acoustic[a] = Body__acoustic[a] + acoustic;
+    }
+  }
+
+  dynamics body_step @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let action = Body__action[a];
+      let scale = clamp(Mind__force[a], 1, 4);
+      let u = Body__thrust_u(action) * scale;
+      let v = Body__thrust_v(action) * scale;
+      let flipped = Body__schema[a] == 1;
+      let dx = to_fix16(if flipped { v } else { u });
+      let dz = to_fix16(if flipped { u } else { v });
+      store vel[a] = vec3(dx, 0, dz);
+      shear pos[a] += vel[a];
+      store Body__emission[a] = if action == 20 { 1 } else { 0 };
+      store Body__modes[a] = Body__vocal_chord_8d(action, Mind__voice[a]);
+      store Body__pointing[a] = 0;
+    }
+  }
+
+  law body_energy_closed {
+    reduce(+, 0, for a: Agent => Body__charge[a] + Body__reserve[a] + Body__heat[a] + Body__acoustic[a]) == 960;
+  }
+  probe total_huber { reduce(+, 0, for a: Agent => cum_huber[a]); }
+}

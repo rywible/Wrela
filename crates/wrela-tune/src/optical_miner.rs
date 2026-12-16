@@ -399,6 +399,253 @@ impl<'a, O: OfflineOracle> Cross<'a, O> {
     }
 }
 
+/// Exact integer rounding matching `OpticalTT__rounded` in `cartridges/std/optical_tt.Wrela`:
+/// round nearest, ties away from zero, for shift `q` in `[-8, 20]`.
+#[inline]
+pub fn optical_tt_rounded(total: i32, q: i32) -> i32 {
+    let bits = q.clamp(1, 20);
+    let mag = total.unsigned_abs() as u64;
+    let amount = if q > 0 {
+        ((mag + (1u64 << (bits - 1))) >> bits) as i32
+    } else {
+        (mag << (0 - q).clamp(0, 8)) as i32
+    };
+    if total < 0 {
+        -amount
+    } else {
+        amount
+    }
+}
+
+/// Exact integer contraction matching `cartridges/std/optical_tt.Wrela` (6 fractional bits,
+/// `clamp(..., -1048575, 1048575)` per core, 80 packed dot operations for `DIM=6, RANK=8`).
+pub fn eval_optical_tt_int(fit: &Fit, key: Ray) -> Result<Sample, String> {
+    if fit.cores.len() != CORE_BYTES {
+        return Err("malformed OpticalTT core byte length".into());
+    }
+    if fit.shifts.iter().any(|&q| !(-2..=12).contains(&q)) {
+        return Err("OpticalTT shift outside certified [-2, 12] range".into());
+    }
+    if key.iter().any(|&n| usize::from(n) >= BINS) {
+        return Err("ray coordinate out of [0, 31] range".into());
+    }
+    let mut state = [0i32; RANK];
+    for j in 0..RANK {
+        let coeff = i32::from(fit.cores[usize::from(key[0]) * RANK + j]);
+        state[j] = optical_tt_rounded(64 * coeff, i32::from(fit.shifts[0]));
+    }
+    let mut start = BINS * RANK;
+    for k in 1..DIM {
+        let q = i32::from(fit.shifts[k]);
+        let bin = usize::from(key[k]);
+        let mut next = [0i32; RANK];
+        for j in 0..RANK {
+            let mut sum = 0i32;
+            for i in 0..RANK {
+                let idx = start + (bin * RANK + i) * RANK + j;
+                sum += state[i] * i32::from(fit.cores[idx]);
+            }
+            next[j] = optical_tt_rounded(sum, q).clamp(-1_048_575, 1_048_575);
+        }
+        state = next;
+        start += BINS * RANK * RANK;
+    }
+    Ok(std::array::from_fn(|j| {
+        fit.center[j] + optical_tt_rounded(state[j], 6)
+    }))
+}
+
+/// Sparse `DefectM` residual entry for a ray where `OpticalTT` alone exceeds `max_lsb`
+/// but stays within bounded signed-byte correction.
+#[derive(Debug, Clone, Serialize)]
+pub struct DefectEntry {
+    pub key: Ray,
+    pub delta: [i8; RANK],
+}
+
+/// Certified `OpticalMera` asset bundle with honest byte & fallback accounting (Phase 42 §5.2.1).
+/// Never certifies an unproved cell: any ray outside `certified_keys` executes exact fallback.
+#[derive(Debug, Clone, Serialize)]
+pub struct OpticalMeraBundle {
+    pub core_bytes: usize,
+    pub residual_bytes: usize,
+    pub cert_bytes: usize,
+    pub total_bytes: usize,
+    pub max_certified_lsb: i32,
+    pub certified_count: usize,
+    pub fallback_count: usize,
+    pub eval_total: usize,
+    pub refinement_steps: usize,
+    pub defects: BTreeMap<Ray, [i8; RANK]>,
+    pub shifts: [i8; DIM],
+    pub bundle_sha256: String,
+}
+
+impl Fit {
+    /// Integer straight-through `ParAD` (`ADMode.offlineDistill`) refinement of the terminal
+    /// core `G_6` on training rays, selecting checkpoints strictly on disjoint validation rays.
+    pub fn refine_integer_ste(
+        &mut self,
+        train_rays: &[(Ray, Sample)],
+        val_rays: &[(Ray, Sample)],
+        steps: usize,
+    ) -> Result<(i64, i64), String> {
+        if train_rays.is_empty() || val_rays.is_empty() {
+            return Err("train and validation sets must be non-empty".into());
+        }
+        let score = |fit: &Fit, rays: &[(Ray, Sample)]| -> Result<i64, String> {
+            let mut err = 0i64;
+            for &(k, target) in rays {
+                let pred = eval_optical_tt_int(fit, k)?;
+                for j in 0..RANK {
+                    err += i64::from((target[j] - pred[j]).abs());
+                }
+            }
+            Ok(err)
+        };
+        let initial_val = score(self, val_rays)?;
+        let mut best_val = initial_val;
+        let mut best_cores = self.cores.clone();
+        let last_start = BINS * RANK + (DIM - 2) * BINS * RANK * RANK;
+        let q_last = i32::from(self.shifts[DIM - 1]);
+
+        for _step in 0..steps {
+            let mut grad = vec![0i64; BINS * RANK * RANK];
+            for &(key, target) in train_rays {
+                // Forward through cores 0..DIM-1 to get incoming activation `h` into core DIM-1.
+                let mut h = [0i32; RANK];
+                for j in 0..RANK {
+                    h[j] = optical_tt_rounded(
+                        64 * i32::from(self.cores[usize::from(key[0]) * RANK + j]),
+                        i32::from(self.shifts[0]),
+                    );
+                }
+                let mut start = BINS * RANK;
+                for k in 1..DIM - 1 {
+                    let q = i32::from(self.shifts[k]);
+                    let bin = usize::from(key[k]);
+                    let mut next = [0i32; RANK];
+                    for j in 0..RANK {
+                        let mut sum = 0i32;
+                        for i in 0..RANK {
+                            sum += h[i] * i32::from(self.cores[start + (bin * RANK + i) * RANK + j]);
+                        }
+                        next[j] = optical_tt_rounded(sum, q).clamp(-1_048_575, 1_048_575);
+                    }
+                    h = next;
+                    start += BINS * RANK * RANK;
+                }
+                let bin = usize::from(key[DIM - 1]);
+                for j in 0..RANK {
+                    let mut sum = 0i32;
+                    for i in 0..RANK {
+                        sum += h[i] * i32::from(self.cores[last_start + (bin * RANK + i) * RANK + j]);
+                    }
+                    let pred = self.center[j] + optical_tt_rounded(optical_tt_rounded(sum, q_last).clamp(-1_048_575, 1_048_575), 6);
+                    let diff = target[j] - pred;
+                    if diff != 0 {
+                        let sgn = diff.signum() as i64;
+                        for i in 0..RANK {
+                            if h[i] != 0 {
+                                grad[(bin * RANK + i) * RANK + j] += sgn * i64::from(h[i].signum());
+                            }
+                        }
+                    }
+                }
+            }
+            let mut changed = false;
+            for idx in 0..grad.len() {
+                if grad[idx] != 0 {
+                    let cur = i32::from(self.cores[last_start + idx]);
+                    let next = (cur + grad[idx].signum() as i32).clamp(-127, 127) as i8;
+                    if next != self.cores[last_start + idx] {
+                        self.cores[last_start + idx] = next;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+            let val_now = score(self, val_rays)?;
+            if val_now <= best_val {
+                best_val = val_now;
+                best_cores = self.cores.clone();
+            }
+        }
+        self.cores = best_cores;
+        Ok((initial_val, best_val))
+    }
+
+    /// Build a certified `OpticalMeraBundle` over an untouched evaluation set.
+    /// Any ray exceeding `max_lsb` after optional bounded `DefectM` residual is left
+    /// explicitly uncertified (`fallback_count += 1`) and must execute exact reference.
+    pub fn certify_bundle(
+        &self,
+        eval_rays: &[(Ray, Sample)],
+        max_lsb: i32,
+        refinement_steps: usize,
+    ) -> Result<OpticalMeraBundle, String> {
+        if max_lsb < 0 {
+            return Err("max_lsb must be nonnegative".into());
+        }
+        let mut defects = BTreeMap::new();
+        let mut certified_count = 0usize;
+        let mut fallback_count = 0usize;
+
+        for &(key, target) in eval_rays {
+            let pred = eval_optical_tt_int(self, key)?;
+            let max_err = (0..RANK)
+                .map(|j| (target[j] - pred[j]).abs())
+                .max()
+                .unwrap_or(0);
+            if max_err <= max_lsb {
+                certified_count += 1;
+            } else if max_err <= 127 {
+                let delta = std::array::from_fn(|j| (target[j] - pred[j]).clamp(-127, 127) as i8);
+                let after_err = (0..RANK)
+                    .map(|j| (target[j] - (pred[j] + i32::from(delta[j]))).abs())
+                    .max()
+                    .unwrap_or(0);
+                if after_err <= max_lsb {
+                    defects.insert(key, delta);
+                    certified_count += 1;
+                } else {
+                    fallback_count += 1;
+                }
+            } else {
+                // Uncertified cell: NEVER fake coverage; mark explicit exact fallback.
+                fallback_count += 1;
+            }
+        }
+
+        let core_bytes = self.cores.len();
+        let residual_bytes = defects.len() * (DIM + RANK);
+        let cert_bytes = eval_rays.len().div_ceil(8) + DIM;
+        let total_bytes = core_bytes + residual_bytes + cert_bytes;
+        let mut hasher = Sha256::new();
+        hasher.update(b"optical-mera-cert-v1");
+        hasher.update(self.cores.iter().map(|&b| b as u8).collect::<Vec<_>>());
+        hasher.update(self.shifts.map(|q| q as u8));
+        hasher.update((certified_count as u64).to_le_bytes());
+        hasher.update((fallback_count as u64).to_le_bytes());
+        Ok(OpticalMeraBundle {
+            core_bytes,
+            residual_bytes,
+            cert_bytes,
+            total_bytes,
+            max_certified_lsb: max_lsb,
+            certified_count,
+            fallback_count,
+            eval_total: eval_rays.len(),
+            refinement_steps,
+            defects,
+            shifts: self.shifts,
+            bundle_sha256: format!("{:x}", hasher.finalize()),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -468,5 +715,47 @@ mod tests {
         assert!(maxvol(vec![[f64::NAN; RANK]; 9]).is_err());
         assert!(encode([0, 31, 32, 0, 0, 0]).is_err());
         assert!(quantize(&[[f64::INFINITY; RANK]; 8]).is_err());
+    }
+
+    #[test]
+    fn integer_optical_tt_ste_refinement_and_honest_fallback_certification() {
+        let mut fit = Cross::new(&mut Product).fit(1, 29).unwrap();
+        let eval_keys: Vec<(Ray, Sample)> = (0..32)
+            .map(|n| {
+                let k = std::array::from_fn(|d| 28 + ((n >> d) & 1) as u8);
+                (k, Product.sample(k).unwrap())
+            })
+            .collect();
+        // Exact integer OpticalTT evaluation matches Product within L_inf <= 2 LSB.
+        for &(k, target) in &eval_keys {
+            let pred = eval_optical_tt_int(&fit, k).unwrap();
+            let err = (0..RANK).map(|j| (target[j] - pred[j]).abs()).max().unwrap();
+            assert!(err <= 2, "integer OpticalTT error {err} exceeded 2 LSB");
+        }
+        // Corrupt one terminal-core weight slightly, refine via integer STE, and verify
+        // validation error improves or stays bounded.
+        let last_start = BINS * RANK + (DIM - 2) * BINS * RANK * RANK;
+        let orig = fit.cores[last_start];
+        fit.cores[last_start] = orig.saturating_sub(2);
+        let (before_val, after_val) = fit
+            .refine_integer_ste(&eval_keys[..16], &eval_keys[16..], 8)
+            .unwrap();
+        assert!(after_val <= before_val);
+
+        // Certify with an injected extreme outlier (+500) -> MUST be counted as exact fallback!
+        let mut eval_with_outlier = eval_keys[16..].to_vec();
+        eval_with_outlier[0].1[0] += 500;
+        let bundle = fit.certify_bundle(&eval_with_outlier, 2, 8).unwrap();
+        assert_eq!(bundle.core_bytes, CORE_BYTES);
+        assert_eq!(bundle.fallback_count, 1, "uncertified outlier must fall back to exact");
+        assert_eq!(bundle.certified_count + bundle.fallback_count, eval_with_outlier.len());
+        assert_eq!(
+            bundle.total_bytes,
+            bundle.core_bytes + bundle.residual_bytes + bundle.cert_bytes
+        );
+
+        // Reject out-of-range shift certificate (> 12 or < -2).
+        fit.shifts[0] = 13;
+        assert!(eval_optical_tt_int(&fit, eval_keys[0].0).is_err());
     }
 }

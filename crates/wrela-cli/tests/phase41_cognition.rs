@@ -509,3 +509,219 @@ fn phase41_four_shelf_outcomes_socratic_elder_and_blind_controls_cpu_gpu() {
         }
     }
 }
+
+#[test]
+fn phase41_ssm_jepa_prior_ab_certification_and_blind_controls_cpu_gpu() {
+    use wrela_tune::ssm_jepa_miner::{
+        distill_stage0_prior, verify_prior_cert, Stage0Dataset, Stage0Step, MAX_A_Q15,
+    };
+
+    const JEPA_AB: &str = include_str!("../../../cartridges/bench_v2/phase41_ssm_jepa_ab.Wrela");
+
+    let mut w = worker();
+    let mut programs = WatchPrograms::default();
+    let mut gpu: Option<GpuContext> = None;
+
+    let link_jepa = |w: &mut OracleWorker, src: &str| -> Vec<u8> {
+        let path = root().join("cartridges/bench_v2/phase41_ssm_jepa_ab.Wrela");
+        let linked = w.link_file(&path, src.as_bytes()).unwrap();
+        assert!(linked.accepted, "{}", linked.metadata);
+        linked.artifact
+    };
+
+    // 1. BlanketScope isolation + proved FloorSchedule/FloorPayment on Phase41SsmJepaAB.
+    let live = link_jepa(&mut w, JEPA_AB);
+    let iso = w.request(Operation::Inspect, &live, "isolation").unwrap();
+    assert!(iso.accepted, "{}", iso.metadata);
+    assert_eq!(iso.metadata["privateHistory"], true);
+    assert_eq!(iso.metadata["physicalDependencies"], false);
+    assert_eq!(iso.metadata["settlement"]["proved"], true);
+    assert_eq!(iso.metadata["settlement"]["paid"], true);
+
+    // 2. Paired A/B run on all 6 execution paths (CPU + GPU):
+    //    Agent 1 = arm_ssm_jepa (A_q15 = 28672), Agent 2 = arm_tabula_rasa (A_q15 = 0).
+    //    Both share identical Body__schema == 0, initial pose (0,0,0), and world laws;
+    //    assert their 24D Sense__sensorium packets are BIT-IDENTICAL at every tick!
+    let mut huber_jepa = 0i32;
+    let mut huber_tabula = 0i32;
+    let mut cert1 = 0i32;
+    let mut spread1 = 0i32;
+    let mut p1_1 = 0i32;
+    let mut p16_1 = 0i32;
+    let rep = programs
+        .compare(&mut w, &live, 8, &mut gpu, |tick, world| {
+            assert_zero_mj_drift(world, 4)?;
+            let pkt1 = world.manifest.field_row(world.state(), "Sense__sensorium", 1)?;
+            let pkt2 = world.manifest.field_row(world.state(), "Sense__sensorium", 2)?;
+            if pkt1 != pkt2 {
+                return Err(format!("A/B sensorium mismatch at tick {tick}: arm1 != arm2"));
+            }
+            if tick == 8 {
+                huber_jepa = world.read_field("cum_huber", 1)?;
+                huber_tabula = world.read_field("cum_huber", 2)?;
+                cert1 = world.read_field("cert_valid", 1)?;
+                spread1 = world.read_field("spread_witness", 1)?;
+                p1_1 = world.read_field("pred_z1", 1)?;
+                p16_1 = world.read_field("pred_z16", 1)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_all_six_paths(&rep, 8);
+    assert_eq!(cert1, 1, "certified zero-text prior must validate");
+    assert!(spread1 > 0, "encoder must not collapse to constant latent");
+    assert_ne!(p1_1, p16_1, "multi-horizon latent predictions (k=1 vs k=16) must diverge");
+    assert!(
+        huber_jepa < huber_tabula,
+        "arm_ssm_jepa ({huber_jepa}) must beat arm_tabula_rasa ({huber_tabula}) on identical sensorium stream"
+    );
+
+    // 3. Runtime negative controls inside BlanketScope:
+    //    (a) out-of-range A_q15 = 32701 rejected (cert_valid == 0 -> falls back to eff_a=0),
+    //    (b) text-contaminated prior (prior_text_tokens = 1) rejected (cert_valid == 0).
+    for (label, needle, repl) in [
+        (
+            "out_of_range_a_q15",
+            "field prior_a_q15[Agent] : i32 = at(1, 28672) @mind;",
+            "field prior_a_q15[Agent] : i32 = at(1, 32701) @mind;",
+        ),
+        (
+            "text_contaminated_prior",
+            "field prior_text_tokens[Agent] : i32 = 0 @mind;",
+            "field prior_text_tokens[Agent] : i32 = 1 @mind;",
+        ),
+    ] {
+        let mut_src = JEPA_AB.replace(needle, repl);
+        assert_ne!(mut_src, JEPA_AB);
+        let linked = link_jepa(&mut w, &mut_src);
+        let mut world = World::load(&mut w, &linked).unwrap();
+        world.cross_check(2).unwrap();
+        assert_eq!(
+            world.read_field::<i32>("cert_valid", 1).unwrap(),
+            0,
+            "{label}: invalid prior was not rejected"
+        );
+        assert_eq!(
+            world.read_field::<i32>("Mind__ssm_h", 1).unwrap(),
+            0,
+            "{label}: rejected prior leaked into SSM state"
+        );
+    }
+
+    // 4. Offline Stage-0 `ssm_jepa_miner` distillation + negative rejections.
+    let mut stage0_steps = Vec::new();
+    let mut z_pos = 16i32;
+    let mut vel = 4i32;
+    for t in 0..90u32 {
+        let act = if z_pos < 80 { 8 } else { 4 };
+        vel = if act == 8 { (vel + 2).min(12) } else { (vel - 2).max(-12) };
+        z_pos = (z_pos + vel).clamp(0, 128);
+        let d = 128 - z_pos;
+        let mut s = [0i32; 24];
+        s[0] = d * 6;
+        s[1] = vel * 24 + d * 2;
+        s[2] = (z_pos - 64) * 5;
+        s[3] = (d - 48) * 4;
+        s[4] = z_pos * 4;
+        s[5] = -vel * 18;
+        s[6] = (d & 63) * 6;
+        s[7] = (z_pos & 31) * 8;
+        s[8] = d;
+        s[14] = 3;
+        stage0_steps.push(Stage0Step {
+            tick: t,
+            sensorium: s,
+            action: act,
+            reset_boundary: false,
+        });
+    }
+    let ds = Stage0Dataset {
+        seed: 41_445,
+        text_tokens: 0,
+        teaching_channels: 0,
+        steps: stage0_steps,
+    };
+    let distilled = distill_stage0_prior(&ds).expect("Stage-0 zero-text distillation must certify");
+    assert!(distilled.a_q15 >= 0 && distilled.a_q15 <= MAX_A_Q15);
+    assert!(distilled.witness.heldout_huber_prior < distilled.witness.heldout_huber_constant);
+    let mut bad_prior = distilled.clone();
+    bad_prior.a_q15 = MAX_A_Q15 + 1;
+    assert!(verify_prior_cert(&bad_prior).is_err());
+
+    // 5. Blind controls across BOTH arms on all 6 execution paths (CPU & GPU):
+    //    Agent 0 emits nonce at (0,0,0); Agent 1 unoccluded at (0,64,0);
+    //    Agent 2 Stone-Wall Occluded at (256,0,0) with arm_ssm_jepa ON;
+    //    Agent 3 Out-of-Range at (0,1025,0) with arm_tabula_rasa ON.
+    let jepa_blind = |emit0: i32, nonce: i32| -> String {
+        JEPA_AB
+            .replace(
+                "field arm_mode[Agent] : i32 = at(1, 1) @mind;",
+                "field arm_mode[Agent] : i32 = at(2, 1) @mind;",
+            )
+            .replace(
+                "field prior_a_q15[Agent] : i32 = at(1, 28672) @mind;",
+                "field prior_a_q15[Agent] : i32 = at(2, 28672) @mind;",
+            )
+            .replace(
+                "dynamics sense",
+                r#"dynamics mount_blind @fast (locality: 0, rewind: none) {
+                  for a: Agent {
+                    let x = match to_i32(a) { 2 => 256; _ => 0; };
+                    let y = match to_i32(a) { 1 => 64; 3 => 1025; _ => 0; };
+                    store pos[a] = vec3(to_fix16(x), to_fix16(y), 0);
+                  }
+                }
+                dynamics sense"#,
+            )
+            .replace(
+                "dynamics settle",
+                &format!(
+                    r#"field tick_c[Agent] : i32 = 0 @world;
+                    dynamics drive_blind @fast (locality: 0, rewind: none) {{
+                      for a: Agent {{
+                        let speak = to_i32(a) == 0 && {emit0} == 1 && tick_c[a] == 0;
+                        store Mind__command[a] = if speak {{ 20 }} else {{ 0 }};
+                        store Mind__voice[a] = if speak {{ {nonce} }} else {{ 0 }};
+                        shear tick_c[a] += 1;
+                      }}
+                    }}
+                    dynamics settle"#
+                ),
+            )
+    };
+
+    let run_jepa_blind = |w: &mut OracleWorker,
+                          programs: &mut WatchPrograms,
+                          gpu: &mut Option<GpuContext>,
+                          src: &str|
+     -> Vec<[Row; 4]> {
+        let linked = link_jepa(w, src);
+        let mut hist = Vec::new();
+        let rep = programs
+            .compare(w, &linked, 4, gpu, |_tick, world| {
+                assert_zero_mj_drift(world, 4)?;
+                hist.push(std::array::from_fn(|a| owner_row(world, a).unwrap()));
+                Ok(())
+            })
+            .unwrap();
+        assert_all_six_paths(&rep, 4);
+        hist
+    };
+
+    let ba = run_jepa_blind(&mut w, &mut programs, &mut gpu, &jepa_blind(1, 0x13572415));
+    let bb = run_jepa_blind(&mut w, &mut programs, &mut gpu, &jepa_blind(1, 0x76543235));
+    let ea = run_jepa_blind(&mut w, &mut programs, &mut gpu, &jepa_blind(0, 0x13572415));
+    let eb = run_jepa_blind(&mut w, &mut programs, &mut gpu, &jepa_blind(0, 0x76543235));
+
+    // Positive control: unoccluded Agent 1 distinguishes nonces at tick 2.
+    assert_ne!(ba[2][1], bb[2][1], "unoccluded listener must distinguish nonces");
+    // Blind controls: 0 leaked bytes across Stone-Wall Occluded (arm_ssm_jepa),
+    // Out-of-Range (arm_tabula_rasa), and Empty-Room at every tick.
+    for t in 0..=4 {
+        assert_eq!(ba[t][2], bb[t][2], "arm_ssm_jepa Stone-Wall Occluded leaked at tick {t}");
+        assert_eq!(ba[t][3], bb[t][3], "arm_tabula_rasa Out-of-Range leaked at tick {t}");
+        for a in 1..4 {
+            assert_eq!(ea[t][a], eb[t][a], "Empty-Room leaked owner {a} tick {t}");
+        }
+    }
+}
