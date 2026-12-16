@@ -1,0 +1,591 @@
+import "std/matter.Wrela" as Matter;
+import "std/assemblies.Wrela" as Asm;
+import "std/geology.Wrela" as Geo;
+
+// Phase 40 sec 3.5 Simulacrum: unified conserved world exercising full elemental
+// stoichiometry, two-path enthalpy equivalence, smelting/alloying/hot-forging/
+// quenching/tool-use, brittle fracture, 8D modal acoustics, forge welding,
+// kiln ceramics, precision jigs, electrical-magnetic relay cycle, W4 spring &
+// water lift, W5 conduit jump parity, W8 thermal geometry / balance sham
+// controls / stateful mechanical counter, and W9 ecological weathering.
+//
+// Zero recipe shortcuts and zero name-keyed machine behavior: all transitions
+// derive strictly from local inventories, temperatures, contacts, and paid work.
+world Phase40Simulacrum {
+  index Cell = fin(16);
+  clock fast = @1x;
+
+  field initialized[Cell] : i32 = 0 @world;
+  field elapsed[Cell] : i32 = 0 @world;
+
+  // --- Conserved Matter & Thermal Inventory ---
+  field wall[Cell] : i32 = 0 @world;
+  field wood[Cell] : i32 = 0 @world;
+  field coke[Cell] : i32 = 0 @world;
+  field air[Cell] : i32 = 0 @world;
+  field gas[Cell] : i32 = 0 @world;
+  field water[Cell] : i32 = 0 @world;
+  field oxide[Cell] : i32 = 0 @world;
+  field iron[Cell] : i32 = 0 @world;
+  field alloy[Cell] : i32 = 0 @world;
+  field rock[Cell] : i32 = 0 @world;
+  field flint[Cell] : i32 = 0 @world;
+  field clay[Cell] : i32 = 0 @world;
+  field ceramic[Cell] : i32 = 0 @world;
+  field H_mJ[Cell] : i32 = 0 @world;
+  field bath_h_mj[Cell] : i32 = 0 @world;
+  field capacity[Cell] : i32 = 0 @world;
+  field temperature[Cell] : i32 = 0 @world;
+  field tile_evals[Cell] : i32 = 0 @world;
+
+  // --- Mechanical Work, Forging, Quench, Fracture, Acoustics, Precision ---
+  field work_pool_mj[Cell] : i32 = 0 @world;
+  field strain_mj[Cell] : i32 = 0 @world;
+  field frac_work_mj[Cell] : i32 = 0 @world;
+  field acoustic_mj[Cell] : i32 = 0 @world;
+  field acoustic_wave[Cell] : i32 = 0 @world;
+  field modal_pitch[Cell] : i32 = 0 @world;
+  field modal_damp[Cell] : i32 = 0 @world;
+  field forged_shape[Cell] : i32 = 0 @world;
+  field hardness[Cell] : i32 = 0 @world;
+  field tool_eff[Cell] : i32 = 0 @world;
+  field contact_stress_kpa[Cell] : i32 = 0 @world;
+  field part_mass[Cell] : i32 = 0 @world;
+  field frag_a[Cell] : i32 = 0 @world;
+  field frag_b[Cell] : i32 = 0 @world;
+  field weld_ok[Cell] : i32 = 0 @world;
+  field jig_err_q8[Cell] : i32 = 0 @world;
+
+  // --- W4 Spring & Water Lift ---
+  field spring_x[Cell] : i32 = 0 @world;
+  field spring_v[Cell] : i32 = 0 @world;
+  field spring_res_e2[Cell] : i32 = 0 @world;
+  field spring_diss_e2[Cell] : i32 = 0 @world;
+  field spring_init_e2[Cell] : i32 = 0 @world;
+  field valve_state[Cell] : i32 = 0 @world;
+  field lift_res_kg[Cell] : i32 = 0 @world;
+  field lift_high_kg[Cell] : i32 = 0 @world;
+  field lift_useful_j[Cell] : i32 = 0 @world;
+  field lift_diss_j[Cell] : i32 = 0 @world;
+
+  // --- W5 Active Conduit (d = 4 slots) ---
+  field q0[Cell] : i32 = 0 @world;
+  field q1[Cell] : i32 = 0 @world;
+  field q2[Cell] : i32 = 0 @world;
+  field q3[Cell] : i32 = 0 @world;
+  field conduit_delivered[Cell] : i32 = 0 @world;
+  field conduit_jump_deliv[Cell] : i32 = 0 @world;
+  field conduit_jump_stock[Cell] : i32 = 0 @world;
+
+  // --- W8 Thermal Geometry, Balance Metrology & Stateful Counter ---
+  field series_rate[Cell] : i32 = 0 @world;
+  field parallel_rate[Cell] : i32 = 0 @world;
+  field series_insul_rate[Cell] : i32 = 0 @world;
+  field parallel_insul_rate[Cell] : i32 = 0 @world;
+  field ptr_func[Cell] : i32 = 0 @world;
+  field ptr_sham[Cell] : i32 = 0 @world;
+  field ptr_damaged[Cell] : i32 = 0 @world;
+  field thermo_func[Cell] : i32 = 0 @world;
+  field thermo_sham[Cell] : i32 = 0 @world;
+  field ctr_a[Cell] : i32 = 0 @world;
+  field ctr_b[Cell] : i32 = 0 @world;
+  field ctr_pc[Cell] : i32 = 0 @world;
+  field ctr_gate[Cell] : i32 = 0 @world;
+  field ctr_halt[Cell] : i32 = 0 @world;
+
+  // --- Electrical & Magnetic Relay Cycle (exact nJ ledger) ---
+  field cell_q_uC[Cell] : i32 = 0 @world;
+  field ret_q_uC[Cell] : i32 = 0 @world;
+  field init_q_uC[Cell] : i32 = 0 @world;
+  field elec_chem_nJ[Cell] : i32 = 0 @world;
+  field elec_mag_nJ[Cell] : i32 = 0 @world;
+  field elec_hinge_nJ[Cell] : i32 = 0 @world;
+  field elec_heat_rem_nJ[Cell] : i32 = 0 @world;
+  field elec_init_nJ[Cell] : i32 = 0 @world;
+  field relay_latched[Cell] : i32 = 0 @world;
+
+  // --- W9 Ecological Weathering & Succession ---
+  field struct_mass[Cell] : i32 = 0 @world;
+  field debris_mass[Cell] : i32 = 0 @world;
+  field soil_nutr[Cell] : i32 = 0 @world;
+  field plant_bio[Cell] : i32 = 0 @world;
+  field init_eco_mass[Cell] : i32 = 0 @world;
+
+  field o2_tank[Cell] : i32 = 0 @world;
+  field elec_to_heat_mj[Cell] : i32 = 0 @world;
+
+  // --- Ledger Baselines ---
+  field init_H[Cell] : i32 = 0 @world;
+  field init_C[Cell] : i32 = 0 @world;
+  field init_O[Cell] : i32 = 0 @world;
+  field init_Fe[Cell] : i32 = 0 @world;
+  field init_Si[Cell] : i32 = 0 @world;
+  field init_part_mass[Cell] : i32 = 0 @world;
+  field init_energy_mj[Cell] : i32 = 0 @world;
+
+  // Test-overridable hidden mass probe for W8 balance & S4 sham controls.
+  step hidden_mass_probe() -> i32 { 27 }
+  step counter_link_intact() -> i32 { 1 }
+  step counter_drive_mj() -> i32 { 10 }
+  step lift_gear_num() -> i32 { 2 }
+  step lift_gear_den() -> i32 { 2 }
+
+  dynamics prepare @fast (locality: 0, rewind: none) {
+    for c: Cell {
+      let i = to_i32(c);
+      let start = initialized[c] == 0;
+      // Seed ore genuinely from stratified geology: (4,3,2) lies on an IronOxide (kind 5) vein.
+      let geo_kind = Geo__stratum3d(4, 3, 2, 305419896, 1369930755);
+      let ore_seed = if geo_kind == 5 { 4 } else { 0 };
+
+      let w_wall = if start {
+        if i == 0 { 64 } else { if i == 6 { 32 } else { 16 } }
+      } else { wall[c] };
+      let b = if start {
+        if i == 0 { 4 } else { if i == 1 || i == 2 { 1 } else { 0 } }
+      } else { wood[c] };
+      let k = if start {
+        if i == 0 { 4 } else { 0 }
+      } else { coke[c] };
+      let a = if start {
+        if i == 1 { 1 } else { 0 }
+      } else { air[c] };
+      let g = if start { 0 } else { gas[c] };
+      let w = if start { 0 } else { water[c] };
+      let o = if start {
+        if i == 0 { ore_seed } else { 0 }
+      } else { oxide[c] };
+      let f = if start {
+        if i == 3 || i == 4 || i == 5 { 8 } else { 0 }
+      } else { iron[c] };
+      let al = if start { 0 } else { alloy[c] };
+      let rk = if start { if i == 6 { 16 } else { 0 } } else { rock[c] };
+      let fl = if start { if i == 6 { 4 } else { 0 } } else { flint[c] };
+      let cl = if start { if i == 3 { 2 } else { 0 } } else { clay[c] };
+      let ce = if start { 0 } else { ceramic[c] };
+
+      let hcap = Matter__extended_capacity(w_wall, b, k, a, g, w, o, f, al, rk, fl, cl, ce);
+      let init_h = if i == 0 { 220000 } else {
+        if i == 1 { 600 * hcap } else {
+          if i == 2 { 650 * hcap } else {
+            if i == 3 { 1400 * hcap } else {
+              if i == 4 { 400 * hcap } else {
+                if i == 5 { 1200 * hcap } else { 300 * hcap }
+              }
+            }
+          }
+        }
+      };
+      let h = if start { init_h } else { H_mJ[c] };
+      let bath = if start {
+        if i == 0 || i == 5 { 90000 } else { 0 }
+      } else { bath_h_mj[c] };
+      let wp = if start {
+        if i == 0 || i == 4 || i == 5 || i == 11 || i == 13 || i == 14 { 400 } else { 0 }
+      } else { work_pool_mj[c] };
+      let pm = if start { if i == 4 { 10 } else { 0 } } else { part_mass[c] };
+
+      // W4 spring initial state: Cell 7 undamped (k=4, m=12, x=4, v=0 => E2 = 64);
+      // Cell 8 damped (k=4, m=12, x=12, v=0 => E2 = 576).
+      let sx = if start { if i == 7 { 4 } else { if i == 8 { 12 } else { 0 } } } else { spring_x[c] };
+      let sv = if start { 0 } else { spring_v[c] };
+      let se2 = Asm__spring_e2(4, sx, 12, sv);
+
+      // W4 water lift initial reservoir: Cell 9 has 20 kg water
+      let lres = if start { if i == 9 { 20 } else { 0 } } else { lift_res_kg[c] };
+
+      // Electrical relay initial state: Cell 15 has 2000 mV cell, 5000 uC charge,
+      // 10_000_000 nJ (10 mJ) chemical store.
+      let q_init = if i == 15 { 5000 } else { 0 };
+      let e_init_nj = if i == 15 { 10000000 } else { 0 };
+
+      // W9 ecology initial state: Cell 6 (abandoned stone work + soil nutrients)
+      let sm = if start { if i == 6 { 20 } else { 0 } } else { struct_mass[c] };
+      let sn = if start { if i == 6 { 30 } else { 0 } } else { soil_nutr[c] };
+
+      store wall[c] = w_wall;
+      store wood[c] = b;
+      store coke[c] = k;
+      store air[c] = a;
+      store gas[c] = g;
+      store water[c] = w;
+      store oxide[c] = o;
+      store iron[c] = f;
+      store alloy[c] = al;
+      store rock[c] = rk;
+      store flint[c] = fl;
+      store clay[c] = cl;
+      store ceramic[c] = ce;
+      store capacity[c] = hcap;
+      store H_mJ[c] = h;
+      store bath_h_mj[c] = bath;
+      store temperature[c] = Matter__kelvin(h, hcap, w, f);
+      store work_pool_mj[c] = wp;
+      store part_mass[c] = pm;
+      store hardness[c] = if start { if i == 0 || i == 5 { 10 } else { 0 } } else { hardness[c] };
+      store jig_err_q8[c] = if start { if i == 11 { 256 } else { 0 } } else { jig_err_q8[c] };
+
+      store spring_x[c] = sx;
+      store spring_v[c] = sv;
+      store spring_init_e2[c] = if start { se2 } else { spring_init_e2[c] };
+      store lift_res_kg[c] = lres;
+
+      store cell_q_uC[c] = if start { q_init } else { cell_q_uC[c] };
+      store init_q_uC[c] = if start { q_init } else { init_q_uC[c] };
+      store elec_chem_nJ[c] = if start { e_init_nj } else { elec_chem_nJ[c] };
+      store elec_init_nJ[c] = if start { e_init_nj } else { elec_init_nJ[c] };
+
+      store struct_mass[c] = sm;
+      store soil_nutr[c] = sn;
+      store init_eco_mass[c] = if start { sm + sn } else { init_eco_mass[c] };
+
+      let o2t = if start { if i == 2 { 1 } else { 0 } } else { o2_tank[c] };
+      store o2_tank[c] = o2t;
+      store init_H[c] = if start { Matter__elem_H(b, w, cl) } else { init_H[c] };
+      store init_C[c] = if start { Matter__elem_C(b, k, g, al) } else { init_C[c] };
+      store init_O[c] = if start { Matter__elem_O(b, a, g, w, o, cl, ce) + 2 * o2t } else { init_O[c] };
+      store init_Fe[c] = if start { Matter__elem_Fe(o, f) } else { init_Fe[c] };
+      store init_Si[c] = if start { Matter__elem_Si(rk, fl, cl, ce) } else { init_Si[c] };
+      store init_part_mass[c] = if start { pm } else { init_part_mass[c] };
+      store init_energy_mj[c] = if start {
+        h + bath + wp + Matter__extended_formation(b, k, f, al, ce)
+      } else { init_energy_mj[c] };
+      store initialized[c] = 1;
+    }
+  }
+
+  // Pass 1: Stoichiometric chemistry, two-path oxygen transfer (Cell 2 releases its sealed
+  // conserved o2_tank on tick 1 after pyrolysis completes on tick 0).
+  dynamics chemistry @fast (locality: 0, rewind: none) {
+    for c: Cell {
+      let i = to_i32(c);
+      let tick = elapsed[c];
+      let open_valve = if i == 2 && tick == 1 && o2_tank[c] > 0 { 1 } else { 0 };
+      let cur_air = air[c] + open_valve;
+      let next_tank = o2_tank[c] - open_valve;
+
+      let t = Matter__kelvin(H_mJ[c], capacity[c], water[c], iron[c]);
+      let is_active = Matter__tile_active(t, 300, 0, if open_valve != 0 { 1 } else { 0 });
+
+      let burn = if is_active != 0 { Matter__oxidize(t, wood[c], cur_air, gas[c], water[c]) } else { 0 };
+      let charred_n = if is_active != 0 { Matter__pyrolyze(t, wood[c], cur_air, coke[c], water[c]) } else { 0 };
+      let carbon = if is_active != 0 { Matter__oxidize_carbon(t, coke[c], cur_air - burn, gas[c] + burn) } else { 0 };
+      let smelt = if is_active != 0 {
+        Matter__reduce_oxide(t, H_mJ[c], oxide[c], coke[c] - carbon, cur_air, gas[c] + burn + carbon, iron[c])
+      } else { 0 };
+      let combine = if is_active != 0 {
+        Matter__bind_carbon(t, coke[c] - carbon - 3 * smelt, iron[c], alloy[c])
+      } else { 0 };
+      let sinter = if is_active != 0 {
+        Matter__kiln_fire(t, H_mJ[c] + 80 * burn + 20 * charred_n + 60 * carbon - 47820 * smelt,
+                          clay[c], ceramic[c], water[c] + burn + charred_n)
+      } else { 0 };
+
+      let new_h = H_mJ[c] + 80 * burn + 20 * charred_n + 60 * carbon - 47820 * smelt - 500 * sinter;
+      let new_w = water[c] + burn + charred_n + 2 * sinter;
+      let new_fe = iron[c] + 4 * smelt;
+
+      store o2_tank[c] = next_tank;
+      store wood[c] = wood[c] - burn - charred_n;
+      store air[c] = cur_air - burn - carbon;
+      store coke[c] = coke[c] + charred_n - carbon - 3 * smelt - combine;
+      store gas[c] = gas[c] + burn + carbon + 3 * smelt;
+      store water[c] = new_w;
+      store oxide[c] = oxide[c] - 2 * smelt;
+      store iron[c] = new_fe;
+      store alloy[c] = alloy[c] + combine;
+      store clay[c] = clay[c] - sinter;
+      store ceramic[c] = ceramic[c] + sinter;
+      store H_mJ[c] = new_h;
+      store temperature[c] = Matter__kelvin(new_h, capacity[c], new_w, new_fe);
+      store tile_evals[c] = tile_evals[c] + is_active;
+    }
+  }
+
+  // Pass 2: Mechanical work, contact stress, hot forging, quenching, fracture,
+  // modal 8D acoustics + attenuation-to-heat, welding, and precision jig refinement.
+  dynamics mechanics_acoustics @fast (locality: 0, rewind: none) {
+    for c: Cell {
+      let i = to_i32(c);
+      let tick = elapsed[c];
+      let t = temperature[c];
+      let hcap = capacity[c];
+
+      // 1) Hot forging on Cell 0 (alloyed steel at tick 4) and Cell 5 (unalloyed iron control at tick 4)
+      //    impulse = 8 mN*s, dt = 2 ms, area = 4 mm^2 -> F = 4 N, stress = 1000 kPa (> hot yield, < fracture)
+      let do_forge = (i == 0 || i == 5) && tick == 4 && work_pool_mj[c] >= 100;
+      let forge_stress = if do_forge { Matter__contact_stress(8, 2, 4) } else { 0 };
+      let y_th = Matter__yield_stress(t, alloy[c], hardness[c]);
+      let f_th = Matter__fracture_stress(t, alloy[c], hardness[c]);
+      let def_units = if do_forge { Matter__plastic_deform(100, forge_stress, y_th, f_th, t) } else { 0 };
+      let strain_cost = def_units * Matter__plastic_unit_cost(t);
+      let forge_work_spent = if do_forge { 100 } else { 0 };
+      let forge_heat = forge_work_spent - strain_cost;
+
+      // 2) Rapid quench on Cell 0 (alloy=1 -> hardened martensite) and Cell 5 (alloy=0 -> stays soft) at tick 5
+      let do_quench = (i == 0 || i == 5) && tick == 5 && bath_h_mj[c] > 0 && t >= 1100;
+      let target_h = 400 * hcap + 60 * water[c];
+      let quench_dq = if do_quench && H_mJ[c] > target_h { H_mJ[c] - target_h } else { 0 };
+      let h_after_quench = H_mJ[c] + forge_heat - quench_dq;
+      let t_after_quench = Matter__kelvin(h_after_quench, hcap, water[c], iron[c]);
+      let new_hard = if do_quench {
+        Matter__quench_hardness(hardness[c], t, t_after_quench, alloy[c])
+      } else { hardness[c] };
+      let new_shape = forged_shape[c] + def_units;
+      let eff_q8 = Matter__tool_efficiency_q8(new_hard, new_shape, 0);
+
+      // 3) Brittle fracture on Cell 4 (cold iron, high impulse / small area) at tick 1
+      //    impulse = 20 mN*s, dt = 1 ms, area = 2 mm^2 -> F = 20 N, stress = 10000 kPa (>= fracture)
+      let do_frac = i == 4 && tick == 1 && part_mass[c] >= 2 && work_pool_mj[c] >= 40;
+      let frac_stress = if do_frac { Matter__contact_stress(20, 1, 2) } else { 0 };
+      let split_a = if do_frac { Matter__fracture_split_a(40, frac_stress, f_th, part_mass[c]) } else { 0 };
+      let split_b = if split_a > 0 { part_mass[c] - split_a } else { 0 };
+      let frac_spent = if split_a > 0 { Matter__fracture_cost(part_mass[c]) } else { 0 };
+
+      // 4) Forge welding: Cell 3 hot clean (>= 1300 K, oxide_barrier=0 -> 1), Cell 4 cold (400 K -> 0)
+      let weld = if i == 3 {
+        Matter__weld_bond(t, 600, iron[c], 2, 0)
+      } else {
+        if i == 4 { Matter__weld_bond(t, 600, iron[c], 2, 0) } else { weld_ok[c] }
+      };
+
+      // 5) Precision jig refinement on Cell 11 (Q8.8 mm error reduced toward 64 = 0.25 mm)
+      let do_jig = i == 11 && tick >= 1 && tick <= 3 && work_pool_mj[c] >= 64;
+      let jig_work = if do_jig { 64 } else { 0 };
+      let jig_useful = Matter__revolute_useful_mj(jig_work, 64, 0);
+      let next_err = if do_jig { Matter__jig_refine_error_q8(jig_err_q8[c], 64, 1, jig_useful) } else { jig_err_q8[c] };
+
+      // 6) Modal 8D AcousticWave excitation at tick 6 on Cell 0 (hardened steel) & Cell 5 (soft iron)
+      //    and exact energy-conserving attenuation to heat on every tick.
+      let do_strike = (i == 0 || i == 5) && tick == 6 && work_pool_mj[c] >= 60;
+      let strike_spent = if do_strike { 60 } else { 0 };
+      let excite_mj = if do_strike { 36 } else { 0 };
+      let strike_heat = strike_spent - excite_mj;
+      let stiff = 180 + new_hard;
+      let pitch = if i == 0 || i == 5 {
+        Matter__modal_pitch_hz(200, 12, 78, stiff, 16)
+      } else { modal_pitch[c] };
+      let damp = if i == 0 || i == 5 {
+        Matter__modal_damping_q8(new_hard, 16, 0)
+      } else { modal_damp[c] };
+      let ac_in = acoustic_mj[c] + excite_mj;
+      let wave = if do_strike {
+        Matter__acoustic_emit_8d(excite_mj, pitch, damp, 16)
+      } else {
+        if ac_in > 0 { Matter__acoustic_emit_8d(ac_in, pitch, damp, 16) } else { 0 }
+      };
+      let ac_loss = if tick > 6 || (tick == 6 && !do_strike) {
+        Matter__acoustic_attenuate_mj(ac_in, damp)
+      } else { 0 };
+
+      let total_wp_spent = forge_work_spent + frac_spent + jig_work + strike_spent;
+      store work_pool_mj[c] = work_pool_mj[c] - total_wp_spent;
+      store strain_mj[c] = strain_mj[c] + strain_cost;
+      store frac_work_mj[c] = frac_work_mj[c] + frac_spent;
+      store bath_h_mj[c] = bath_h_mj[c] + quench_dq;
+      store H_mJ[c] = h_after_quench + jig_work + strike_heat + ac_loss;
+      store acoustic_mj[c] = ac_in - ac_loss;
+      store acoustic_wave[c] = wave;
+      store modal_pitch[c] = pitch;
+      store modal_damp[c] = damp;
+      store forged_shape[c] = new_shape;
+      store hardness[c] = new_hard;
+      store tool_eff[c] = eff_q8;
+      store contact_stress_kpa[c] = if do_forge { forge_stress } else { if do_frac { frac_stress } else { contact_stress_kpa[c] } };
+      store part_mass[c] = if split_a > 0 { 0 } else { part_mass[c] };
+      store frag_a[c] = frag_a[c] + split_a;
+      store frag_b[c] = frag_b[c] + split_b;
+      store weld_ok[c] = weld;
+      store jig_err_q8[c] = next_err;
+      store temperature[c] = Matter__kelvin(h_after_quench + jig_work + strike_heat + ac_loss, hcap, water[c], iron[c]);
+    }
+  }
+
+  // Pass 3: W4 Spring/Lift, W5 Conduit Jump, W8 Thermal Geometry / Balance / Counter,
+  // Electrical-Magnetic Relay Cycle, and W9 Ecological Weathering/Succession.
+  dynamics assemblies_step @fast (locality: 0, rewind: none) {
+    for c: Cell {
+      let i = to_i32(c);
+      let tick = elapsed[c];
+
+      // W4 Spring-Mass-Valve: Cell 7 undamped, Cell 8 damped (damping_q8=64) + negative sign valve
+      let is_spr = i == 7 || i == 8;
+      let spr_damp = if i == 8 { 64 } else { 0 };
+      let old_e2 = Asm__spring_e2(4, spring_x[c], 12, spring_v[c]);
+      let nv = if is_spr { Asm__spring_next_v(4, 12, spring_x[c], spring_v[c], spr_damp) } else { 0 };
+      let nx = if is_spr { Asm__spring_next_x(spring_x[c], spring_v[c], nv) } else { 0 };
+      let new_e2 = if is_spr { Asm__spring_e2(4, nx, 12, nv) } else { 0 };
+      let delta_e2 = old_e2 - new_e2;
+      let add_res = if i == 7 { delta_e2 } else { 0 };
+      let add_diss = if i == 8 { delta_e2 } else { 0 };
+      let vs = if i == 7 {
+        Asm__valve_open(nx, 1, 2, 1, 4)
+      } else {
+        if i == 8 { Asm__valve_open(nx, -1, 2, 1, 4) } else { 0 }
+      };
+
+      // W4 Water Lift on Cell 9: 160 J/stroke, efficiency 160/256 -> 100 J useful -> 5 kg @ g=10, h=2 + 60 J loss
+      let do_lift = i == 9 && tick < 2;
+      let lifted = if do_lift {
+        Asm__lift_delivered_kg(160, 160, lift_gear_num(), lift_gear_den(), 10, 2, lift_res_kg[c])
+      } else { 0 };
+      let l_use = Asm__lift_useful_j(lifted, 10, 2);
+      let l_diss = if do_lift { Asm__lift_dissipated_j(160, lifted, 10, 2, 0) } else { 0 };
+
+      // W5 Active Conduit on Cell 10: delay d = 4, rate0 = 3 for ticks [0,4), rate1 = 5 for ticks [4, inf)
+      let is_cond = i == 10;
+      let req = if tick < 4 { 3 } else { 5 };
+      let deliv_now = if is_cond { Asm__conduit_deliver(q3[c], 100) } else { 0 };
+      let admit_now = if is_cond { Asm__conduit_admit(100, req, 100, q0[c] + q1[c] + q2[c], 1) } else { 0 };
+      let j_deliv = if is_cond { Asm__conduit_jump_delivered(0, tick + 1, 4, 3, 4, 5) } else { 0 };
+      let j_stock = if is_cond { Asm__conduit_jump_stock(tick + 1, 4, 3, 4, 5) } else { 0 };
+
+      // W8 Two-Layer Thermal Fixture on Cell 11 (same inventory: A=100, dT=100, d1=2, k1=2, d2=2, k2=8)
+      let sr = if i == 11 { Asm__thermal_series_rate(100, 100, 2, 2, 2, 8, 0) } else { series_rate[c] };
+      let pr = if i == 11 { Asm__thermal_parallel_rate(100, 100, 2, 2, 2, 8, 0) } else { parallel_rate[c] };
+      let sri = if i == 11 { Asm__thermal_series_rate(100, 100, 2, 0, 2, 8, 0) } else { series_insul_rate[c] };
+      let pri = if i == 11 { Asm__thermal_parallel_rate(100, 100, 2, 0, 2, 8, 0) } else { parallel_insul_rate[c] };
+
+      // W8 Balance Metrology & Sham/Damaged Controls on Cell 12 (reference m_ref = 20)
+      let hm = hidden_mass_probe();
+      let pf = if i == 12 { Asm__balance_pointer(hm, 20, 100, 100, 1, 1, 0) } else { ptr_func[c] };
+      let ps = if i == 12 { Asm__balance_pointer(hm, 20, 100, 100, 0, 1, 0) } else { ptr_sham[c] };
+      let pd = if i == 12 { Asm__balance_pointer(hm, 20, 100, 120, 1, 1, 50) } else { ptr_damaged[c] };
+      let tf = if i == 12 { Asm__thermoscope_reading(350 + hm, 300, 1, 1, 0) } else { thermo_func[c] };
+      let ts = if i == 12 { Asm__thermoscope_reading(350 + hm, 300, 0, 1, 0) } else { thermo_sham[c] };
+
+      // W8 Mechanical Stateful Counter & Conditional Router on Cell 13 (Program A) & Cell 14 (Program B)
+      // Program A (pin_drum = 0x0431 = op0:INC_A, op1:BR(A<4), op2:ROUTE_EVEN_A, op3:HALT)
+      // Program B (pin_drum = 0x0321 = op0:INC_A, op1:ADD_B_A, op2:BR(A<3), op3:HALT)
+      let is_ctr = i == 13 || i == 14;
+      let drum = if i == 13 { 1073 } else { 801 };
+      let lim = if i == 13 { 4 } else { 3 };
+      let drv = min(counter_drive_mj(), work_pool_mj[c]);
+      let c_act = if is_ctr { Asm__counter_can_step(drv, 10, counter_link_intact(), ctr_halt[c]) } else { 0 };
+      let c_op = if is_ctr { Asm__counter_op(drum, ctr_pc[c]) } else { 0 };
+      let c_na = Asm__counter_next_a(ctr_a[c], c_op, c_act);
+      let c_nb = Asm__counter_next_b(ctr_a[c], ctr_b[c], c_op, c_act);
+      let c_ng = Asm__counter_next_gate(ctr_a[c], ctr_gate[c], c_op, c_act);
+      let c_npc = Asm__counter_next_pc(ctr_pc[c], c_na, lim, c_op, c_act);
+      let c_nh = Asm__counter_next_halt(ctr_halt[c], c_op, c_act);
+      let ctr_spent = if c_act != 0 { 10 } else { 0 };
+
+      // Electrical-Magnetic Relay Cycle on Cell 15 (exercises non-trivial fractional nJ carry!):
+      // Ticks 0..=2: switch closed (emf=1500 mV, r_int=2, r_coil=3, back-EMF r_mag=5 -> r_tot=10 => I=150 mA, dt=5 ms => dq=750 uC).
+      //   source_nJ = 1500*750 = 1_125_000 nJ; joule_nJ = 562_500 nJ; mag_in_nJ = 562_500 nJ!
+      //   When mag_nJ >= 1_000_000 nJ, relay hinge latches (converting 500_000 nJ mag -> mechanical latch work!).
+      // Tick 3+: switch opens -> remaining magnetic field collapses cleanly into flyback heat with exact nJ residue carry!
+      let is_elec = i == 15;
+      let sw = if is_elec && tick <= 2 { 1 } else { 0 };
+      let i_ma = if is_elec { Matter__circuit_current_mA(1500, 10, sw, cell_q_uC[c]) } else { 0 };
+      let dq_uc = if is_elec { Matter__circuit_charge_uC(i_ma, 5, cell_q_uC[c]) } else { 0 };
+      let src_nj = Matter__circuit_source_nJ(1500, dq_uc);
+      let r_int_nj = Matter__circuit_joule_nJ(i_ma, 2, dq_uc);
+      let r_coil_nj = Matter__circuit_joule_nJ(i_ma, 3, dq_uc);
+      let mag_in_nj = src_nj - r_int_nj - r_coil_nj;
+      let mag_mid = elec_mag_nJ[c] + mag_in_nj;
+      let hinge_nj = if is_elec { Matter__relay_hinge_work_nJ(mag_mid, 1000000, relay_latched[c]) } else { 0 };
+      let flyback_nj = if is_elec && sw == 0 { mag_mid - hinge_nj } else { 0 };
+      let next_mag_nj = mag_mid - hinge_nj - flyback_nj;
+      let total_heat_nj = elec_heat_rem_nJ[c] + r_int_nj + r_coil_nj + flyback_nj;
+      let heat_whole_mj = Matter__nj_whole_mJ(total_heat_nj);
+      let heat_rem_nj = Matter__nj_rem_nJ(total_heat_nj);
+
+      // W9 Ecology weathering & succession on Cell 6 (abandoned structure + open corridor)
+      let w_xfer = if i == 6 { Asm__weathering_transfer(struct_mass[c], 8, 0) } else { 0 };
+      let s_xfer = if i == 6 { Asm__succession_uptake(soil_nutr[c], 16, 16, 1) } else { 0 };
+
+      store spring_x[c] = nx;
+      store spring_v[c] = nv;
+      store spring_res_e2[c] = spring_res_e2[c] + add_res;
+      store spring_diss_e2[c] = spring_diss_e2[c] + add_diss;
+      store valve_state[c] = vs;
+
+      store lift_res_kg[c] = lift_res_kg[c] - lifted;
+      store lift_high_kg[c] = lift_high_kg[c] + lifted;
+      store lift_useful_j[c] = lift_useful_j[c] + l_use;
+      store lift_diss_j[c] = lift_diss_j[c] + l_diss;
+
+      store q3[c] = if is_cond { q2[c] } else { 0 };
+      store q2[c] = if is_cond { q1[c] } else { 0 };
+      store q1[c] = if is_cond { q0[c] } else { 0 };
+      store q0[c] = if is_cond { admit_now } else { 0 };
+      store conduit_delivered[c] = conduit_delivered[c] + deliv_now;
+      store conduit_jump_deliv[c] = j_deliv;
+      store conduit_jump_stock[c] = j_stock;
+
+      store series_rate[c] = sr;
+      store parallel_rate[c] = pr;
+      store series_insul_rate[c] = sri;
+      store parallel_insul_rate[c] = pri;
+      store ptr_func[c] = pf;
+      store ptr_sham[c] = ps;
+      store ptr_damaged[c] = pd;
+      store thermo_func[c] = tf;
+      store thermo_sham[c] = ts;
+
+      store ctr_a[c] = c_na;
+      store ctr_b[c] = c_nb;
+      store ctr_pc[c] = c_npc;
+      store ctr_gate[c] = c_ng;
+      store ctr_halt[c] = c_nh;
+      store work_pool_mj[c] = work_pool_mj[c] - ctr_spent;
+      store H_mJ[c] = H_mJ[c] + ctr_spent + heat_whole_mj;
+      store elec_to_heat_mj[c] = elec_to_heat_mj[c] + heat_whole_mj;
+      store cell_q_uC[c] = cell_q_uC[c] - dq_uc;
+      store ret_q_uC[c] = ret_q_uC[c] + dq_uc;
+      store elec_chem_nJ[c] = elec_chem_nJ[c] - src_nj;
+      store elec_mag_nJ[c] = next_mag_nj;
+      store elec_hinge_nJ[c] = elec_hinge_nJ[c] + hinge_nj;
+      store elec_heat_rem_nJ[c] = heat_rem_nj;
+      store relay_latched[c] = if hinge_nj > 0 { 1 } else { relay_latched[c] };
+
+      store struct_mass[c] = struct_mass[c] - w_xfer;
+      store debris_mass[c] = debris_mass[c] + w_xfer;
+      store soil_nutr[c] = soil_nutr[c] - s_xfer;
+      store plant_bio[c] = plant_bio[c] + s_xfer;
+
+      store elapsed[c] = tick + 1;
+    }
+  }
+
+  // ==================== EXACT S3 CONSERVATION LAWS ====================
+
+  law elements_closed @fast {
+    reduce(+, 0, for c: Cell =>
+      abs(Matter__elem_H(wood[c], water[c], clay[c]) - init_H[c]) +
+      abs(Matter__elem_C(wood[c], coke[c], gas[c], alloy[c]) - init_C[c]) +
+      abs(Matter__elem_O(wood[c], air[c], gas[c], water[c], oxide[c], clay[c], ceramic[c]) + 2 * o2_tank[c] - init_O[c]) +
+      abs(Matter__elem_Fe(oxide[c], iron[c]) - init_Fe[c]) +
+      abs(Matter__elem_Si(rock[c], flint[c], clay[c], ceramic[c]) - init_Si[c]) +
+      abs(part_mass[c] + frag_a[c] + frag_b[c] - init_part_mass[c]) +
+      abs(struct_mass[c] + debris_mass[c] + soil_nutr[c] + plant_bio[c] - init_eco_mass[c])
+    ) == 0;
+  }
+
+  law energy_closed @fast {
+    reduce(+, 0, for c: Cell =>
+      ((H_mJ[c] - elec_to_heat_mj[c]) + bath_h_mj[c] + work_pool_mj[c] + strain_mj[c] + frac_work_mj[c] + acoustic_mj[c] +
+       Matter__extended_formation(wood[c], coke[c], iron[c], alloy[c], ceramic[c])) - init_energy_mj[c]
+    ) == 0;
+  }
+
+  law spring_and_elec_closed @fast {
+    reduce(+, 0, for c: Cell =>
+      abs(Asm__spring_e2(4, spring_x[c], 12, spring_v[c]) + spring_res_e2[c] + spring_diss_e2[c] - spring_init_e2[c]) +
+      abs(cell_q_uC[c] + ret_q_uC[c] - init_q_uC[c]) +
+      abs(elec_chem_nJ[c] + elec_mag_nJ[c] + elec_hinge_nJ[c] + elec_heat_rem_nJ[c] + elec_to_heat_mj[c] * 1000000 - elec_init_nJ[c])
+    ) == 0;
+  }
+
+  law nonneg_bounds @fast {
+    reduce(+, 0, for c: Cell =>
+      if wood[c] < 0 || coke[c] < 0 || air[c] < 0 || gas[c] < 0 || water[c] < 0 ||
+         oxide[c] < 0 || iron[c] < 0 || alloy[c] < 0 || clay[c] < 0 || ceramic[c] < 0 ||
+         H_mJ[c] < 0 || bath_h_mj[c] < 0 || work_pool_mj[c] < 0 || acoustic_mj[c] < 0 ||
+         cell_q_uC[c] < 0 || elec_chem_nJ[c] < 0 || elec_mag_nJ[c] < 0 || elec_heat_rem_nJ[c] < 0 ||
+         lift_res_kg[c] < 0 || struct_mass[c] < 0 || soil_nutr[c] < 0
+      { 1 } else { 0 }
+    ) == 0;
+  }
+}

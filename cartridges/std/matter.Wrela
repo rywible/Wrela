@@ -65,4 +65,311 @@ module Matter {
   step bind_carbon(t: i32, coke: i32, iron: i32, alloy: i32) -> i32 {
     if t >= 1100 && coke > 0 && iron >= 8*(alloy+1) { 1 } else { 0 }
   }
+
+  // ============================================================================
+  // Phase 40 sec 3.5.1: Extended Conserved Matter, Mechanics, Acoustics, Precision
+  // Joints/Welding, and Electrical/Magnetic Coupling (pure integer S3 ledger)
+  // ============================================================================
+
+  // Elemental ledger helpers for [CH2O, C, O2, CO2, H2O, Fe2O3, Fe, alloy_C]
+  // plus silicate/mineral proxy [rock, flint, clay, ceramic].
+  // Clay proxy: Al2Si2O5(OH)4 -> ceramic(Al2Si2O7) + 2 H2O (exact H, O, Si conservation).
+  step elem_H(wood: i32, water: i32, clay: i32) -> i32 {
+    2 * wood + 2 * water + 4 * clay
+  }
+  step elem_C(wood: i32, coke: i32, gas: i32, alloy: i32) -> i32 {
+    wood + coke + gas + alloy
+  }
+  step elem_O(wood: i32, air: i32, gas: i32, water: i32, oxide: i32, clay: i32, ceramic: i32) -> i32 {
+    wood + 2 * air + 2 * gas + water + 3 * oxide + 9 * clay + 7 * ceramic
+  }
+  step elem_Fe(oxide: i32, iron: i32) -> i32 {
+    2 * oxide + iron
+  }
+  step elem_Si(rock: i32, flint: i32, clay: i32, ceramic: i32) -> i32 {
+    rock + flint + 2 * clay + 2 * ceramic
+  }
+
+  // Extended heat capacity including silicate/ceramic blocks (mJ/K).
+  // Note: clay (13 atoms proxy) -> ceramic (7) + 2 water (6) preserves heat_capacity identically!
+  step extended_capacity(wall: i32, wood: i32, coke: i32, air: i32, gas: i32,
+                         water: i32, oxide: i32, iron: i32, alloy: i32,
+                         rock: i32, flint: i32, clay: i32, ceramic: i32) -> i32 {
+    heat_capacity(wall, wood, coke, air, gas, water, oxide, iron, alloy)
+      + rock + flint + 13 * clay + 7 * ceramic
+  }
+
+  // Kiln sintering/fusion of clay -> ceramic + 2 water at T >= 1300 K (endothermic 500 mJ).
+  step kiln_fire(t: i32, h: i32, clay: i32, ceramic: i32, water: i32) -> i32 {
+    if t >= 1300 && h >= 500 && clay > 0 && ceramic < 32 && water <= 30 { 1 } else { 0 }
+  }
+
+  // Extended formation energy (mJ): adds 500 mJ chemical potential per sintered ceramic unit
+  // so clay -> ceramic + 2 H2O absorbs exactly 500 mJ thermal -> 500 mJ chemical.
+  step extended_formation(wood: i32, coke: i32, iron: i32, alloy: i32, ceramic: i32) -> i32 {
+    formation(wood, coke, iron, alloy) + 500 * ceramic
+  }
+
+  // @med cold-rock work elimination mask: active iff local temp differs from ambient cold rock,
+  // or a neighbor is hot/active, or reactive fuel/ore/clay is above activation floor.
+  step tile_active(temp: i32, ambient: i32, neighbor_active: i32, flux_active: i32) -> i32 {
+    if temp != ambient || neighbor_active != 0 || flux_active != 0 { 1 } else { 0 }
+  }
+
+  // ----------------------------------------------------------------------------
+  // 5. Mechanical Work, Contact Stress, Hot Plasticity, Fracture & Quenching
+  // ----------------------------------------------------------------------------
+
+  // Average contact stress (kPa) strictly from impulse (mN*s), contact duration (ms),
+  // and contact area (mm^2): F_N = J_mNs / dt_ms; stress_kPa = (J_mNs * 1000) / (dt_ms * area_mm2).
+  // Never inferred from radius alone. Zero/negative duration or area yields 0.
+  step contact_stress(impulse_mns: i32, dt_ms: i32, area_mm2: i32) -> i32 {
+    if impulse_mns <= 0 || dt_ms <= 0 || area_mm2 <= 0 { 0 } else {
+      let denom = clamp(dt_ms, 1, 10000) * clamp(area_mm2, 1, 10000);
+      let num = clamp(impulse_mns, 0, 2000000) * 1000;
+      num / denom
+    }
+  }
+
+  // Temperature- and composition-dependent yield stress (kPa).
+  // Hot iron/steel (>= 1100 K) softens sharply into the hot-plasticity forging regime.
+  step yield_stress(temp_k: i32, alloy_c: i32, hardness: i32) -> i32 {
+    let base = 2400 + 350 * clamp(alloy_c, 0, 8) + 12 * clamp(hardness, 0, 100);
+    if temp_k >= 1100 {
+      clamp(base / 6, 200, 1200)
+    } else {
+      if temp_k >= 700 {
+        base - ((temp_k - 700) * (base - base / 6)) / 400
+      } else { base }
+    }
+  }
+
+  // Fracture stress (kPa). Quenched/high-hardness cold metal has smaller ductile margin
+  // above yield; hot metal (>= 1100 K) has wide plastic ductility before fracture.
+  step fracture_stress(temp_k: i32, alloy_c: i32, hardness: i32) -> i32 {
+    let y = yield_stress(temp_k, alloy_c, hardness);
+    if temp_k >= 1100 {
+      y * 4
+    } else {
+      let margin = clamp(1800 - 12 * clamp(hardness, 0, 100) + 100 * clamp(alloy_c, 0, 8), 300, 2400);
+      y + margin
+    }
+  }
+
+  // Plastic deformation counts (Q8.8 mm / 4 = 1/64 mm) funded strictly by paid work_mj.
+  // Each plastic unit costs strain_unit_mj (10 mJ when hot >= 1100 K, 25 mJ when cold).
+  // Returns deformation counts; caller debits plastic_strain_cost(...) and credits remainder to H_mJ.
+  step plastic_unit_cost(temp_k: i32) -> i32 {
+    if temp_k >= 1100 { 10 } else { 25 }
+  }
+
+  step plastic_deform(work_mj: i32, stress: i32, y_thresh: i32, f_thresh: i32, temp_k: i32) -> i32 {
+    if work_mj <= 0 || stress <= y_thresh || stress >= f_thresh { 0 } else {
+      let unit_cost = plastic_unit_cost(temp_k);
+      let affordable = work_mj / unit_cost;
+      let drive = clamp((stress - y_thresh) / 100, 1, 64);
+      min(affordable, drive)
+    }
+  }
+
+  // Conserved brittle fracture: triggers when stress >= f_thresh and paid work covers fracture_cost.
+  // Splits mass >= 2 into two conserved fragments (frag_a = mass / 2, frag_b = mass - frag_a).
+  step fracture_cost(mass: i32) -> i32 {
+    if mass >= 2 { 40 } else { 0 }
+  }
+
+  step fracture_split_a(work_mj: i32, stress: i32, f_thresh: i32, mass: i32) -> i32 {
+    if mass >= 2 && stress >= f_thresh && work_mj >= fracture_cost(mass) {
+      mass / 2
+    } else { 0 }
+  }
+
+  // Quenching & cooling history: rapid cooling from austenitic regime (>= 1100 K) to <= 450 K
+  // with dissolved alloy carbon produces hardened steel (martensite). Slow cooling or reheating
+  // without quench anneals hardness down. Pure iron (alloy_c == 0) cannot martensite-quench.
+  step quench_hardness(prev_hardness: i32, temp_before: i32, temp_after: i32, alloy_c: i32) -> i32 {
+    let drop = temp_before - temp_after;
+    if temp_before >= 1100 && temp_after <= 450 && drop >= 650 && alloy_c > 0 {
+      let gain = clamp(25 + 15 * clamp(alloy_c, 0, 4) + (drop - 650) / 25, 20, 95);
+      clamp(max(prev_hardness, gain), 0, 100)
+    } else {
+      if temp_before >= 900 && temp_after >= 700 {
+        clamp(prev_hardness / 2, 5, 100)
+      } else {
+        clamp(prev_hardness, 0, 100)
+      }
+    }
+  }
+
+  // Physical tool cutting/striking efficiency derived strictly from forged shape, quench hardness,
+  // and wear (zero name-keyed lookup). Returns Q8 efficiency in [16, 256].
+  step tool_efficiency_q8(hardness: i32, forged_shape: i32, wear: i32) -> i32 {
+    let raw = 32 + 2 * clamp(hardness, 0, 100) + 4 * clamp(forged_shape, 0, 16) - 3 * clamp(wear, 0, 64);
+    clamp(raw, 16, 256)
+  }
+
+  // ----------------------------------------------------------------------------
+  // 6. Modal Acoustics: Geometry/Material LUT -> 8D AcousticWave + Heat Damping
+  // ----------------------------------------------------------------------------
+
+  // Integer square root (Newton iterations, exact floor(sqrt(n)) for n in [0, 10_000_000]).
+  step isqrt(n: i32) -> i32 {
+    if n <= 0 { 0 } else {
+      let x0 = if n >= 65536 { 512 } else { if n >= 256 { 64 } else { 8 } };
+      let x1 = (x0 + n / x0) >> 1;
+      let x2 = (x1 + n / max(1, x1)) >> 1;
+      let x3 = (x2 + n / max(1, x2)) >> 1;
+      let x4 = (x3 + n / max(1, x3)) >> 1;
+      let x5 = (x4 + n / max(1, x4)) >> 1;
+      let x6 = (x5 + n / max(1, x5)) >> 1;
+      if x6 * x6 > n { x6 - 1 } else { x6 }
+    }
+  }
+
+  // Fundamental modal pitch (Hz) derived from geometry (length_mm, thickness_mm),
+  // material density (kg/m^3 / 100, e.g. iron=78, stone=26, wood=7), stiffness (GPa, e.g. iron=200),
+  // and cavity volume (cm^3). Higher stiffness or thickness raises pitch; greater length/density/cavity lowers it.
+  step modal_pitch_hz(length_mm: i32, thickness_mm: i32, density: i32, stiffness: i32, cavity: i32) -> i32 {
+    let len = clamp(length_mm, 10, 4000);
+    let thick = clamp(thickness_mm, 1, 500);
+    let rho = clamp(density, 1, 500);
+    let stiff = clamp(stiffness, 1, 1000);
+    let wave_speed = isqrt((stiff * 10000) / rho);
+    let beam_hz = (wave_speed * thick * 20) / max(1, len);
+    let cavity_shift = if cavity > 0 { (beam_hz * clamp(cavity, 0, 200)) / (200 + clamp(cavity, 0, 200)) } else { 0 };
+    clamp(beam_hz - (cavity_shift >> 1), 40, 4000)
+  }
+
+  // Modal damping (Q8 fraction per tick dissipated to heat): hardened intact metal rings long (low damping);
+  // soft clay or cracked/damaged parts damp rapidly.
+  step modal_damping_q8(hardness: i32, cavity: i32, crack_damage: i32) -> i32 {
+    let base = 110 - clamp(hardness, 0, 100) + 4 * clamp(crack_damage, 0, 32) - clamp(cavity / 16, 0, 12);
+    clamp(base, 8, 240)
+  }
+
+  // Pack one signed 4-bit nibble [-8, 7] into bit position `bit`.
+  step pack_nibble(v: i32, bit: i32) -> i32 {
+    (clamp(v, -8, 7) & 15) << bit
+  }
+
+  // Emit 8D modal AcousticWave (8 signed nibbles matching Body21__mix format) funded strictly
+  // by paid excitation energy. Zero paid energy emits exact 0.
+  step acoustic_emit_8d(paid_excite_mj: i32, pitch_hz: i32, damping_q8: i32, cavity: i32) -> i32 {
+    if paid_excite_mj <= 0 { 0 } else {
+      let amp = clamp(isqrt(paid_excite_mj), 1, 7);
+      let band = clamp((pitch_hz - 80) / 300, 0, 7);
+      let bright = if damping_q8 < 48 { 1 } else { 0 };
+      let res = if cavity > 0 { 1 } else { 0 };
+      let m0 = if band == 0 { amp } else { if band == 1 { amp >> 1 } else { res } };
+      let m1 = if band == 1 { amp } else { if band == 0 || band == 2 { amp >> 1 } else { 0 } };
+      let m2 = if band == 2 { amp } else { if band == 1 || band == 3 { amp >> 1 } else { 0 } };
+      let m3 = if band == 3 { amp } else { if band == 2 || band == 4 { amp >> 1 } else { bright } };
+      let m4 = if band == 4 { amp } else { if band == 3 || band == 5 { amp >> 1 } else { bright } };
+      let m5 = if band == 5 { amp } else { if band == 4 || band == 6 { amp >> 1 } else { 0 } };
+      let m6 = if band == 6 { amp } else { if band == 5 || band == 7 { amp >> 1 } else { 0 } };
+      let m7 = if band == 7 { amp } else { if band == 6 { amp >> 1 } else { if bright != 0 { -1 } else { 0 } } };
+      pack_nibble(m0, 0) | pack_nibble(m1, 4) | pack_nibble(m2, 8) | pack_nibble(m3, 12) |
+      pack_nibble(m4, 16) | pack_nibble(m5, 20) | pack_nibble(m6, 24) | pack_nibble(m7, 28)
+    }
+  }
+
+  // Exact acoustic attenuation: returns mJ transferred from acoustic store into thermal H_mJ.
+  // Caller updates: wave_energy' = wave_energy - loss, H_mJ' = H_mJ + loss (0 mJ drift).
+  step acoustic_attenuate_mj(wave_energy_mj: i32, damping_q8: i32) -> i32 {
+    if wave_energy_mj <= 0 || damping_q8 <= 0 { 0 } else {
+      let scaled = (wave_energy_mj * clamp(damping_q8, 0, 256)) >> 8;
+      clamp(max(1, scaled), 0, wave_energy_mj)
+    }
+  }
+
+  // ----------------------------------------------------------------------------
+  // 7. Precision Mechanisms, Joints, Welding & Local Q8.8 Millimeter Charts
+  // ----------------------------------------------------------------------------
+  // Local workpiece coordinates use Q8.8 mm: 256 counts = 1.00 mm, 64 counts = 0.25 mm.
+
+  // Forge welding at T >= 1300 K with sufficient contact pressure and clean (oxide_barrier == 0) faces.
+  step weld_bond(temp_k: i32, pressure_kpa: i32, iron_a: i32, iron_b: i32, oxide_barrier: i32) -> i32 {
+    if temp_k >= 1300 && pressure_kpa >= 500 && iron_a > 0 && iron_b > 0 && oxide_barrier == 0 {
+      1
+    } else { 0 }
+  }
+
+  // Revolute joint useful work (mJ) after deducting bearing friction (friction_mj <= work_in_mj).
+  // Remainder (work_in_mj - useful) is dissipated strictly as heat into H_mJ.
+  step revolute_useful_mj(work_in_mj: i32, friction_q8: i32, wear: i32) -> i32 {
+    if work_in_mj <= 0 { 0 } else {
+      let eff_loss_q8 = clamp(friction_q8 + 4 * clamp(wear, 0, 32), 0, 256);
+      let loss = clamp((work_in_mj * eff_loss_q8) >> 8, 0, work_in_mj);
+      work_in_mj - loss
+    }
+  }
+
+  // Sliding joint / vise hold: returns slip displacement (Q8.8 mm counts).
+  // When vise_clamp > 0, holding resistance prevents slip up to clamping capacity.
+  step sliding_slip_q8(force: i32, friction: i32, vise_clamp: i32) -> i32 {
+    let clamp_hold = max(0, friction) + 4 * max(0, vise_clamp);
+    if force > clamp_hold { force - clamp_hold } else { 0 }
+  }
+
+  // Waterwheel / jig precision refinement in Q8.8 mm (64 counts = 0.25 mm):
+  // Reduces raw dimensional error toward jig_floor_q8 only when vise_locked != 0 and work is paid.
+  // Returns new error_q8; all paid drive_work_mj converts to grinding heat in H_mJ.
+  step jig_refine_error_q8(err_q8: i32, jig_floor_q8: i32, vise_locked: i32, drive_work_mj: i32) -> i32 {
+    if vise_locked == 0 || drive_work_mj <= 0 || err_q8 <= jig_floor_q8 {
+      err_q8
+    } else {
+      let cut = clamp(drive_work_mj / 2, 1, err_q8 - jig_floor_q8);
+      err_q8 - cut
+    }
+  }
+
+  // ----------------------------------------------------------------------------
+  // 8. Electrical & Magnetic Coupling (S3 Exact Fractional nJ Carry)
+  // ----------------------------------------------------------------------------
+  // Units: EMF in mV, resistance in Ohms, current in mA, substep dt_ms in ms.
+  // 1 mV * 1 mA * 1 ms = 1 nJ; 1_000_000 nJ = 1 mJ.
+  // Exact identity: emf_mV * I_mA * dt_ms = I^2 * r_int * dt_ms + I^2 * r_coil * dt_ms + v_back * I * dt_ms.
+
+  step circuit_current_mA(emf_mV: i32, r_total_ohm: i32, switch_closed: i32, cell_charge_uC: i32) -> i32 {
+    if switch_closed == 0 || emf_mV <= 0 || r_total_ohm <= 0 || cell_charge_uC <= 0 {
+      0
+    } else {
+      let raw = emf_mV / r_total_ohm;
+      min(raw, cell_charge_uC)
+    }
+  }
+
+  // Charge transferred in one substep (uC = mA * ms), clamped to available cell_charge_uC.
+  step circuit_charge_uC(i_mA: i32, dt_ms: i32, cell_charge_uC: i32) -> i32 {
+    if i_mA <= 0 || dt_ms <= 0 || cell_charge_uC <= 0 { 0 } else {
+      min(i_mA * dt_ms, cell_charge_uC)
+    }
+  }
+
+  // Chemical energy debited from cell (nJ) = emf_mV * dq_uC (since 1 mV * 1 uC = 1 nJ).
+  step circuit_source_nJ(emf_mV: i32, dq_uC: i32) -> i32 {
+    if emf_mV <= 0 || dq_uC <= 0 { 0 } else { emf_mV * dq_uC }
+  }
+
+  // Resistive Joule heat (nJ) = (i_mA * r_ohm) * dq_uC = v_drop_mV * dq_uC.
+  step circuit_joule_nJ(i_mA: i32, r_ohm: i32, dq_uC: i32) -> i32 {
+    if i_mA <= 0 || r_ohm <= 0 || dq_uC <= 0 { 0 } else { (i_mA * r_ohm) * dq_uC }
+  }
+
+  // Convert accumulated nJ (old_rem_nJ + delta_nJ) into whole mJ and exact residual in [0, 999_999].
+  step nj_whole_mJ(total_nJ: i32) -> i32 {
+    if total_nJ >= 0 { total_nJ / 1000000 } else { 0 }
+  }
+
+  step nj_rem_nJ(total_nJ: i32) -> i32 {
+    if total_nJ >= 0 { total_nJ - (total_nJ / 1000000) * 1000000 } else { 0 }
+  }
+
+  // Magnetic relay work on hinged armature: when magnetic field energy >= latch_thresh_nJ
+  // and hinge is unlatched, converts latch_work_nJ from magnetic field into mechanical latch work.
+  step relay_hinge_work_nJ(mag_energy_nJ: i32, latch_thresh_nJ: i32, hinge_latched: i32) -> i32 {
+    if hinge_latched == 0 && mag_energy_nJ >= latch_thresh_nJ && latch_thresh_nJ > 0 {
+      latch_thresh_nJ / 2
+    } else { 0 }
+  }
 }
