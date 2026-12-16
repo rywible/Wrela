@@ -14,6 +14,7 @@ import WrelaVerify.VersionedPolicy
 import WrelaVerify.SparseCircuitCert
 import WrelaVerify.ResourceEnvelope
 import WrelaVerify.ObserverRefinement
+import WrelaVerify.FrontierClosure
 import WrelaLang.DeclModule
 import WrelaIR.FilmPlan
 
@@ -1011,6 +1012,170 @@ private def observerRefinementSmoke : IO Unit := do
     "C1 held cross-clock observation control failed"
   IO.println "Phase 39/42 ObserverRefinement certified (read-only non-perturbation, WordOpt 8x4 frame parity + wrong-fold rejection, C1 occlusion/16384/fovea/held)."
 
+private def linkedPairs (text : String) (deps : List (String × String)) :
+    IO (TypedDeclProg × SoaLayout) := do
+  let .ok (root, _) := declSpanParseUnit "<root>" text.toUTF8 | throw (IO.userError "root parse")
+  let mut base := text.utf8ByteSize + 1
+  let mut units := [root]
+  for (impName, filePath) in deps do
+    let bytes ← IO.FS.readBinFile ("../cartridges/" ++ filePath)
+    let .ok (u, _) := declSpanParseUnit impName bytes base | throw (IO.userError filePath)
+    units := u :: units
+    base := base + bytes.size + 1
+  let .ok src := monomorphizeWorld {entryPath := root.path, units} | throw (IO.userError "link")
+  let .ok p := elabDeclProg src | throw (IO.userError "elaboration")
+  let some lay := buildSoaLayout p | throw (IO.userError "layout")
+  return (p, lay)
+
+/-- Live Phase 39/39.5/42 FrontierClosure smoke:
+    1. Live S4 producer noninterference directly on unmodified `EmbodiedWorld.Wrela`
+       and `FrontierWorld.Wrela` (all owners, zero packet-equality premise) +
+       6 live leak-injection negative controls (must fail certification).
+    2. Live 64-cell Morton `DeltaFlux` incoming/scatter/propagate refinement +
+       20-tick 3-clock (`@16`/`@4`/`@1`) dynamic-shutter parity & stale/wrong-order
+       negative controls. -/
+private def frontierClosureSmoke : IO Unit := do
+  -- Part 1A: Live `EmbodiedWorld.Wrela` S4 producer noninterference
+  let embSrc ← IO.FS.readFile "../cartridges/showcase/EmbodiedWorld.Wrela"
+  let embDeps : List (String × String) := [
+    ("AgentMindV2.Wrela", "showcase/AgentMindV2.Wrela"),
+    ("std/observe.Wrela", "std/observe.Wrela"),
+    ("std/physics.Wrela", "std/physics.Wrela"),
+    ("std/body_21.Wrela", "std/body_21.Wrela"),
+    ("std/sensorium_24d.Wrela", "std/sensorium_24d.Wrela")
+  ]
+  let (pe, le) ← linkedPairs embSrc embDeps
+  let embCone : List String := [
+    "pos", "vel", "Body__gaze", "Body__pitch", "Body__spacing", "Body__charge", "Body__action",
+    "Sense__luma", "Sense__sensorium", "Sense__cursor", "Sense__page",
+    "Sense__last_yaw", "Sense__last_pitch", "Sense__last_action",
+    "Sense__pressure", "Sense__voltage", "Sense__thermal", "Sense__echo_hold",
+    "Sense__concentration",
+    "Mind__range", "Mind__heard", "Mind__electric", "Mind__temperature",
+    "Mind__echo", "Mind__odour", "Mind__light", "Mind__sound"
+  ]
+  let ke := Projection.policySlot pe - 2
+  demand (Projection.ownerCount pe le > 0 &&
+          WrelaVerify.FrontierClosure.certifyFrontierWorld pe le ke embCone)
+    "live EmbodiedWorld S4 producer noninterference failed"
+  -- Negative control 1: inject unpermitted world `Body__heat[a]` leak into EmbodiedWorld `deliver`
+  let embWorldLeak := embSrc.replace "let depth = to_i32(Mind__range[a]);"
+    "let depth = to_i32(Mind__range[a]) + Body__heat[a];"
+  demand (embWorldLeak != embSrc) "EmbodiedWorld world-leak mutation did not match"
+  let (peWL, leWL) ← linkedPairs embWorldLeak embDeps
+  demand (!WrelaVerify.FrontierClosure.certifyFrontierWorld peWL leWL (Projection.policySlot peWL - 2) embCone)
+    "EmbodiedWorld world-leak mutation must be rejected"
+  -- Negative control 2: inject private cognitive `Mind__optical_loss[a]` leak into `deliver`
+  let embMindLeak := embSrc.replace "let depth = to_i32(Mind__range[a]);"
+    "let depth = to_i32(Mind__range[a]) + Mind__optical_loss[a];"
+  demand (embMindLeak != embSrc) "EmbodiedWorld mind-leak mutation did not match"
+  let (peML, leML) ← linkedPairs embMindLeak embDeps
+  demand (!WrelaVerify.FrontierClosure.certifyFrontierWorld peML leML (Projection.policySlot peML - 2) embCone)
+    "EmbodiedWorld private-mind leak mutation must be rejected"
+  -- Negative control 3: cross-agent peer `Body__charge[index_at(a, 0)]` leak into `deliver`
+  let embPeerLeak := embSrc.replace "let depth = to_i32(Mind__range[a]);"
+    "let depth = to_i32(Mind__range[a]) + Body__charge[index_at(a, 0)];"
+  demand (embPeerLeak != embSrc) "EmbodiedWorld peer-leak mutation did not match"
+  let (pePL, lePL) ← linkedPairs embPeerLeak embDeps
+  demand (!WrelaVerify.FrontierClosure.certifyFrontierWorld pePL lePL (Projection.policySlot pePL - 2) embCone)
+    "EmbodiedWorld peer-leak mutation must be rejected"
+
+  -- Part 1B: Live `FrontierWorld.Wrela` S4 producer noninterference (all 4 owners)
+  let fwSrc ← IO.FS.readFile "../cartridges/showcase/FrontierWorld.Wrela"
+  let fwDeps : List (String × String) := [
+    ("std/geology.Wrela", "std/geology.Wrela"),
+    ("std/world_regions.Wrela", "std/world_regions.Wrela"),
+    ("std/botany.Wrela", "std/botany.Wrela"),
+    ("std/matter.Wrela", "std/matter.Wrela"),
+    ("std/delta_flux.Wrela", "std/delta_flux.Wrela"),
+    ("std/observe_holo.Wrela", "std/observe_holo.Wrela"),
+    ("std/optical_tt.Wrela", "std/optical_tt.Wrela"),
+    ("std/observe.Wrela", "std/observe.Wrela"),
+    ("std/body_21.Wrela", "std/body_21.Wrela"),
+    ("std/sensorium_24d.Wrela", "std/sensorium_24d.Wrela"),
+    ("std/agent_mind_v2.Wrela", "std/agent_mind_v2.Wrela"),
+    ("std/moral_v2.Wrela", "std/moral_v2.Wrela"),
+    ("std/subgoal_plan.Wrela", "std/subgoal_plan.Wrela"),
+    ("std/pred_lang.Wrela", "std/pred_lang.Wrela"),
+    ("std/socratic_tutor.Wrela", "std/socratic_tutor.Wrela")
+  ]
+  let (pf, lf) ← linkedPairs fwSrc fwDeps
+  let fwCone : List String := [
+    "pos", "vel", "Body__gaze", "Body__pitch", "Body__spacing", "Body__charge",
+    "Sense__luma", "Sense__sensorium", "Sense__cursor", "Sense__page", "Sense__pressure",
+    "Mind__range", "Mind__heard", "Mind__shelf_visible",
+    "env_luma_bias", "scroll_sight"
+  ]
+  let kf := Projection.policySlot pf - 2
+  demand (Projection.ownerCount pf lf == 4 &&
+          WrelaVerify.FrontierClosure.certifyFrontierWorld pf lf kf fwCone)
+    "live FrontierWorld S4 producer noninterference failed"
+  -- Negative control 4: direct hidden `kiln_heat[agent_patch[a]]` leak into `deliver`
+  let fwKilnLeak := fwSrc.replace "lane8(wht, 0) + env_luma_bias[a]"
+    "lane8(wht, 0) + env_luma_bias[a] + kiln_heat[agent_patch[a]]"
+  demand (fwKilnLeak != fwSrc) "FrontierWorld kiln-leak mutation did not match"
+  let (pfKL, lfKL) ← linkedPairs fwKilnLeak fwDeps
+  demand (!WrelaVerify.FrontierClosure.certifyFrontierWorld pfKL lfKL (Projection.policySlot pfKL - 2) fwCone)
+    "FrontierWorld kiln-leak mutation must be rejected"
+  -- Negative control 5: direct hidden `scroll_ink[agent_patch[a]]` leak bypassing LOS+zoom `scroll_sight[a]`
+  let fwScrollLeak := fwSrc.replace "scroll_sight[a] & 255" "scroll_ink[agent_patch[a]] & 255"
+  demand (fwScrollLeak != fwSrc) "FrontierWorld scroll-leak mutation did not match"
+  let (pfSL, lfSL) ← linkedPairs fwScrollLeak fwDeps
+  demand (!WrelaVerify.FrontierClosure.certifyFrontierWorld pfSL lfSL (Projection.policySlot pfSL - 2) fwCone)
+    "FrontierWorld scroll_ink leak mutation must be rejected"
+  -- Negative control 6: private cognitive `Mind__ssm_h[a]` leak into `deliver`
+  let fwMindLeak := fwSrc.replace "lane8(wht, 0) + env_luma_bias[a]"
+    "lane8(wht, 0) + env_luma_bias[a] + Mind__ssm_h[a]"
+  demand (fwMindLeak != fwSrc) "FrontierWorld mind-leak mutation did not match"
+  let (pfML, lfML) ← linkedPairs fwMindLeak fwDeps
+  demand (!WrelaVerify.FrontierClosure.certifyFrontierWorld pfML lfML (Projection.policySlot pfML - 2) fwCone)
+    "FrontierWorld mind-leak mutation must be rejected"
+  -- Negative control 7: omitting a genuinely read physical cause (`scroll_sight`) from declared cone
+  let fwIncompleteCone := fwCone.filter (· != "scroll_sight")
+  demand (!WrelaVerify.FrontierClosure.certifyFrontierWorld pf lf kf fwIncompleteCone)
+    "FrontierWorld incomplete declared cone must be rejected"
+
+  -- Part 2: Live 64-cell Morton & 20-tick 3-clock DeltaFlux refinement + negative controls
+  let f64 : WrelaVerify.DeltaFlux.Field (Fin 64) := fun c => (c.val : Int) * 3 + 7
+  for i in List.range 64 do
+    if h : i < 64 then
+      let c : Fin 64 := ⟨i, h⟩
+      demand (WrelaVerify.FrontierClosure.mortonIncoming f64 c ==
+              WrelaVerify.DeltaFlux.gather WrelaVerify.FrontierClosure.mortonFaces f64 c)
+        "Morton 64-cell incoming mismatch"
+  let mut ref : WrelaVerify.FrontierClosure.ThreeClockFull Bool Bool Bool :=
+    ⟨fun c => if c then 0 else 100, fun _ => 0, 0, fun _ => 0, fun _ => 0, fun _ => 0⟩
+  let mut inc := WrelaVerify.FrontierClosure.threeClockComplete
+    WrelaVerify.FrontierClosure.doorThreeClockCfg 0 ref
+  for t in List.range 20 do
+    ref := WrelaVerify.FrontierClosure.threeClockFullStep
+      WrelaVerify.FrontierClosure.doorThreeClockCfg t ref
+    inc := WrelaVerify.FrontierClosure.threeClockIncStep
+      WrelaVerify.FrontierClosure.doorThreeClockCfg t inc
+    let exp := WrelaVerify.FrontierClosure.threeClockComplete
+      WrelaVerify.FrontierClosure.doorThreeClockCfg (t + 1) ref
+    demand (inc.grove.light true == exp.grove.light true &&
+            inc.hall.light true == exp.hall.light true &&
+            inc.study.light true == exp.study.light true &&
+            inc.shutter == exp.shutter)
+      s!"3-clock DeltaFlux divergence at tick {t + 1}"
+  -- Verify tick-4 shutter opening propagates and both stale/wrong-order controls fail
+  let ref3 : WrelaVerify.FrontierClosure.ThreeClockFull Bool Bool Bool :=
+    ⟨fun c => if c then 0 else 100, fun _ => 0, 0, fun _ => 0, fun _ => 0, fun _ => 0⟩
+  let inc3 := WrelaVerify.FrontierClosure.threeClockComplete
+    WrelaVerify.FrontierClosure.doorThreeClockCfg 3 ref3
+  let stale4 := WrelaVerify.FrontierClosure.staleShutterStep
+    WrelaVerify.FrontierClosure.doorThreeClockCfg 3 inc3
+  let wrong4 := WrelaVerify.FrontierClosure.wrongOrderStep
+    WrelaVerify.FrontierClosure.doorThreeClockCfg 3 inc3
+  let good4 := WrelaVerify.FrontierClosure.threeClockIncStep
+    WrelaVerify.FrontierClosure.doorThreeClockCfg 3 inc3
+  demand (good4.hall.light true == 100 && good4.study.light true == 100 &&
+          stale4.hall.light true == 0 && stale4.study.light true == 0 &&
+          wrong4.hall.light true == 100 && wrong4.study.light true == 0)
+    "3-clock negative controls failed"
+  IO.println "Phase 39/42 FrontierClosure certified (live EmbodiedWorld & FrontierWorld S4 noninterference + 7 leak rejections, 64-cell Morton & 20-tick 3-clock DeltaFlux + stale/wrong-order controls)."
+
 def main (args : List String) : IO Unit := do
   if args.head? == some "--evidence" then
     demand (args.contains "transfer" || args.contains "influence") "empty witness request"
@@ -1040,5 +1205,6 @@ def main (args : List String) : IO Unit := do
   sparseCircuitSmoke
   resourceEnvelopeSmoke
   observerRefinementSmoke
+  frontierClosureSmoke
   transfer
   subfaces (args != ["quick"])
