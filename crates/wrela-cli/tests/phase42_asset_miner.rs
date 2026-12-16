@@ -17,8 +17,9 @@ use wrela_tune::{
     oracle::{Operation, OracleClient},
     photogrammetry_ingest::{
         encode_glb_mesh, encode_obj_mesh, encode_ply_mesh, fit_integer_sdf_hull_from_mesh,
-        generate_cc0_boulder_mesh, ingest_cc0_mesh, parse_glb_mesh, parse_obj_mesh,
-        parse_ply_mesh, sha256_hex, MeshFormat, MeshProvenance, MeshRayOracle,
+        generate_cc0_boulder_mesh, generate_cc0_cobble_cluster_mesh, ingest_cc0_mesh,
+        parse_glb_mesh, parse_obj_mesh, parse_ply_mesh, sha256_hex, MeshFormat, MeshProvenance,
+        MeshRayOracle,
     },
     world::World,
 };
@@ -813,23 +814,113 @@ fn distill_checked_holo_spruce() -> (
     (asset, export)
 }
 
+fn distill_checked_holo_fern() -> (
+    wrela_tune::optical_miner::OpticalMeraAsset,
+    wrela_tune::optical_miner::WrelaHoloAssetExport,
+) {
+    let base = BotanicalRayOracle::build(BotanicalConfig::fern_200k(4204), None).unwrap();
+    assert!(base.leaf_count() >= 200_000);
+    assert_eq!(base.skeleton.pipe_violations, 0);
+    assert_eq!(base.skeleton.water_residual, 0);
+    assert_eq!(base.skeleton.carbon_residual, 0);
+    let mut l0 = base.with_mera_level(0);
+    let mut l1 = base.with_mera_level(1);
+    let mut l2 = base.with_mera_level(2);
+    let mut cfg = OpticalMeraConfig::standard(
+        "northlight_holo_fern_200k",
+        "HoloFern",
+        HoloAssetKind::Botanical200k,
+        base.leaf_count(),
+        4204,
+    );
+    cfg.als_train_count = 16_384;
+    cfg.als_sweeps = 14;
+    cfg.als_restarts = 2;
+    cfg.ste_val_count = 256;
+    cfg.ste_steps = 32;
+    let asset = distill_optical_mera(
+        &mut l0,
+        &mut l1,
+        &mut l2,
+        &base.source_sha256,
+        base.hull.clone(),
+        &cfg,
+    )
+    .unwrap();
+    let export = export_wrela_holo_asset(&asset).unwrap();
+    (asset, export)
+}
+
+fn distill_checked_holo_cobble() -> (
+    wrela_tune::optical_miner::OpticalMeraAsset,
+    wrela_tune::optical_miner::WrelaHoloAssetExport,
+) {
+    let raw = generate_cc0_cobble_cluster_mesh(4205, 2);
+    assert_eq!(raw.triangle_count(), 1440);
+    let glb = encode_glb_mesh(&raw).unwrap();
+    let prov = MeshProvenance {
+        asset: "northlight_holo_cobble".into(),
+        license: "CC0-1.0".into(),
+        source_url: "https://polyhaven.com/a/river_cobble_cluster_01".into(),
+        dimensions_mm: [920.0, 410.0, 860.0],
+        expected_size: glb.len(),
+        expected_sha256: sha256_hex(&glb),
+    };
+    let mesh = ingest_cc0_mesh(&glb, MeshFormat::Glb, &prov).unwrap();
+    let base = MeshRayOracle::from_mesh(&mesh, 256.0).unwrap();
+    let mut l0 = base.with_mera_level(0);
+    let mut l1 = base.with_mera_level(1);
+    let mut l2 = base.with_mera_level(2);
+    let mut cfg = OpticalMeraConfig::standard(
+        "northlight_holo_cobble",
+        "HoloCobble",
+        HoloAssetKind::Photogrammetry3D,
+        mesh.triangle_count(),
+        4205,
+    );
+    cfg.als_train_count = 16_384;
+    cfg.als_sweeps = 14;
+    cfg.als_ridge = 2.2e-2;
+    cfg.als_restarts = 3;
+    cfg.ste_val_count = 256;
+    cfg.ste_steps = 32;
+    let asset = distill_optical_mera(
+        &mut l0,
+        &mut l1,
+        &mut l2,
+        &base.source_sha256,
+        base.hull.clone(),
+        &cfg,
+    )
+    .unwrap();
+    let export = export_wrela_holo_asset(&asset).unwrap();
+    (asset, export)
+}
+
 #[test]
-#[ignore = "generator utility: writes cartridges/std/materials/holo_{alder,spruce,boulder}.Wrela"]
+#[ignore = "generator utility: writes cartridges/std/materials/holo_{alder,spruce,boulder,fern,cobble}.Wrela"]
 fn generate_checked_holo_material_assets() {
     let mats = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../cartridges/std/materials");
     let (boulder_asset, boulder) = distill_checked_holo_boulder();
     let (alder_asset, alder) = distill_checked_holo_alder();
     let (spruce_asset, spruce) = distill_checked_holo_spruce();
+    let (fern_asset, fern) = distill_checked_holo_fern();
+    let (cobble_asset, cobble) = distill_checked_holo_cobble();
     for (name, asset) in [
         ("holo_boulder", &boulder_asset),
         ("holo_alder", &alder_asset),
         ("holo_spruce", &spruce_asset),
+        ("holo_fern", &fern_asset),
+        ("holo_cobble", &cobble_asset),
     ] {
         for lv in &asset.levels {
             println!(
-                "[Gen {name} L{}] unseen_raw_tt={:.2}dB ({}/{} = {:.1}% tt-only, max_lsb={}) | shifts={:?} | cert_domain: tt={} def={} fb={}/{} ({:.1}%) fast_psnr={:.2}dB sram={}B ste={}->{}",
+                "[Gen {name} L{}] unseen_raw_tt={:.2}dB hit_only={:.2}dB (hits={}/{}, tt_only={}/{} = {:.1}%, max_lsb={}) | shifts={:?} | cert: tt={} def={} fb={}/{} ({:.1}%) fast_psnr={:.2}dB sram={}B",
                 lv.level,
                 lv.unseen_eval_raw_tt_psnr_db,
+                lv.unseen_eval_hit_only_raw_tt_psnr_db,
+                lv.unseen_eval_hit_count,
+                lv.unseen_eval_samples.len(),
                 lv.unseen_eval_tt_only_pass_count,
                 lv.unseen_eval_samples.len(),
                 lv.unseen_eval_tt_only_rate * 100.0,
@@ -842,22 +933,26 @@ fn generate_checked_holo_material_assets() {
                 lv.fallback_rate * 100.0,
                 lv.certified_fast_path_psnr_db,
                 lv.workgroup_sram_bytes,
-                lv.ste_before_val_l1,
-                lv.ste_after_val_l1,
             );
         }
     }
     std::fs::write(mats.join("holo_boulder.Wrela"), &boulder.wrela_source).unwrap();
     std::fs::write(mats.join("holo_alder.Wrela"), &alder.wrela_source).unwrap();
     std::fs::write(mats.join("holo_spruce.Wrela"), &spruce.wrela_source).unwrap();
+    std::fs::write(mats.join("holo_fern.Wrela"), &fern.wrela_source).unwrap();
+    std::fs::write(mats.join("holo_cobble.Wrela"), &cobble.wrela_source).unwrap();
     println!(
-        "Generated holo_boulder ({} B, sha={}), holo_alder ({} B, sha={}), holo_spruce ({} B, sha={})",
+        "Generated holo_boulder ({} B, sha={}), holo_alder ({} B, sha={}), holo_spruce ({} B, sha={}), holo_fern ({} B, sha={}), holo_cobble ({} B, sha={})",
         boulder.wrela_source.len(),
         boulder.export_sha256,
         alder.wrela_source.len(),
         alder.export_sha256,
         spruce.wrela_source.len(),
         spruce.export_sha256,
+        fern.wrela_source.len(),
+        fern.export_sha256,
+        cobble.wrela_source.len(),
+        cobble.export_sha256,
     );
 }
 
@@ -869,13 +964,17 @@ fn checked_holo_alder_spruce_boulder_wrela_assets_compile_and_match_zero_lsb() {
     let (boulder_asset, boulder_exp) = distill_checked_holo_boulder();
     let (alder_asset, alder_exp) = distill_checked_holo_alder();
     let (spruce_asset, spruce_exp) = distill_checked_holo_spruce();
+    let (fern_asset, fern_exp) = distill_checked_holo_fern();
+    let (cobble_asset, cobble_exp) = distill_checked_holo_cobble();
 
-    // 1. Byte-for-byte deterministic reproducibility against checked-in `.Wrela` files,
-    //    plus honest M3 unseen-ray raw-TT PSNR & TT-only generalization floors!
-    for (filename, exp, asset, min_unseen_psnr_db, min_tt_only_rate) in [
-        ("holo_boulder.Wrela", &boulder_exp, &boulder_asset, 25.0f64, 0.35f64),
-        ("holo_alder.Wrela", &alder_exp, &alder_asset, 27.0f64, 0.70f64),
-        ("holo_spruce.Wrela", &spruce_exp, &spruce_asset, 27.0f64, 0.75f64),
+    // 1. Byte-for-byte deterministic reproducibility against all 5 checked-in `.Wrela` files,
+    //    plus honest M3/M4 unseen-ray full-domain AND hit-ray-only raw-TT PSNR floors!
+    for (filename, exp, asset, min_unseen_psnr_db, min_hit_only_psnr_db, min_tt_only_rate) in [
+        ("holo_boulder.Wrela", &boulder_exp, &boulder_asset, 25.0f64, 21.0f64, 0.35f64),
+        ("holo_alder.Wrela", &alder_exp, &alder_asset, 27.0f64, 16.5f64, 0.70f64),
+        ("holo_spruce.Wrela", &spruce_exp, &spruce_asset, 27.0f64, 17.5f64, 0.75f64),
+        ("holo_fern.Wrela", &fern_exp, &fern_asset, 24.5f64, 17.5f64, 0.50f64),
+        ("holo_cobble.Wrela", &cobble_exp, &cobble_asset, 19.0f64, 14.0f64, 0.40f64),
     ] {
         let on_disk = std::fs::read_to_string(mats.join(filename))
             .unwrap_or_else(|e| panic!("missing checked asset {filename}: {e}"));
@@ -888,9 +987,12 @@ fn checked_holo_alder_spruce_boulder_wrela_assets_compile_and_match_zero_lsb() {
         assert!(verify_wrela_holo_asset_parity(asset, exp).unwrap() >= 480);
         for lv in &asset.levels {
             println!(
-                "[Checked {filename} L{}] unseen_raw_tt={:.2}dB ({:.1}% tt-only) cert_domain: tt={} def={} fb={}/{} ({:.1}%) fast_psnr={:.2}dB sram={}B",
+                "[Checked {filename} L{}] unseen_raw_tt={:.2}dB hit_only={:.2}dB (hits={}/{}, {:.1}% tt-only) cert: tt={} def={} fb={}/{} ({:.1}%) fast_psnr={:.2}dB sram={}B",
                 lv.level,
                 lv.unseen_eval_raw_tt_psnr_db,
+                lv.unseen_eval_hit_only_raw_tt_psnr_db,
+                lv.unseen_eval_hit_count,
+                lv.unseen_eval_samples.len(),
                 lv.unseen_eval_tt_only_rate * 100.0,
                 lv.tt_only_certified_count,
                 lv.defect_rescued_count,
@@ -906,32 +1008,40 @@ fn checked_holo_alder_spruce_boulder_wrela_assets_compile_and_match_zero_lsb() {
                 assert!(!lv.bundle.defects.contains_key(&k));
                 assert!(!lv.certified_keys.contains(&k));
             }
+            assert!(lv.unseen_eval_hit_count >= 10, "{filename} L{} too few unseen hits", lv.level);
             assert!(
                 lv.unseen_eval_raw_tt_psnr_db >= min_unseen_psnr_db,
-                "{filename} L{} unseen raw-TT PSNR {:.2} dB below M3 floor {:.2} dB",
+                "{filename} L{} unseen raw-TT PSNR {:.2} dB below floor {:.2} dB",
                 lv.level,
                 lv.unseen_eval_raw_tt_psnr_db,
                 min_unseen_psnr_db
             );
             assert!(
+                lv.unseen_eval_hit_only_raw_tt_psnr_db >= min_hit_only_psnr_db,
+                "{filename} L{} unseen hit-only raw-TT PSNR {:.2} dB below floor {:.2} dB",
+                lv.level,
+                lv.unseen_eval_hit_only_raw_tt_psnr_db,
+                min_hit_only_psnr_db
+            );
+            assert!(
                 lv.unseen_eval_tt_only_rate >= min_tt_only_rate,
-                "{filename} L{} unseen TT-only rate {:.1}% below M3 floor {:.1}%",
+                "{filename} L{} unseen TT-only rate {:.1}% below floor {:.1}%",
                 lv.level,
                 lv.unseen_eval_tt_only_rate * 100.0,
                 min_tt_only_rate * 100.0
             );
             assert!(
                 lv.fallback_rate <= 0.15,
-                "{filename} L{} cert-domain fallback {:.1}% exceeded 15.0% M3 ceiling",
+                "{filename} L{} cert-domain fallback {:.1}% exceeded 15.0% ceiling",
                 lv.level,
                 lv.fallback_rate * 100.0
             );
         }
     }
 
-    // 2. Link & typecheck all 3 checked `.Wrela` modules standalone via Lean `wrela-oracle`,
-    //    AND import all 3 SIMULTANEOUSLY into one unified `world` to prove zero symbol collisions
-    //    and 0-LSB Wasmtime parity across L0, L1, L2 + DefectM + metadata!
+    // 2. Link & typecheck all 5 checked `.Wrela` modules standalone via Lean `wrela-oracle`,
+    //    AND import all 5 SIMULTANEOUSLY into one unified `world` to prove zero symbol collisions
+    //    and 0-LSB Wasmtime parity across L0, L1, L2 + metadata!
     let oracle_bin = root.join("spec/.lake/build/bin/wrela-oracle");
     let mut worker = OracleClient::discover(Some(&oracle_bin))
         .unwrap()
@@ -942,6 +1052,8 @@ fn checked_holo_alder_spruce_boulder_wrela_assets_compile_and_match_zero_lsb() {
         ("holo_boulder.Wrela", "HoloBoulder"),
         ("holo_alder.Wrela", "HoloAlder"),
         ("holo_spruce.Wrela", "HoloSpruce"),
+        ("holo_fern.Wrela", "HoloFern"),
+        ("holo_cobble.Wrela", "HoloCobble"),
     ] {
         let path = mats.join(filename);
         let bytes = std::fs::read(&path).unwrap();
@@ -960,6 +1072,8 @@ import "std/optical_tt.Wrela" as TT;
 import "std/materials/holo_alder.Wrela" as Alder;
 import "std/materials/holo_spruce.Wrela" as Spruce;
 import "std/materials/holo_boulder.Wrela" as Boulder;
+import "std/materials/holo_fern.Wrela" as Fern;
+import "std/materials/holo_cobble.Wrela" as Cobble;
 
 world HoloMaterialsUnified {
   clock fast = @1x;
@@ -969,6 +1083,8 @@ world HoloMaterialsUnified {
   field alder_slot[Query] : idx<Alder__Slot> = 0 @world;
   field spruce_slot[Query] : idx<Spruce__Slot> = 0 @world;
   field boulder_slot[Query] : idx<Boulder__Slot> = 0 @world;
+  field fern_slot[Query] : idx<Fern__Slot> = 0 @world;
+  field cobble_slot[Query] : idx<Cobble__Slot> = 0 @world;
   field alder_r[Query] : i32 = 0 @world;
   field alder_g[Query] : i32 = 0 @world;
   field alder_b[Query] : i32 = 0 @world;
@@ -981,9 +1097,19 @@ world HoloMaterialsUnified {
   field boulder_g[Query] : i32 = 0 @world;
   field boulder_b[Query] : i32 = 0 @world;
   field boulder_op[Query] : i32 = 0 @world;
+  field fern_r[Query] : i32 = 0 @world;
+  field fern_g[Query] : i32 = 0 @world;
+  field fern_b[Query] : i32 = 0 @world;
+  field fern_op[Query] : i32 = 0 @world;
+  field cobble_r[Query] : i32 = 0 @world;
+  field cobble_g[Query] : i32 = 0 @world;
+  field cobble_b[Query] : i32 = 0 @world;
+  field cobble_op[Query] : i32 = 0 @world;
   field alder_prims[Query] : i32 = 0 @world;
   field spruce_prims[Query] : i32 = 0 @world;
   field boulder_prims[Query] : i32 = 0 @world;
+  field fern_prims[Query] : i32 = 0 @world;
+  field cobble_prims[Query] : i32 = 0 @world;
   field max_sram[Query] : i32 = 0 @world;
 
   dynamics actuate @fast (locality: 0, rewind: none) {
@@ -1103,10 +1229,87 @@ world HoloMaterialsUnified {
       store boulder_b[q] = Boulder__level2_words[index_at(bb, 2637)] + TT__rounded(lane8_i32(bx5, 2), 6);
       store boulder_op[q] = Boulder__level2_words[index_at(bb, 2638)] + TT__rounded(lane8_i32(bx5, 3), 6);
 
+      // Evaluate Fern L1 (Mid understory fronds)
+      let fb = fern_slot[q];
+      let fs0 = Fern__level1_words[index_at(fb, 1)];
+      let ft0 = Fern__level1_words[index_at(fb, 2)];
+      let fa0 = 11 + 2 * (key & 31);
+      let fx0 = TT__first(Fern__level1_words[index_at(fb, fa0)], Fern__level1_words[index_at(fb, fa0+1)], TT__byte_at(fs0, 0));
+      let fa1 = 75 + 16 * ((key >> 5) & 31);
+      let fx1 = TT__apply_core(fx0,
+        pack8_i32(Fern__level1_words[index_at(fb, fa1+0)], Fern__level1_words[index_at(fb, fa1+2)], Fern__level1_words[index_at(fb, fa1+4)], Fern__level1_words[index_at(fb, fa1+6)], Fern__level1_words[index_at(fb, fa1+8)], Fern__level1_words[index_at(fb, fa1+10)], Fern__level1_words[index_at(fb, fa1+12)], Fern__level1_words[index_at(fb, fa1+14)]),
+        pack8_i32(Fern__level1_words[index_at(fb, fa1+1)], Fern__level1_words[index_at(fb, fa1+3)], Fern__level1_words[index_at(fb, fa1+5)], Fern__level1_words[index_at(fb, fa1+7)], Fern__level1_words[index_at(fb, fa1+9)], Fern__level1_words[index_at(fb, fa1+11)], Fern__level1_words[index_at(fb, fa1+13)], Fern__level1_words[index_at(fb, fa1+15)]),
+        TT__byte_at(fs0, 1));
+      let fa2 = 587 + 16 * ((key >> 10) & 31);
+      let fx2 = TT__apply_core(fx1,
+        pack8_i32(Fern__level1_words[index_at(fb, fa2+0)], Fern__level1_words[index_at(fb, fa2+2)], Fern__level1_words[index_at(fb, fa2+4)], Fern__level1_words[index_at(fb, fa2+6)], Fern__level1_words[index_at(fb, fa2+8)], Fern__level1_words[index_at(fb, fa2+10)], Fern__level1_words[index_at(fb, fa2+12)], Fern__level1_words[index_at(fb, fa2+14)]),
+        pack8_i32(Fern__level1_words[index_at(fb, fa2+1)], Fern__level1_words[index_at(fb, fa2+3)], Fern__level1_words[index_at(fb, fa2+5)], Fern__level1_words[index_at(fb, fa2+7)], Fern__level1_words[index_at(fb, fa2+9)], Fern__level1_words[index_at(fb, fa2+11)], Fern__level1_words[index_at(fb, fa2+13)], Fern__level1_words[index_at(fb, fa2+15)]),
+        TT__byte_at(fs0, 2));
+      let fa3 = 1099 + 16 * ((key >> 15) & 31);
+      let fx3 = TT__apply_core(fx2,
+        pack8_i32(Fern__level1_words[index_at(fb, fa3+0)], Fern__level1_words[index_at(fb, fa3+2)], Fern__level1_words[index_at(fb, fa3+4)], Fern__level1_words[index_at(fb, fa3+6)], Fern__level1_words[index_at(fb, fa3+8)], Fern__level1_words[index_at(fb, fa3+10)], Fern__level1_words[index_at(fb, fa3+12)], Fern__level1_words[index_at(fb, fa3+14)]),
+        pack8_i32(Fern__level1_words[index_at(fb, fa3+1)], Fern__level1_words[index_at(fb, fa3+3)], Fern__level1_words[index_at(fb, fa3+5)], Fern__level1_words[index_at(fb, fa3+7)], Fern__level1_words[index_at(fb, fa3+9)], Fern__level1_words[index_at(fb, fa3+11)], Fern__level1_words[index_at(fb, fa3+13)], Fern__level1_words[index_at(fb, fa3+15)]),
+        TT__byte_at(fs0, 3));
+      let fa4 = 1611 + 16 * ((key >> 20) & 31);
+      let fx4 = TT__apply_core(fx3,
+        pack8_i32(Fern__level1_words[index_at(fb, fa4+0)], Fern__level1_words[index_at(fb, fa4+2)], Fern__level1_words[index_at(fb, fa4+4)], Fern__level1_words[index_at(fb, fa4+6)], Fern__level1_words[index_at(fb, fa4+8)], Fern__level1_words[index_at(fb, fa4+10)], Fern__level1_words[index_at(fb, fa4+12)], Fern__level1_words[index_at(fb, fa4+14)]),
+        pack8_i32(Fern__level1_words[index_at(fb, fa4+1)], Fern__level1_words[index_at(fb, fa4+3)], Fern__level1_words[index_at(fb, fa4+5)], Fern__level1_words[index_at(fb, fa4+7)], Fern__level1_words[index_at(fb, fa4+9)], Fern__level1_words[index_at(fb, fa4+11)], Fern__level1_words[index_at(fb, fa4+13)], Fern__level1_words[index_at(fb, fa4+15)]),
+        TT__byte_at(ft0, 0));
+      let fa5 = 2123 + 16 * ((key >> 25) & 31);
+      let fx5 = TT__apply_core(fx4,
+        pack8_i32(Fern__level1_words[index_at(fb, fa5+0)], Fern__level1_words[index_at(fb, fa5+2)], Fern__level1_words[index_at(fb, fa5+4)], Fern__level1_words[index_at(fb, fa5+6)], Fern__level1_words[index_at(fb, fa5+8)], Fern__level1_words[index_at(fb, fa5+10)], Fern__level1_words[index_at(fb, fa5+12)], Fern__level1_words[index_at(fb, fa5+14)]),
+        pack8_i32(Fern__level1_words[index_at(fb, fa5+1)], Fern__level1_words[index_at(fb, fa5+3)], Fern__level1_words[index_at(fb, fa5+5)], Fern__level1_words[index_at(fb, fa5+7)], Fern__level1_words[index_at(fb, fa5+9)], Fern__level1_words[index_at(fb, fa5+11)], Fern__level1_words[index_at(fb, fa5+13)], Fern__level1_words[index_at(fb, fa5+15)]),
+        TT__byte_at(ft0, 1));
+      store fern_r[q] = Fern__level1_words[index_at(fb, 2635)] + TT__rounded(lane8_i32(fx5, 0), 6);
+      store fern_g[q] = Fern__level1_words[index_at(fb, 2636)] + TT__rounded(lane8_i32(fx5, 1), 6);
+      store fern_b[q] = Fern__level1_words[index_at(fb, 2637)] + TT__rounded(lane8_i32(fx5, 2), 6);
+      store fern_op[q] = Fern__level1_words[index_at(fb, 2638)] + TT__rounded(lane8_i32(fx5, 3), 6);
+
+      // Evaluate Cobble L2 (Close 9-stone river cobble cluster)
+      let cb = cobble_slot[q];
+      let cs0 = Cobble__level2_words[index_at(cb, 1)];
+      let ct0 = Cobble__level2_words[index_at(cb, 2)];
+      let ca0 = 11 + 2 * (key & 31);
+      let cx0 = TT__first(Cobble__level2_words[index_at(cb, ca0)], Cobble__level2_words[index_at(cb, ca0+1)], TT__byte_at(cs0, 0));
+      let ca1 = 75 + 16 * ((key >> 5) & 31);
+      let cx1 = TT__apply_core(cx0,
+        pack8_i32(Cobble__level2_words[index_at(cb, ca1+0)], Cobble__level2_words[index_at(cb, ca1+2)], Cobble__level2_words[index_at(cb, ca1+4)], Cobble__level2_words[index_at(cb, ca1+6)], Cobble__level2_words[index_at(cb, ca1+8)], Cobble__level2_words[index_at(cb, ca1+10)], Cobble__level2_words[index_at(cb, ca1+12)], Cobble__level2_words[index_at(cb, ca1+14)]),
+        pack8_i32(Cobble__level2_words[index_at(cb, ca1+1)], Cobble__level2_words[index_at(cb, ca1+3)], Cobble__level2_words[index_at(cb, ca1+5)], Cobble__level2_words[index_at(cb, ca1+7)], Cobble__level2_words[index_at(cb, ca1+9)], Cobble__level2_words[index_at(cb, ca1+11)], Cobble__level2_words[index_at(cb, ca1+13)], Cobble__level2_words[index_at(cb, ca1+15)]),
+        TT__byte_at(cs0, 1));
+      let ca2 = 587 + 16 * ((key >> 10) & 31);
+      let cx2 = TT__apply_core(cx1,
+        pack8_i32(Cobble__level2_words[index_at(cb, ca2+0)], Cobble__level2_words[index_at(cb, ca2+2)], Cobble__level2_words[index_at(cb, ca2+4)], Cobble__level2_words[index_at(cb, ca2+6)], Cobble__level2_words[index_at(cb, ca2+8)], Cobble__level2_words[index_at(cb, ca2+10)], Cobble__level2_words[index_at(cb, ca2+12)], Cobble__level2_words[index_at(cb, ca2+14)]),
+        pack8_i32(Cobble__level2_words[index_at(cb, ca2+1)], Cobble__level2_words[index_at(cb, ca2+3)], Cobble__level2_words[index_at(cb, ca2+5)], Cobble__level2_words[index_at(cb, ca2+7)], Cobble__level2_words[index_at(cb, ca2+9)], Cobble__level2_words[index_at(cb, ca2+11)], Cobble__level2_words[index_at(cb, ca2+13)], Cobble__level2_words[index_at(cb, ca2+15)]),
+        TT__byte_at(cs0, 2));
+      let ca3 = 1099 + 16 * ((key >> 15) & 31);
+      let cx3 = TT__apply_core(cx2,
+        pack8_i32(Cobble__level2_words[index_at(cb, ca3+0)], Cobble__level2_words[index_at(cb, ca3+2)], Cobble__level2_words[index_at(cb, ca3+4)], Cobble__level2_words[index_at(cb, ca3+6)], Cobble__level2_words[index_at(cb, ca3+8)], Cobble__level2_words[index_at(cb, ca3+10)], Cobble__level2_words[index_at(cb, ca3+12)], Cobble__level2_words[index_at(cb, ca3+14)]),
+        pack8_i32(Cobble__level2_words[index_at(cb, ca3+1)], Cobble__level2_words[index_at(cb, ca3+3)], Cobble__level2_words[index_at(cb, ca3+5)], Cobble__level2_words[index_at(cb, ca3+7)], Cobble__level2_words[index_at(cb, ca3+9)], Cobble__level2_words[index_at(cb, ca3+11)], Cobble__level2_words[index_at(cb, ca3+13)], Cobble__level2_words[index_at(cb, ca3+15)]),
+        TT__byte_at(cs0, 3));
+      let ca4 = 1611 + 16 * ((key >> 20) & 31);
+      let cx4 = TT__apply_core(cx3,
+        pack8_i32(Cobble__level2_words[index_at(cb, ca4+0)], Cobble__level2_words[index_at(cb, ca4+2)], Cobble__level2_words[index_at(cb, ca4+4)], Cobble__level2_words[index_at(cb, ca4+6)], Cobble__level2_words[index_at(cb, ca4+8)], Cobble__level2_words[index_at(cb, ca4+10)], Cobble__level2_words[index_at(cb, ca4+12)], Cobble__level2_words[index_at(cb, ca4+14)]),
+        pack8_i32(Cobble__level2_words[index_at(cb, ca4+1)], Cobble__level2_words[index_at(cb, ca4+3)], Cobble__level2_words[index_at(cb, ca4+5)], Cobble__level2_words[index_at(cb, ca4+7)], Cobble__level2_words[index_at(cb, ca4+9)], Cobble__level2_words[index_at(cb, ca4+11)], Cobble__level2_words[index_at(cb, ca4+13)], Cobble__level2_words[index_at(cb, ca4+15)]),
+        TT__byte_at(ct0, 0));
+      let ca5 = 2123 + 16 * ((key >> 25) & 31);
+      let cx5 = TT__apply_core(cx4,
+        pack8_i32(Cobble__level2_words[index_at(cb, ca5+0)], Cobble__level2_words[index_at(cb, ca5+2)], Cobble__level2_words[index_at(cb, ca5+4)], Cobble__level2_words[index_at(cb, ca5+6)], Cobble__level2_words[index_at(cb, ca5+8)], Cobble__level2_words[index_at(cb, ca5+10)], Cobble__level2_words[index_at(cb, ca5+12)], Cobble__level2_words[index_at(cb, ca5+14)]),
+        pack8_i32(Cobble__level2_words[index_at(cb, ca5+1)], Cobble__level2_words[index_at(cb, ca5+3)], Cobble__level2_words[index_at(cb, ca5+5)], Cobble__level2_words[index_at(cb, ca5+7)], Cobble__level2_words[index_at(cb, ca5+9)], Cobble__level2_words[index_at(cb, ca5+11)], Cobble__level2_words[index_at(cb, ca5+13)], Cobble__level2_words[index_at(cb, ca5+15)]),
+        TT__byte_at(ct0, 1));
+      store cobble_r[q] = Cobble__level2_words[index_at(cb, 2635)] + TT__rounded(lane8_i32(cx5, 0), 6);
+      store cobble_g[q] = Cobble__level2_words[index_at(cb, 2636)] + TT__rounded(lane8_i32(cx5, 1), 6);
+      store cobble_b[q] = Cobble__level2_words[index_at(cb, 2637)] + TT__rounded(lane8_i32(cx5, 2), 6);
+      store cobble_op[q] = Cobble__level2_words[index_at(cb, 2638)] + TT__rounded(lane8_i32(cx5, 3), 6);
+
       store alder_prims[q] = Alder__primitive_count();
       store spruce_prims[q] = Spruce__primitive_count();
       store boulder_prims[q] = Boulder__primitive_count();
-      store max_sram[q] = max(Alder__sram_bytes(), max(Spruce__sram_bytes(), Boulder__sram_bytes()));
+      store fern_prims[q] = Fern__primitive_count();
+      store cobble_prims[q] = Cobble__primitive_count();
+      store max_sram[q] = max(
+        max(Alder__sram_bytes(), Spruce__sram_bytes()),
+        max(Boulder__sram_bytes(), max(Fern__sram_bytes(), Cobble__sram_bytes()))
+      );
     }
   }
 }
@@ -1116,11 +1319,11 @@ world HoloMaterialsUnified {
     let linked = worker
         .link_file(&bench_anchor, unified_world.as_bytes())
         .unwrap();
-    assert!(linked.accepted, "unified 3-asset Wrela link failed: {}", linked.metadata);
+    assert!(linked.accepted, "unified 5-asset Wrela link failed: {}", linked.metadata);
     let wasm = worker
         .request(Operation::Inspect, &linked.artifact, "wasm")
         .unwrap();
-    assert!(wasm.accepted, "unified 3-asset wasm failed: {}", wasm.metadata);
+    assert!(wasm.accepted, "unified 5-asset wasm failed: {}", wasm.metadata);
     let init = World::load_checked(&mut worker, &linked.artifact).unwrap();
     let init_bytes = init.state().to_vec();
     let mut vm = WrelaHost::with_layout(init.manifest.layout().into())
@@ -1133,11 +1336,13 @@ world HoloMaterialsUnified {
         let ray = boulder_asset.levels[2].unseen_eval_samples[i].0;
         let key30 = encode(ray).unwrap() as i32;
         assert!(vm.push_channel("req", &key30.to_le_bytes()).unwrap());
-        vm.step_v2(400_000_000).unwrap();
+        vm.step_v2(600_000_000).unwrap();
 
         let exp_alder = eval_optical_tt_int(&alder_asset.levels[0].fit, ray).unwrap();
         let exp_spruce = eval_optical_tt_int(&spruce_asset.levels[1].fit, ray).unwrap();
         let exp_boulder = eval_optical_tt_int(&boulder_asset.levels[2].fit, ray).unwrap();
+        let exp_fern = eval_optical_tt_int(&fern_asset.levels[1].fit, ray).unwrap();
+        let exp_cobble = eval_optical_tt_int(&cobble_asset.levels[2].fit, ray).unwrap();
         assert_eq!(
             [
                 vm.read_field::<i32>("alder_r", 0).unwrap(),
@@ -1168,9 +1373,31 @@ world HoloMaterialsUnified {
             [exp_boulder[0], exp_boulder[1], exp_boulder[2], exp_boulder[3]],
             "Boulder L2 Wasm mismatch on {ray:?}"
         );
+        assert_eq!(
+            [
+                vm.read_field::<i32>("fern_r", 0).unwrap(),
+                vm.read_field::<i32>("fern_g", 0).unwrap(),
+                vm.read_field::<i32>("fern_b", 0).unwrap(),
+                vm.read_field::<i32>("fern_op", 0).unwrap(),
+            ],
+            [exp_fern[0], exp_fern[1], exp_fern[2], exp_fern[3]],
+            "Fern L1 Wasm mismatch on {ray:?}"
+        );
+        assert_eq!(
+            [
+                vm.read_field::<i32>("cobble_r", 0).unwrap(),
+                vm.read_field::<i32>("cobble_g", 0).unwrap(),
+                vm.read_field::<i32>("cobble_b", 0).unwrap(),
+                vm.read_field::<i32>("cobble_op", 0).unwrap(),
+            ],
+            [exp_cobble[0], exp_cobble[1], exp_cobble[2], exp_cobble[3]],
+            "Cobble L2 Wasm mismatch on {ray:?}"
+        );
     }
     assert!(vm.read_field::<i32>("alder_prims", 0).unwrap() >= 200_000);
     assert!(vm.read_field::<i32>("spruce_prims", 0).unwrap() >= 200_000);
     assert_eq!(vm.read_field::<i32>("boulder_prims", 0).unwrap(), 320);
+    assert!(vm.read_field::<i32>("fern_prims", 0).unwrap() >= 200_000);
+    assert_eq!(vm.read_field::<i32>("cobble_prims", 0).unwrap(), 1440);
     assert!(vm.read_field::<i32>("max_sram", 0).unwrap() as usize <= MAX_HOLO_SRAM_BYTES);
 }

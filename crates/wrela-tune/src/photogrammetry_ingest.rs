@@ -1734,6 +1734,181 @@ pub fn generate_cc0_boulder_mesh(seed: u32, subdivisions: u32) -> TriMesh3D {
     }
 }
 
+/// Deterministically synthesize a closed multi-stone 3D CC0 mossy river-cobble & bank-stone
+/// cluster mesh (9 non-periodic water-tumbled oblate/prolate cobbles with varied mineral
+/// palettes, damp moss crevices, and wet-rim roughness micro-detail; zero axis-aligned grids).
+pub fn generate_cc0_cobble_cluster_mesh(seed: u32, subdivisions: u32) -> TriMesh3D {
+    let phi = (1.0 + 5.0f64.sqrt()) * 0.5;
+    let build_unit_sphere = |subs: u32| -> (Vec<[f64; 3]>, Vec<[u32; 3]>) {
+        let mut verts = vec![
+            normalize3([-1.0, phi, 0.0]),
+            normalize3([1.0, phi, 0.0]),
+            normalize3([-1.0, -phi, 0.0]),
+            normalize3([1.0, -phi, 0.0]),
+            normalize3([0.0, -1.0, phi]),
+            normalize3([0.0, 1.0, phi]),
+            normalize3([0.0, -1.0, -phi]),
+            normalize3([0.0, 1.0, -phi]),
+            normalize3([phi, 0.0, -1.0]),
+            normalize3([phi, 0.0, 1.0]),
+            normalize3([-phi, 0.0, -1.0]),
+            normalize3([-phi, 0.0, 1.0]),
+        ];
+        let mut tris: Vec<[u32; 3]> = vec![
+            [0, 11, 5],
+            [0, 5, 1],
+            [0, 1, 7],
+            [0, 7, 10],
+            [0, 10, 11],
+            [1, 5, 9],
+            [5, 11, 4],
+            [11, 10, 2],
+            [10, 7, 6],
+            [7, 1, 8],
+            [3, 9, 4],
+            [3, 4, 2],
+            [3, 2, 6],
+            [3, 6, 8],
+            [3, 8, 9],
+            [4, 9, 5],
+            [2, 4, 11],
+            [6, 2, 10],
+            [8, 6, 7],
+            [9, 8, 1],
+        ];
+        for _ in 0..subs.min(3) {
+            let mut mid_cache: BTreeMap<(u32, u32), u32> = BTreeMap::new();
+            let mut next = Vec::with_capacity(tris.len() * 4);
+            let mut midpoint = |a: u32, b: u32, vs: &mut Vec<[f64; 3]>| -> u32 {
+                let key = if a < b { (a, b) } else { (b, a) };
+                if let Some(&idx) = mid_cache.get(&key) {
+                    return idx;
+                }
+                let p = vs[a as usize];
+                let q = vs[b as usize];
+                let m = normalize3([(p[0] + q[0]) * 0.5, (p[1] + q[1]) * 0.5, (p[2] + q[2]) * 0.5]);
+                let idx = vs.len() as u32;
+                vs.push(m);
+                mid_cache.insert(key, idx);
+                idx
+            };
+            for [a, b, c] in tris {
+                let ab = midpoint(a, b, &mut verts);
+                let bc = midpoint(b, c, &mut verts);
+                let ca = midpoint(c, a, &mut verts);
+                next.push([a, ab, ca]);
+                next.push([b, bc, ab]);
+                next.push([c, ca, bc]);
+                next.push([ab, bc, ca]);
+            }
+            tris = next;
+        }
+        (verts, tris)
+    };
+
+    // 9 tightly interlocking water-worn Pacific Northwest river cobbles & mossy bank stones:
+    // (center_xyz, semi_axes_xyz, yaw_rad, pitch_rad, base_rgb, base_rough, is_primary)
+    // Nestled into a cohesive 3D cobble mound (natural ~1.0 : 0.68 : 0.92 aspect) so rays see
+    // interlocking stone silhouettes, shaded crevices, wet lower rims, and zero grid periodicity.
+    let stones: [([f64; 3], [f64; 3], f64, f64, [f64; 3], f64, bool); 9] = [
+        ([-0.22, -0.06, 0.10], [0.54, 0.38, 0.48], 0.38, 0.14, [82.0, 86.0, 88.0], 172.0, true),
+        ([0.28, -0.08, -0.08], [0.50, 0.35, 0.44], -0.74, -0.16, [104.0, 100.0, 94.0], 188.0, true),
+        ([0.02, 0.18, -0.10], [0.46, 0.36, 0.42], 1.12, 0.20, [76.0, 84.0, 80.0], 164.0, true),
+        ([-0.42, -0.18, -0.22], [0.34, 0.26, 0.32], 0.91, -0.12, [96.0, 90.0, 82.0], 198.0, false),
+        ([0.42, -0.20, 0.22], [0.32, 0.25, 0.30], -1.28, 0.16, [88.0, 94.0, 100.0], 152.0, false),
+        ([-0.10, -0.22, 0.40], [0.32, 0.24, 0.28], 0.54, -0.18, [112.0, 108.0, 102.0], 184.0, false),
+        ([0.18, -0.20, -0.38], [0.30, 0.23, 0.28], -0.42, 0.16, [72.0, 76.0, 78.0], 144.0, false),
+        ([-0.36, 0.08, 0.28], [0.26, 0.22, 0.24], 1.66, -0.14, [92.0, 96.0, 88.0], 180.0, false),
+        ([0.32, 0.10, 0.22], [0.25, 0.20, 0.24], -1.84, 0.22, [102.0, 98.0, 90.0], 168.0, false),
+    ];
+
+    let (hi_verts, hi_tris) = build_unit_sphere(subdivisions.min(2));
+    let (lo_verts, lo_tris) = build_unit_sphere(subdivisions.min(1));
+    let seed_phase = f64::from(seed & 255) * 0.19;
+
+    let mut positions = Vec::new();
+    let mut uvs = Vec::new();
+    let mut colors = Vec::new();
+    let mut roughness = Vec::new();
+    let mut indices = Vec::new();
+
+    for (si, &(center, axes, yaw, pitch, base_rgb, base_rough, is_primary)) in
+        stones.iter().enumerate()
+    {
+        let (sv, st) = if is_primary {
+            (&hi_verts, &hi_tris)
+        } else {
+            (&lo_verts, &lo_tris)
+        };
+        let base_v = positions.len() as u32;
+        let cy = yaw.cos();
+        let sy = yaw.sin();
+        let cp = pitch.cos();
+        let sp = pitch.sin();
+        let ph = seed_phase + (si as f64) * 1.37;
+
+        for d in sv {
+            // Smooth water-tumbled stratification + micro-pebble irregularity (non-spiky).
+            let w1 = (d[0] * 2.4 + ph).sin() * (d[2] * 2.1 - ph).cos() * 0.09;
+            let w2 = (d[1] * 4.3 + d[0] * 3.7 + ph).cos() * 0.04;
+            let r_mod = (1.0 + w1 + w2).clamp(0.82, 1.18);
+            // Flatten bottom slightly so cobbles sit naturally embedded in the creek bed.
+            let ly = if d[1] < 0.0 { d[1] * 0.82 } else { d[1] };
+            let px0 = d[0] * axes[0] * r_mod;
+            let py0 = ly * axes[1] * r_mod;
+            let pz0 = d[2] * axes[2] * r_mod;
+            // Pitch (X) then Yaw (Y) rotation into organic 3D cluster orientation.
+            let py1 = py0 * cp - pz0 * sp;
+            let pz1 = py0 * sp + pz0 * cp;
+            let px2 = px0 * cy + pz1 * sy;
+            let pz2 = -px0 * sy + pz1 * cy;
+            let wp = [center[0] + px2, center[1] + py1, center[2] + pz2];
+            positions.push(wp);
+
+            let u = (0.5 + d[2].atan2(d[0]) / (2.0 * std::f64::consts::PI)).clamp(0.0, 1.0);
+            let v = (0.5 - d[1].clamp(-1.0, 1.0).asin() / std::f64::consts::PI).clamp(0.0, 1.0);
+            uvs.push([u, v]);
+
+            // Subtle quartz speckle + upper damp olive moss + darkened wet waterline rim.
+            let speckle = (d[0] * 11.3 + d[1] * 9.7 - d[2] * 13.1 + ph).sin() * 14.0;
+            let moss = ((d[1] - 0.32) * 1.9 + w2 * 3.5).clamp(0.0, 0.85)
+                * if si % 3 == 0 { 0.85 } else { 0.40 };
+            let wetness = ((-wp[1] - 0.06) * 2.4).clamp(0.0, 1.0);
+            let wet_dark = 1.0 - 0.34 * wetness;
+            let red = ((base_rgb[0] + speckle) * (1.0 - 0.42 * moss) + 46.0 * moss) * wet_dark;
+            let green = ((base_rgb[1] + speckle) * (1.0 - 0.30 * moss) + 74.0 * moss) * wet_dark;
+            let blue = ((base_rgb[2] + speckle) * (1.0 - 0.48 * moss) + 34.0 * moss) * wet_dark;
+            colors.push([
+                red.clamp(22.0, 215.0) as u8,
+                green.clamp(24.0, 220.0) as u8,
+                blue.clamp(22.0, 210.0) as u8,
+            ]);
+            // Wet lower cobble surfaces glisten (roughness ~80..120); dry mossy tops stay matte.
+            let rough = (base_rough - 92.0 * wetness + 24.0 * moss).clamp(72.0, 245.0) as u8;
+            roughness.push(rough);
+        }
+        for &[a, b, c] in st {
+            indices.push([base_v + a, base_v + b, base_v + c]);
+        }
+    }
+
+    let normals = compute_smooth_normals(&positions, &indices);
+    let mut hasher = Sha256::new();
+    hasher.update(b"cc0-cobble-cluster-v1");
+    hasher.update(seed.to_le_bytes());
+    hasher.update(subdivisions.to_le_bytes());
+    TriMesh3D {
+        format: MeshFormat::Glb,
+        positions,
+        normals,
+        uvs,
+        colors,
+        roughness,
+        indices,
+        source_sha256: format!("{:x}", hasher.finalize()),
+    }
+}
+
 /// Export a `TriMesh3D` to ASCII `.obj` bytes (positions, colors, UVs, normals, faces).
 pub fn encode_obj_mesh(mesh: &TriMesh3D) -> Vec<u8> {
     let mut s = String::new();
@@ -2435,5 +2610,17 @@ mod tests {
         let corner_miss = oracle.sample([0, 0, 15, 15, 22, 24]).unwrap();
         assert_eq!(corner_miss[3], 0, "corner ray must miss boulder");
         assert_eq!(corner_miss[4], 255);
+
+        // Multi-stone CC0 river-cobble cluster round-trips .glb/.obj/.ply and traces via integer BVH.
+        let cobble = generate_cc0_cobble_cluster_mesh(4205, 2);
+        assert_eq!(cobble.triangle_count(), 1440);
+        let cobble_glb = encode_glb_mesh(&cobble).unwrap();
+        let cobble_parsed = parse_glb_mesh(&cobble_glb).unwrap();
+        assert_eq!(cobble_parsed.triangle_count(), 1440);
+        let mut cobble_oracle = MeshRayOracle::from_mesh(&cobble_parsed, 256.0).unwrap();
+        let cobble_hit = cobble_oracle.sample([15, 15, 15, 15, 22, 24]).unwrap();
+        assert!(cobble_hit[3] > 0, "center ray must hit river-cobble cluster");
+        let cobble_miss = cobble_oracle.sample([0, 0, 15, 15, 22, 24]).unwrap();
+        assert_eq!(cobble_miss[3], 0, "corner ray must miss river-cobble cluster");
     }
 }
