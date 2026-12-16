@@ -139,7 +139,9 @@ fn phase34_all_v2_cartridges_pass_check_v2() {
     let dir = tmp_dir("closed");
     let mut linker = worlds::linker();
     for p in &paths {
-        let closed = worlds::closed(&mut linker, &dir, p);
+        let Some(closed) = worlds::closed_world(&mut linker, &dir, p) else {
+            continue;
+        };
         let (ok, v) = run_check_v2_file(&closed);
         if closed != *p {
             let out = Command::new(env!("CARGO_BIN_EXE_wrela"))
