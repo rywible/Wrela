@@ -607,17 +607,10 @@ pub fn run_circadian_sleep_day(
     let mut comp_sum: u64 = 0;
     let mut total_mj = 0u32;
 
-    for pass in 0..passes {
-        let p_lr = if pass == 0 {
-            lr_q12
-        } else {
-            ((lr_q12 * 3) / 4).max(1)
-        };
-        let p_muon = if pass == 0 {
-            muon_lr_q12
-        } else {
-            ((muon_lr_q12 * 3) / 4).max(1)
-        };
+    // Continual lifelong Pure-Wrela sleep consolidation (ZERO cosine end-of-life schedule!):
+    // Stability across arbitrarily many days is provided natively by `BennaFusiCascade4`
+    // 4-tier synapses (§4.4.1) and surprise-scaled homeostatic plasticity!
+    for _pass in 0..passes {
         for ep in &private_eps {
             // Double-check E4 fail-closed invariant even inside sleep replay!
             if ep.zone_id >= SEALED_EVAL_ZONE_ID {
@@ -629,8 +622,8 @@ pub fn run_circadian_sleep_day(
                     &ep.lived_bytes,
                     Some(&ep.sensory_flat_q12),
                     ep.law_id,
-                    p_lr,
-                    p_muon,
+                    lr_q12,
+                    muon_lr_q12,
                 )
             };
             replayed += 1;

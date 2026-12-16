@@ -44,14 +44,18 @@ pub use backbone::{
     SENSORY_GRID_DIM, SENSORY_POINT_DIM, SENSORY_PROPRIO_DIM, SENSORY_RAY_DIM,
 };
 pub use byte_latent::{
-    autoregressive_byte_ce_q12, byte_probs_and_entropy_q12, ByteGenerationOutcome,
-    ByteLatentAccounting, ByteLatentBackbone, ByteLatentConfig, ByteSequenceReport, BYTE_ETX,
-    BYTE_STX, BYTE_US, BYTE_VOCAB, DEFAULT_BYTE_CONTEXT, DEFAULT_THETA_CHUNK_Q12, MAX_BYTE_CONTEXT,
+    autoregressive_byte_ce_q12, byte_probs_and_entropy_q12, has_byte_repeat_cycle,
+    surprise_homeostatic_gain_q12, sym_shr_q12, BennaFusiCascade4, ByteGenerationOutcome,
+    ByteLatentAccounting, ByteLatentBackbone, ByteLatentConfig, ByteSequenceReport,
+    BENNA_FUSI_SHIFTS, BENNA_FUSI_TIERS, BPTT_MINI_WINDOW, BYTE_ETX, BYTE_STX, BYTE_US,
+    BYTE_VOCAB, DEFAULT_BYTE_CONTEXT, DEFAULT_THETA_CHUNK_Q12, DELTANET_KV_DIM, FAST_CONV_DIM,
+    FAST_CONV_IN_DIM, FAST_CONV_TAPS, LISTENER_CLARITY_TAU_Q12, MAX_BYTE_CONTEXT,
 };
 pub use checkpoint::{
-    decode_wmind_bytes, encode_wmind02_bytes, encode_wmind03_bytes, encode_wmind_bytes,
-    load_wmind_from_path, save_wmind02_to_path, save_wmind03_to_path, save_wmind_to_path,
-    Wmind02PackMode, WMIND02_MAGIC, WMIND03_MAGIC, WMIND_MAGIC,
+    decode_wmind_bytes, encode_wmind02_bytes, encode_wmind03_bytes, encode_wmind04_bytes,
+    encode_wmind_bytes, load_wmind_from_path, save_wmind02_to_path, save_wmind03_to_path,
+    save_wmind04_to_path, save_wmind_to_path, Wmind02PackMode, WMIND02_MAGIC, WMIND03_MAGIC,
+    WMIND04_MAGIC, WMIND_MAGIC,
 };
 pub use dialogue_adapter::{DialogueTurnMode, RealMindDialogueResident};
 pub use embodied_life::{
