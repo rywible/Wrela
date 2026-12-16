@@ -1181,7 +1181,7 @@ fn build_multistem_riparian_alder_blas(seed: u32) -> (Vec<Wbvh2Prim>, usize) {
 
 /// Archetype 5: **Storm-Snapped Standing Dead Snag** (`V8MaterialId::StandingSnagBark = 22`)!
 /// Weathered silver-brown splintered vertical spire + 9 gnarled skeletal dead boughs poking through canopy!
-fn build_storm_snapped_snag_blas(seed: u32) -> Vec<Wbvh2Prim> {
+pub(crate) fn build_storm_snapped_snag_blas(seed: u32) -> Vec<Wbvh2Prim> {
     let mut prims = Vec::with_capacity(240);
     let mut rng = seed ^ 0x56A6_DEAD;
     let snag_flags = MAT_FLAG_POROUS_WETTABLE | MAT_FLAG_MOSS_CAPABLE;
@@ -1311,7 +1311,7 @@ fn build_rotting_mossy_nurse_log_blas(seed: u32) -> (Vec<Wbvh2Prim>, usize) {
 
 /// Archetype 7: **Bushy Vine-Maple & Salal Understory Shrub** (`V8MaterialId::UnderstoryShrubLeaf = 23`)!
 /// Low sprawling multi-stemmed shrub mound (`1.4–2.1 m`) breaking up bare terrain sightlines!
-fn build_bushy_understory_shrub_blas(seed: u32) -> (Vec<Wbvh2Prim>, usize) {
+pub(crate) fn build_bushy_understory_shrub_blas(seed: u32) -> (Vec<Wbvh2Prim>, usize) {
     let mut prims = Vec::with_capacity(380);
     let mut rng = seed ^ 0x5A1A_1023;
     let stem_flags = MAT_FLAG_POROUS_WETTABLE;
@@ -1367,7 +1367,7 @@ fn build_bushy_understory_shrub_blas(seed: u32) -> (Vec<Wbvh2Prim>, usize) {
 }
 
 /// Archetype 8: **Young Windfall-Gap Conifer Sapling** (`V8MaterialId::SaplingNeedle = 25`).
-fn build_windfall_sapling_blas(seed: u32) -> (Vec<Wbvh2Prim>, usize) {
+pub(crate) fn build_windfall_sapling_blas(seed: u32) -> (Vec<Wbvh2Prim>, usize) {
     let mut prims = Vec::with_capacity(260);
     let mut rng = seed ^ 0x5A91_1025;
     let sap_flags = MAT_FLAG_DOUBLE_SIDED | MAT_FLAG_TRANSLUCENT_SSS | MAT_FLAG_WIND_SWAYABLE;
@@ -1473,7 +1473,7 @@ fn build_conifer_duff_mat_blas(seed: u32) -> Vec<Wbvh2Prim> {
 }
 
 /// Trapped **Woody River Logjam Debris** (crossed bleached driftwood logs + tangled branches).
-fn build_river_logjam_blas(seed: u32) -> Vec<Wbvh2Prim> {
+pub(crate) fn build_river_logjam_blas(seed: u32) -> Vec<Wbvh2Prim> {
     let mut prims = Vec::with_capacity(28);
     let mut rng = seed ^ 0x1064_A422;
     let flags = MAT_FLAG_POROUS_WETTABLE | MAT_FLAG_MOSS_CAPABLE;
@@ -1502,7 +1502,7 @@ fn build_river_logjam_blas(seed: u32) -> Vec<Wbvh2Prim> {
 }
 
 /// Undercut **Eroded Riverbank Cutbank & Overhanging Root Tangle** (`V8MaterialId::ErodedBankSoil = 24`).
-fn build_eroded_cutbank_blas(seed: u32) -> Vec<Wbvh2Prim> {
+pub(crate) fn build_eroded_cutbank_blas(seed: u32) -> Vec<Wbvh2Prim> {
     let mut prims = Vec::with_capacity(96);
     let mut rng = seed ^ 0xEB0D_E024;
     let flags = MAT_FLAG_POROUS_WETTABLE | MAT_FLAG_MOSS_CAPABLE;
@@ -1523,7 +1523,7 @@ fn build_eroded_cutbank_blas(seed: u32) -> Vec<Wbvh2Prim> {
 }
 
 /// Deep Desaturated PNW **Olive-Sedge & Meadow Grass Carpet** (ZERO neon lime-green!).
-fn build_pnw_olive_sedge_carpet_blas(seed: u32) -> Vec<Wbvh2Prim> {
+pub(crate) fn build_pnw_olive_sedge_carpet_blas(seed: u32) -> Vec<Wbvh2Prim> {
     let mut prims = Vec::with_capacity(140);
     let mut rng = seed ^ 0x68A5_5008;
     let flags = MAT_FLAG_DOUBLE_SIDED | MAT_FLAG_TRANSLUCENT_SSS | MAT_FLAG_WIND_SWAYABLE;
@@ -1577,7 +1577,7 @@ pub struct V8StudyStats {
     pub terrace_boulders: usize,
 }
 
-fn build_museum_study_terrace_v8_bank1(
+pub(crate) fn build_museum_study_terrace_v8_bank1(
     builder: &mut Wbvh2Builder,
     blas_moss_rock: BlasHandle2,
     seed: u32,
@@ -1800,13 +1800,13 @@ fn build_museum_study_terrace_v8_bank1(
 // 5. 300-Year Deterministic Pure-Integer Forest History & Watershed Simulation
 // ============================================================================
 
-struct ValleySampler64 {
+pub(crate) struct ValleySampler64 {
     bed: [[i32; 64]; 64],
     water: [[i32; 64]; 64],
 }
 
 impl ValleySampler64 {
-    fn from_cells(cells: &[ValleyCellMicroSample]) -> Self {
+    pub(crate) fn from_cells(cells: &[ValleyCellMicroSample]) -> Self {
         let mut bed = [[-320i32; 64]; 64];
         let mut water = [[0i32; 64]; 64];
         for c in cells {
@@ -1819,7 +1819,7 @@ impl ValleySampler64 {
     }
 
     /// Exact bilinear terrain height, water depth, and gradient slope matching `northlight_pt_slice.Wrela`!
-    fn sample(&self, px: i32, pz: i32) -> (i32, i32, i32) {
+    pub(crate) fn sample(&self, px: i32, pz: i32) -> (i32, i32, i32) {
         let gx = (px + 28109).clamp(512, 64511);
         let gz = (61952 - pz).clamp(512, 64511);
         let c0 = ((gx - 512) >> 10).clamp(0, 62) as usize;
@@ -1848,7 +1848,7 @@ impl ValleySampler64 {
 }
 
 #[inline]
-fn inside_northlight_exclusion(px: i32, pz: i32) -> bool {
+pub(crate) fn inside_northlight_exclusion(px: i32, pz: i32) -> bool {
     // Keep study interior, stone patio terrace, & immediate north window view-corridor clear of trunks!
     (-1240..=1240).contains(&px) && (-400..=2050).contains(&pz)
 }
@@ -2580,7 +2580,7 @@ const V8B_WATERLINE_CAM_XZ: [i32; 2] = [449, 3109];
 const V8B_CAMERA_CLEARANCE_Q8: i32 = 1024;
 
 #[inline]
-fn clears_v8b_cameras_xz(px: i32, pz: i32, extra_radius_q8: i32) -> bool {
+pub(crate) fn clears_v8b_cameras_xz(px: i32, pz: i32, extra_radius_q8: i32) -> bool {
     let min_r = i64::from(V8B_CAMERA_CLEARANCE_Q8 + extra_radius_q8);
     let min_r2 = min_r * min_r;
     for &[cx, cz] in &[V8B_TERRACE_CAM_XZ, V8B_WATERLINE_CAM_XZ] {
@@ -2597,7 +2597,7 @@ fn clears_v8b_cameras_xz(px: i32, pz: i32, extra_radius_q8: i32) -> bool {
 /// late-afternoon golden sunbeam sky-slot aligned with sun `(2360, 1680, 2890)` (`dx/dz ≈ 0.817`)
 /// so warm golden sunbeams illuminate the river bend, mossy boulders, shallow cobbles & hero nurse log!
 #[inline]
-fn inside_v8b_sunlit_river_corridor(px: i32, pz: i32) -> bool {
+pub(crate) fn inside_v8b_sunlit_river_corridor(px: i32, pz: i32) -> bool {
     let river_corridor = (-1100..=1250).contains(&px) && (1800..=6600).contains(&pz);
     let sunbeam_axis_x = ((pz - 4200) * 82) / 100;
     let sunbeam_notch = (2200..=16400).contains(&pz) && (px - sunbeam_axis_x).abs() <= 1450;
@@ -2719,7 +2719,7 @@ fn build_nearfield_fine_spruce_blas(seed: u32) -> (Vec<Wbvh2Prim>, usize) {
 
 /// Natural Ground-Hugging **Mossy Nurse Log + Flattened Root Mound + Delicate Ridge Saplings**!
 /// Eliminates `v8`'s round bowling-ball sphere at the root end; sinks belly `-18 Q8` so both ends hug slopes!
-fn build_v8b_natural_nurse_log_blas(seed: u32) -> (Vec<Wbvh2Prim>, usize) {
+pub(crate) fn build_v8b_natural_nurse_log_blas(seed: u32) -> (Vec<Wbvh2Prim>, usize) {
     let mut prims = Vec::with_capacity(540);
     let mut rng = seed ^ 0x6085_E8B1;
     let wood_flags = MAT_FLAG_POROUS_WETTABLE | MAT_FLAG_MOSS_CAPABLE;
@@ -2820,7 +2820,7 @@ fn build_v8b_natural_nurse_log_blas(seed: u32) -> (Vec<Wbvh2Prim>, usize) {
 /// - Interior vertices sit at exact `bed_y(wx, wz) + 2 Q8` (`+8 mm`),
 /// - Outer perimeter vertices tuck strictly BELOW terrain at `bed_y(wx, wz) - 7 Q8` (`-27 mm`),
 /// mathematically guaranteeing **ZERO hovering brown saucers anywhere in the valley**!
-fn push_terrain_conformed_duff_patch(
+pub(crate) fn push_terrain_conformed_duff_patch(
     out: &mut Vec<Wbvh2Prim>,
     sampler: &ValleySampler64,
     tx: i32,
