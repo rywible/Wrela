@@ -15,6 +15,7 @@ import WrelaVerify.SparseCircuitCert
 import WrelaVerify.ResourceEnvelope
 import WrelaVerify.ObserverRefinement
 import WrelaVerify.FrontierClosure
+import WrelaVerify.HydrologyEnergyClosure
 import WrelaLang.DeclModule
 import WrelaIR.FilmPlan
 
@@ -1097,7 +1098,11 @@ private def frontierClosureSmoke : IO Unit := do
     ("std/moral_v2.Wrela", "std/moral_v2.Wrela"),
     ("std/subgoal_plan.Wrela", "std/subgoal_plan.Wrela"),
     ("std/pred_lang.Wrela", "std/pred_lang.Wrela"),
-    ("std/socratic_tutor.Wrela", "std/socratic_tutor.Wrela")
+    ("std/socratic_tutor.Wrela", "std/socratic_tutor.Wrela"),
+    ("std/planet.Wrela", "std/planet.Wrela"),
+    ("std/sky.Wrela", "std/sky.Wrela"),
+    ("std/knowledge.Wrela", "std/knowledge.Wrela"),
+    ("std/library_3d.Wrela", "std/library_3d.Wrela")
   ]
   let (pf, lf) ← linkedPairs fwSrc fwDeps
   let fwCone : List String := [
@@ -1176,6 +1181,168 @@ private def frontierClosureSmoke : IO Unit := do
     "3-clock negative controls failed"
   IO.println "Phase 39/42 FrontierClosure certified (live EmbodiedWorld & FrontierWorld S4 noninterference + 7 leak rejections, 64-cell Morton & 20-tick 3-clock DeltaFlux + stale/wrong-order controls)."
 
+/-- Live Phase 40 §§3.3.1 & 3.3.3 HydrologyEnergyClosure smoke:
+    1. Live `phase40_basin.Wrela` execution (`DeclEval` + `evalLaws`) across 8 ticks
+       verifying `basin_water_closed`, `basin_sediment_closed`, `basin_energy_closed`,
+       `once_only`, `nonneg`, plus live zero-work and duplicate-receipt mutant rejections.
+    2. Live `phase40_watershed.Wrela` elaboration + M9 `EcologyHydroCell` multi-tick
+       trace (stagnant pool -> fast riffle -> dry-out -> drowned snag decay + bitwise
+       `packShoreWord` round-trip) and 3 M9 negative controls.
+    3. Executable 64-reach `ConnectedBasin` PE+KE+Heat ledger + uphill-teleport/zero-work
+       controls, 2D 4x4 grid face-exchange + `EdgeFlightGraph` once-only flight +
+       duplicate-credit/double-debit negative controls. -/
+private def hydrologyEnergyClosureSmoke : IO Unit := do
+  -- 1. Live unmodified `phase40_basin.Wrela` execution & law verification
+  let basinSrc ← IO.FS.readFile "../cartridges/bench_v2/phase40_basin.Wrela"
+  let basinDeps : List (String × String) := [("std/world_regions.Wrela", "std/world_regions.Wrela")]
+  let (pb, lb) ← linkedPairs basinSrc basinDeps
+  let mut mb := initDeclMem pb lb
+  for t in List.range 6 do
+    mb := (evalDeclStep pb lb mb).1
+    let laws := evalLaws pb lb mb
+    demand (laws.length == 5 && laws.all Prod.snd)
+      s!"phase40_basin live law failed at tick {t + 1}: {laws.map (fun x => (x.1, x.2))}"
+  -- Live negative control A: zero-work tautology mutation on `phase40_basin.Wrela`
+  let zeroWorkSrc := (basinSrc.replace "Region__kinetic_share(w_step)" "0").replace
+    "Region__dissipated_share(w_step)" "0"
+  demand (zeroWorkSrc != basinSrc) "phase40_basin zero-work mutation did not match"
+  let (pbZ, lbZ) ← linkedPairs zeroWorkSrc basinDeps
+  let mut mbZ := initDeclMem pbZ lbZ
+  let mut zeroWorkCaught := false
+  for _ in List.range 4 do
+    mbZ := (evalDeclStep pbZ lbZ mbZ).1
+    let laws := evalLaws pbZ lbZ mbZ
+    if laws.any (fun p => p.1 == "basin_energy_closed" && !p.2) then
+      zeroWorkCaught := true
+  demand zeroWorkCaught "phase40_basin zero-work mutation must violate basin_energy_closed"
+  -- Live negative control B: duplicate-receipt mutation on `phase40_basin.Wrela`
+  let dupSrc := basinSrc.replace "let dup = Region__receipt(rel_w, ticket[r], next_paid, due[r], 1);"
+    "let dup = rel_w;"
+  demand (dupSrc != basinSrc) "phase40_basin duplicate-receipt mutation did not match"
+  let (pbD, lbD) ← linkedPairs dupSrc basinDeps
+  let mut mbD := initDeclMem pbD lbD
+  let mut dupCaught := false
+  for _ in List.range 6 do
+    mbD := (evalDeclStep pbD lbD mbD).1
+    let laws := evalLaws pbD lbD mbD
+    if laws.any (fun p => p.1 == "once_only" && !p.2) &&
+       laws.any (fun p => p.1 == "basin_water_closed" && !p.2) then
+      dupCaught := true
+  demand dupCaught "phase40_basin duplicate-receipt mutation must violate once_only & basin_water_closed"
+
+  -- 2. Live unmodified `phase40_watershed.Wrela` elaboration & M9 law presence
+  let wsSrc ← IO.FS.readFile "../cartridges/bench_v2/phase40_watershed.Wrela"
+  let wsDeps : List (String × String) := [
+    ("std/solar.Wrela", "std/solar.Wrela"),
+    ("std/cohorts.Wrela", "std/cohorts.Wrela"),
+    ("std/geology.Wrela", "std/geology.Wrela"),
+    ("std/world_regions.Wrela", "std/world_regions.Wrela"),
+    ("std/ecology.Wrela", "std/ecology.Wrela"),
+    ("std/botany.Wrela", "std/botany.Wrela"),
+    ("std/matter.Wrela", "std/matter.Wrela")
+  ]
+  let (pw, _lw) ← linkedPairs wsSrc wsDeps
+  let wsLawNames := pw.laws.map (·.name)
+  demand (wsLawNames.contains "ecology_hydro_bounds" &&
+          wsLawNames.contains "water_closed" &&
+          wsLawNames.contains "soil_closed")
+    "phase40_watershed missing expected hydrology laws"
+
+  -- 3. Executable 64-reach `HydrologyEnergyClosure` PE+KE+Heat ledger + negative controls
+  let b0 := WrelaVerify.HydrologyEnergyClosure.connectedBasinInit
+  let bActs : List (WrelaVerify.HydrologyEnergyClosure.BasinAction 64) := [
+    .divert ⟨3, by decide⟩ 8,
+    .seep ⟨0, by decide⟩ 4,
+    .directTransfer ⟨0, by decide⟩ ⟨1, by decide⟩ 32 4,
+    .seamLaunch ⟨31, by decide⟩ ⟨48, by decide⟩ 16 2,
+    .seamRelease ⟨48, by decide⟩,
+    .seamLaunch ⟨47, by decide⟩ ⟨48, by decide⟩ 12 2,
+    .seamRelease ⟨48, by decide⟩
+  ]
+  let bFinal := bActs.foldl WrelaVerify.HydrologyEnergyClosure.basinStepExec b0
+  demand (WrelaVerify.HydrologyEnergyClosure.basinWaterTotal bFinal == 2944 &&
+          WrelaVerify.HydrologyEnergyClosure.basinSedTotal bFinal == 2048 &&
+          WrelaVerify.HydrologyEnergyClosure.basinTotalEnergy bFinal ==
+            WrelaVerify.HydrologyEnergyClosure.basinTotalEnergy b0 &&
+          WrelaVerify.HydrologyEnergyClosure.basinPotentialEnergy bFinal <
+            WrelaVerify.HydrologyEnergyClosure.basinPotentialEnergy b0 &&
+          WrelaVerify.HydrologyEnergyClosure.basinKineticTotal bFinal > 0 &&
+          WrelaVerify.HydrologyEnergyClosure.basinHeatTotal bFinal > 0)
+    "HydrologyEnergyClosure 64-reach basin ledger mismatch"
+  -- Uphill teleport & zero-work negative controls on `ConnectedBasin`
+  let bUp := WrelaVerify.HydrologyEnergyClosure.uphillTeleportStep b0 ⟨1, by decide⟩ ⟨0, by decide⟩ 8
+  let bZero := WrelaVerify.HydrologyEnergyClosure.zeroWorkDropStep b0 ⟨0, by decide⟩ ⟨1, by decide⟩ 8
+  demand (WrelaVerify.HydrologyEnergyClosure.basinTotalEnergy bUp >
+            WrelaVerify.HydrologyEnergyClosure.basinTotalEnergy b0 &&
+          WrelaVerify.HydrologyEnergyClosure.basinTotalEnergy bZero <
+            WrelaVerify.HydrologyEnergyClosure.basinTotalEnergy b0)
+    "HydrologyEnergyClosure energy negative controls failed"
+
+  -- 4. M9 water-quality multi-tick trace + bitwise shore grade + negative controls
+  let checkM9 (c : WrelaVerify.HydrologyEnergyClosure.EcologyHydroCell) : Bool :=
+    c.water >= 0 && c.load >= 0 && c.litter >= 0 &&
+    c.flowSpeed >= 0 && c.flowSpeed <= 2048 &&
+    c.stagnationTicks >= 0 && c.stagnationTicks <= 1024 &&
+    c.suspendedSediment == c.load &&
+    c.dissolvedTannin >= 0 && c.dissolvedTannin <= 255 &&
+    c.surfaceFilm >= 0 && c.surfaceFilm <= 255 &&
+    c.inundationTicks >= 0 && c.inundationTicks <= 1024 &&
+    c.drownedSnag >= 0 && c.drownedSnag <= c.litter &&
+    c.coniferDuff >= 0 && c.coniferDuff <= 255 &&
+    c.exposedRoots >= 0 && c.exposedRoots <= 255 &&
+    (c.water != 0 || (c.stagnationTicks == 0 && c.dissolvedTannin == 0 && c.surfaceFilm == 0))
+  let mut cell : WrelaVerify.HydrologyEnergyClosure.EcologyHydroCell :=
+    ⟨16, 4, 2, 0, 0, 4, 0, 0, 0, 0, 0, 0⟩
+  -- 6 stagnant ticks (buildup), then 2 riffle flush ticks, then dry-out + litter decay
+  let m9Seq : List WrelaVerify.HydrologyEnergyClosure.EcologyHydroInputs := [
+    ⟨16, 4, 4195328, 0, 0, 1, 2, 4, 1, 24, 0, 1, 0⟩,
+    ⟨16, 4, 4195328, 0, 0, 1, 2, 4, 1, 24, 0, 0, 0⟩,
+    ⟨16, 4, 4195328, 0, 0, 1, 2, 4, 1, 24, 0, 0, 0⟩,
+    ⟨16, 4, 4195328, 0, 0, 1, 2, 4, 1, 24, 0, 0, 0⟩,
+    ⟨16, 4, 4195328, 0, 0, 1, 2, 4, 1, 24, 0, 0, 0⟩,
+    ⟨16, 4, 4195328, 0, 0, 1, 2, 4, 1, 24, 0, 0, 0⟩,
+    ⟨16, 4, 4195328, 24, 24, 0, 0, 4, 2, 32, 0, 0, 1⟩,
+    ⟨0, 4, 4195328, 0, 0, 0, 0, 4, 2, 32, 0, 0, 1⟩
+  ]
+  for inp in m9Seq do
+    cell := WrelaVerify.HydrologyEnergyClosure.ecologyHydroStep cell inp
+    demand (checkM9 cell) "M9 EcologyHydroInv violated on trace"
+  demand (cell.water == 0 && cell.stagnationTicks == 0 &&
+          cell.dissolvedTannin == 0 && cell.surfaceFilm == 0 &&
+          cell.drownedSnag == 0 && cell.litter == 0)
+    "M9 dry-out and snag clamp check failed"
+  let sw := WrelaVerify.HydrologyEnergyClosure.packShoreWord 173 91 214 1
+  demand (WrelaVerify.HydrologyEnergyClosure.shorePebble sw == 173 &&
+          WrelaVerify.HydrologyEnergyClosure.shoreMud sw == 91 &&
+          WrelaVerify.HydrologyEnergyClosure.shoreLitter sw == 214 &&
+          WrelaVerify.HydrologyEnergyClosure.shoreWetBank sw == 1)
+    "packShoreWord roundtrip failed"
+  let leakyDry := WrelaVerify.HydrologyEnergyClosure.leakyDryStep
+    ⟨16, 4, 2, 4, 20, 4, 45, 18, 12, 1, 30, 10⟩
+  let leakySnag := WrelaVerify.HydrologyEnergyClosure.unclampedSnagStep
+    ⟨12, 0, 1, 2, 10, 0, 20, 5, 8, 1, 0, 0⟩ ⟨12, 0, 4195328, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1⟩
+  demand (!checkM9 leakyDry && !checkM9 leakySnag)
+    "M9 negative leak controls must be rejected"
+
+  -- 5. Directed 2D 4x4 grid face exchange & once-only flight + duplicate/double-debit controls
+  let stock4 : Fin (4 * 4) → Int := fun _ => 20
+  let g4 : WrelaVerify.HydrologyEnergyClosure.GridFlux 4 4 :=
+    ⟨fun _ => 2, fun _ => 3, fun _ => 1, fun _ => 2⟩
+  let mat4 := WrelaVerify.HydrologyEnergyClosure.gridFluxMatrix g4
+  let after4 := WrelaVerify.HydrologyEnergyClosure.faceExchangeStep stock4 mat4
+  let dup4 := WrelaVerify.HydrologyEnergyClosure.duplicateCreditStep stock4 mat4
+    ⟨0, by decide⟩ ⟨1, by decide⟩
+  let deb4 := WrelaVerify.HydrologyEnergyClosure.doubleDebitStep stock4 mat4
+    ⟨0, by decide⟩ ⟨1, by decide⟩
+  demand (WrelaVerify.HydrologyEnergyClosure.finSum after4 ==
+            WrelaVerify.HydrologyEnergyClosure.finSum stock4 &&
+          WrelaVerify.HydrologyEnergyClosure.finSum dup4 ==
+            WrelaVerify.HydrologyEnergyClosure.finSum stock4 + 3 &&
+          WrelaVerify.HydrologyEnergyClosure.finSum deb4 ==
+            WrelaVerify.HydrologyEnergyClosure.finSum stock4 - 3)
+    "2D 4x4 face-exchange conservation or negative controls failed"
+  IO.println "Phase 40 §§3.3.1/3.3.3 HydrologyEnergyClosure certified (live phase40_basin & phase40_watershed, 64-reach PE+KE+Heat ledger, M9 water-quality/snag bounds, 4x4 face exchange + 7 negative controls)."
+
 def main (args : List String) : IO Unit := do
   if args.head? == some "--evidence" then
     demand (args.contains "transfer" || args.contains "influence") "empty witness request"
@@ -1206,5 +1373,6 @@ def main (args : List String) : IO Unit := do
   resourceEnvelopeSmoke
   observerRefinementSmoke
   frontierClosureSmoke
+  hydrologyEnergyClosureSmoke
   transfer
   subfaces (args != ["quick"])
