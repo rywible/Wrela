@@ -9,6 +9,8 @@ import WrelaVerify.OrderedMemory
 import WrelaVerify.RegionPartition
 import WrelaVerify.DynamicDeltaFlux
 import WrelaVerify.WordRegionHistory
+import WrelaVerify.ReadEffectCone
+import WrelaVerify.VersionedPolicy
 import WrelaLang.DeclModule
 import WrelaIR.FilmPlan
 
@@ -672,6 +674,162 @@ private def wordRegionsHistorySmoke : IO Unit := do
   | _ => throw (IO.userError "wordRegions checkCommitTrace failed to reject corrupted AuditWasm")
   IO.println s!"S1/C3.3-4 live .wordRegions certified ({plan.regions.length} regions, 4 paced changing-input ticks, earliest stop at tick 3, corrupted Wasm rejected)."
 
+-- S9-S10 & W5: 14-constructor ParStmt effects, ordered alias & absent-key stability,
+-- incremental vs eager cone parity + FirstStop, S10 affine/reservoir jumps, and W5 delay equivalence.
+open ReadEffectCone in
+private def readEffectConeSmoke : IO Unit := do
+  -- 1. All 14 ParStmt constructors + real lowered RegionPulse ParIR effects
+  for i in [:14] do
+    if h : i < 14 then
+      let tag : Fin 14 := ⟨i, h⟩
+      demand ((witnessForTag tag).ctorTag == tag) s!"ParStmt ctorTag mismatch at {i}"
+  let .ok tp := ExecutionPlan.checkSource wordRegionsSource.toUTF8 | throw (IO.userError "s9 source")
+  let some lay := buildSoaLayout tp | throw (IO.userError "s9 lay")
+  let pp := WrelaIR.lowerToParIR tp lay
+  let pe := progEffects pp.stmts
+  demand (pe.clockSensitive) "lowered RegionPulse ParIR should be clockSensitive"
+  -- 2. Ordered alias patch + absent-key invalidation + incremental vs eager pipeline + FirstStop
+  let base0 : Store Nat Int := fun _ => none
+  demand (applyPatch base0 [(0, some 1), (0, some 2)] 0 == some 2 &&
+          applyPatch base0 [(0, some 2), (0, some 1)] 0 == some 1)
+    "ordered alias write order control failed"
+  let k1 : ConeKernel Nat Int :=
+    ⟨[0, 1], [2], fun s => [(2, some ((s 0).getD 0 + (s 1).getD 0))]⟩
+  let k2 : ConeKernel Nat Int :=
+    ⟨[2, 3], [4], fun s => [(4, some ((s 2).getD 0 + match s 3 with | none => 100 | some v => v))]⟩
+  let initS : Store Nat Int := fun q => if q == 0 then some 5 else if q == 1 then some 1 else none
+  let ck1 : CachedKernel Nat Int := ⟨k1, k1.reads.map initS, k1.run initS⟩
+  let s1Init := k1.step initS
+  let ck2 : CachedKernel Nat Int := ⟨k2, k2.reads.map s1Init, k2.run s1Init⟩
+  let cks := [ck1, ck2]
+  let ks := [k1, k2]
+  -- Absent key 3 stays none -> cache hit; inserting key 3 := some 0 -> invalidates k2 (106 -> 6)!
+  let sSame : Store Nat Int := fun q => if q == 9 then some 77 else initS q
+  let sIns : Store Nat Int := fun q => if q == 3 then some 0 else initS q
+  let sChg : Store Nat Int := fun q => if q == 1 then some 9 else initS q
+  for st in [initS, sSame, sIns, sChg] do
+    let incOut := (incrementalPipeline cks st).1
+    let eagerOut := eagerPipeline ks st
+    for q in [:10] do
+      demand (incOut q == eagerOut q) s!"incremental vs eager mismatch at key {q}"
+  demand ((eagerPipeline ks initS) 4 == some 106 && (eagerPipeline ks sIns) 4 == some 6)
+    "absent-key none vs some 0 distinction failed"
+  -- Negative control: stale cone omitting key 1 gives wrong cached result (6 != 14)
+  let staleHit := applyPatch sChg (k1.run initS)
+  demand (staleHit 2 == some 6 && (k1.step sChg) 2 == some 14) "stale cone negative control failed"
+  -- Earliest stop parity across History.advance
+  let inject : Store Nat Int → (Nat × Option Int) → Store Nat Int :=
+    fun st (k, v) q => if q == k then v else st q
+  let pol : Policy (Store Nat Int) Nat String String :=
+    ⟨fun _ _ => none, fun n _ st => (n + 1, if st 4 == some 114 then ["hit114"] else [])⟩
+  let cur0 : Cursor (Store Nat Int) Nat String String := ⟨⟨initS, 0, []⟩, [], []⟩
+  let inputs : List (Nat × Option Int) := [(9, some 77), (1, some 9), (3, some 0)]
+  let incCur := advance pol (fun st inp => (incrementalPipeline cks (inject st inp)).1) cur0 inputs
+  let eagerCur := advance pol (fun st inp => eagerPipeline ks (inject st inp)) cur0 inputs
+  demand (incCur.seenRev.length == 2 && incCur.reasons == [.inr "hit114"] &&
+          eagerCur.seenRev.length == 2 && eagerCur.reasons == [.inr "hit114"])
+    "S9 FirstStop parity failed"
+  -- 3. S10 closed-form modular affine & bounded reservoir earliest hit
+  let aff : Affine32 := ⟨1664525, 1013904223⟩
+  for seed in ([0, 1, 42, 0xFFFFFFFF] : List (BitVec 32)) do
+    demand ((aff.pow 37).eval seed == iterAffine aff 37 seed) "S10 affinePow mismatch"
+  let hit := (50 - 5 + 7 - 1) / 7
+  demand (hit == 7 && iterReservoir 100 7 6 5 == 47 && iterReservoir 100 7 7 5 == 54 &&
+          iterReservoir 100 7 20 5 == 100) "S10 reservoir jump/first-hit mismatch"
+  -- 4. W5 eager delay line vs ticketed delivery queue + wrong-horizon negative control
+  let stream : List (Option Int) :=
+    [some 10, none, some 20, some 30, none, none, some 40, none, none, none]
+  for d in [0, 1, 2, 5] do
+    demand (runDelayLine (List.replicate d none) stream == runTicketQueue d 0 [] stream)
+      s!"W5 delayLine vs ticketQueue mismatch at d={d}"
+  demand (runTicketQueue 2 0 ([] : TicketQueue Int) [some 42, none, none] !=
+          runTicketQueue 1 0 ([] : TicketQueue Int) [some 42, none, none])
+    "W5 wrong-horizon negative control failed"
+  IO.println "S9-S10 & W5 certified (14 ParStmt ctors, absent-key/alias/stale controls, S10 affine+reservoir, W5 delay==queue)."
+
+-- C3.5-C3.6: Versioned private policy pre-synthesis authorization, segmented clock,
+-- bounded gradients, monotonic draws, conserved charges, rollback, and multi-epoch
+-- History.private_commits on live WitnessWorld programs.
+open VersionedPolicy in
+private def versionedPolicySmoke : IO Unit := do
+  let wwSrc ← IO.FS.readFile "../cartridges/witness/WitnessWorld.Wrela"
+  let wwDeps := ["std/botany.Wrela", "std/body_21.Wrela", "std/sensorium_24d.Wrela"]
+  let (p1, l1) ← linked wwSrc wwDeps
+  -- Version 2: distinct valid private policy (different private action inside `track`)
+  let v2Src := wwSrc.replace "if count == 2 { 12 } else { 0 }" "if count == 2 { 13 } else { 0 }"
+  demand (v2Src != wwSrc) "v2Src replacement was a no-op"
+  let (p2, l2) ← linked v2Src wwDeps
+  -- Uncertified leaking candidate: strips `blanket(a)` and reads world `soil[a]` inside `track`
+  let leakSrc := (wwSrc.replace "blanket(a) " "").replace "if count == 2 { 12 } else { 0 }" "if count == 2 { soil[a] } else { 0 }"
+  demand (leakSrc != wwSrc) "leakSrc replacement was a no-op"
+  let (pLeak, lLeak) ← linked leakSrc wwDeps
+  let v1 : VersionedArtifact := ⟨1, 1, 10, 777, 50, p1, l1⟩
+  let v2 : VersionedArtifact := ⟨1, 2, 12, 777, 50, p2, l2⟩
+  let vLeak : VersionedArtifact := ⟨1, 2, 12, 777, 50, pLeak, lLeak⟩
+  let goodReq : AuthRequest := ⟨1, 11, true, 500, 120, v1, v2⟩
+  -- Positive pre-synthesis authorization
+  match authorizeTransition goodReq with
+  | .ok accepted => demand (accepted.version == 2 && accepted.owner == 1) "accepted metadata mismatch"
+  | .error e => throw (IO.userError s!"valid version transition rejected: {reprStr e}")
+  -- 7 negative controls rejected BEFORE synthesis
+  let expectReject := fun (r : AuthRequest) (want : AuthReject) =>
+    match authorizeTransition r with | .error e => e == want | .ok _ => false
+  demand (expectReject { goodReq with callerOwner := 0 } .wrongOwner)
+    "accepted wrong caller owner"
+  demand (expectReject { goodReq with candidate := { v2 with owner := 0 } } .wrongOwner)
+    "accepted cross-owner candidate"
+  demand (expectReject { goodReq with candidate := { v2 with version := 1 } } .staleVersion)
+    "accepted stale/equal version"
+  demand (expectReject { goodReq with nowEpoch := 9 } .wrongEpoch)
+    "accepted regressed clock epoch"
+  demand (expectReject { goodReq with inSleepWindow := false } .notInSleepWindow)
+    "accepted awake mutation outside sleep window"
+  demand (expectReject { goodReq with availableBudget := 50 } .insufficientBudget)
+    "accepted unfunded synthesis"
+  demand (expectReject { goodReq with candidate := vLeak } .kernelUncertified)
+    "accepted uncertified leaking policy"
+  -- Coupled segmented clock + bounded gradients + monotonic draws + conserved charges + rollback
+  let led0 : PrivateLedger := ⟨1, 1, 1, 10, 0, 0, 0, 0, 500⟩
+  let led1 := stepPrivateTick led0 25 3 50 999
+  let led2 := stepPrivateTick led1 25 3 50 (-999)
+  let led3 := stepPrivateTick led2 25 3 50 12
+  demand (led3.segmentTicks == 3 && led3.drawCursor == 9 && led3.gradAccum == 12 &&
+          led3.chargedWork == 75 && led3.remainingBudget == 425 && budgetTotal led3 == 500)
+    "private tick gradient/draw/budget accounting failed"
+  let .ok ledUp := applyAuthorizedUpgrade led3 { goodReq with availableBudget := led3.remainingBudget }
+    | throw (IO.userError "applyAuthorizedUpgrade failed")
+  demand (ledUp.activeVersion == 2 && ledUp.priorVersion == 1 && ledUp.clockEpoch == 12 &&
+          ledUp.segmentTicks == 0 && ledUp.drawCursor == 9 &&
+          ledUp.chargedWork == 195 && ledUp.remainingBudget == 305 && budgetTotal ledUp == 500)
+    "authorized upgrade ledger mismatch"
+  let ledBack := rollbackVersion ledUp
+  demand (ledBack.activeVersion == 1 && ledBack.drawCursor == 9 &&
+          ledBack.chargedWork == 195 && ledBack.remainingBudget == 305 && budgetTotal ledBack == 500)
+    "rollback erased spent resources or draw cursor"
+  -- Multi-epoch History.private_commits invariance on live v1 and v2 under hidden peer edit
+  for (p, l) in [(p1, l1), (p2, l2)] do
+    let m := initDeclMem p l
+    let alt := writeColU32 l (writeColU32 l m "field.soil" 0 3) "field.seen" 0 1
+    let rainCh ← ch l "rain"
+    let dry := [(channelPush [] l m rainCh (.intV 0)).input,
+                (channelPush [] l m rainCh (.intV 0)).input]
+    demand (decide (permitted p l 1 (m, dry) = permitted p l 1 (alt, dry)) &&
+            decide (ownedTrace p l 1 (m, dry) = ownedTrace p l 1 (alt, dry)))
+      "multi-epoch private_commits diverged under hidden peer edit"
+  -- Confirm v1 and v2 are genuinely distinct live policies on exposed owner 0 under wet rain
+  let m1 := initDeclMem p1 l1
+  let m2 := initDeclMem p2 l2
+  let rain1 ← ch l1 "rain"
+  let rain2 ← ch l2 "rain"
+  let wet1 := List.replicate 3 (channelPush [] l1 m1 rain1 (.intV 1)).input
+  let wet2 := List.replicate 3 (channelPush [] l2 m2 rain2 (.intV 1)).input
+  let t1 := commitTrace (fun w => (evalDeclStep p1 l1 w).1) m1 wet1
+  let t2 := commitTrace (fun w => (evalDeclStep p2 l2 w).1) m2 wet2
+  demand (t1.map (fun w => readColU32 l1 w "field.intent" 0) == [0, 0, 12] &&
+          t2.map (fun w => readColU32 l2 w "field.intent" 0) == [0, 0, 13])
+    "v1 and v2 did not exhibit distinct live policy actions"
+  IO.println "C3.5-C3.6 versioned policy certified on live WitnessWorld (v1->v2 upgrade, 7 pre-synthesis rejections, budget/draw/rollback conserved)."
+
 def main (args : List String) : IO Unit := do
   if args.head? == some "--evidence" then
     demand (args.contains "transfer" || args.contains "influence") "empty witness request"
@@ -696,5 +854,7 @@ def main (args : List String) : IO Unit := do
   regionPartitionSmoke
   dynamicDeltaFluxSmoke
   wordRegionsHistorySmoke
+  readEffectConeSmoke
+  versionedPolicySmoke
   transfer
   subfaces (args != ["quick"])
