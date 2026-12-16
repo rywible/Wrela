@@ -19,6 +19,7 @@ pub mod episodic_memory;
 pub mod eprop_bptt;
 pub mod evoi_mill;
 pub mod grounding_world;
+pub mod neural_mill;
 
 pub use backbone::{
     is_valid_2e8_point, quantize_e8_block, s4_decay_q15, sigmoid_q15, softmax_ce_q12,
@@ -49,6 +50,19 @@ pub use grounding_world::{
     grid_to_sensory_packet, puzzle_demo_packets, sample_spatial_puzzle, sample_sprite_grid,
     Composition, CompositionalGroundingWorld, SpatialPuzzle, SpatialRule, ALL_SPATIAL_RULES,
     NUM_ACTIONS, NUM_COLORS, NUM_SHAPES, TOK_BOS, TOK_EOS,
+};
+pub use neural_mill::{
+    adapt_site_wiring_via_online_eprop, encode_neural_mill_packet,
+    encode_neural_old_answer_scroll, encode_neural_procedure_scroll, neural_compute_probe_evoi_q8,
+    neural_perceive_obs, neural_predict_next_obs_entropy_q12, neural_predict_slot_probs_q12,
+    neural_realized_prediction_loss_q12, neural_visit1_site_acquaintance,
+    quantize_obs_sensory_tokens, run_neural_fresh_successor, run_neural_mill_episode,
+    subset_softmax_and_entropy_q12, train_neural_mill_mind, NeuralMillEpisodeReport,
+    NeuralMillPerception, NeuralMillPolicy, NeuralMillTrainingReport, NeuralSuccessorReport,
+    BOS_CLASSIFY_STATE, BOS_PREDICT_ACTION_SLOT, BOS_PREDICT_NEXT_OBS, BOS_PREDICT_PROBE_MI,
+    NEURAL_MILL_CLASSIFICATION, TOK_HEALTH_LOW_FLOW, TOK_HEALTH_OUT_OF_RANGE, TOK_HEALTH_RESTORED,
+    TOK_HYD_REGIME_HIGH, TOK_HYD_REGIME_LOW, TOK_HYD_UNINFORMATIVE, TOK_MI_INVASIVE_ACTUATION,
+    TOK_MI_NONINVASIVE, TOK_MI_ZERO, TOK_SLOT_0, TOK_SLOT_1,
 };
 
 /// Strict Markov-blanket sensory input crossing world -> resident.
