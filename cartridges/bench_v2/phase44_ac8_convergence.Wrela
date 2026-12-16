@@ -1,0 +1,249 @@
+// Phase 44 (AC8 / M11) Checked Convergence Cartridge (`phase44_ac8_convergence.Wrela`).
+// Links BOTH Phase 44 stdlib modules (`std/time_warp.Wrela` + `std/hub_convergence.Wrela`)
+// inside ONE checked, statically-proved, zero-float `.Wrela` world with strict BlanketScope
+// isolation (`@sensorium` + `@mind`), exact conserved archipelago inventory/transit-escrow/fee
+// and EventSkip reservoir ledgers, 3D Morton / LightCone / FirstStop seam composition, and
+// public-only H0/H1 sheaf curation. Pure ASCII; zero floats; zero telepathy.
+import "std/time_warp.Wrela" as TW;
+import "std/hub_convergence.Wrela" as Hub;
+
+world Phase44Ac8Convergence {
+  index Island = fin(4);
+  index Control = fin(1);
+  clock fast = @1x;
+
+  // Optional external control word:
+  //   bits 0..3 = dispatch cargo request (default 12 when 0)
+  //   bit  4    = authorize public claim export (0=default authorized, 1=revoke export)
+  //   bit  5    = inject H1 sheaf disagreement on claim c (0=H0 consensus, 1=H1 obstruction)
+  channel hub_ctrl[cap: 8] : i32 @input;
+  field ctrl_word[Control] : i32 = 0 @world;
+  field island_ctrl[Island] : idx<Control> = 0 @world;
+
+  // --- Conserved Archipelago Inventory + Transit Escrow + Fee Sink (proved == 4000) ---
+  field island_inv[Island] : i32 = 1000 @world;
+  field transit_escrow[Island] : i32 = 0 @world;
+  field transit_fee_sink[Island] : i32 = 0 @world;
+  field pending_fee[Island] : i32 = 0 @world;
+  field pending_cargo[Island] : i32 = 0 @world;
+  field pending_admit[Island] : i32 = 0 @world;
+
+  // --- Conserved EventSkip Reservoir Ledger (proved == 2400) ---
+  field res_source[Island] : i32 = 500 @world;
+  field res_level[Island] : i32 = 100 @world;
+  field pending_res_xfer[Island] : i32 = 0 @world;
+
+  // --- Monotonic Receipt Sequence & TimeWarp Diagnostics ---
+  field world_tick[Island] : i32 = 0 @world;
+  field rx_seq[Island] : i32 = 0 @world;
+  field rx_consumed[Island] : i32 = 0 @world;
+  field rx_due_tick[Island] : i32 = 0 @world;
+  field morton_code[Island] : i32 = 0 @world;
+  field morton_roundtrip_ok[Island] : i32 = 1 @world;
+  field cone_margin_out[Island] : i32 = 0 @world;
+  field cones_disjoint_out[Island] : i32 = 0 @world;
+  field macro_admissible_out[Island] : i32 = 0 @world;
+  field macro_pred_level[Island] : i32 = 100 @world;
+  field macro_pred_source[Island] : i32 = 500 @world;
+  field run_max_out[Island] : i32 = 0 @world;
+  field run_prefix_out[Island] : i32 = 0 @world;
+  field run_suffix_out[Island] : i32 = 0 @world;
+  field seam_cross_out[Island] : i32 = 0 @world;
+  field seam_offset_out[Island] : i32 = 0 @world;
+  field debit_preview[Island] : i32 = 1000 @world;
+  field credit_preview[Island] : i32 = 1000 @world;
+
+  // --- Public-Only Zero-Telepathy Boundary Payload & H0/H1 Sheaf Curation ---
+  field pub_export_out[Island] : i32 = 0 @world;
+  field claim_agree_out[Island] : i32 = 1 @world;
+  field sheaf_h1_out[Island] : i32 = 0 @world;
+  field curated_verified_out[Island] : i32 = 0 @world;
+
+  // --- Strictly Permitted BlanketScope Sensorium (@sensorium) & Private Mind (@mind) ---
+  field obs_public_export[Island] : i32 = 0 @sensorium;
+  field obs_sheaf_h1[Island] : i32 = 0 @sensorium;
+  field obs_verified_cnt[Island] : i32 = 0 @sensorium;
+  field obs_cone_disjoint[Island] : i32 = 0 @sensorium;
+  field obs_seam_cross[Island] : i32 = 0 @sensorium;
+  field mind_public_digest[Island] : i32 = 17 @mind;
+  field mind_ticks_seen[Island] : i32 = 0 @mind;
+  field mind_dispatch_intent[Island] : i32 = 0 @actuator;
+
+  // 1. Latch optional external control word.
+  dynamics sample_ctrl @fast (locality: 0, rewind: none) {
+    pop word = hub_ctrl;
+    for c: Control { store ctrl_word[c] = word; }
+  }
+
+  // 2. Compute TimeWarp (3D Morton, LightCone, EventSkip macro-pair, FirstStop seam) and
+  //    HubConvergence (transit cost, strictly-once receipts, public H0/H1 sheaf curation).
+  dynamics plan_timewarp_and_hub @fast (locality: 0, rewind: none) {
+    for i: Island {
+      let iid = to_i32(i);
+      let tick = world_tick[i];
+      let ctrl = ctrl_word[island_ctrl[i]];
+      let req_raw = ctrl & 15;
+      let cargo_req = if req_raw == 0 { 12 } else { req_raw };
+      let auth_export = if ((ctrl >> 4) & 1) == 0 { 1 } else { 0 };
+      let inject_h1 = (ctrl >> 5) & 1;
+
+      // 2a. TimeWarp 3D Morton Z-order roundtrip check (x, y, z in 0..15).
+      let mx = (iid + (tick & 3)) & 15;
+      let my = ((iid * 3) + ((tick >> 2) & 3)) & 15;
+      let mz = ((iid * 5) + ((tick >> 4) & 3)) & 15;
+      let mcode = TW__morton3(mx, my, mz);
+      let rx = TW__morton3_x(mcode);
+      let ry = TW__morton3_y(mcode);
+      let rz = TW__morton3_z(mcode);
+      let m_ok = if rx == mx && ry == my && rz == mz { 1 } else { 0 };
+
+      // 2b. TimeWarp LightCone backward halo margin & disjointness check.
+      let margin = TW__cone_margin(1, 2, 2);
+      let sep = 12 + iid;
+      let disj = TW__cones_disjoint(sep, 0, 0, margin);
+
+      // 2c. TimeWarp EventSkip conserved reservoir transfer & Round-2 macro-pair eligibility.
+      let res_req = 4 + (iid & 3);
+      let xfer = TW__reservoir_transfer(res_req, res_source[i], res_level[i], 560);
+      let macro_ok = TW__macro_pair_admissible(2, 3, 5, res_source[i], res_level[i], 560, 550);
+      let m_lvl = if macro_ok == 1 {
+        TW__macro_pair_level(2, 3, 5, res_level[i])
+      } else {
+        res_level[i]
+      };
+      let m_src = if macro_ok == 1 {
+        TW__macro_pair_source(2, 3, 5, res_source[i])
+      } else {
+        res_source[i]
+      };
+
+      // 2d. TimeWarp FirstStop consecutive-run seam composition across two blocks.
+      let suf_l = 2 + (tick & 3);
+      let pre_r = 3 + (iid & 1);
+      let r_max = TW__run_combine_max(4, suf_l, pre_r, 4);
+      let r_pre = TW__run_combine_prefix(4, 4, pre_r);
+      let r_suf = TW__run_combine_suffix(4, suf_l, 4);
+      let s_cross = TW__run_seam_crosses(suf_l, pre_r, 6);
+      let s_off = TW__run_seam_offset(suf_l, 6);
+
+      // 2e. HubConvergence physical transit accounting & strictly-once receipt admission.
+      let dist = 4 + iid * 2;
+      let fee = Hub__transit_cost(dist, cargo_req);
+      let can_go = Hub__can_dispatch(island_inv[i], cargo_req, fee);
+      let do_send = if transit_escrow[i] == 0 && can_go == 1 { 1 } else { 0 };
+      let send_fee = if do_send == 1 { fee } else { 0 };
+      let send_cargo = if do_send == 1 { cargo_req } else { 0 };
+      let deb_prev = Hub__debit_departure(island_inv[i], send_cargo, send_fee);
+
+      let next_seq = if do_send == 1 { rx_seq[i] + 1 } else { rx_seq[i] };
+      let next_due = if do_send == 1 { tick + 2 } else { rx_due_tick[i] };
+
+      let admit = Hub__receipt_admit(rx_seq[i], rx_consumed[i], rx_due_tick[i], tick);
+      let new_consumed = Hub__next_consumed(rx_seq[i], rx_consumed[i], rx_due_tick[i], tick);
+      let arrive_amt = if admit == 1 { transit_escrow[i] } else { 0 };
+      let cred_prev = Hub__credit_arrival(island_inv[i], arrive_amt, admit);
+
+      // 2f. HubConvergence zero-telepathy public boundary payload & H0/H1 sheaf curation.
+      let pub_claim = ((mcode & 255) + new_consumed * 13 + iid * 7) & 4095;
+      let exported = Hub__boundary_export_payload(pub_claim, auth_export);
+      let claim_a = exported;
+      let claim_b = exported;
+      let claim_c = if inject_h1 == 1 { exported ^ 1 } else { exported };
+      let agrees = Hub__claim_agrees(claim_a, claim_b);
+      let h1_obs = Hub__sheaf_h1_obstruction(claim_a, claim_b, claim_c);
+      let verified_cnt = Hub__curate_verified_count(m_ok, disj, agrees, 1 - h1_obs);
+
+      store pending_fee[i] = send_fee;
+      store pending_cargo[i] = send_cargo;
+      store pending_admit[i] = arrive_amt;
+      store pending_res_xfer[i] = xfer;
+      store rx_seq[i] = next_seq;
+      store rx_consumed[i] = new_consumed;
+      store rx_due_tick[i] = next_due;
+      store morton_code[i] = mcode;
+      store morton_roundtrip_ok[i] = m_ok;
+      store cone_margin_out[i] = margin;
+      store cones_disjoint_out[i] = disj;
+      store macro_admissible_out[i] = macro_ok;
+      store macro_pred_level[i] = m_lvl;
+      store macro_pred_source[i] = m_src;
+      store run_max_out[i] = r_max;
+      store run_prefix_out[i] = r_pre;
+      store run_suffix_out[i] = r_suf;
+      store seam_cross_out[i] = s_cross;
+      store seam_offset_out[i] = s_off;
+      store debit_preview[i] = deb_prev;
+      store credit_preview[i] = cred_prev;
+      store pub_export_out[i] = exported;
+      store claim_agree_out[i] = agrees;
+      store sheaf_h1_out[i] = h1_obs;
+      store curated_verified_out[i] = verified_cnt;
+      store world_tick[i] = (tick + 1) & 1073741823;
+    }
+  }
+
+  // 3a. Statically proved conserved archipelago mass ledger (`archipelago_mass_closed == 4000`).
+  dynamics account_archipelago @fast (locality: 0, rewind: none) {
+    for i: Island {
+      let fee = clamp(pending_fee[i], 0, island_inv[i]);
+      store island_inv[i] = island_inv[i] - fee;
+      store transit_fee_sink[i] = transit_fee_sink[i] + fee;
+      let cargo = clamp(pending_cargo[i], 0, island_inv[i]);
+      store island_inv[i] = island_inv[i] - cargo;
+      store transit_escrow[i] = transit_escrow[i] + cargo;
+      let arrived = clamp(pending_admit[i], 0, transit_escrow[i]);
+      store transit_escrow[i] = transit_escrow[i] - arrived;
+      store island_inv[i] = island_inv[i] + arrived;
+    }
+  }
+
+  // 3b. Statically proved conserved EventSkip reservoir ledger (`reservoir_mass_closed == 2400`).
+  dynamics account_reservoir @fast (locality: 0, rewind: none) {
+    for i: Island {
+      let xfer = clamp(pending_res_xfer[i], 0, res_source[i]);
+      store res_source[i] = res_source[i] - xfer;
+      store res_level[i] = res_level[i] + xfer;
+    }
+  }
+
+  // 4. Deliver strictly public boundary fields into @sensorium (zero private mind leakage).
+  dynamics deliver_public_sensorium @fast (locality: 0, rewind: none) {
+    for i: Island {
+      store obs_public_export[i] = pub_export_out[i];
+      store obs_sheaf_h1[i] = sheaf_h1_out[i];
+      store obs_verified_cnt[i] = curated_verified_out[i];
+      store obs_cone_disjoint[i] = cones_disjoint_out[i];
+      store obs_seam_cross[i] = seam_cross_out[i];
+    }
+  }
+
+  // 5. Strictly isolated BlanketScope policy (reads ONLY @sensorium + @mind).
+  dynamics island_policy @fast blanket(i) (locality: 0, rewind: none) {
+    for i: Island {
+      let mix = ((mind_public_digest[i] * 31) ^
+        (obs_public_export[i] + obs_sheaf_h1[i] * 17 + obs_verified_cnt[i] * 3 +
+         obs_cone_disjoint[i] + obs_seam_cross[i])) & 2147483647;
+      store mind_public_digest[i] = mix;
+      store mind_ticks_seen[i] = mind_ticks_seen[i] + 1;
+      store mind_dispatch_intent[i] = if obs_sheaf_h1[i] == 0 && obs_cone_disjoint[i] == 1 { 1 } else { 0 };
+    }
+  }
+
+  // --- Statically Proved Nonnegative Conservation Laws ---
+  law archipelago_mass_closed {
+    reduce(+, 0, for i: Island =>
+      island_inv[i] + transit_escrow[i] + transit_fee_sink[i]) == 4000;
+  }
+
+  law reservoir_mass_closed {
+    reduce(+, 0, for i: Island => res_source[i] + res_level[i]) == 2400;
+  }
+
+  probe total_transit_fees @fast {
+    reduce(+, 0, for i: Island => transit_fee_sink[i]);
+  }
+
+  probe total_reservoir_level @fast {
+    reduce(+, 0, for i: Island => res_level[i]);
+  }
+}
