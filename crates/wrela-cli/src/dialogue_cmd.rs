@@ -1,12 +1,19 @@
-//! Live `wrela dialogue [--bind ADDR] [--seed N] [--check] [--gpu] [--oracle BIN]` CLI
-//! subcommand mounting `wrela_web::dialogue_server::DialogueSessionServer` directly on
-//! **REAL COMPILED `cartridges/showcase/DialogueFrontier.Wrela` (Wasmtime)** (`WrelaDialogueSessionBackend`,
-//! Rule #214) paired with the genuine 3.25M-parameter pure-integer `RealMindDialogueResident`
-//! (`AgentMindV2`), optionally backed by direct native hardware GPU `2*E8` MoE dispatch
-//! (`DirectGpuDialogueResident` / `RealMindGpuResident` via `MoeLayerDispatcher` /
-//! `wrela_gpu::mind_gpu`) skipping the CPU `2*E8` expert loop completely.
+//! Live `wrela dialogue [--village] [--bind ADDR] [--seed N] [--scale 3m|4m|16m]
+//! [--checkpoint-dir DIR] [--repl] [--open] [--soundproof] [--check] [--gpu] [--oracle BIN]`
+//! CLI subcommand mounting `wrela_web::dialogue_server::DialogueSessionServer` directly on:
+//! - Default single-room mode: **REAL COMPILED `cartridges/showcase/DialogueFrontier.Wrela`
+//!   (Wasmtime)** (`WrelaDialogueSessionBackend`, Rule #214) paired with the genuine
+//!   3.25M-parameter pure-integer `RealMindDialogueResident` (`AgentMindV2`), optionally backed
+//!   by direct native hardware GPU `2*E8` MoE dispatch (`DirectGpuDialogueResident`).
+//! - Multi-resident village mode (`--village`): **REAL COMPILED
+//!   `cartridges/showcase/VillageDialogue.Wrela` (Wasmtime)** (`WrelaVillageSessionBackend`)
+//!   running 3 distinct embodied `AgentMindV2` residents (`hearth_keeper`, `mill_observer`,
+//!   `alcove_archivist`) with strictly private episodic-semantic memory, CRC32-verified `.wmind`
+//!   checkpoint persistence, physical inverse-square acoustics + stone partition attenuation,
+//!   dual-LOS SDF pointing, resident-to-resident chatter, physical `WaveScroll` shelf, and
+//!   optional interactive terminal `--repl`.
 
-use std::io::{Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -19,31 +26,97 @@ use wrela_cli::mind_gpu_bridge::{
     DirectGpuDialogueResident, GpuDialogueTelemetry, GPU_DIALOGUE_EXECUTION_MODE,
 };
 use wrela_cli::wrela_dialogue_world::{
-    gallery_object_center_mm, CompiledDialogueFrontier, WrelaDialogueConfig,
-    WrelaDialogueSessionBackend,
+    default_village_resident_specs, gallery_object_center_mm, CompiledDialogueFrontier,
+    CompiledVillageDialogue, VillageMindResident, WrelaDialogueConfig,
+    WrelaDialogueSessionBackend, WrelaVillageSessionBackend,
 };
 use wrela_gpu::mind_gpu::MindGpuEngine;
 use wrela_gpu::GpuContext;
-use wrela_host::real_mind::backbone::MindAccounting;
+use wrela_host::real_mind::backbone::{MindAccounting, MindConfig};
 use wrela_host::real_mind::RealMindDialogueResident;
 use wrela_tune::oracle::OracleClient;
-use wrela_web::dialogue_server::{DialogueSessionServer, SleepResponse, TalkResponse};
+use wrela_web::dialogue_server::{
+    ChatterResponse, CheckpointResponse, DialogueSessionServer, MoveResponse, PointResponse,
+    ScrollResponse, SessionStateDto, SleepResponse, TalkResponse, VillageInfoDto,
+};
 
 const PHYSICS_BACKEND_LABEL: &str = "compiled_wrela_dialogue_frontier";
+const VILLAGE_PHYSICS_BACKEND_LABEL: &str = "compiled_wrela_village_dialogue";
 
-fn resolve_dialogue_cartridge() -> PathBuf {
-    let rel = PathBuf::from("cartridges/showcase/DialogueFrontier.Wrela");
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MindScalePreset {
+    Default3M,
+    Scale4M,
+    Scale16M,
+}
+
+impl MindScalePreset {
+    fn parse(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "3m" | "default" | "default_verified" => Ok(Self::Default3M),
+            "4m" | "scale_4m" => Ok(Self::Scale4M),
+            "16m" | "22m" | "scale_16m" => Ok(Self::Scale16M),
+            other => Err(format!(
+                "unknown --scale '{other}' (expected 3m, 4m, or 16m)"
+            )),
+        }
+    }
+
+    fn mind_config(self, seed: u64) -> MindConfig {
+        match self {
+            Self::Default3M => MindConfig::default_verified(seed),
+            Self::Scale4M => MindConfig::scale_4m(seed),
+            Self::Scale16M => MindConfig::scale_16m(seed),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Default3M => "default_verified_3m",
+            Self::Scale4M => "scale_4m",
+            Self::Scale16M => "scale_16m_22m",
+        }
+    }
+}
+
+fn resolve_cartridge_path(rel_path: &str) -> PathBuf {
+    let rel = PathBuf::from(rel_path);
     if rel.exists() {
         return rel;
     }
-    let up = PathBuf::from("../../cartridges/showcase/DialogueFrontier.Wrela");
+    let up = PathBuf::from("../..").join(rel_path);
     if up.exists() {
         return up;
     }
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../cartridges/showcase/DialogueFrontier.Wrela")
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(rel_path)
 }
 
-fn compile_dialogue_frontier(oracle_bin: Option<&Path>) -> Result<CompiledDialogueFrontier, String> {
+fn resolve_dialogue_cartridge() -> PathBuf {
+    resolve_cartridge_path("cartridges/showcase/DialogueFrontier.Wrela")
+}
+
+fn resolve_village_cartridge() -> PathBuf {
+    resolve_cartridge_path("cartridges/showcase/VillageDialogue.Wrela")
+}
+
+fn auto_discover_village_checkpoint_dir() -> Option<PathBuf> {
+    let candidates = [
+        PathBuf::from(".wrela-checkpoints/village"),
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.wrela-checkpoints/village"),
+    ];
+    for c in candidates {
+        if c.is_dir() {
+            return Some(c);
+        }
+    }
+    None
+}
+
+fn spawn_oracle_worker(
+    oracle_bin: Option<&Path>,
+) -> Result<wrela_tune::oracle::OracleWorker, String> {
     let default_oracle =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/.lake/build/bin/wrela-oracle");
     let client = if let Some(explicit) = oracle_bin {
@@ -52,11 +125,27 @@ fn compile_dialogue_frontier(oracle_bin: Option<&Path>) -> Result<CompiledDialog
         OracleClient::discover(None).or_else(|_| OracleClient::discover(Some(&default_oracle)))
     }
     .map_err(|e| format!("discover wrela-oracle: {e}"))?;
-    let mut worker = client
+    client
         .spawn_worker()
-        .map_err(|e| format!("spawn wrela-oracle worker: {e}"))?;
+        .map_err(|e| format!("spawn wrela-oracle worker: {e}"))
+}
+
+fn compile_dialogue_frontier(oracle_bin: Option<&Path>) -> Result<CompiledDialogueFrontier, String> {
+    let mut worker = spawn_oracle_worker(oracle_bin)?;
     let path = resolve_dialogue_cartridge();
     CompiledDialogueFrontier::compile(&mut worker, &path)
+}
+
+fn compile_village_dialogue(oracle_bin: Option<&Path>) -> Result<CompiledVillageDialogue, String> {
+    let mut worker = spawn_oracle_worker(oracle_bin)?;
+    let path = resolve_village_cartridge();
+    if !path.exists() {
+        return Err(format!(
+            "cartridges/showcase/VillageDialogue.Wrela not found at {}",
+            path.display()
+        ));
+    }
+    CompiledVillageDialogue::compile_path(&mut worker, &path)
 }
 
 fn http_json_request(
@@ -67,6 +156,8 @@ fn http_json_request(
 ) -> Result<(u16, String), String> {
     let mut stream =
         TcpStream::connect(addr).map_err(|e| format!("connect {addr} failed: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     let payload = body.unwrap_or("");
     let req = if body.is_some() {
         format!(
@@ -291,11 +382,736 @@ fn run_self_check(
     }
 }
 
+fn run_village_self_check(
+    server: DialogueSessionServer,
+    per_resident_acc: MindAccounting,
+    use_gpu: bool,
+    backend_label: String,
+    scale_label: &str,
+    checkpoint_dir: Option<PathBuf>,
+    gpu_handles: Vec<(u32, String, Arc<Mutex<GpuDialogueTelemetry>>)>,
+) -> ExitCode {
+    let addr = server.local_addr();
+    let tmp_ckpt_dir = checkpoint_dir.unwrap_or_else(|| {
+        std::env::temp_dir().join(format!("wrela_village_check_{}", std::process::id()))
+    });
+    let cleanup_tmp = tmp_ckpt_dir.starts_with(std::env::temp_dir());
+
+    let check_res: Result<serde_json::Value, String> = (|| {
+        // 1. GET /api/state & GET /api/village — 3 distinct residents, zero private weight leaks.
+        let (st, state_body) = http_json_request(addr, "GET", "/api/state", None)?;
+        if st != 200 || state_body.contains("w_lm_head") || state_body.contains("episodic_slots") {
+            return Err("GET /api/state anti-telepathy verification failed".into());
+        }
+        let state0: SessionStateDto =
+            serde_json::from_str(&state_body).map_err(|e| format!("parse /api/state: {e}"))?;
+        if state0.residents.len() != 3 || state0.human_energy_ledger.drift_mj != 0 {
+            return Err(format!(
+                "expected 3 residents and 0 energy drift, got {} residents / {} drift",
+                state0.residents.len(),
+                state0.human_energy_ledger.drift_mj
+            ));
+        }
+        let (st, v_body) = http_json_request(addr, "GET", "/api/village", None)?;
+        if st != 200 || v_body.contains("w_lm_head") {
+            return Err(format!("GET /api/village failed (status={st})"));
+        }
+        let vinfo: VillageInfoDto =
+            serde_json::from_str(&v_body).map_err(|e| format!("parse /api/village: {e}"))?;
+
+        // 2. Point from courtyard (0, 8000, 0) at gallery_artifact_00:
+        //    With partial stone partition active, Hearth(0) & Terrace(1) see clear dual_los,
+        //    while Alcove(2) behind stone wall has dual_los == false!
+        let obj0 = gallery_object_center_mm(0);
+        let pt_req = serde_json::json!({ "target_mm": obj0 }).to_string();
+        let (st, pt_body) = http_json_request(addr, "POST", "/api/point", Some(&pt_req))?;
+        if st != 200 {
+            return Err(format!("POST /api/point failed (status={st})"));
+        }
+        let pt_courtyard: PointResponse =
+            serde_json::from_str(&pt_body).map_err(|e| format!("parse /api/point: {e}"))?;
+        if pt_courtyard.resident_los.len() != 3 {
+            return Err("POST /api/point did not return LOS for all 3 residents".into());
+        }
+
+        // 3. Teach in courtyard -> verify 0 energy drift across human + all 3 residents.
+        let (st, talk1_body) = http_json_request(
+            addr,
+            "POST",
+            "/api/talk",
+            Some(r#"{"text":"dark stone","use_last_point":true}"#),
+        )?;
+        if st != 200 {
+            return Err(format!("POST /api/talk courtyard failed (status={st})"));
+        }
+        let talk1: TalkResponse =
+            serde_json::from_str(&talk1_body).map_err(|e| format!("parse /api/talk #1: {e}"))?;
+        if talk1.speaker_energy_ledger.drift_mj != 0
+            || talk1
+                .resident_outcomes
+                .iter()
+                .any(|o| o.resident_energy_ledger.drift_mj != 0)
+        {
+            return Err("energy conservation drift on courtyard /api/talk".into());
+        }
+
+        // 4a. Negative control: attempting to walk INSIDE the solid stone alcove partition
+        //     (`x in [-6100, -4900], z in [-8000, 9000]`) MUST fail closed with HTTP 409 Conflict!
+        let (st_wall, _) = http_json_request(
+            addr,
+            "POST",
+            "/api/move",
+            Some(r#"{"position_mm":[-5500,8000,500]}"#),
+        )?;
+        if st_wall != 409 {
+            return Err(format!(
+                "expected 409 Conflict walking inside stone partition, got {st_wall}"
+            ));
+        }
+
+        // 4b. Walk into Library Alcove (-9000, 8000, 1000) & speak to Agent 2!
+        let (st, mv_body) = http_json_request(
+            addr,
+            "POST",
+            "/api/move",
+            Some(r#"{"position_mm":[-9000,8000,1000]}"#),
+        )?;
+        if st != 200 {
+            return Err(format!("POST /api/move to alcove failed (status={st})"));
+        }
+        let _mv: MoveResponse =
+            serde_json::from_str(&mv_body).map_err(|e| format!("parse /api/move: {e}"))?;
+        let obj1 = gallery_object_center_mm(1);
+        let alcove_talk_req = serde_json::json!({
+            "text": "warm amber",
+            "point_target_mm": obj1,
+        })
+        .to_string();
+        let (st, talk2_body) =
+            http_json_request(addr, "POST", "/api/talk", Some(&alcove_talk_req))?;
+        if st != 200 {
+            return Err(format!("POST /api/talk alcove failed (status={st})"));
+        }
+        let talk2: TalkResponse =
+            serde_json::from_str(&talk2_body).map_err(|e| format!("parse /api/talk #2: {e}"))?;
+        if talk2.speaker_energy_ledger.drift_mj != 0 {
+            return Err("energy conservation drift on alcove /api/talk".into());
+        }
+
+        // 5. Trigger physical resident-to-resident chatter round (`POST /api/chatter`).
+        let (st, ch_body) =
+            http_json_request(addr, "POST", "/api/chatter", Some(r#"{"rounds":1}"#))?;
+        if st != 200 {
+            return Err(format!("POST /api/chatter failed (status={st})"));
+        }
+        let chatter_resp: ChatterResponse =
+            serde_json::from_str(&ch_body).map_err(|e| format!("parse /api/chatter: {e}"))?;
+        if chatter_resp.exchanges.is_empty() {
+            return Err("POST /api/chatter produced 0 resident-to-resident exchanges".into());
+        }
+        if !chatter_resp.exchanges.iter().any(|ex| ex.heard) {
+            return Err("POST /api/chatter had 0 physically heard peer exchanges".into());
+        }
+
+        // 6. Physical WaveScroll shelf inscribe + read (`POST /api/scroll`).
+        let (st, sc_w_body) = http_json_request(
+            addr,
+            "POST",
+            "/api/scroll",
+            Some(r#"{"action":"inscribe","payload":[324478056]}"#),
+        )?;
+        if st != 200 {
+            return Err(format!("POST /api/scroll inscribe failed (status={st})"));
+        }
+        let _sc_w: ScrollResponse =
+            serde_json::from_str(&sc_w_body).map_err(|e| format!("parse scroll write: {e}"))?;
+        let (st, sc_r_body) =
+            http_json_request(addr, "POST", "/api/scroll", Some(r#"{"action":"read"}"#))?;
+        if st != 200 {
+            return Err(format!("POST /api/scroll read failed (status={st})"));
+        }
+        let sc_r: ScrollResponse =
+            serde_json::from_str(&sc_r_body).map_err(|e| format!("parse scroll read: {e}"))?;
+
+        // 7. Sleep consolidation across ALL 3 residents (`POST /api/sleep`).
+        let (st, sleep_body) =
+            http_json_request(addr, "POST", "/api/sleep", Some(r#"{"ticks":1}"#))?;
+        if st != 200 {
+            return Err(format!("POST /api/sleep failed (status={st})"));
+        }
+        let sleep_resp: SleepResponse =
+            serde_json::from_str(&sleep_body).map_err(|e| format!("parse /api/sleep: {e}"))?;
+        if sleep_resp.reports.len() != 3 {
+            return Err(format!(
+                "expected 3 sleep reports, got {}",
+                sleep_resp.reports.len()
+            ));
+        }
+
+        // 8. Atomic CRC32 `.wmind` checkpoint save + reload roundtrip across all 3 residents!
+        let ckpt_req =
+            serde_json::json!({ "dir": tmp_ckpt_dir.display().to_string() }).to_string();
+        let (st, save_body) =
+            http_json_request(addr, "POST", "/api/checkpoint/save", Some(&ckpt_req))?;
+        if st != 200 {
+            return Err(format!(
+                "POST /api/checkpoint/save failed (status={st}, body={save_body})"
+            ));
+        }
+        let saved: CheckpointResponse = serde_json::from_str(&save_body)
+            .map_err(|e| format!("parse /api/checkpoint/save: {e}"))?;
+        let (st, load_body) =
+            http_json_request(addr, "POST", "/api/checkpoint/load", Some(&ckpt_req))?;
+        if st != 200 {
+            return Err(format!(
+                "POST /api/checkpoint/load failed (status={st}, body={load_body})"
+            ));
+        }
+        let loaded: CheckpointResponse = serde_json::from_str(&load_body)
+            .map_err(|e| format!("parse /api/checkpoint/load: {e}"))?;
+        let hashes_match = saved.checkpoints.len() == 3
+            && loaded.checkpoints.len() == 3
+            && saved
+                .checkpoints
+                .iter()
+                .zip(loaded.checkpoints.iter())
+                .all(|(a, b)| a.state_hash_hex == b.state_hash_hex && b.loaded_from_disk);
+        if !hashes_match {
+            return Err("checkpoint save/load state_hash_hex mismatch".into());
+        }
+
+        let gpu_snapshots: Vec<serde_json::Value> = gpu_handles
+            .iter()
+            .map(|(rid, rname, h)| {
+                let tel = h.lock().expect("village gpu telemetry lock").clone();
+                serde_json::json!({
+                    "resident_id": rid,
+                    "resident_name": rname,
+                    "telemetry": tel
+                })
+            })
+            .collect();
+        if use_gpu {
+            if gpu_handles.len() != 3 {
+                return Err(format!(
+                    "expected 3 GPU resident telemetry handles, got {}",
+                    gpu_handles.len()
+                ));
+            }
+            for (rid, _, h) in &gpu_handles {
+                let tel = h.lock().expect("village gpu telemetry lock").clone();
+                if !tel.zero_float_certified
+                    || !tel.zero_lsb_verified
+                    || !tel.cpu_moe_skipped
+                    || tel.gpu_forward_dispatches == 0
+                    || tel.gpu_sleep_dispatches == 0
+                    || tel.gpu_sleep_cycles == 0
+                    || tel.gpu_synced_experts == 0
+                {
+                    return Err(format!(
+                        "resident {rid} GPU invariant failed: zero_float={} zero_lsb={} fwd={} sleep={} cycles={} synced={}",
+                        tel.zero_float_certified,
+                        tel.zero_lsb_verified,
+                        tel.gpu_forward_dispatches,
+                        tel.gpu_sleep_dispatches,
+                        tel.gpu_sleep_cycles,
+                        tel.gpu_synced_experts
+                    ));
+                }
+            }
+        }
+
+        Ok(serde_json::json!({
+            "ok": true,
+            "service": "wrela-real-mind-village-dialogue",
+            "physics_backend": VILLAGE_PHYSICS_BACKEND_LABEL,
+            "cartridge": vinfo.cartridge,
+            "resident_count": 3,
+            "scale": scale_label,
+            "gpu": use_gpu,
+            "backend": backend_label,
+            "execution_mode": if use_gpu { GPU_DIALOGUE_EXECUTION_MODE } else { "cpu" },
+            "learned_params_per_resident": per_resident_acc.total_learned_params,
+            "total_learned_params": per_resident_acc.total_learned_params * 3,
+            "check_passed": true,
+            "check_summary": {
+                "courtyard_dual_los": pt_courtyard.resident_los.iter().map(|l| l.dual_los_clear).collect::<Vec<_>>(),
+                "courtyard_heard_counts": talk1.resident_outcomes.iter().map(|o| o.acoustic_arrival.received_tokens.len()).collect::<Vec<_>>(),
+                "wall_collision_rejected_409": st_wall == 409,
+                "alcove_heard_counts": talk2.resident_outcomes.iter().map(|o| o.acoustic_arrival.received_tokens.len()).collect::<Vec<_>>(),
+                "chatter_exchanges": chatter_resp.exchanges.len(),
+                "chatter_heard_count": chatter_resp.exchanges.iter().filter(|e| e.heard).count(),
+                "scroll_read_per_agent": sc_r.payload,
+                "sleep_replayed_per_resident": sleep_resp.reports.iter().map(|r| r.episodes_replayed).collect::<Vec<_>>(),
+                "checkpoint_roundtrip_bit_exact": hashes_match,
+                "resident_hashes": loaded.checkpoints.iter().map(|c| c.state_hash_hex.as_str()).collect::<Vec<_>>(),
+                "human_energy_drift_mj": talk2.speaker_energy_ledger.drift_mj,
+            },
+            "gpu_telemetry": if use_gpu { Some(gpu_snapshots) } else { None }
+        }))
+    })();
+
+    server.shutdown();
+    if cleanup_tmp {
+        let _ = std::fs::remove_dir_all(&tmp_ckpt_dir);
+    }
+
+    match check_res {
+        Ok(report) => {
+            println!("{report}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: village self-check failed: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn print_repl_help() {
+    println!(
+        "=== Wrela Village Dialogue REPL (3 Embodied AgentMindV2 Residents, Zero Templates) ===\n\
+         Commands:\n\
+           <words>                    Speak 1..3 words aloud (uses last /point if active)\n\
+           /teach <0..26> <words>     Point at gallery artifact <id> and speak 1..3 words\n\
+           /point <0..26>             Point at gallery artifact <id> and inspect dual-LOS\n\
+           /query <0..26>             Silent pointing query (zero weight update)\n\
+           /zone <name>               Walk to: courtyard | hearth | terrace | alcove | doorway\n\
+           /move <x_dm> <z_dm>        Walk to exact decimetre coordinates (e.g. /move -90 10)\n\
+           /chatter [rounds]          Let residents speak to each other across physical acoustics\n\
+           /sleep [ticks] [res_id]    Run Sleep Integer-Muon / ParAD BPTT consolidation\n\
+           /scroll read | write <n>   Read or inscribe physical WaveScroll shelf in Library Alcove\n\
+           /save [dir]                Save CRC32-verified .wmind checkpoints for all 3 residents\n\
+           /load [dir]                Reload .wmind checkpoints from disk\n\
+           /state                     Show positions, energy ledgers (0 drift), and resident info\n\
+           /help                      Show this help\n\
+           /quit                      Save checkpoints (if --checkpoint-dir set) and exit"
+    );
+}
+
+fn format_talk_response(resp: &TalkResponse) {
+    if !resp.emitted_transcript.is_empty() {
+        println!(
+            "[tick {}] You said: \"{}\" (cost={} mJ, avail={} mJ, drift={} mJ)",
+            resp.tick,
+            resp.emitted_transcript,
+            resp.speaker_energy_cost_mj,
+            resp.speaker_energy_ledger.available_mj,
+            resp.speaker_energy_ledger.drift_mj
+        );
+    } else {
+        println!(
+            "[tick {}] Silent query (point={})",
+            resp.tick,
+            resp.pointing_hit
+                .object_label
+                .as_deref()
+                .unwrap_or("none")
+        );
+    }
+    for out in &resp.resident_outcomes {
+        let heard = !out.acoustic_arrival.received_tokens.is_empty();
+        let recv_uj = out
+            .acoustic_arrival
+            .received_tokens
+            .first()
+            .map(|t| t.received_energy_uj)
+            .unwrap_or(0);
+        let los_str = match &out.pointing_los {
+            Some(l) if l.dual_los_clear => "LOS:clear",
+            Some(_) => "LOS:blocked",
+            None => "LOS:-",
+        };
+        let reply = if out.response_transcript.is_empty() {
+            "(silent)".to_string()
+        } else {
+            format!("\"{}\"", out.response_transcript)
+        };
+        println!(
+            "  [{}] {} | heard={} ({} uJ, dist={}mm, wall={}‰) | {} | reply: {}",
+            out.resident_id,
+            out.resident_name,
+            if heard { "yes" } else { "no" },
+            recv_uj,
+            out.acoustic_arrival.distance_mm,
+            out.acoustic_arrival.wall_transmission_permille,
+            los_str,
+            reply
+        );
+    }
+}
+
+fn run_interactive_repl(addr: SocketAddr, auto_save_dir: Option<&Path>) {
+    print_repl_help();
+    if let Ok((200, v_raw)) = http_json_request(addr, "GET", "/api/village", None) {
+        if let Ok(v) = serde_json::from_str::<VillageInfoDto>(&v_raw) {
+            println!(
+                "Mounted {} ({}) | zone={} | checkpoints={}",
+                v.cartridge,
+                v.mode,
+                v.human_zone,
+                v.checkpoint_dir.as_deref().unwrap_or("(in-memory)")
+            );
+            for c in &v.checkpoints {
+                println!(
+                    "  Resident {} ({}) | loaded={} | vocab={} | turns={} | sleep={} | hash={}",
+                    c.resident_id,
+                    c.resident_name,
+                    c.loaded_from_disk,
+                    c.heard_vocab_size,
+                    c.teaching_turns,
+                    c.sleep_cycles,
+                    c.state_hash_hex
+                );
+            }
+        }
+    }
+
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+    for line_res in stdin.lock().lines() {
+        let Ok(raw_line) = line_res else {
+            break;
+        };
+        let line = raw_line.trim();
+        if line.is_empty() {
+            print!("village> ");
+            let _ = stdout.flush();
+            continue;
+        }
+        if line == "/quit" || line == "/exit" {
+            break;
+        }
+        if line == "/help" {
+            print_repl_help();
+        } else if line == "/state" || line == "/where" {
+            match (
+                http_json_request(addr, "GET", "/api/state", None),
+                http_json_request(addr, "GET", "/api/village", None),
+            ) {
+                (Ok((200, s_raw)), Ok((200, v_raw))) => {
+                    if let (Ok(st), Ok(v)) = (
+                        serde_json::from_str::<SessionStateDto>(&s_raw),
+                        serde_json::from_str::<VillageInfoDto>(&v_raw),
+                    ) {
+                        println!(
+                            "tick={} | zone={} | human_pos={:?} mm | energy={} mJ (drift={} mJ)",
+                            st.tick,
+                            v.human_zone,
+                            st.human_position_mm,
+                            st.human_energy_ledger.available_mj,
+                            st.human_energy_ledger.drift_mj
+                        );
+                        for r in &st.residents {
+                            println!(
+                                "  [{}] {} @ {:?} mm | energy={} mJ (drift={}) | sleep={} | assoc={} | last=\"{}\"",
+                                r.resident_id,
+                                r.name,
+                                r.position_mm,
+                                r.energy_ledger.available_mj,
+                                r.energy_ledger.drift_mj,
+                                r.sleep_cycles,
+                                r.learned_associations_count,
+                                r.last_utterance_transcript
+                            );
+                        }
+                        if let Some(ref shelf) = v.scroll_shelf {
+                            println!(
+                                "  WaveScroll shelf: occupied={}/{} ({})",
+                                shelf.occupied_slots, shelf.slot_count, shelf.last_event
+                            );
+                        }
+                    }
+                }
+                _ => println!("error: failed to fetch /api/state"),
+            }
+        } else if let Some(rest) = line.strip_prefix("/zone ").or_else(|| line.strip_prefix("/walk "))
+        {
+            let zone_name = rest.trim().to_ascii_lowercase();
+            let pos = match zone_name.as_str() {
+                "courtyard" | "center" => Some([0, 8_000, 0]),
+                "hearth" | "study" => Some([0, 8_000, 1_500]),
+                "terrace" | "mill" => Some([5_000, 8_000, 1_000]),
+                "alcove" | "library" => Some([-9_000, 8_000, 1_000]),
+                "doorway" | "north" => Some([-5_500, 8_000, 13_000]),
+                _ => None,
+            };
+            if let Some(p) = pos {
+                let req = serde_json::json!({ "position_mm": p }).to_string();
+                match http_json_request(addr, "POST", "/api/move", Some(&req)) {
+                    Ok((200, body)) => {
+                        if let Ok(mv) = serde_json::from_str::<MoveResponse>(&body) {
+                            println!(
+                                "[tick {}] Walked to '{}' ({:?} mm)",
+                                mv.tick, zone_name, mv.position_mm
+                            );
+                        }
+                    }
+                    Ok((st, body)) => println!("move failed ({st}): {body}"),
+                    Err(e) => println!("move error: {e}"),
+                }
+            } else {
+                println!("unknown zone '{zone_name}' (try: courtyard | hearth | terrace | alcove | doorway)");
+            }
+        } else if let Some(rest) = line.strip_prefix("/move ") {
+            let nums: Vec<i32> = rest
+                .split_whitespace()
+                .filter_map(|t| t.parse::<i32>().ok())
+                .collect();
+            if nums.len() >= 2 {
+                let req = serde_json::json!({
+                    "position_mm": [nums[0] * 100, 8_000, nums[1] * 100]
+                })
+                .to_string();
+                match http_json_request(addr, "POST", "/api/move", Some(&req)) {
+                    Ok((200, body)) => println!("{body}"),
+                    Ok((st, body)) => println!("move failed ({st}): {body}"),
+                    Err(e) => println!("move error: {e}"),
+                }
+            } else {
+                println!("usage: /move <x_dm> <z_dm>");
+            }
+        } else if let Some(rest) = line.strip_prefix("/point ") {
+            if let Ok(oid) = rest.trim().parse::<u8>() {
+                if oid < 27 {
+                    let target = gallery_object_center_mm(oid);
+                    let req = serde_json::json!({ "target_mm": target }).to_string();
+                    match http_json_request(addr, "POST", "/api/point", Some(&req)) {
+                        Ok((200, body)) => {
+                            if let Ok(pt) = serde_json::from_str::<PointResponse>(&body) {
+                                println!(
+                                    "[tick {}] Pointed at {}",
+                                    pt.tick,
+                                    pt.hit.object_label.as_deref().unwrap_or("none")
+                                );
+                                for l in &pt.resident_los {
+                                    println!(
+                                        "  resident {} | sees_speaker={} sees_referent={} dual_los={}",
+                                        l.resident_id,
+                                        l.sees_speaker_gesture,
+                                        l.sees_referent,
+                                        l.dual_los_clear
+                                    );
+                                }
+                            }
+                        }
+                        Ok((st, body)) => println!("point failed ({st}): {body}"),
+                        Err(e) => println!("point error: {e}"),
+                    }
+                } else {
+                    println!("artifact id must be in 0..26");
+                }
+            } else {
+                println!("usage: /point <0..26>");
+            }
+        } else if let Some(rest) = line.strip_prefix("/query ").or_else(|| line.strip_prefix("/ask "))
+        {
+            if let Ok(oid) = rest.trim().parse::<u8>() {
+                if oid < 27 {
+                    let target = gallery_object_center_mm(oid);
+                    let req = serde_json::json!({ "text": "", "point_target_mm": target }).to_string();
+                    match http_json_request(addr, "POST", "/api/talk", Some(&req)) {
+                        Ok((200, body)) => {
+                            if let Ok(tr) = serde_json::from_str::<TalkResponse>(&body) {
+                                format_talk_response(&tr);
+                            }
+                        }
+                        Ok((st, body)) => println!("query failed ({st}): {body}"),
+                        Err(e) => println!("query error: {e}"),
+                    }
+                } else {
+                    println!("artifact id must be in 0..26");
+                }
+            } else {
+                println!("usage: /query <0..26>");
+            }
+        } else if let Some(rest) = line.strip_prefix("/teach ") {
+            let mut parts = rest.splitn(2, char::is_whitespace);
+            let oid_s = parts.next().unwrap_or("");
+            let words_s = parts.next().unwrap_or("").trim();
+            if let Ok(oid) = oid_s.parse::<u8>() {
+                if oid < 27 && !words_s.is_empty() {
+                    let target = gallery_object_center_mm(oid);
+                    let req = serde_json::json!({
+                        "text": words_s,
+                        "point_target_mm": target
+                    })
+                    .to_string();
+                    match http_json_request(addr, "POST", "/api/talk", Some(&req)) {
+                        Ok((200, body)) => {
+                            if let Ok(tr) = serde_json::from_str::<TalkResponse>(&body) {
+                                format_talk_response(&tr);
+                            }
+                        }
+                        Ok((st, body)) => println!("teach failed ({st}): {body}"),
+                        Err(e) => println!("teach error: {e}"),
+                    }
+                } else {
+                    println!("usage: /teach <0..26> <1..3 words>");
+                }
+            } else {
+                println!("usage: /teach <0..26> <1..3 words>");
+            }
+        } else if line == "/chatter" || line.starts_with("/chatter ") || line == "/listen" {
+            let rounds = line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(1);
+            let req = serde_json::json!({ "rounds": rounds }).to_string();
+            match http_json_request(addr, "POST", "/api/chatter", Some(&req)) {
+                Ok((200, body)) => {
+                    if let Ok(ch) = serde_json::from_str::<ChatterResponse>(&body) {
+                        if ch.exchanges.is_empty() {
+                            println!("[tick {}] No resident spoke aloud yet (teach or load checkpoints first).", ch.tick);
+                        } else {
+                            for ex in &ch.exchanges {
+                                println!(
+                                    "[tick {}] {} -> {} (dist={}mm, wall={}‰, {} uJ, heard={}): \"{}\" | reply: \"{}\"",
+                                    ex.tick,
+                                    ex.speaker_name,
+                                    ex.listener_name,
+                                    ex.distance_mm,
+                                    ex.wall_transmission_permille,
+                                    ex.received_energy_uj,
+                                    ex.heard,
+                                    ex.emitted_transcript,
+                                    ex.listener_reply_transcript
+                                );
+                            }
+                        }
+                    }
+                }
+                Ok((st, body)) => println!("chatter failed ({st}): {body}"),
+                Err(e) => println!("chatter error: {e}"),
+            }
+        } else if line == "/sleep" || line.starts_with("/sleep ") {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            let ticks = parts.get(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(4);
+            let resident_id = parts.get(2).and_then(|s| s.parse::<u32>().ok());
+            let req = serde_json::json!({ "ticks": ticks, "resident_id": resident_id }).to_string();
+            match http_json_request(addr, "POST", "/api/sleep", Some(&req)) {
+                Ok((200, body)) => {
+                    if let Ok(sr) = serde_json::from_str::<SleepResponse>(&body) {
+                        for r in &sr.reports {
+                            println!(
+                                "[tick {}] Resident {} slept {} ticks | replayed={} | assoc={} | prototypes={}",
+                                sr.tick,
+                                r.resident_id,
+                                r.sleep_ticks,
+                                r.episodes_replayed,
+                                r.associations_consolidated,
+                                r.prototype_clusters
+                            );
+                        }
+                    }
+                }
+                Ok((st, body)) => println!("sleep failed ({st}): {body}"),
+                Err(e) => println!("sleep error: {e}"),
+            }
+        } else if let Some(rest) = line.strip_prefix("/scroll ") {
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            let req = match parts.first().copied() {
+                Some("read") | Some("list") => serde_json::json!({ "action": "read" }).to_string(),
+                Some("write") | Some("inscribe") => {
+                    let word = parts.get(1).and_then(|s| s.parse::<i32>().ok()).unwrap_or(1);
+                    serde_json::json!({ "action": "inscribe", "payload": [word] }).to_string()
+                }
+                _ => {
+                    println!("usage: /scroll read | /scroll write <i32>");
+                    print!("village> ");
+                    let _ = stdout.flush();
+                    continue;
+                }
+            };
+            match http_json_request(addr, "POST", "/api/scroll", Some(&req)) {
+                Ok((200, body)) => println!("{body}"),
+                Ok((st, body)) => println!("scroll failed ({st}): {body}"),
+                Err(e) => println!("scroll error: {e}"),
+            }
+        } else if line == "/save" || line.starts_with("/save ") {
+            let dir = line.split_whitespace().nth(1).map(|s| s.to_string());
+            let req = serde_json::json!({ "dir": dir }).to_string();
+            match http_json_request(addr, "POST", "/api/checkpoint/save", Some(&req)) {
+                Ok((200, body)) => {
+                    if let Ok(cp) = serde_json::from_str::<CheckpointResponse>(&body) {
+                        println!("Saved {} checkpoints to {}:", cp.checkpoints.len(), cp.dir);
+                        for c in &cp.checkpoints {
+                            println!(
+                                "  [{}] {} -> {} ({} bytes, hash={})",
+                                c.resident_id,
+                                c.resident_name,
+                                c.path,
+                                c.checkpoint_bytes,
+                                c.state_hash_hex
+                            );
+                        }
+                    }
+                }
+                Ok((st, body)) => println!("save failed ({st}): {body}"),
+                Err(e) => println!("save error: {e}"),
+            }
+        } else if line == "/load" || line.starts_with("/load ") {
+            let dir = line.split_whitespace().nth(1).map(|s| s.to_string());
+            let req = serde_json::json!({ "dir": dir }).to_string();
+            match http_json_request(addr, "POST", "/api/checkpoint/load", Some(&req)) {
+                Ok((200, body)) => {
+                    if let Ok(cp) = serde_json::from_str::<CheckpointResponse>(&body) {
+                        println!("Loaded {} checkpoints from {}:", cp.checkpoints.len(), cp.dir);
+                        for c in &cp.checkpoints {
+                            println!(
+                                "  [{}] {} (vocab={}, turns={}, sleep={}, hash={})",
+                                c.resident_id,
+                                c.resident_name,
+                                c.heard_vocab_size,
+                                c.teaching_turns,
+                                c.sleep_cycles,
+                                c.state_hash_hex
+                            );
+                        }
+                    }
+                }
+                Ok((st, body)) => println!("load failed ({st}): {body}"),
+                Err(e) => println!("load error: {e}"),
+            }
+        } else if line.starts_with('/') {
+            println!("unknown command '{line}' (type /help)");
+        } else {
+            let req = serde_json::json!({ "text": line, "use_last_point": true }).to_string();
+            match http_json_request(addr, "POST", "/api/talk", Some(&req)) {
+                Ok((200, body)) => {
+                    if let Ok(tr) = serde_json::from_str::<TalkResponse>(&body) {
+                        format_talk_response(&tr);
+                    }
+                }
+                Ok((st, body)) => println!("talk failed ({st}): {body}"),
+                Err(e) => println!("talk error: {e}"),
+            }
+        }
+
+        print!("village> ");
+        let _ = stdout.flush();
+    }
+
+    if let Some(dir) = auto_save_dir {
+        let req = serde_json::json!({ "dir": dir.display().to_string() }).to_string();
+        if let Ok((200, _)) = http_json_request(addr, "POST", "/api/checkpoint/save", Some(&req)) {
+            println!("Auto-saved village checkpoints to {}.", dir.display());
+        }
+    }
+}
+
 pub fn run_dialogue_cli(args: &[String]) -> ExitCode {
     let mut bind_addr = "127.0.0.1:8787".to_string();
     let mut seed: u64 = 0xD1A1_2026;
     let mut self_check = false;
     let mut use_gpu = false;
+    let mut village_mode = false;
+    let mut repl_mode = false;
+    let mut open_room = false;
+    let mut soundproof_wall = false;
+    let mut scale = MindScalePreset::Default3M;
+    let mut checkpoint_dir: Option<PathBuf> = None;
     let mut oracle_bin: Option<PathBuf> = None;
 
     let mut i = 0;
@@ -303,14 +1119,18 @@ pub fn run_dialogue_cli(args: &[String]) -> ExitCode {
         match args[i].as_str() {
             "-h" | "--help" => {
                 eprintln!(
-                    "usage: wrela dialogue [--bind 127.0.0.1:8787] [--seed N] [--check] [--gpu] [--oracle BIN]\n\
+                    "usage: wrela dialogue [--village] [--bind 127.0.0.1:8787] [--seed N] [--scale 3m|4m|16m]\n\
+                     \x20                     [--checkpoint-dir DIR] [--repl] [--open] [--soundproof]\n\
+                     \x20                     [--check] [--gpu] [--oracle BIN]\n\
                      Launches the live HTTP/JSON + SSE DialogueSessionServer backed by REAL COMPILED\n\
-                     cartridges/showcase/DialogueFrontier.Wrela (Wasmtime) and the 3.25M-parameter\n\
-                     pure-integer RealMindDialogueResident (AgentMindV2).\n\
-                     Pass --gpu to attach RealMindGpuResident directly via MoeLayerDispatcher\n\
-                     (wrela_gpu::mind_gpu) so Top-2 2*E8 MoE matvecs run natively on GPU\n\
-                     with zero duplicate CPU execution, live on_expert_updated VRAM sync,\n\
-                     and fail-closed startup 0-LSB hardware certification."
+                     Wrela cartridges (Wasmtime) and genuine pure-integer AgentMindV2 residents.\n\
+                     Default: single-room cartridges/showcase/DialogueFrontier.Wrela.\n\
+                     --village: mounts multi-resident cartridges/showcase/VillageDialogue.Wrela\n\
+                     with 3 embodied residents (hearth_keeper, mill_observer, alcove_archivist),\n\
+                     CRC32-verified .wmind checkpoint load/save, resident-to-resident acoustics,\n\
+                     physical WaveScroll shelf, and optional interactive terminal --repl.\n\
+                     Pass --gpu to attach isolated per-resident RealMindGpuResident VRAM slabs\n\
+                     with fail-closed 0-LSB hardware certification."
                 );
                 return ExitCode::SUCCESS;
             }
@@ -330,6 +1150,28 @@ pub fn run_dialogue_cli(args: &[String]) -> ExitCode {
                 };
                 seed = s;
             }
+            "--scale" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("error: --scale requires 3m, 4m, or 16m");
+                    return ExitCode::from(2);
+                };
+                match MindScalePreset::parse(v) {
+                    Ok(p) => scale = p,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--checkpoint-dir" => {
+                i += 1;
+                let Some(p) = args.get(i) else {
+                    eprintln!("error: --checkpoint-dir requires a directory path");
+                    return ExitCode::from(2);
+                };
+                checkpoint_dir = Some(PathBuf::from(p));
+            }
             "--oracle" => {
                 i += 1;
                 let Some(p) = args.get(i) else {
@@ -337,6 +1179,18 @@ pub fn run_dialogue_cli(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 };
                 oracle_bin = Some(PathBuf::from(p));
+            }
+            "--village" => {
+                village_mode = true;
+            }
+            "--repl" => {
+                repl_mode = true;
+            }
+            "--open" => {
+                open_room = true;
+            }
+            "--soundproof" => {
+                soundproof_wall = true;
             }
             "--check" => {
                 self_check = true;
@@ -351,6 +1205,27 @@ pub fn run_dialogue_cli(args: &[String]) -> ExitCode {
             }
         }
         i += 1;
+    }
+
+    if village_mode {
+        return run_village_dialogue_cli(
+            &bind_addr,
+            seed,
+            scale,
+            checkpoint_dir.or_else(|| {
+                if self_check {
+                    None
+                } else {
+                    auto_discover_village_checkpoint_dir()
+                }
+            }),
+            oracle_bin.as_deref(),
+            use_gpu,
+            !open_room,
+            soundproof_wall,
+            self_check,
+            repl_mode,
+        );
     }
 
     let compiled = match compile_dialogue_frontier(oracle_bin.as_deref()) {
@@ -464,6 +1339,177 @@ pub fn run_dialogue_cli(args: &[String]) -> ExitCode {
             ]
         })
     );
+
+    if repl_mode {
+        run_interactive_repl(server.local_addr(), None);
+        server.shutdown();
+        return ExitCode::SUCCESS;
+    }
+
+    let keep_running = Arc::new(AtomicBool::new(true));
+    while keep_running.load(Ordering::Acquire) {
+        thread::sleep(Duration::from_millis(250));
+    }
+    server.shutdown();
+    ExitCode::SUCCESS
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_village_dialogue_cli(
+    bind_addr: &str,
+    seed: u64,
+    scale: MindScalePreset,
+    checkpoint_dir: Option<PathBuf>,
+    oracle_bin: Option<&Path>,
+    use_gpu: bool,
+    wall_present: bool,
+    soundproof_wall: bool,
+    self_check: bool,
+    repl_mode: bool,
+) -> ExitCode {
+    let compiled = match compile_village_dialogue(oracle_bin) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: failed to compile VillageDialogue.Wrela: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let (gpu_engine, backend_label, adapter_name) = if use_gpu {
+        let ctx = match GpuContext::acquire() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("error: wrela dialogue --village --gpu failed to acquire GPU adapter: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        let engine = match MindGpuEngine::new(ctx) {
+            Ok(e) => Arc::new(e),
+            Err(e) => {
+                eprintln!(
+                    "error: wrela dialogue --village --gpu failed to initialize MindGpuEngine: {e}"
+                );
+                return ExitCode::from(1);
+            }
+        };
+        let label = format!(
+            "{}-mind-gpu",
+            engine.context().info.backend.to_ascii_lowercase()
+        );
+        let adapter = Some(engine.context().info.name.clone());
+        (Some(engine), label, adapter)
+    } else {
+        (None, "cpu".to_string(), None)
+    };
+
+    let specs = default_village_resident_specs();
+    let mut residents = Vec::with_capacity(specs.len());
+    for (idx, spec) in specs.iter().enumerate() {
+        let r_seed = seed ^ ((idx as u64).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut r = VillageMindResident::new(spec.resident_id, &spec.name, scale.mind_config(r_seed));
+        if let Some(ref dir) = checkpoint_dir {
+            let ckpt_path = dir.join(&spec.checkpoint_filename);
+            if ckpt_path.exists() {
+                if let Err(e) = r.load_from_file(&ckpt_path) {
+                    eprintln!(
+                        "error: failed to load checkpoint {}: {e}",
+                        ckpt_path.display()
+                    );
+                    return ExitCode::from(1);
+                }
+            }
+        }
+        if let Some(ref engine) = gpu_engine {
+            if let Err(e) = r.attach_gpu_engine(Arc::clone(engine)) {
+                eprintln!(
+                    "error: wrela dialogue --village --gpu failed 0-LSB certification for resident {}: {e}",
+                    spec.resident_id
+                );
+                return ExitCode::from(1);
+            }
+        }
+        residents.push(r);
+    }
+    let acc = residents[0].accounting();
+
+    let cfg = WrelaDialogueConfig {
+        wall_present,
+        soundproof_wall,
+        energy_override_mj: None,
+    };
+    let backend = match WrelaVillageSessionBackend::new(
+        &compiled,
+        cfg,
+        residents,
+        checkpoint_dir.clone(),
+    ) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("error: failed to instantiate VillageDialogue.Wrela backend: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let summaries = backend.resident_summaries();
+    let gpu_handles = backend.gpu_telemetry_handles();
+    let server = match DialogueSessionServer::start(bind_addr, Box::new(backend)) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: failed to start wrela dialogue --village server on {bind_addr}: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    if self_check {
+        return run_village_self_check(
+            server,
+            acc,
+            use_gpu,
+            backend_label,
+            scale.label(),
+            checkpoint_dir,
+            gpu_handles,
+        );
+    }
+
+    println!(
+        "{}",
+        serde_json::json!({
+            "service": "wrela-real-mind-village-dialogue",
+            "physics_backend": VILLAGE_PHYSICS_BACKEND_LABEL,
+            "cartridge": compiled.cartridge_name,
+            "url": server.base_url(),
+            "resident_count": summaries.len(),
+            "residents": summaries,
+            "scale": scale.label(),
+            "gpu": use_gpu,
+            "backend": backend_label,
+            "execution_mode": if use_gpu { GPU_DIALOGUE_EXECUTION_MODE } else { "cpu" },
+            "adapter": adapter_name,
+            "learned_params_per_resident": acc.total_learned_params,
+            "checkpoint_dir": checkpoint_dir.as_ref().map(|p| p.display().to_string()),
+            "endpoints": [
+                "GET /api/health",
+                "GET /api/state",
+                "GET /api/village",
+                "GET /api/events?since=0",
+                "POST /api/move",
+                "POST /api/look",
+                "POST /api/point",
+                "POST /api/talk",
+                "POST /api/chatter",
+                "POST /api/sleep",
+                "POST /api/scroll",
+                "POST /api/checkpoint/save",
+                "POST /api/checkpoint/load"
+            ]
+        })
+    );
+
+    if repl_mode {
+        run_interactive_repl(server.local_addr(), checkpoint_dir.as_deref());
+        server.shutdown();
+        return ExitCode::SUCCESS;
+    }
 
     let keep_running = Arc::new(AtomicBool::new(true));
     while keep_running.load(Ordering::Acquire) {
