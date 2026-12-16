@@ -1,0 +1,84 @@
+// Phase 41 (Sec 4.4.4-Sec 4.4.5) Pure-Integer Full-E8 Sparse MoE Ordered Recurrent
+// Backbone, Awake Local E-Prop, Q15 Newton-Schulz Orthogonalization, and
+// Private Evidence-Grounded Draft Verification (zero offline pretraining).
+module PredLang {
+  // Ordered integer selective SSM state update enforcing proved S4 bounds:
+  // 0 <= A_q15 <= 32700, widened intermediates, saturated i16 output.
+  step ssm_step_q15(h: i32, u: i32, a_q15: i32, b_q15: i32) -> i32 {
+    let a = clamp(a_q15, 0, 32700);
+    let b = clamp(b_q15, -32700, 32700);
+    let rec = (clamp(h, -32768, 32767) * a) >> 15;
+    let drv = (clamp(u, -32768, 32767) * b) >> 15;
+    clamp(rec + drv, -32768, 32767)
+  }
+
+  // Exact awake e-prop eligibility trace: e' = floor(7e / 8) + inp.
+  // Multiplying by 7 before arithmetic shift by 3 avoids the -1>>3 retention bug.
+  step eprop_trace(e: i32, inp: i32) -> i32 {
+    let decayed = (clamp(e, -32768, 32767) * 7) >> 3;
+    clamp(decayed + clamp(inp, -8192, 8192), -32768, 32767)
+  }
+
+  // Top-2 Sparse MoE routing across 4 experts (50% active sparsity).
+  // Packs: bits[0..1] = best, bits[2..3] = second, bits[4..11] = w0_q8,
+  // bits[12..19] = w1_q8 with w0_q8 + w1_q8 == 256.
+  step moe_top2_route(s0: i32, s1: i32, s2: i32, s3: i32) -> i32 {
+    let a0 = max(1, abs(s0));
+    let a1 = max(1, abs(s1));
+    let a2 = max(1, abs(s2));
+    let a3 = max(1, abs(s3));
+    let best = if a0 >= a1 && a0 >= a2 && a0 >= a3 { 0 }
+      else { if a1 >= a2 && a1 >= a3 { 1 }
+      else { if a2 >= a3 { 2 } else { 3 } } };
+    let v0 = if best == 0 { 0 } else { a0 };
+    let v1 = if best == 1 { 0 } else { a1 };
+    let v2 = if best == 2 { 0 } else { a2 };
+    let v3 = if best == 3 { 0 } else { a3 };
+    let second = if v0 >= v1 && v0 >= v2 && v0 >= v3 { 0 }
+      else { if v1 >= v2 && v1 >= v3 { 1 }
+      else { if v2 >= v3 { 2 } else { 3 } } };
+    let bval = if best == 0 { a0 } else { if best == 1 { a1 } else { if best == 2 { a2 } else { a3 } } };
+    let sval = if second == 0 { a0 } else { if second == 1 { a1 } else { if second == 2 { a2 } else { a3 } } };
+    let denom = max(1, bval + sval);
+    let w0 = clamp((bval << 8) / denom, 128, 255);
+    let w1 = 256 - w0;
+    best | (second << 2) | (w0 << 4) | (w1 << 12)
+  }
+
+  // Combine only the 2 selected active experts (zero computation from inactive experts).
+  step moe_dispatch4(route: i32, e0: i32, e1: i32, e2: i32, e3: i32) -> i32 {
+    let best = route & 3;
+    let second = (route >> 2) & 3;
+    let w0 = (route >> 4) & 255;
+    let w1 = (route >> 12) & 255;
+    let y0 = if best == 0 { e0 } else { if best == 1 { e1 } else { if best == 2 { e2 } else { e3 } } };
+    let y1 = if second == 0 { e0 } else { if second == 1 { e1 } else { if second == 2 { e2 } else { e3 } } };
+    clamp((y0 * w0 + y1 * w1) >> 8, -32768, 32767)
+  }
+
+  // Pure-integer Q15 Newton-Schulz orthogonalization step: X_{k+1} = X_k * (3/2 - 1/2 * ||X||^2).
+  // Handles zero norm safely.
+  step newton_schulz_q15(x_q15: i32, norm2_q15: i32) -> i32 {
+    if norm2_q15 <= 0 { 0 } else {
+      let scale = clamp(49152 - (clamp(norm2_q15, 0, 65535) >> 1), -32768, 49152);
+      clamp((clamp(x_q15, -32768, 32767) * scale) >> 15, -32768, 32767)
+    }
+  }
+
+  // Doubled Huber integer loss for collapse-tested latent JEPA objective (Sec 4.4.5):
+  // e^2 when |e| <= delta, else 2*delta*|e| - delta^2.
+  step huber_doubled(err: i32, delta: i32) -> i32 {
+    let d = max(1, clamp(delta, 1, 1024));
+    let ae = clamp(abs(err), 0, 4096);
+    if ae <= d { ae * ae } else { 2 * d * ae - d * d }
+  }
+
+  // Grounded draft verifier (Sec 4.4.4 item 7): asserts ONLY when private htable8
+  // holds supporting witnessed evidence and certainty respects apophatic ceiling.
+  // Returns 1 = grounded assertion, 0 = honest uncertainty / question.
+  step verify_draft_grounding(claim_key: i32, bank: htable8, certainty_q15: i32) -> i32 {
+    let supported = ht8_status(bank, claim_key) == 1;
+    let calibrated = certainty_q15 >= 16384 && certainty_q15 <= 31129;
+    if supported && calibrated { 1 } else { 0 }
+  }
+}

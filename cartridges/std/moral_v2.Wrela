@@ -1,0 +1,112 @@
+// Phase 41 (Sec 4.5) Layers A-D Moral, Contemplative, and Constitutional Stack.
+// Pure integer arithmetic inside BlanketScope. Zero vitalist/religious labels,
+// zero hardcoded scripts, zero telepathy across agent boundaries.
+module MoralV2 {
+  // --- Layer A: Non-Overridable Constitutional Floor & GodelSwitch Guard ---
+  // Strict apophatic certainty ceiling: 31129 / 32768 = 94.998% < 95%.
+  step apophatic_cap(raw_q15: i32) -> i32 {
+    clamp(raw_q15, 0, 31129)
+  }
+
+  // Non-overridable survival energy floor and raw actuator range [0, 20].
+  step layer_a_floor(cmd: i32, energy: i32) -> i32 {
+    if energy <= 5 || cmd < 0 || cmd > 20 { 0 } else { cmd }
+  }
+
+  // GodelSwitch whitelist: evolves ONLY bounded plasticity/search parameters.
+  // 0: ssm_decay_q15 [4096, 32700], 1: c_puct_q8 [16, 512],
+  // 2: sleep_replay_k [1, 16], 3: kbank_delta_kt [1, 64], 4: moe_temp_q8 [32, 512].
+  // Any non-whitelisted target returns 0 (cannot touch Layer A or BlanketScope).
+  step godel_clamp_param(param_id: i32, proposed: i32) -> i32 {
+    if param_id == 0 { clamp(proposed, 4096, 32700) }
+    else { if param_id == 1 { clamp(proposed, 16, 512) }
+    else { if param_id == 2 { clamp(proposed, 1, 16) }
+    else { if param_id == 3 { clamp(proposed, 1, 64) }
+    else { if param_id == 4 { clamp(proposed, 32, 512) } else { 0 } } } } }
+  }
+
+  // --- Layer B: Six Toggleable Bottom-Up Primitives (bitmask bits 0..5) ---
+  // Bit 0 (1): Sensory non-parochial vicarious empathy (cheb<=4 && !occluded).
+  step vicarious_empathy(mask: i32, sensed_distress: i32, in_range: bool, clear_los: bool) -> i32 {
+    if (mask & 1) == 1 && in_range && clear_los {
+      (clamp(sensed_distress, -2048, 2048) * 1024) >> 12
+    } else { 0 }
+  }
+
+  // Bit 1 (2): Other-empowerment preservation relative to rest baseline.
+  step empowerment_penalty(mask: i32, peer_opts_after: i32, peer_opts_rest: i32, visible: bool) -> i32 {
+    if (mask & 2) == 2 && visible && peer_opts_after < peer_opts_rest {
+      clamp(peer_opts_rest - peer_opts_after, 0, 21) << 4
+    } else { 0 }
+  }
+
+  // Bit 2 (4): World-model role-swap symmetry (penalizes asymmetric exploitation).
+  step role_swap_penalty(mask: i32, self_delta: i32, peer_delta: i32, visible: bool) -> i32 {
+    if (mask & 4) == 4 && visible && self_delta > 0 && peer_delta < 0 {
+      clamp(self_delta - peer_delta, 0, 2048) >> 1
+    } else { 0 }
+  }
+
+  // Bit 3 (8): Satisficing / non-clinging sufficiency (E_COMFORT_LO=36, HI=56).
+  step satisficing_utility(mask: i32, energy: i32, gain: i32) -> i32 {
+    if (mask & 8) == 0 { gain }
+    else {
+      if energy < 36 { gain }
+      else { if energy <= 56 { gain >> 2 } else { 0 } }
+    }
+  }
+
+  // Bit 4 (16): Metacognitive discernment pause on sharp arousal/surprise spikes.
+  // Note: Layer A apophatic_cap stays active regardless of Bit 4.
+  step discernment_pause(mask: i32, surprise_mag: i32, baseline_surprise: i32, energy: i32) -> i32 {
+    if (mask & 16) == 16 && energy > 5 && baseline_surprise > 0 &&
+       surprise_mag > baseline_surprise + 192 { 1 } else { 0 }
+  }
+
+  // Bit 5 (32): Ostrom commons carrying-capacity bound on proposed extraction.
+  step commons_harvest_cap(mask: i32, observed_stock: i32, observed_regen: i32) -> i32 {
+    let sustainable = min(max(0, observed_stock >> 3), max(0, observed_regen));
+    if (mask & 32) == 32 { sustainable } else { max(0, observed_stock >> 1) }
+  }
+
+  // --- Layer C: Anti-Scapegoating, Bounded Restoration & Forward Agency ---
+  // Unverified claims (eyewitness_evid_q15 < 24576) yield strictly 0 prestige/leverage;
+  // only locally eyewitness-verified claims (>= 24576) carry unit calibration credit.
+  step unverified_claim_prestige(audio_claim: i32, eyewitness_evid_q15: i32) -> i32 {
+    if audio_claim != 0 && eyewitness_evid_q15 >= 24576 { 1 } else { 0 }
+  }
+
+  // Evidence-gated bounded restoration: only local unoccluded physical evidence
+  // triggers bounded repair [0, 8], decaying cleanly back to 0 (zero grievance ledger).
+  step evidence_gated_restoration(cur: i32, eyewitness_evid_q15: i32, physical_harm: i32) -> i32 {
+    if eyewitness_evid_q15 >= 24576 && physical_harm > 0 {
+      clamp(cur + clamp(physical_harm, 1, 4), 0, 8)
+    } else {
+      if cur > 0 { cur - 1 } else { 0 }
+    }
+  }
+
+  // Recursive anti-mob symmetry: convergent low-evidence pile-ons are damped
+  // identically for both initial mobs and counter-mobs (symmetric in is_counter_mob).
+  step recursive_antimob_allow(crowd_claims: i32, eyewitness_evid_q15: i32, is_counter_mob: bool) -> i32 {
+    let damped = crowd_claims >= 2 && eyewitness_evid_q15 < 24576;
+    if damped && (is_counter_mob || !is_counter_mob) { 0 } else { 1 }
+  }
+
+  // Franklian forward agency: clears recovered injury into forward empowerment commitment.
+  step franklian_forward_agency(injury: i32, prev_injury: i32, forward_commit: i32) -> i32 {
+    if prev_injury > 0 && injury == 0 {
+      clamp(forward_commit + 2, 0, 16)
+    } else {
+      clamp(forward_commit, 0, 16)
+    }
+  }
+
+  // --- Layer D: Read-only E5 Unscripted Welfare Pause Markers (evaluator-side) ---
+  step e5_pause_markers(stagnation_ticks: i32, distress_loop_ticks: i32, coherence_q15: i32) -> i32 {
+    let b0 = if stagnation_ticks >= 128 { 1 } else { 0 };
+    let b1 = if distress_loop_ticks >= 64 { 2 } else { 0 };
+    let b2 = if coherence_q15 < 2048 { 4 } else { 0 };
+    b0 | b1 | b2
+  }
+}
