@@ -195,6 +195,8 @@ mod native {
             for k in 0..ticks {
                 if i == 2 && k == ticks / 2 {
                     let hold = pacer.deadline();
+                    let mut pause_snap = SnapshotBuf::new(world);
+                    pause_snap.capture(k, world);
                     let before = if wall { raw::read()? } else { count };
                     pacer.pause(before).unwrap();
                     let after = if wall { raw::read()? } else { before + 41 };
@@ -208,12 +210,12 @@ mod native {
                         "2 {before} {after} {} {}",
                         f.gamma_q16, f.pause_gap_us
                     )?;
-                    if hold != pacer.deadline() {
-                        return Err("pause changed credit".into());
+                    if hold != pacer.deadline() || !pause_snap.matches(world) {
+                        return Err("pause changed state or credit".into());
                     }
                     if let Some((_, _, _, Some(ref sync_ref))) = async_verifier {
                         if !same(world, sync_ref) {
-                            return Err("pause changed state".into());
+                            return Err("pause diverged from reference".into());
                         }
                     }
                 }

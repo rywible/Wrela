@@ -78,7 +78,8 @@ module Geology {
     let surface_y = 11 + (hill >> 1);
     let fault_plane = abs(2 * gx - gz + (gy >> 1) - (key_lo & 15));
     let vein_noise = noise(gx + gy * 7, gz - gy * 3, key_hi);
-    let band = (gy * 3 + gx + (gz >> 1) + (key_lo & 31)) >> 2;
+    let mix = noise(gx, gz, key_lo ^ key_hi);
+    let band = (gy * 3 + gx + (gz >> 1) + (key_lo & 31) + (mix & 7)) >> 2;
     if gy > surface_y { 6 } else {
       if gy <= 1 { 0 } else {
         if fault_plane <= 1 && vein_noise < 782 { 5 } else {
