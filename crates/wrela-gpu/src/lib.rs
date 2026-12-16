@@ -29,8 +29,9 @@ pub use host::{
 };
 pub use mind_gpu::{
     dense_matvec_cpu_ref, eprop_outer_update_cpu_ref, moe_topk_matvec_cpu_ref,
-    pack_all_experts_i8_row_major, pack_expert_i8_row_major, AgentSlabSpec, AgentWeightSlab,
-    EpropUpdateConfig, MindGpuBenchReport, MindGpuEngine, MindGpuUpdateBenchReport, MoeTopKRoute,
+    pack_all_experts_i8_row_major, pack_e8_codes_i8, pack_e8_scales_u16, pack_expert_i8_row_major,
+    AgentSlabSpec, AgentWeightSlab, E8BlockSlab, EpropUpdateConfig, MindGpuBenchReport,
+    MindGpuEngine, MindGpuUpdateBenchReport, MoeTopKRoute, MIND_E8_MATVEC_WGSL,
     MIND_EPROP_UPDATE_WGSL, MIND_K_LANES, MIND_MAX_TOP_K, MIND_MOE_MATVEC_WGSL, MIND_ROWS_PER_WG,
     MIND_TILE_K,
 };

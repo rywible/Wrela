@@ -510,6 +510,243 @@ impl EpropUpdateConfig {
     }
 }
 
+/// Certified pure-integer batched `2*E8` block-scaled Q12 MatVec shader (ZERO FLOATS).
+///
+/// Exact 0-LSB match to `wrela_host::real_mind::backbone::E8QuantizedMatrix::matvec_q12`:
+/// - `weights_e8`: `[num_experts, out_dim, in_dim / 8]` of `vec2<u32>` (8 packed `i8` codes/block).
+/// - `scales_u16`: packed `u16` Q10 block scales (2 scales per `u32`).
+/// - `biases`: `[num_experts, out_dim]` sign-extended `i16` Q12 biases (`acc_init = bias << 11`).
+/// - `input_x`: `[batch_size, in_dim]` Q12 `i32` activations.
+/// - `batch_experts`: `[batch_size]` expert IDs (`< num_experts`).
+/// - `output_y`: `[batch_size, out_dim]` Q12 `i32` clamped to `[-65536, 65536]` (optional ReLU).
+/// Workgroup SRAM: `512 × 4B = 2,048 B` (`<= 16 KiB` AuditWGSL cap); 6 storage buffers (`<= 8`).
+pub const MIND_E8_MATVEC_WGSL: &str = r#"
+// Pure-integer batched 2*E8 block-scaled Q12 MatVec (ZERO FLOATS)
+
+struct I64 {
+    lo: u32,
+    hi: i32,
+};
+
+struct E8Uniform {
+    dims0: vec4<u32>, // x=out_dim, y=in_dim, z=row_blocks (in_dim/8), w=num_experts
+    dims1: vec4<u32>, // x=batch_size, y=apply_relu (0 or 1), z=0, w=0
+};
+
+@group(0) @binding(0) var<storage, read> weights_e8 : array<vec2<u32>>;
+@group(0) @binding(1) var<storage, read> scales_u16 : array<u32>;
+@group(0) @binding(2) var<storage, read> biases : array<i32>;
+@group(0) @binding(3) var<storage, read> input_x : array<i32>;
+@group(0) @binding(4) var<storage, read> batch_experts : array<u32>;
+@group(0) @binding(5) var<uniform> e8_cfg : E8Uniform;
+@group(0) @binding(6) var<storage, read_write> output_y : array<i32>;
+
+var<workgroup> shared_x : array<i32, 512>;
+
+fn i64_from_i32(v: i32) -> I64 {
+    return I64(bitcast<u32>(v), v >> 31u);
+}
+
+fn i64_add(a: I64, b: I64) -> I64 {
+    let lo = a.lo + b.lo;
+    let carry = select(0i, 1i, lo < a.lo);
+    return I64(lo, a.hi + b.hi + carry);
+}
+
+fn i64_neg(a: I64) -> I64 {
+    let nlo = (~a.lo) + 1u;
+    let carry = select(0i, 1i, nlo == 0u);
+    return I64(nlo, (~a.hi) + carry);
+}
+
+fn u64_mul_u32(a: u32, b: u32) -> I64 {
+    let a0 = a & 0xFFFFu;
+    let a1 = a >> 16u;
+    let b0 = b & 0xFFFFu;
+    let b1 = b >> 16u;
+    let p00 = a0 * b0;
+    let p01 = a0 * b1;
+    let p10 = a1 * b0;
+    let p11 = a1 * b1;
+    let mid = (p00 >> 16u) + (p01 & 0xFFFFu) + (p10 & 0xFFFFu);
+    let lo = (p00 & 0xFFFFu) | ((mid & 0xFFFFu) << 16u);
+    let hi_u = p11 + (p01 >> 16u) + (p10 >> 16u) + (mid >> 16u);
+    return I64(lo, bitcast<i32>(hi_u));
+}
+
+fn i64_mul_i32(a: i32, b: i32) -> I64 {
+    let neg_a = a < 0i;
+    let neg_b = b < 0i;
+    let ua = select(bitcast<u32>(a), (~bitcast<u32>(a)) + 1u, neg_a);
+    let ub = select(bitcast<u32>(b), (~bitcast<u32>(b)) + 1u, neg_b);
+    let prod = u64_mul_u32(ua, ub);
+    if (neg_a != neg_b) {
+        return i64_neg(prod);
+    }
+    return prod;
+}
+
+fn i64_shr_sat_i32(a: I64, shift_raw: u32) -> i32 {
+    let s = shift_raw & 31u;
+    var slo: u32 = a.lo;
+    var shi: i32 = a.hi;
+    if (s > 0u) {
+        slo = (a.lo >> s) | (bitcast<u32>(a.hi) << (32u - s));
+        shi = a.hi >> s;
+    }
+    let sign_ext = bitcast<i32>(slo) >> 31u;
+    if (shi == sign_ext) {
+        return bitcast<i32>(slo);
+    }
+    if (shi >= 0i) {
+        return 2147483647i;
+    }
+    return bitcast<i32>(0x80000000u);
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn e8_matvec_q12(
+    @builtin(local_invocation_id) local_id: vec3<u32>,
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+) {
+    let lid = local_id.x;
+    let batch_idx = wg_id.y;
+    let out_dim = e8_cfg.dims0.x;
+    let in_dim = e8_cfg.dims0.y;
+    let row_blocks = e8_cfg.dims0.z;
+    let num_experts = e8_cfg.dims0.w;
+    let batch_size = e8_cfg.dims1.x;
+    let apply_relu = e8_cfg.dims1.y;
+
+    let row = wg_id.x * 64u + lid;
+    let active_row = (row < out_dim) && (batch_idx < batch_size);
+    let e = min(batch_experts[min(batch_idx, batch_size - 1u)], num_experts - 1u);
+    let expert_stride_b = out_dim * row_blocks;
+    let x_batch_base = batch_idx * in_dim;
+
+    var acc: I64 = i64_from_i32(0i);
+    if (active_row) {
+        let b_q12 = biases[e * out_dim + row];
+        acc = i64_from_i32(b_q12 * 2048i);
+    }
+
+    // Uniform tiled loop over 8-element E8 blocks in 64-block (512-elem) chunks.
+    for (var b0: u32 = 0u; b0 < row_blocks; b0 = b0 + 64u) {
+        let elem_tile_base = b0 * 8u;
+        let s_base = lid * 8u;
+        for (var j: u32 = 0u; j < 8u; j = j + 1u) {
+            let col = elem_tile_base + s_base + j;
+            shared_x[s_base + j] = select(0i, input_x[x_batch_base + col], (col < in_dim) && (batch_idx < batch_size));
+        }
+        workgroupBarrier();
+
+        if (active_row) {
+            let tile_blocks = min(64u, row_blocks - b0);
+            let row_blk_base = e * expert_stride_b + row * row_blocks + b0;
+            for (var bl: u32 = 0u; bl < tile_blocks; bl = bl + 1u) {
+                let blk_idx = row_blk_base + bl;
+                let sc_word = scales_u16[blk_idx >> 1u];
+                let sc = i32((sc_word >> ((blk_idx & 1u) * 16u)) & 0xFFFFu);
+                if (sc != 0i) {
+                    let qpair = weights_e8[blk_idx];
+                    let q_lo = unpack4xI8(qpair.x);
+                    let q_hi = unpack4xI8(qpair.y);
+                    let sx = bl * 8u;
+                    let dot =
+                        q_lo.x * shared_x[sx + 0u]
+                        + q_lo.y * shared_x[sx + 1u]
+                        + q_lo.z * shared_x[sx + 2u]
+                        + q_lo.w * shared_x[sx + 3u]
+                        + q_hi.x * shared_x[sx + 4u]
+                        + q_hi.y * shared_x[sx + 5u]
+                        + q_hi.z * shared_x[sx + 6u]
+                        + q_hi.w * shared_x[sx + 7u];
+                    acc = i64_add(acc, i64_mul_i32(dot, sc));
+                }
+            }
+        }
+        workgroupBarrier();
+    }
+
+    if (active_row) {
+        var y = clamp(i64_shr_sat_i32(acc, 11u), -65536i, 65536i);
+        if (apply_relu != 0u && y < 0i) {
+            y = 0i;
+        }
+        output_y[batch_idx * out_dim + row] = y;
+    }
+}
+"#;
+
+/// Private per-agent `2*E8` block-scaled expert weight slab on GPU.
+///
+/// Each `E8BlockSlab` owns isolated `weights_e8`, `scales_u16`, and `biases`
+/// buffers for one resident agent (`agent_id`), supporting batched Q12 forward
+/// projections bit-identical (0 LSB) to `E8QuantizedMatrix::matvec_q12`.
+pub struct E8BlockSlab {
+    spec: AgentSlabSpec,
+    max_batch: usize,
+    slab_hash: u64,
+    weights_bytes: u64,
+    scales_bytes: u64,
+    weights_buf: wgpu::Buffer,
+    scales_buf: wgpu::Buffer,
+    biases_buf: wgpu::Buffer,
+    input_buf: wgpu::Buffer,
+    batch_experts_buf: wgpu::Buffer,
+    cfg_buf: wgpu::Buffer,
+    output_buf: wgpu::Buffer,
+    staging_buf: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+}
+
+impl E8BlockSlab {
+    pub fn spec(&self) -> AgentSlabSpec {
+        self.spec
+    }
+
+    pub fn agent_id(&self) -> u32 {
+        self.spec.agent_id
+    }
+
+    pub fn max_batch(&self) -> usize {
+        self.max_batch
+    }
+
+    pub fn slab_hash(&self) -> u64 {
+        self.slab_hash
+    }
+
+    pub fn quantized_bytes(&self) -> u64 {
+        self.weights_bytes + self.scales_bytes
+    }
+}
+
+/// Pack `2*E8` `i8` codes (`len % 8 == 0`) into little-endian `u32` words (2 `u32`s per 8-elem block).
+pub fn pack_e8_codes_i8(codes: &[i8]) -> Vec<u32> {
+    assert_eq!(codes.len() % 8, 0, "E8 codes length must be multiple of 8");
+    let mut words = Vec::with_capacity(codes.len() / 4);
+    for chunk in codes.chunks_exact(4) {
+        let w = (chunk[0] as u8 as u32)
+            | ((chunk[1] as u8 as u32) << 8)
+            | ((chunk[2] as u8 as u32) << 16)
+            | ((chunk[3] as u8 as u32) << 24);
+        words.push(w);
+    }
+    words
+}
+
+/// Pack `u16` Q10 block scales into little-endian `u32` words (2 `u16`s per `u32`, zero-padded).
+pub fn pack_e8_scales_u16(scales: &[u16]) -> Vec<u32> {
+    let mut words = Vec::with_capacity(scales.len().div_ceil(2));
+    for chunk in scales.chunks(2) {
+        let lo = u32::from(chunk[0]);
+        let hi = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
+        words.push(lo | (hi << 16));
+    }
+    words
+}
+
 /// Descriptor for a single Sparse Top-K MoE MatVec dispatch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MoeTopKRoute {
@@ -889,18 +1126,22 @@ pub struct MindGpuEngine {
     ctx: GpuContext,
     audit: WgslAuditReport,
     update_audit: WgslAuditReport,
+    e8_audit: WgslAuditReport,
     bind_group_layout: wgpu::BindGroupLayout,
     pipeline: wgpu::ComputePipeline,
     update_bind_group_layout: wgpu::BindGroupLayout,
     update_pipeline: wgpu::ComputePipeline,
+    e8_bind_group_layout: wgpu::BindGroupLayout,
+    e8_pipeline: wgpu::ComputePipeline,
 }
 
 impl MindGpuEngine {
-    /// Compile and validate both `MIND_MOE_MATVEC_WGSL` and `MIND_EPROP_UPDATE_WGSL`
-    /// on the active hardware adapter.
+    /// Compile and validate `MIND_MOE_MATVEC_WGSL`, `MIND_EPROP_UPDATE_WGSL`, and
+    /// `MIND_E8_MATVEC_WGSL` on the active hardware adapter.
     pub fn new(ctx: GpuContext) -> Result<Self, GpuError> {
         let audit = validate_wgsl_zero_float(MIND_MOE_MATVEC_WGSL)?;
         let update_audit = validate_wgsl_zero_float(MIND_EPROP_UPDATE_WGSL)?;
+        let e8_audit = validate_wgsl_zero_float(MIND_E8_MATVEC_WGSL)?;
         let module = ctx
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1004,14 +1245,56 @@ impl MindGpuEngine {
                     compilation_options: Default::default(),
                     cache: None,
                 });
+
+        let e8_module = ctx
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("wrela-mind-e8-matvec-wgsl"),
+                source: wgpu::ShaderSource::Wgsl(MIND_E8_MATVEC_WGSL.into()),
+            });
+        let e8_entries = [
+            storage_ro(0),
+            storage_ro(1),
+            storage_ro(2),
+            storage_ro(3),
+            storage_ro(4),
+            uniform_entry(5),
+            storage_rw(6),
+        ];
+        let e8_bind_group_layout =
+            ctx.device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("wrela-mind-e8-bgl"),
+                    entries: &e8_entries,
+                });
+        let e8_pipeline_layout =
+            ctx.device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("wrela-mind-e8-pl"),
+                    bind_group_layouts: &[&e8_bind_group_layout],
+                    push_constant_ranges: &[],
+                });
+        let e8_pipeline = ctx
+            .device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("wrela-mind-e8-pipeline"),
+                layout: Some(&e8_pipeline_layout),
+                module: &e8_module,
+                entry_point: Some("e8_matvec_q12"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
         Ok(Self {
             ctx,
             audit,
             update_audit,
+            e8_audit,
             bind_group_layout,
             pipeline,
             update_bind_group_layout,
             update_pipeline,
+            e8_bind_group_layout,
+            e8_pipeline,
         })
     }
 
@@ -1025,6 +1308,494 @@ impl MindGpuEngine {
 
     pub fn update_audit_report(&self) -> &WgslAuditReport {
         &self.update_audit
+    }
+
+    pub fn e8_audit_report(&self) -> &WgslAuditReport {
+        &self.e8_audit
+    }
+
+    /// Create an isolated per-agent `2*E8` block-scaled Q12 GPU weight slab.
+    ///
+    /// `codes_row_major`: `[num_experts, out_dim, in_dim]` `i8` codes (`in_dim % 8 == 0`).
+    /// `scales_u16`: `[num_experts, out_dim, in_dim / 8]` `u16` Q10 block scales.
+    /// `biases_q12`: `[num_experts, out_dim]` `i16` Q12 biases.
+    pub fn create_e8_slab(
+        &self,
+        spec: AgentSlabSpec,
+        codes_row_major: &[i8],
+        scales_u16: &[u16],
+        biases_q12: &[i16],
+        max_batch: usize,
+    ) -> Result<E8BlockSlab, GpuError> {
+        if spec.num_experts == 0 || spec.out_dim == 0 || spec.in_dim == 0 || spec.in_dim % 8 != 0 {
+            return Err(GpuError::InvalidLayout(
+                "E8 slab requires num_experts>0, out_dim>0, in_dim>0 and in_dim % 8 == 0".into(),
+            ));
+        }
+        if max_batch == 0 {
+            return Err(GpuError::InvalidLayout("max_batch must be >= 1".into()));
+        }
+        let total_elems = spec.total_params();
+        let total_blocks = total_elems / 8;
+        if codes_row_major.len() != total_elems {
+            return Err(GpuError::InvalidLayout(format!(
+                "E8 codes len {} != expected {}",
+                codes_row_major.len(),
+                total_elems
+            )));
+        }
+        if scales_u16.len() != total_blocks {
+            return Err(GpuError::InvalidLayout(format!(
+                "E8 scales len {} != expected {}",
+                scales_u16.len(),
+                total_blocks
+            )));
+        }
+        if biases_q12.len() != spec.num_experts * spec.out_dim {
+            return Err(GpuError::InvalidLayout(format!(
+                "E8 biases len {} != expected {}",
+                biases_q12.len(),
+                spec.num_experts * spec.out_dim
+            )));
+        }
+        let code_words = pack_e8_codes_i8(codes_row_major);
+        let scale_words = pack_e8_scales_u16(scales_u16);
+        let biases_i32: Vec<i32> = biases_q12.iter().map(|&b| i32::from(b)).collect();
+        let weights_raw = u32_slice_to_le_bytes(&code_words);
+        let scales_raw = u32_slice_to_le_bytes(&scale_words);
+        let biases_raw = i32_slice_to_le_bytes(&biases_i32);
+
+        let weights_bytes = weights_raw.len() as u64;
+        let scales_bytes = scales_raw.len() as u64;
+        let lim = self.ctx.limits();
+        if weights_bytes > lim.max_storage_buffer_binding_size as u64
+            || weights_bytes > lim.max_buffer_size
+        {
+            return Err(GpuError::InvalidLayout(format!(
+                "agent {} E8 slab ({} bytes) exceeds device storage limit",
+                spec.agent_id, weights_bytes
+            )));
+        }
+        let mut h_in = Vec::with_capacity(16);
+        h_in.extend_from_slice(&fnv1a_64(&weights_raw).to_le_bytes());
+        h_in.extend_from_slice(&fnv1a_64(&scales_raw).to_le_bytes());
+        let slab_hash = fnv1a_64(&h_in);
+
+        let weights_buf = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(&format!("wrela-agent-{}-e8-codes", spec.agent_id)),
+            size: weights_bytes.max(8),
+            mapped_at_creation: false,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+        let scales_buf = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(&format!("wrela-agent-{}-e8-scales", spec.agent_id)),
+            size: scales_bytes.max(4),
+            mapped_at_creation: false,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+        let biases_buf = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(&format!("wrela-agent-{}-e8-biases", spec.agent_id)),
+            size: (biases_raw.len() as u64).max(4),
+            mapped_at_creation: false,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+        let input_buf = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(&format!("wrela-agent-{}-e8-input", spec.agent_id)),
+            size: ((max_batch * spec.in_dim) as u64 * 4).max(4),
+            mapped_at_creation: false,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+        let batch_experts_buf = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(&format!("wrela-agent-{}-e8-experts", spec.agent_id)),
+            size: (max_batch as u64 * 4).max(4),
+            mapped_at_creation: false,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+        let cfg_buf = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(&format!("wrela-agent-{}-e8-cfg", spec.agent_id)),
+            size: 32,
+            mapped_at_creation: false,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let output_bytes = ((max_batch * spec.out_dim) as u64 * 4).max(4);
+        let output_buf = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(&format!("wrela-agent-{}-e8-output", spec.agent_id)),
+            size: output_bytes,
+            mapped_at_creation: false,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        });
+        let staging_buf = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(&format!("wrela-agent-{}-e8-staging", spec.agent_id)),
+            size: output_bytes,
+            mapped_at_creation: false,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        });
+
+        self.ctx.queue.write_buffer(&weights_buf, 0, &weights_raw);
+        self.ctx.queue.write_buffer(&scales_buf, 0, &scales_raw);
+        self.ctx.queue.write_buffer(&biases_buf, 0, &biases_raw);
+
+        let bind_group = self
+            .ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(&format!("wrela-agent-{}-e8-bg", spec.agent_id)),
+                layout: &self.e8_bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: weights_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: scales_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: biases_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: input_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: batch_experts_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: cfg_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: output_buf.as_entire_binding(),
+                    },
+                ],
+            });
+
+        Ok(E8BlockSlab {
+            spec,
+            max_batch,
+            slab_hash,
+            weights_bytes,
+            scales_bytes,
+            weights_buf,
+            scales_buf,
+            biases_buf,
+            input_buf,
+            batch_experts_buf,
+            cfg_buf,
+            output_buf,
+            staging_buf,
+            bind_group,
+        })
+    }
+
+    /// Sync one updated `2*E8` expert's codes, Q10 scales, and Q12 biases into GPU VRAM.
+    pub fn update_e8_expert(
+        &self,
+        slab: &mut E8BlockSlab,
+        expert_id: usize,
+        codes_row_major: &[i8],
+        scales_u16: &[u16],
+        biases_q12: &[i16],
+    ) -> Result<(), GpuError> {
+        if expert_id >= slab.spec.num_experts {
+            return Err(GpuError::InvalidLayout(format!(
+                "E8 expert_id {expert_id} >= num_experts {}",
+                slab.spec.num_experts
+            )));
+        }
+        let exp_elems = slab.spec.out_dim * slab.spec.in_dim;
+        let exp_blocks = exp_elems / 8;
+        if codes_row_major.len() != exp_elems || scales_u16.len() != exp_blocks || biases_q12.len() != slab.spec.out_dim {
+            return Err(GpuError::InvalidLayout("E8 expert slice length mismatch".into()));
+        }
+        if exp_blocks % 2 != 0 {
+            return Err(GpuError::InvalidLayout(
+                "E8 expert block count must be even for aligned u32 scale updates".into(),
+            ));
+        }
+        let code_words = pack_e8_codes_i8(codes_row_major);
+        let scale_words = pack_e8_scales_u16(scales_u16);
+        let biases_i32: Vec<i32> = biases_q12.iter().map(|&b| i32::from(b)).collect();
+        let w_bytes = u32_slice_to_le_bytes(&code_words);
+        let s_bytes = u32_slice_to_le_bytes(&scale_words);
+        let b_bytes = i32_slice_to_le_bytes(&biases_i32);
+
+        let w_off = (expert_id as u64) * (exp_elems as u64);
+        let s_off = (expert_id as u64) * (exp_blocks as u64) * 2;
+        let b_off = (expert_id as u64) * (slab.spec.out_dim as u64) * 4;
+        self.ctx.queue.write_buffer(&slab.weights_buf, w_off, &w_bytes);
+        self.ctx.queue.write_buffer(&slab.scales_buf, s_off, &s_bytes);
+        self.ctx.queue.write_buffer(&slab.biases_buf, b_off, &b_bytes);
+
+        let mut tag = [0u8; 32];
+        tag[0..8].copy_from_slice(&slab.slab_hash.to_le_bytes());
+        tag[8..16].copy_from_slice(&(expert_id as u64).to_le_bytes());
+        tag[16..24].copy_from_slice(&fnv1a_64(&w_bytes).to_le_bytes());
+        tag[24..32].copy_from_slice(&fnv1a_64(&s_bytes).to_le_bytes());
+        slab.slab_hash = fnv1a_64(&tag);
+        Ok(())
+    }
+
+    /// Execute a batched `2*E8` block-scaled Q12 MatVec on `slab` (0-LSB match to
+    /// `E8QuantizedMatrix::matvec_q12` + optional ReLU).
+    ///
+    /// `batch_experts`: `[batch_size]` active expert IDs (`<= slab.max_batch()`).
+    /// `inputs_q12`: flattened `[batch_size * in_dim]` Q12 activations.
+    /// Returns flattened `[batch_size * out_dim]` Q12 outputs.
+    pub fn e8_matvec_q12_batch(
+        &self,
+        slab: &E8BlockSlab,
+        batch_experts: &[u32],
+        inputs_q12: &[i32],
+        apply_relu: bool,
+    ) -> Result<Vec<i32>, GpuError> {
+        let (out, _compute_us, _e2e_us) =
+            self.e8_matvec_q12_batch_timed(slab, batch_experts, inputs_q12, apply_relu, 1)?;
+        Ok(out)
+    }
+
+    /// Timed variant of `e8_matvec_q12_batch` returning `(output, compute_us, e2e_us)`
+    /// across `dispatches` GPU invocations (for honest M4 Metal benchmarking).
+    pub fn e8_matvec_q12_batch_timed(
+        &self,
+        slab: &E8BlockSlab,
+        batch_experts: &[u32],
+        inputs_q12: &[i32],
+        apply_relu: bool,
+        dispatches: u32,
+    ) -> Result<(Vec<i32>, u64, u64), GpuError> {
+        let batch_size = batch_experts.len();
+        if batch_size == 0 || batch_size > slab.max_batch {
+            return Err(GpuError::InvalidLayout(format!(
+                "batch_size {batch_size} out of bounds 1..={}",
+                slab.max_batch
+            )));
+        }
+        if dispatches == 0 {
+            return Err(GpuError::InvalidLayout("dispatches must be >= 1".into()));
+        }
+        if inputs_q12.len() != batch_size * slab.spec.in_dim {
+            return Err(GpuError::InvalidLayout(format!(
+                "inputs_q12 len {} != expected {}",
+                inputs_q12.len(),
+                batch_size * slab.spec.in_dim
+            )));
+        }
+        for &e in batch_experts {
+            if (e as usize) >= slab.spec.num_experts {
+                return Err(GpuError::InvalidLayout(format!(
+                    "E8 expert {e} out of bounds for slab with {} experts",
+                    slab.spec.num_experts
+                )));
+            }
+        }
+        let x_bytes = i32_slice_to_le_bytes(inputs_q12);
+        let e_bytes = u32_slice_to_le_bytes(batch_experts);
+        let cfg = [
+            slab.spec.out_dim as u32,
+            slab.spec.in_dim as u32,
+            (slab.spec.in_dim / 8) as u32,
+            slab.spec.num_experts as u32,
+            batch_size as u32,
+            u32::from(apply_relu),
+            0,
+            0,
+        ];
+        let cfg_bytes = u32_slice_to_le_bytes(&cfg);
+        self.ctx.queue.write_buffer(&slab.input_buf, 0, &x_bytes);
+        self.ctx.queue.write_buffer(&slab.batch_experts_buf, 0, &e_bytes);
+        self.ctx.queue.write_buffer(&slab.cfg_buf, 0, &cfg_bytes);
+        self.ctx.queue.submit(std::iter::empty());
+        let _ = self.ctx.device.poll(wgpu::Maintain::Wait);
+
+        let wg_x = slab.spec.out_dim.div_ceil(64) as u32;
+        let wg_y = batch_size as u32;
+        let t0 = Instant::now();
+        const MAX_DISPATCHES_PER_SUBMIT: u32 = 64;
+        let mut rem = dispatches;
+        while rem > 0 {
+            let chunk = rem.min(MAX_DISPATCHES_PER_SUBMIT);
+            let mut enc = self
+                .ctx
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("wrela-mind-e8-enc"),
+                });
+            for _ in 0..chunk {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("wrela-mind-e8-pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.e8_pipeline);
+                pass.set_bind_group(0, &slab.bind_group, &[]);
+                pass.dispatch_workgroups(wg_x, wg_y, 1);
+            }
+            self.ctx.queue.submit(Some(enc.finish()));
+            rem -= chunk;
+        }
+        let _ = self.ctx.device.poll(wgpu::Maintain::Wait);
+        let compute_us = t0.elapsed().as_micros() as u64;
+
+        let out_bytes = (batch_size * slab.spec.out_dim) as u64 * 4;
+        let mut enc = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("wrela-mind-e8-readback"),
+            });
+        enc.copy_buffer_to_buffer(&slab.output_buf, 0, &slab.staging_buf, 0, out_bytes);
+        self.ctx.queue.submit(Some(enc.finish()));
+        let raw = map_and_read_buffer(&self.ctx.device, &slab.staging_buf, out_bytes)?;
+        let e2e_us = t0.elapsed().as_micros() as u64;
+
+        let mut out = Vec::with_capacity(batch_size * slab.spec.out_dim);
+        for chunk in raw.chunks_exact(4) {
+            out.push(i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+        Ok((out, compute_us, e2e_us))
+    }
+
+    /// Execute a chained `w_up (ReLU) -> GPU-local buffer copy -> w_down` Top-K `2*E8`
+    /// expert pair in ONE single GPU command buffer (zero intermediate CPU readback of
+    /// `hidden`), returning `(out_down_flat, compute_us, e2e_us)`.
+    pub fn e8_moe_pair_timed(
+        &self,
+        up_slab: &E8BlockSlab,
+        down_slab: &E8BlockSlab,
+        batch_experts: &[u32],
+        inputs_q12: &[i32],
+    ) -> Result<(Vec<i32>, u64, u64), GpuError> {
+        let batch_size = batch_experts.len();
+        if batch_size == 0 || batch_size > up_slab.max_batch || batch_size > down_slab.max_batch {
+            return Err(GpuError::InvalidLayout(format!(
+                "batch_size {batch_size} exceeds slab max_batch ({}, {})",
+                up_slab.max_batch, down_slab.max_batch
+            )));
+        }
+        if up_slab.spec.out_dim != down_slab.spec.in_dim
+            || up_slab.spec.num_experts != down_slab.spec.num_experts
+        {
+            return Err(GpuError::InvalidLayout(
+                "mismatched up_slab/down_slab dimensions or expert counts".into(),
+            ));
+        }
+        if inputs_q12.len() != batch_size * up_slab.spec.in_dim {
+            return Err(GpuError::InvalidLayout("inputs_q12 length mismatch".into()));
+        }
+        for &e in batch_experts {
+            if (e as usize) >= up_slab.spec.num_experts {
+                return Err(GpuError::InvalidLayout(format!(
+                    "E8 expert {e} out of bounds for slab with {} experts",
+                    up_slab.spec.num_experts
+                )));
+            }
+        }
+
+        let x_bytes = i32_slice_to_le_bytes(inputs_q12);
+        let e_bytes = u32_slice_to_le_bytes(batch_experts);
+        let up_cfg = [
+            up_slab.spec.out_dim as u32,
+            up_slab.spec.in_dim as u32,
+            (up_slab.spec.in_dim / 8) as u32,
+            up_slab.spec.num_experts as u32,
+            batch_size as u32,
+            1u32, // apply_relu = true
+            0,
+            0,
+        ];
+        let down_cfg = [
+            down_slab.spec.out_dim as u32,
+            down_slab.spec.in_dim as u32,
+            (down_slab.spec.in_dim / 8) as u32,
+            down_slab.spec.num_experts as u32,
+            batch_size as u32,
+            0u32, // apply_relu = false
+            0,
+            0,
+        ];
+        self.ctx.queue.write_buffer(&up_slab.input_buf, 0, &x_bytes);
+        self.ctx
+            .queue
+            .write_buffer(&up_slab.batch_experts_buf, 0, &e_bytes);
+        self.ctx
+            .queue
+            .write_buffer(&up_slab.cfg_buf, 0, &u32_slice_to_le_bytes(&up_cfg));
+        self.ctx
+            .queue
+            .write_buffer(&down_slab.batch_experts_buf, 0, &e_bytes);
+        self.ctx
+            .queue
+            .write_buffer(&down_slab.cfg_buf, 0, &u32_slice_to_le_bytes(&down_cfg));
+        self.ctx.queue.submit(std::iter::empty());
+        let _ = self.ctx.device.poll(wgpu::Maintain::Wait);
+
+        let wg_up_x = up_slab.spec.out_dim.div_ceil(64) as u32;
+        let wg_dn_x = down_slab.spec.out_dim.div_ceil(64) as u32;
+        let wg_y = batch_size as u32;
+        let hidden_bytes = (batch_size * up_slab.spec.out_dim) as u64 * 4;
+        let out_bytes = (batch_size * down_slab.spec.out_dim) as u64 * 4;
+
+        let t0 = Instant::now();
+        let mut enc = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("wrela-mind-e8-pair-enc"),
+            });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("wrela-mind-e8-up-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.e8_pipeline);
+            pass.set_bind_group(0, &up_slab.bind_group, &[]);
+            pass.dispatch_workgroups(wg_up_x, wg_y, 1);
+        }
+        enc.copy_buffer_to_buffer(
+            &up_slab.output_buf,
+            0,
+            &down_slab.input_buf,
+            0,
+            hidden_bytes,
+        );
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("wrela-mind-e8-down-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.e8_pipeline);
+            pass.set_bind_group(0, &down_slab.bind_group, &[]);
+            pass.dispatch_workgroups(wg_dn_x, wg_y, 1);
+        }
+        self.ctx.queue.submit(Some(enc.finish()));
+        let _ = self.ctx.device.poll(wgpu::Maintain::Wait);
+        let compute_us = t0.elapsed().as_micros() as u64;
+
+        let mut rb_enc = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("wrela-mind-e8-pair-readback"),
+            });
+        rb_enc.copy_buffer_to_buffer(
+            &down_slab.output_buf,
+            0,
+            &down_slab.staging_buf,
+            0,
+            out_bytes,
+        );
+        self.ctx.queue.submit(Some(rb_enc.finish()));
+        let raw = map_and_read_buffer(&self.ctx.device, &down_slab.staging_buf, out_bytes)?;
+        let e2e_us = t0.elapsed().as_micros() as u64;
+
+        let mut out = Vec::with_capacity(batch_size * down_slab.spec.out_dim);
+        for chunk in raw.chunks_exact(4) {
+            out.push(i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+        Ok((out, compute_us, e2e_us))
     }
 
     /// Create an isolated per-agent GPU weight slab from row-major `i8` experts
