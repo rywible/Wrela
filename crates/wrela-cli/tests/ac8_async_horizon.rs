@@ -479,3 +479,134 @@ fn ac8_async_adversarial_same_tick_dep_first_stop_and_negative_controls() {
         "negative control 2 failed: P=16 must not be conflated with P=1 per-tick plasticity!"
     );
 }
+
+#[test]
+fn ac8_nonzero_initial_tick_checkpoint_resume_and_no_speculative_plasticity_leak() {
+    // Regression 1 (exact #212 counterexample):
+    // Resume at `initial.tick = 1` with `sensor_cadence = 10`, FirstStop on tile 0 at `tick = 5`
+    // (`commit_end = 6`), while tiles 1..63 speculatively advance past `tick = 10` inside `E = 64`.
+    // `earliest_plasticity_tick` MUST be `None` (NOT leaked `Some(10)` from rolled-back tiles)!
+    let params_cad10 = LoopParams {
+        sensor_cadence: 10,
+        ..LoopParams::default()
+    };
+    let mut ckpt_t1 = SystemState::new(DEFAULT_NUM_TILES, 0xAC81_9901);
+    ckpt_t1.tick = 1;
+    let mut forcings_64 = build_regime_forcings(
+        DiagnosticRegime::QuietChangingWeather,
+        64,
+        DEFAULT_NUM_TILES,
+        0xAC81_9902,
+    );
+    // Forcing index `4` corresponds to absolute world `tick = base_tick (1) + 4 = 5`!
+    forcings_64[4].tile_overrides.push(TilePerturbation16 {
+        tile_id: 0,
+        rain_delta: 0,
+        thermal_delta: 0,
+        stop_flag: 1,
+    });
+
+    let ser_t1 = run_serial_unfused(&ckpt_t1, &forcings_64, &params_cad10, 0);
+    assert_eq!(ser_t1.committed_ticks, 5);
+    assert_eq!(ser_t1.final_state.tick, 6);
+    assert_eq!(ser_t1.earliest_plasticity_tick, None);
+    assert_eq!(
+        ser_t1.first_stop.map(|s| (s.tick, s.tile_id)),
+        Some((5, 0))
+    );
+
+    let async_t1 = AsyncHorizonExecutor::new(AsyncHorizonConfig {
+        epoch_len: 64,
+        max_local_burst: 64,
+        num_threads: 4,
+        ..Default::default()
+    })
+    .unwrap()
+    .run(&ckpt_t1, &forcings_64, &params_cad10)
+    .unwrap();
+    assert_eq!(async_t1.loop_out.final_state, ser_t1.final_state);
+    assert_eq!(async_t1.loop_out.committed_ticks, ser_t1.committed_ticks);
+    assert_eq!(async_t1.loop_out.first_stop, ser_t1.first_stop);
+    assert_eq!(
+        async_t1.loop_out.earliest_plasticity_tick, None,
+        "speculative plasticity tick leaked across FirstStop rollback!"
+    );
+    assert_eq!(async_t1.loop_out.event_log_hash, ser_t1.event_log_hash);
+    assert!(
+        async_t1.telemetry.first_stop_tile_rollbacks > 0,
+        "expected rolled-back tiles that speculated past tick 10"
+    );
+
+    // Regression 2: Nonzero `initial.tick = 320` checkpoint resume with live in-flight transit
+    // packets + mid-epoch FirstStop for BOTH `AsyncHorizonExecutor` and `AsyncBlockPlasticityExecutor`!
+    let params = LoopParams::default();
+    let init = SystemState::new(DEFAULT_NUM_TILES, 0xAC81_9903);
+    let phase1 = build_regime_forcings(
+        DiagnosticRegime::CoupledWatershed,
+        320,
+        DEFAULT_NUM_TILES,
+        0xAC81_9904,
+    );
+    let mut phase2 = build_regime_forcings(
+        DiagnosticRegime::CoupledWatershed,
+        320,
+        DEFAULT_NUM_TILES,
+        0xAC81_9905,
+    );
+    // Trigger FirstStop at absolute tick `320 + 171 = 491` on tile 19
+    phase2[171].tile_overrides.push(TilePerturbation16 {
+        tile_id: 19,
+        rain_delta: 0,
+        thermal_delta: 2_500,
+        stop_flag: 0,
+    });
+
+    let ckpt_320 = run_serial_unfused(&init, &phase1, &params, 0).final_state;
+    assert_eq!(ckpt_320.tick, 320);
+
+    let ser_resume = run_serial_unfused(&ckpt_320, &phase2, &params, 0);
+    let async_resume = AsyncHorizonExecutor::new(AsyncHorizonConfig {
+        epoch_len: 256,
+        max_local_burst: 256,
+        num_threads: 4,
+        ..Default::default()
+    })
+    .unwrap()
+    .run(&ckpt_320, &phase2, &params)
+    .unwrap();
+    assert_eq!(async_resume.loop_out.final_state, ser_resume.final_state);
+    assert_eq!(
+        async_resume.loop_out.committed_ticks,
+        ser_resume.committed_ticks
+    );
+    assert_eq!(async_resume.loop_out.first_stop, ser_resume.first_stop);
+    assert_eq!(
+        async_resume.loop_out.earliest_plasticity_tick,
+        ser_resume.earliest_plasticity_tick
+    );
+    assert_eq!(
+        async_resume.loop_out.event_log_hash,
+        ser_resume.event_log_hash
+    );
+    assert_eq!(async_resume.telemetry.cross_tile_rollbacks, 0);
+    assert_eq!(
+        async_resume.loop_out.final_state.conservation_drifts(),
+        (0, 0, 0)
+    );
+
+    // Same nonzero-tick checkpoint resume for `AsyncBlockPlasticityExecutor` (`P = 64`)
+    let bp_init = BlockPlasticityState::new(DEFAULT_NUM_TILES, 0xAC81_9906, 4_096);
+    let bp_ckpt_320 = run_serial_block_plasticity(&bp_init, &phase1, &params, 64).final_state;
+    assert_eq!(bp_ckpt_320.sys.tick, 320);
+
+    let bp_ser_resume = run_serial_block_plasticity(&bp_ckpt_320, &phase2, &params, 64);
+    let bp_async_resume = AsyncBlockPlasticityExecutor::new(256, 256, 4, 64)
+        .unwrap()
+        .run(&bp_ckpt_320, &phase2, &params)
+        .unwrap();
+    assert_eq!(bp_async_resume.final_state, bp_ser_resume.final_state);
+    assert_eq!(bp_async_resume.committed_ticks, bp_ser_resume.committed_ticks);
+    assert_eq!(bp_async_resume.first_stop, bp_ser_resume.first_stop);
+    assert_eq!(bp_async_resume.event_log_hash, bp_ser_resume.event_log_hash);
+    assert_eq!(bp_async_resume.final_state.sys.conservation_drifts(), (0, 0, 0));
+}
