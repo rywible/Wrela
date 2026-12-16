@@ -71,4 +71,5 @@ import WrelaVerify.MoralInvariants
 import WrelaVerify.SsmJepaCert
 import WrelaVerify.TimeWarpCert
 import WrelaVerify.ObserverRefinement
+import WrelaVerify.FrontierClosure
 import WrelaVerify.Audit
