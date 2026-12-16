@@ -1,0 +1,68 @@
+// Phase 40 sec 3.6: Physical 3D Project Gutenberg Library Wing.
+// Supports 1,000+ to 10,000+ copyright-open volumes mapped to 3D aisle/shelf/slot
+// ShelfBricks, sealed Zone 15 E4 evaluation wing isolation, bounded active open
+// volume paging (<= 128 MB RAM cap), classical treatises (Euclid, Agricola, Vitruvius),
+// and the offline Open Problems Shelf.
+import "std/knowledge.Wrela" as Know;
+
+module Library3D {
+  step sealed_zone_id() -> i32 { 15 }
+  step ram_cap_kb() -> i32 { 131072 }
+  step max_volumes_catalog() -> i32 { 10240 }
+
+  // Deterministic 3D ShelfBrick coordinates from volume_id (0..10239).
+  // 16 zones (0..14 open, 15 sealed), 16 aisles per zone, 5 shelves, 8 slots/shelf = 10,240 slots.
+  step volume_zone(vol_id: i32) -> i32 {
+    if vol_id < 0 || vol_id >= 10240 { -1 } else { vol_id / 640 }
+  }
+
+  step volume_aisle(vol_id: i32) -> i32 {
+    let rem = vol_id - (vol_id / 640) * 640;
+    rem / 40
+  }
+
+  step volume_shelf(vol_id: i32) -> i32 {
+    let rem = vol_id - (vol_id / 40) * 40;
+    rem / 8
+  }
+
+  step volume_slot(vol_id: i32) -> i32 {
+    vol_id & 7
+  }
+
+  // E4 wing access gate: sealed Zone 15 is inaccessible unless eval_unlocked != 0.
+  step wing_accessible(zone: i32, eval_unlocked: i32) -> i32 {
+    if zone < 0 || zone >= 16 { 0 } else {
+      if zone == 15 { if eval_unlocked != 0 { 1 } else { 0 } } else { 1 }
+    }
+  }
+
+  // Bounded RAM (<= 128 MB = 131,072 KB) and active open-volume paging gate.
+  step open_volume_allowed(open_count: i32, open_limit: i32, resident_kb: i32, slab_kb: i32) -> i32 {
+    if open_count < open_limit && (resident_kb + slab_kb) <= ram_cap_kb() { 1 } else { 0 }
+  }
+
+  // Authorized physical ShelfBrick 8D glyph read:
+  // Requires open copyright license (license_ok != 0), wing accessibility (Zone 15 guard),
+  // optical_zoom in {1, 2}, cheb <= 4, and !is_occluded.
+  step shelf_brick_read_8d(stored_glyph: i32, vol_id: i32, license_ok: i32, eval_unlocked: i32,
+                           optical_zoom: i32, dx: i32, dy: i32, dz: i32, is_occluded: i32) -> i32 {
+    let z = volume_zone(vol_id);
+    if license_ok == 0 || wing_accessible(z, eval_unlocked) == 0 {
+      0
+    } else {
+      Know__glyph_emit_8d(stored_glyph, optical_zoom, dx, dy, dz, is_occluded)
+    }
+  }
+
+  // Classical treatises & Open Problems Shelf IDs (Zone 0 reference alcove):
+  //   0 = Euclid Elements, 1 = Agricola De Re Metallica, 2 = Vitruvius De Architectura,
+  //   3 = Open Problems Math Conjecture Scroll, 4 = Open Problems Circuit Optimization Scroll.
+  step treatise_claim_kind(scroll_id: i32) -> i32 {
+    if scroll_id == 0 { 1 } else {
+      if scroll_id == 3 { 2 } else {
+        if scroll_id == 4 { 3 } else { 0 }
+      }
+    }
+  }
+}
