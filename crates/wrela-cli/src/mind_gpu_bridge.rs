@@ -665,16 +665,27 @@ fn median_u64(vals: &[u64]) -> u64 {
 }
 
 // ============================================================================
-// Live GPU-Accelerated Dialogue Resident (`wrela dialogue --gpu`)
+// Live Shadow-Verified GPU MoE Co-Processor Dialogue Resident (`wrela dialogue --gpu`)
 // ============================================================================
 
 /// Default maximum ticks packed into a single GPU sleep-replay `2*E8` MoE batch dispatch.
 pub const DEFAULT_GPU_DIALOGUE_MAX_BATCH_TICKS: usize = 256;
 
+/// Explicit execution mode identifier reported by `wrela dialogue --gpu`.
+///
+/// `RealMindDialogueResident` (`wrela-host::real_mind`) executes authoritative CPU turns;
+/// `GpuCoprocessorDialogueResident` mirrors updated `2*E8` experts into isolated per-agent
+/// GPU VRAM (`E8BlockSlab` + `AgentWeightSlab`) and executes shadow-verified hardware GPU
+/// MoE forward/sleep-replay batches with strict fail-closed 0-LSB checking (pending a direct
+/// MoE dispatch hook inside `wrela-host::real_mind::backbone`).
+pub const GPU_DIALOGUE_EXECUTION_MODE: &str =
+    "shadow_verified_gpu_moe_coprocessor_pending_backbone_hook";
+
 /// Observable hardware execution & 0-LSB parity telemetry for a live
-/// `GpuAcceleratedDialogueResident` running behind `DialogueSessionServer`.
+/// `GpuCoprocessorDialogueResident` running behind `DialogueSessionServer`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GpuDialogueTelemetry {
+    pub execution_mode: String,
     pub adapter_name: String,
     pub adapter_backend: String,
     pub zero_float_certified: bool,
@@ -691,18 +702,25 @@ pub struct GpuDialogueTelemetry {
     pub zero_lsb_verified: bool,
 }
 
-/// Live `DialogueResident` wrapping the genuine 3.25M+ pure-integer `RealMindDialogueResident`
-/// with a dedicated per-agent Apple M4 Metal `RealMindGpuResident` (`wrela_gpu::mind_gpu`).
+/// Live `DialogueResident` pairing the genuine 3.25M+ pure-integer `RealMindDialogueResident`
+/// with a dedicated per-agent hardware GPU `RealMindGpuResident` (`wrela_gpu::mind_gpu`) in
+/// **shadow-verified GPU MoE co-processor mode** (pending a direct MoE dispatch hook inside
+/// `wrela-host::real_mind::backbone`).
 ///
 /// Guarantees:
-/// - Every awake turn and every batched `/api/sleep` replay dispatches the resident's active
-///   Top-2 `2*E8`-quantized MoE layers onto hardware GPU slabs (`E8BlockSlab`) and enforces
-///   strict **0-LSB bit-exact parity** (fail-closed on any 1-LSB divergence).
+/// - `RealMindDialogueResident` executes authoritative CPU turns; every awake turn and every
+///   `/api/sleep` replay also dispatches the resident's active Top-2 `2*E8`-quantized MoE
+///   layers onto isolated per-agent GPU slabs (`E8BlockSlab`) and enforces strict fail-closed
+///   **0-LSB bit-exact parity** (flipping `zero_lsb_verified = false` and panicking on any
+///   1-LSB divergence).
 /// - Every expert modified by awake Online E-Prop or Sleep Integer-Muon/ParAD BPTT is
 ///   detected via quantized weight/scale/bias hashing and synchronized back to isolated
 ///   per-agent GPU VRAM.
+/// - Because GPU verification runs in shadow alongside CPU `RealMindDialogueResident`, single-turn
+///   latency is higher than CPU-only; batched hardware MoE speedup (`1.5×–6.0×` at `batch=64..256`)
+///   is measured independently on `RealMindGpuResident::forward_layer_moe_batch_gpu`.
 /// - Zero edits to `RealMindDialogueResident`, zero privileged world leaks, zero floats in GPU math.
-pub struct GpuAcceleratedDialogueResident {
+pub struct GpuCoprocessorDialogueResident {
     inner: RealMindDialogueResident,
     engine: Arc<MindGpuEngine>,
     gpu_resident: RealMindGpuResident,
@@ -711,7 +729,7 @@ pub struct GpuAcceleratedDialogueResident {
     max_batch_ticks: usize,
 }
 
-impl GpuAcceleratedDialogueResident {
+impl GpuCoprocessorDialogueResident {
     /// Construct a fresh 3.25M-param (`DEFAULT_VERIFIED`) GPU-backed dialogue resident.
     pub fn new(
         resident_id: u32,
@@ -745,6 +763,7 @@ impl GpuAcceleratedDialogueResident {
         )?;
         let expert_hashes = hash_all_experts(&inner.mind.backbone);
         let telemetry = Arc::new(Mutex::new(GpuDialogueTelemetry {
+            execution_mode: GPU_DIALOGUE_EXECUTION_MODE.to_string(),
             adapter_name: engine.context().info.name.clone(),
             adapter_backend: engine.context().info.backend.clone(),
             zero_float_certified: zero_float,
@@ -957,7 +976,7 @@ impl GpuAcceleratedDialogueResident {
     }
 }
 
-impl DialogueResident for GpuAcceleratedDialogueResident {
+impl DialogueResident for GpuCoprocessorDialogueResident {
     fn resident_id(&self) -> u32 {
         self.inner.resident_id()
     }
@@ -975,7 +994,7 @@ impl DialogueResident for GpuAcceleratedDialogueResident {
 
         if self.inner.teaching_turns() > teaching_before {
             if let Err(e) = self.sync_modified_experts() {
-                panic!("GpuAcceleratedDialogueResident awake expert sync failed: {e}");
+                panic!("GpuCoprocessorDialogueResident awake expert sync failed: {e}");
             }
             if let Some(ep) = self.inner.mind.memory.replay_episodes.last() {
                 let ticks: Vec<([i32; SENSORY_FLAT_DIM], Vec<u16>)> = ep
@@ -984,14 +1003,14 @@ impl DialogueResident for GpuAcceleratedDialogueResident {
                     .map(|t| (t.flat_sensory, t.acoustic_tokens.clone()))
                     .collect();
                 if let Err(e) = self.dispatch_gpu_episodes(&[ticks], false) {
-                    panic!("GpuAcceleratedDialogueResident awake GPU forward failed: {e}");
+                    panic!("GpuCoprocessorDialogueResident awake GPU forward failed: {e}");
                 }
             }
         } else {
             // Silent pointing eval turn (zero weight updates): verify live GPU forward parity.
             let ticks = encode_physical_turn_ticks(sensory_turn);
             if let Err(e) = self.dispatch_gpu_episodes(&[ticks], false) {
-                panic!("GpuAcceleratedDialogueResident eval GPU forward failed: {e}");
+                panic!("GpuCoprocessorDialogueResident eval GPU forward failed: {e}");
             }
         }
 
@@ -1019,7 +1038,7 @@ impl DialogueResident for GpuAcceleratedDialogueResident {
         if !replay_episodes.is_empty() {
             // Pre-sleep batched GPU sleep-replay `2*E8` Top-2 MoE forward + 0-LSB check.
             if let Err(e) = self.dispatch_gpu_episodes(&replay_episodes, true) {
-                panic!("GpuAcceleratedDialogueResident pre-sleep GPU batch failed: {e}");
+                panic!("GpuCoprocessorDialogueResident pre-sleep GPU batch failed: {e}");
             }
         }
 
@@ -1027,13 +1046,13 @@ impl DialogueResident for GpuAcceleratedDialogueResident {
 
         // Sync every sleep-consolidated `E8Expert` back to isolated per-agent GPU VRAM.
         if let Err(e) = self.sync_modified_experts() {
-            panic!("GpuAcceleratedDialogueResident post-sleep expert sync failed: {e}");
+            panic!("GpuCoprocessorDialogueResident post-sleep expert sync failed: {e}");
         }
 
         if !replay_episodes.is_empty() {
             // Post-sleep batched GPU verification pass proving synced GPU slabs match CPU 0-LSB!
             if let Err(e) = self.dispatch_gpu_episodes(&replay_episodes, true) {
-                panic!("GpuAcceleratedDialogueResident post-sleep GPU batch failed: {e}");
+                panic!("GpuCoprocessorDialogueResident post-sleep GPU batch failed: {e}");
             }
         }
 
@@ -1534,8 +1553,8 @@ impl<R: DialogueResident> DialogueSessionBackend for LiveRealMindBackend<R> {
 }
 
 /// Build the canonical 3-artifact `wrela dialogue` study room with an arbitrary
-/// `DialogueResident` (used identically by CPU `RealMindDialogueResident` and Apple M4 Metal
-/// `GpuAcceleratedDialogueResident` so live parity checks share the exact same world geometry).
+/// `DialogueResident` (used identically by CPU `RealMindDialogueResident` and hardware GPU
+/// `GpuCoprocessorDialogueResident` so live parity checks share the exact same world geometry).
 pub fn default_real_mind_study_room_with_resident<R: DialogueResident>(
     resident: R,
 ) -> DialogueWorld<R> {
