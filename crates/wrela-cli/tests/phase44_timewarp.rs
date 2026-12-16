@@ -9,7 +9,8 @@ use wrela_host::archipelago::{
     SharedBasePages, WaveScroll,
 };
 use wrela_host::hashlife_dag::{
-    reservoir_run_serial, HashlifeDagCache, JumpMiner, ReservoirState, DEFAULT_DAG_MAX_BYTES,
+    reservoir_run_serial, reservoir_run_serial_summary, HashlifeDagCache, JumpMiner,
+    ReservoirState, DEFAULT_DAG_MAX_BYTES,
 };
 use wrela_host::lightcone_sched::{
     dense_run_3d, dense_step_3d, Box3D, BubbleScheduleConfig, Grid3D, LazyCausalConeWorld,
@@ -826,7 +827,7 @@ fn phase44_honest_cold_warm_benchmarks_and_s10_century_jump() {
         hdag.metrics.peak_bytes_used
     );
 
-    // --- C. S10 Recursive EventSkip: 1,000,000-tick Exact Serial Comparison + 1-Century (63.072B tick) Composition ---
+    // --- C. S10 Recursive EventSkip: Strictly Matched 1M-Tick Serial vs EventSkip + 1-Century Composition ---
     let one_million = 1_000_000usize;
     let reqs_1m: Vec<u64> = (0..one_million).map(|i| if i % 2 == 0 { 2 } else { 3 }).collect();
     let r0 = ReservoirState {
@@ -835,18 +836,34 @@ fn phase44_honest_cold_warm_benchmarks_and_s10_century_jump() {
         capacity: 10_000_000,
     };
 
-    let t_rser = Instant::now();
-    let rser = reservoir_run_serial(r0, &reqs_1m, None);
-    let rser_us = t_rser.elapsed().as_micros().max(1);
+    // 1. Matched summary-only comparison (ZERO 8 MB Vec allocation on either side!).
+    let t_rser_sum = Instant::now();
+    let (rser_sum_st, rser_sum_ticks, rser_sum_stop) =
+        reservoir_run_serial_summary(r0, &reqs_1m, None);
+    let rser_sum_us = t_rser_sum.elapsed().as_micros().max(1);
 
     let mut miner = JumpMiner::new(true);
-    miner.emit_full_transfer_trace = false; // lossless summary mode for high-horizon benchmark
-    let t_rcold = Instant::now();
+    miner.emit_full_transfer_trace = false;
+    let t_rjump_sum = Instant::now();
     miner.mine_from_trace(r0, &reqs_1m[..16]);
-    let rjump_cold = miner.run_event_skip(r0, &reqs_1m, None);
-    let rcold_us = t_rcold.elapsed().as_micros().max(1);
-    assert_eq!(rjump_cold.final_state, rser.final_state);
-    assert_eq!(rjump_cold.committed_ticks, rser.committed_ticks);
+    let rjump_sum = miner.run_event_skip(r0, &reqs_1m, None);
+    let rjump_sum_us = t_rjump_sum.elapsed().as_micros().max(1);
+    assert_eq!(rjump_sum.final_state, rser_sum_st);
+    assert_eq!(rjump_sum.committed_ticks, rser_sum_ticks);
+    assert_eq!(rjump_sum.stopped_at_tick, rser_sum_stop);
+
+    // 2. Matched full-trace comparison (BOTH emit full 1M-element transfer Vec and compare bit-exact!).
+    let t_rser_full = Instant::now();
+    let rser_full = reservoir_run_serial(r0, &reqs_1m, None);
+    let rser_full_us = t_rser_full.elapsed().as_micros().max(1);
+
+    let mut miner_full = JumpMiner::new(true);
+    miner_full.emit_full_transfer_trace = true;
+    let t_rjump_full = Instant::now();
+    miner_full.mine_from_trace(r0, &reqs_1m[..16]);
+    let rjump_full = miner_full.run_event_skip(r0, &reqs_1m, None);
+    let rjump_full_us = t_rjump_full.elapsed().as_micros().max(1);
+    assert_eq!(rjump_full, rser_full);
 
     // Direct S6-composed 1-Century run: 63,072,000,000 committed ticks at 20 Hz!
     // Exact S2 rollover coordinates: (hi=14, lo=2,942,457,856) -> 14 * 2^32 + 2942457856 = 63,072,000,000.
@@ -885,10 +902,13 @@ fn phase44_honest_cold_warm_benchmarks_and_s10_century_jump() {
     assert_eq!(cent_state.level, 157_680_000_000);
     assert_eq!(cent_state.source + cent_state.level, 200_000_000_000);
     println!(
-        "[PHASE44-BENCH-EVENTSKIP] 1M_serial_us={} 1M_eventskip_us={} speedup={:.2}x | century_reservoir_ticks={} (hi={}, lo={}) wall_us={} (scope: pure S10 periodic reservoir composition, NOT full 64-learner AC8 workload)",
-        rser_us,
-        rcold_us,
-        (rser_us as f64) / (rcold_us as f64),
+        "[PHASE44-BENCH-EVENTSKIP] matched_summary: serial_us={} eventskip_us={} ({:.2}x) | matched_full_trace: serial_us={} eventskip_us={} ({:.2}x) | century_reservoir_ticks={} (hi={}, lo={}) wall_us={} (scope: pure S10 periodic reservoir composition, NOT full 64-learner AC8 workload)",
+        rser_sum_us,
+        rjump_sum_us,
+        (rser_sum_us as f64) / (rjump_sum_us as f64),
+        rser_full_us,
+        rjump_full_us,
+        (rser_full_us as f64) / (rjump_full_us as f64),
         cent_committed,
         cent_committed >> 32,
         cent_committed & 0xFFFF_FFFF,
