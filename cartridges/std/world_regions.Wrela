@@ -142,4 +142,24 @@ module WorldRegions {
   step receipt(units: i32, sequence: i32, consumed: i32, due: i32, now: i32) -> i32 {
     if sequence == consumed+1 && due == now { units } else { 0 }
   }
+
+  // Phase 40 sec 3.3.1: Integer gravitational potential energy, kinetic work,
+  // and bed-friction dissipation for accepted downhill water quanta.
+  // For an accepted volume q descending a positive surface head drop dh >= 0:
+  //   total_drop_work = q * dh == kinetic_share + dissipated_heat (exact).
+  step drop_work(accepted: i32, head_src: i32, head_dst: i32) -> i32 {
+    if accepted > 0 && head_src > head_dst { accepted * (head_src - head_dst) } else { 0 }
+  }
+  step kinetic_share(work: i32) -> i32 {
+    if work > 0 { work >> 2 } else { 0 }
+  }
+  step dissipated_share(work: i32) -> i32 {
+    if work > 0 { work - (work >> 2) } else { 0 }
+  }
+
+  // Phase 40 sec 3.3.3 (W1-W6): Conserved sediment entrainment proportional
+  // to accepted discharge, bounded by available bed sediment and transport cap.
+  step entrain_sediment(accepted_water: i32, bed_sediment: i32, transport_cap: i32) -> i32 {
+    clamp(accepted_water >> 2, 0, min(bed_sediment, transport_cap))
+  }
 }
