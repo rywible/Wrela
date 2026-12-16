@@ -34,6 +34,37 @@ private def isScalarTy (t : DeclTy) : Bool :=
 private def isScalarRetTy (t : DeclTy) : Bool :=
   isWordTy t || isHalfTy t || t == .i16 || t == .bool
 
+private def isFiber8Ty (t : DeclTy) : Bool :=
+  t == .fiber8 .i32 || t == .fiber8 .u32
+
+private def isValueTy (t : DeclTy) : Bool :=
+  isScalarTy t || isFiber8Ty t
+
+private def isRetValTy (t : DeclTy) : Bool :=
+  isScalarRetTy t || isFiber8Ty t
+
+private def wgslValTy (t : DeclTy) : String :=
+  if isFiber8Ty t then "WrelaF8" else "u32"
+
+private def wgslZeroVal (t : DeclTy) : String :=
+  if isFiber8Ty t then "WrelaF8(0u,0u,0u,0u,0u,0u,0u,0u)" else "0u"
+
+private def isPlainIdent (s : String) : Bool :=
+  !s.isEmpty && s.all fun c => ('a' ≤ c && c ≤ 'z') || ('A' ≤ c && c ≤ 'Z') || ('0' ≤ c && c ≤ '9') || c == '_'
+
+private def hasSubstr (s sub : String) : Bool :=
+  (s.splitOn sub).length > 1
+
+private def isCheapSelectExpr (s : String) : Bool :=
+  s.length ≤ 40 &&
+  !(hasSubstr s "w_step_") &&
+  !(hasSubstr s "w_march_") &&
+  !(hasSubstr s "w_shape_") &&
+  !(hasSubstr s "w_gather") &&
+  !(hasSubstr s "w_div_") &&
+  !(hasSubstr s "w_mod_") &&
+  !(hasSubstr s "WrelaF8")
+
 private def u32Lit (n : Nat) : String :=
   s!"{n % 4294967296}u"
 
@@ -74,6 +105,9 @@ private def helperGather : String :=
 private def helperFold : String :=
   "fn w_fold(v:u32,d:u32)->u32{if(d==0u){return v;}return v-w_div_s(v+(d>>1u),d)*d;}\n"
 
+private def helperFiber8 : String :=
+  "struct WrelaF8{e0:u32,e1:u32,e2:u32,e3:u32,e4:u32,e5:u32,e6:u32,e7:u32}\n"
+
 private inductive ModErr where
   | reject (d : Diag)
   | fallback
@@ -86,6 +120,7 @@ private structure ModState where
   funcsRev : List String := []
   publicReads : List Nat := []
   usedFold : Bool := false
+  usedFiber8 : Bool := false
   tmpCount : Nat := 0
 
 private abbrev ModM := StateT ModState (Except ModErr)
@@ -302,12 +337,57 @@ private def emitExpr (env : LocalEnv) : Nat → TypedExpr → ModM (String × St
       unless isWordTy left.ty || left.ty == .bool || (match left.ty with | .idx .. => true | _ => false) do
         reject sp "Unsupported operand type"
       let signed := left.ty == .i32
+      let mut preDiv := ""
       let expr ← match op with
         | .add => pure (if bothConst then s!"w_add({a},{b})" else s!"({a}+{b})")
         | .sub => pure (if bothConst then s!"w_sub({a},{b})" else s!"({a}-{b})")
         | .mul => pure (if bothConst then s!"w_mul({a},{b})" else s!"({a}*{b})")
-        | .div => pure (if signed then s!"w_div_s({a},{b})" else s!"w_div_u({a},{b})")
-        | .mod => pure (if signed then s!"w_mod_s({a},{b})" else s!"w_mod_u({a},{b})")
+        | .div =>
+          if signed then
+            match right with
+            | .lit _ .i32 _ _ d =>
+              if d == 1 then pure a
+              else if d > 1 && d < 2147483648 && isPow2 d then
+                let sh := log2Floor d
+                pure (if isConstWgsl a then s!"w_shr_s({a},{sh}u)"
+                      else s!"bitcast<u32>(bitcast<i32>({a})>>{sh}u)")
+              else if d > 1 && d < 2147483648 then
+                if isPlainIdent a then
+                  pure s!"((select({a},{a}^4294967295u,bitcast<i32>({a})<0i)/{d}u)^select(0u,4294967295u,bitcast<i32>({a})<0i))"
+                else
+                  let tmp ← freshTmp
+                  preDiv := s!"let {tmp}:u32={a};\n"
+                  pure s!"((select({tmp},{tmp}^4294967295u,bitcast<i32>({tmp})<0i)/{d}u)^select(0u,4294967295u,bitcast<i32>({tmp})<0i))"
+              else pure s!"w_div_s({a},{b})"
+            | _ => pure s!"w_div_s({a},{b})"
+          else
+            match right with
+            | .lit _ _ _ _ d =>
+              if d == 1 then pure a
+              else if d > 1 && d < 4294967296 && isPow2 d then
+                let sh := log2Floor d
+                pure (if isConstWgsl a then s!"w_shr_u({a},{sh}u)" else s!"({a}>>{sh}u)")
+              else if d > 1 && d < 4294967296 then
+                pure s!"({a}/{d}u)"
+              else pure s!"w_div_u({a},{b})"
+            | _ => pure s!"w_div_u({a},{b})"
+        | .mod =>
+          if signed then
+            match right with
+            | .lit _ .i32 _ _ d =>
+              if d == 1 then pure "0u"
+              else if d > 1 && d < 2147483648 && isPow2 d then
+                pure s!"({a}&{d - 1}u)"
+              else pure s!"w_mod_s({a},{b})"
+            | _ => pure s!"w_mod_s({a},{b})"
+          else
+            match right with
+            | .lit _ _ _ _ d =>
+              if d == 1 then pure "0u"
+              else if d > 1 && d < 4294967296 && isPow2 d then
+                pure s!"({a}&{d - 1}u)"
+              else pure s!"w_mod_u({a},{b})"
+            | _ => pure s!"w_mod_u({a},{b})"
         | .bitAnd | .and => pure s!"({a}&{b})"
         | .bitOr | .or => pure s!"({a}|{b})"
         | .bitXor => pure s!"({a}^{b})"
@@ -352,24 +432,33 @@ private def emitExpr (env : LocalEnv) : Nat → TypedExpr → ModM (String × St
             else
               pure (if signed then s!"bitcast<u32>(bitcast<i32>({a})>>({b}&31u))" else s!"({a}>>({b}&31u))")
         | _ => reject sp "Unsupported word operator"
-      return (cl ++ cr, expr)
+      return (cl ++ cr ++ preDiv, expr)
     | .letE _ _ _ _ name val body =>
-      unless isScalarTy val.ty do fallback
+      unless isValueTy val.ty do fallback
+      if isFiber8Ty val.ty then
+        modify fun s => { s with usedFiber8 := true }
       let (cv, ev) ← emitExpr env f val
       let v ← freshTmp
       let (cb, eb) ← emitExpr { env with locals := (name, v) :: env.locals } f body
-      return (cv ++ s!"let {v}:u32={ev};\n" ++ cb, eb)
-    | .ifE _ _ _ _ c a b =>
+      return (cv ++ s!"let {v}:{wgslValTy val.ty}={ev};\n" ++ cb, eb)
+    | .ifE _ ty _ _ c a b =>
+      unless isValueTy ty do fallback
+      if isFiber8Ty ty then
+        modify fun s => { s with usedFiber8 := true }
       let (cc, ec) ← emitExpr env f c
       let (ca, ea) ← emitExpr env f a
       let (cb, eb) ← emitExpr env f b
-      if isSimpleExpr ca && isSimpleExpr cb then
+      if !isFiber8Ty ty && isSimpleExpr ca && isSimpleExpr cb &&
+          isCheapSelectExpr ea && isCheapSelectExpr eb then
         return (cc, s!"select({eb},{ea},{ec}!=0u)")
       else
         let v ← freshTmp
-        let code := cc ++ s!"var {v}:u32=0u;\nif({ec}!=0u)\{\n{ca}{v}={ea};\n}else\{\n{cb}{v}={eb};\n}\n"
+        let code := cc ++ s!"var {v}:{wgslValTy ty}={wgslZeroVal ty};\nif({ec}!=0u)\{\n{ca}{v}={ea};\n}else\{\n{cb}{v}={eb};\n}\n"
         return (code, v)
-    | .matchE sp _ _ _ scrut arms =>
+    | .matchE sp ty _ _ scrut arms =>
+      unless isValueTy ty do fallback
+      if isFiber8Ty ty then
+        modify fun s => { s with usedFiber8 := true }
       let (cs, es) ← emitExpr env f scrut
       let ks ← freshTmp
       let res ← freshTmp
@@ -395,7 +484,7 @@ private def emitExpr (env : LocalEnv) : Nat → TypedExpr → ModM (String × St
           chain := chain ++ s!"{kw}({cond})\{\n{cr}{res}={er};\n}\n"
         | _ => reject sp "Only integer literal and wildcard cases are word matches"
       let _ := hasDefault
-      let code := cs ++ s!"let {ks}:u32={es};\nvar {res}:u32=0u;\n" ++ chain
+      let code := cs ++ s!"let {ks}:u32={es};\nvar {res}:{wgslValTy ty}={wgslZeroVal ty};\n" ++ chain
       return (code, res)
     | .repeatE sp _ _ _ n name init body =>
       let (ci, ei) ← emitExpr env f init
@@ -465,6 +554,31 @@ private def emitExpr (env : LocalEnv) : Nat → TypedExpr → ModM (String × St
       let mId ← ensureMarch sh
       return (cx ++ cy ++ cz ++ cdx ++ cdy ++ cdz,
               s!"w_march_{mId}({ox},{oy},{oz},w_sign16({edx}),w_sign16({edy}),w_sign16({edz}),{count}u)")
+    | .call sp (.fiber8 .i32) _ _ "pack8_i32" args =>
+      unless args.length == 8 && args.all (·.ty == .i32) do
+        reject sp "Expected eight i32 lanes for pack8_i32"
+      modify fun s => { s with usedFiber8 := true }
+      let mut pre := ""
+      let mut elems := []
+      for arg in args do
+        let (ca, ea) ← emitExpr env f arg
+        if isSimpleExpr ca then
+          elems := ea :: elems
+        else
+          let tmp ← freshTmp
+          pre := pre ++ ca ++ s!"let {tmp}:u32={ea};\n"
+          elems := tmp :: elems
+      return (pre, "WrelaF8(" ++ String.intercalate "," elems.reverse ++ ")")
+    | .call sp .i32 _ _ "lane8_i32" [arg, .lit _ .i32 _ _ j] =>
+      unless j < 8 && arg.ty == .fiber8 .i32 do
+        reject sp "Expected i32 lane 0..7"
+      modify fun s => { s with usedFiber8 := true }
+      let (ca, ea) ← emitExpr env f arg
+      if isPlainIdent ea then
+        return (ca, s!"{ea}.e{j}")
+      else
+        let tmp ← freshTmp
+        return (ca ++ s!"let {tmp}:WrelaF8={ea};\n", s!"{tmp}.e{j}")
     | .call sp ty _ _ name args =>
       if name == "min" || name == "max" then
         let [x, y] := args | reject sp "Expected two arguments"
@@ -486,18 +600,20 @@ private def emitExpr (env : LocalEnv) : Nat → TypedExpr → ModM (String × St
         let shId ← ensureShape sh
         return (cx ++ cy ++ cz, s!"w_sign16(w_shape_{shId}({px},{py},{pz}))")
       let some step := env.p.prog.steps.find? (·.name == name) | fallback
-      unless args.length == step.params.length && isScalarRetTy step.retTy &&
-          step.params.all (fun (_, pty) => isScalarTy pty) do fallback
+      unless args.length == step.params.length && isRetValTy step.retTy &&
+          step.params.all (fun (_, pty) => isValueTy pty) do fallback
       let mut pre := ""
       let mut argExprs := []
       for (arg, (_, pty)) in args.zip step.params do
         unless arg.ty == pty do reject arg.span "Step argument type mismatch"
+        if isFiber8Ty pty then
+          modify fun s => { s with usedFiber8 := true }
         let (ca, ea) ← emitExpr env f arg
         if isSimpleExpr ca then
           argExprs := ea :: argExprs
         else
           let tmp ← freshTmp
-          pre := pre ++ ca ++ s!"let {tmp}:u32={ea};\n"
+          pre := pre ++ ca ++ s!"let {tmp}:{wgslValTy pty}={ea};\n"
           argExprs := tmp :: argExprs
       let fnId ← ensureStep env.p env.snapshot step f
       return (pre, s!"w_step_{fnId}(" ++ String.intercalate "," argExprs.reverse ++ ")")
@@ -510,15 +626,17 @@ private def ensureStep (p : ParProg) (snapshot : Bool) (step : TypedStepDecl) :
     if let some id := (← get).stepIds.get? step.name then
       return id
     if (← get).visiting.contains step.name then fallback
+    if isFiber8Ty step.retTy || step.params.any (fun (_, pty) => isFiber8Ty pty) then
+      modify fun s => { s with usedFiber8 := true }
     modify fun s => { s with visiting := step.name :: s.visiting }
     let savedTmp := (← get).tmpCount
     modify fun s => { s with tmpCount := 0 }
     let locals := step.params.zipIdx.map fun ((nm, _), i) => (nm, s!"p{i}")
     let (bodyCode, retExpr) ← emitExpr { p, snapshot, locals } f step.body
     let id := (← get).stepIds.size
-    let paramDecls := (List.range step.params.length).map fun i => s!"p{i}:u32"
+    let paramDecls := step.params.zipIdx.map fun ((_, pty), i) => s!"p{i}:{wgslValTy pty}"
     let fnText :=
-      s!"fn w_step_{id}(" ++ String.intercalate "," paramDecls ++ ")->u32{\n" ++
+      s!"fn w_step_{id}(" ++ String.intercalate "," paramDecls ++ s!")->{wgslValTy step.retTy}\{\n" ++
       bodyCode ++ s!"return {retExpr};\n}\n"
     modify fun s => { s with
       stepIds := s.stepIds.insert step.name id
@@ -554,7 +672,7 @@ def compile (p : ParProg) (st : TypedStepDecl) (t : ObserveTarget) (rows : Optio
   let job : ModM (String × String) := do
     let locals := (st.params.take 11).zipIdx.map (fun ((nm, _), i) => (nm, s!"a{i}")) ++
       (st.params.drop 11).map (fun (nm, _) => (nm, "0u"))
-    emitExpr { p, snapshot := st.snapshot, locals } 256 st.body
+    emitExpr { p, snapshot := st.snapshot, locals } 512 st.body
   match job.run {} with
   | .error (.reject d) => throw d
   | .error .fallback => return none
@@ -565,7 +683,9 @@ def compile (p : ParProg) (st : TypedStepDecl) (t : ObserveTarget) (rows : Optio
     let bindings := if st.snapshot then
       "@group( 0 ) @binding( 2 ) var<storage, read> seg_state : array<u32> ;\n"
       else ""
-    let helpers := helpersBase ++
+    let helpers :=
+      (if state.usedFiber8 then helperFiber8 else "") ++
+      helpersBase ++
       (if st.snapshot then helperGather else "") ++
       (if state.usedFold then helperFold else "")
     let funcs := String.join state.funcsRev.reverse
