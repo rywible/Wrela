@@ -1006,12 +1006,21 @@ required = {
     "WrelaVerify.OpticalMeraRefinement.mera_corrupt_shift_eq_corrupt_magic_fallback",
     "WrelaVerify.OpticalMeraRefinement.mera_refines_opticalMeraCert",
     "WrelaVerify.OpticalMeraRefinement.neg_uncharged_fallback_budget_violation",
+    "WrelaVerify.HydrologySurfaceClosure.lake_at_rest_dry_uphill_zero",
+    "WrelaVerify.HydrologySurfaceClosure.static_ramp_lake_at_rest_zero",
+    "WrelaVerify.HydrologySurfaceClosure.perched_cliff_guard_bounds_overhang",
+    "WrelaVerify.HydrologySurfaceClosure.neg_separate_ground_stock_ramp_uphill_climb",
+    "WrelaVerify.HydrologySurfaceClosure.multiEdgeSplit_exact_conservation",
+    "WrelaVerify.HydrologySurfaceClosure.dilute_carry_finite_tick_advection",
+    "WrelaVerify.HydrologySurfaceClosure.dilute_sediment_1_in_16_emits_within_8_ticks",
+    "WrelaVerify.HydrologySurfaceClosure.neg_truncated_floor_pins_dilute_sediment_forever",
+    "WrelaVerify.HydrologySurfaceClosure.neg_naive_independent_multi_edge_double_spends",
 }
 missing = required.difference(seen_names)
 if missing:
     sys.exit(f"FAIL: missing critical contracts {sorted(missing)}")
-if seen != 1821 or unique_seen != 1821:
-    print(f"FAIL: expected exactly 1821 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
+if seen != 1842 or unique_seen != 1842:
+    print(f"FAIL: expected exactly 1842 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
     sys.exit(1)
 
 if bad:
