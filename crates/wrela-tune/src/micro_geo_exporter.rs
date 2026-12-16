@@ -878,7 +878,7 @@ impl Wbvh1Builder {
                 &mut inst_order,
                 &mut ordered_insts,
                 &mut tlas_nodes,
-                2,
+                4,
                 -1,
             );
             let tlas_shift = tlas_nodes.len() as i32;
@@ -1328,9 +1328,25 @@ pub fn wbvh1_trace(
     dz: i32,
     t_max: i32,
 ) -> [i32; 8] {
+    wbvh1_trace_with_steps(words, ox, oy, oz, dx, dy, dz, t_max).0
+}
+
+/// Exact pure-integer reference `bvh_trace` returning `(hit_fiber8, tlas_steps, max_blas_steps)`
+/// so tests can prove traversal stays strictly under `BvhCode.lean`'s `256`-step budget!
+#[allow(clippy::too_many_arguments)]
+pub fn wbvh1_trace_with_steps(
+    words: &[i32],
+    ox: i32,
+    oy: i32,
+    oz: i32,
+    dx: i32,
+    dy: i32,
+    dz: i32,
+    t_max: i32,
+) -> ([i32; 8], usize, usize) {
     let miss = [-1, -1, -1, 0, pack_n_q9(0, 511, 0), 0, 0, 0];
     if words.len() < WBVH1_HEADER_WORDS || words[0] != WBVH1_MAGIC || words[1] != WBVH1_VERSION {
-        return miss;
+        return (miss, 0, 0);
     }
     let node_count = words[2] as usize;
     let prim_count = words[3] as usize;
@@ -1339,7 +1355,7 @@ pub fn wbvh1_trace(
     let inst_off = words[6] as usize;
     let inst_count = words[7] as usize;
     if node_count == 0 || t_max <= 0 {
-        return miss;
+        return (miss, 0, 0);
     }
 
     let o_w = [i64::from(ox), i64::from(oy), i64::from(oz)];
@@ -1351,6 +1367,7 @@ pub fn wbvh1_trace(
 
     let mut cur = 0i32;
     let mut steps = 0usize;
+    let mut max_blas_steps = 0usize;
     let max_steps = node_count.saturating_mul(2).max(64);
     while cur >= 0 && (cur as usize) < node_count && steps < max_steps {
         steps += 1;
@@ -1480,12 +1497,15 @@ pub fn wbvh1_trace(
                     }
                     bcur = bmiss;
                 }
+                if bsteps > max_blas_steps {
+                    max_blas_steps = bsteps;
+                }
             }
         }
         cur = miss_next;
     }
 
-    best
+    (best, steps, max_blas_steps)
 }
 
 /// Exact pure-integer reference `bvh_occluded` (`1` if any hit in `[2, t_max]`, `0` otherwise).
@@ -1772,8 +1792,8 @@ pub fn build_palubicki_alder_skeleton(
         }
     }
     let span_y = (max_y - min_y).max(256);
-    let target_h_q8 = 1408i64; // 5.5 m tall hero riverbank alder
-    let target_r_q8 = 560i64; // ~2.2 m crown radius
+    let target_h_q8 = 1420i64; // 5.55 m tall hero riverbank alder
+    let target_r_q8 = 680i64; // ~2.65 m broad lush PNW riparian canopy radius
 
     let map_pos = |p: [i32; 3]| -> [i32; 3] {
         let sx = (i64::from(p[0]) * target_r_q8) / i64::from(max_xz.max(256));
@@ -1859,7 +1879,7 @@ pub fn build_palubicki_alder_skeleton(
 
     // 3. Emit actual Pipe-Model skeleton segments (tapered `r ~ sqrt(area)`!).
     let root_area_f = (skeleton.root_area.max(4) as f64).sqrt();
-    let lift_y = 320i32; // Raise Palubicki crown atop the 1.25 m bare riverside trunk bole!
+    let lift_y = 285i32; // Raise Palubicki crown atop the 1.1 m bare riverside trunk bole!
     let mut emitted_segs = 0usize;
     for node in &skeleton.nodes {
         if !(node.bud_state == 1 || node.bud_state == 2) {
@@ -1906,29 +1926,29 @@ pub fn build_palubicki_alder_skeleton(
         ));
         emitted_segs += 1;
 
-        // Place leaf-spray cluster anchors on outer/terminal branches (`bud_state == 2` or `order >= 2`).
-        if node.bud_state == 2 || node.order >= 2 {
+        // Place lush leaf-spray cluster anchors on outer/terminal and secondary boughs (`bud_state == 2` or `order >= 1`).
+        if node.bud_state == 2 || node.order >= 1 {
             let dir_q12 = normalize_q12_int(i64::from(dx), i64::from(dy), i64::from(dz));
-            let sway = (72 + i32::from(node.order) * 32 + (p1[1] >> 5)).clamp(64, 240) as u8;
-            let sun_tint = (196 + ((p1[1] - 420) >> 4)).clamp(160, 252);
+            let sway = (72 + i32::from(node.order) * 28 + (p1[1] >> 5)).clamp(64, 240) as u8;
+            let sun_tint = (198 + ((p1[1] - 420) >> 4)).clamp(164, 255);
             anchors.push(TwigClusterAnchor {
                 pos_q8: p1,
                 dir_q12,
                 order: node.order,
                 sway8: sway,
-                scale_world_q8: 224 + ((next_u32(&mut rng) & 63) as i32),
+                scale_world_q8: 268 + ((next_u32(&mut rng) & 79) as i32),
                 sun_tint_q8: sun_tint,
             });
-            // Add a secondary flanking spray along longer outer limbs for lush natural layering.
-            if node.order >= 2 && anchors.len() < 196 {
+            // Add flanking mid-bough sprays along limbs for deep layered riparian canopy volume.
+            if anchors.len() < 160 {
                 let mid = [(p0[0] + p1[0]) >> 1, (p0[1] + p1[1]) >> 1, (p0[2] + p1[2]) >> 1];
                 anchors.push(TwigClusterAnchor {
                     pos_q8: mid,
                     dir_q12,
                     order: node.order,
-                    sway8: sway.saturating_sub(24),
-                    scale_world_q8: 196 + ((next_u32(&mut rng) & 63) as i32),
-                    sun_tint_q8: (sun_tint - 14).clamp(150, 245),
+                    sway8: sway.saturating_sub(20),
+                    scale_world_q8: 244 + ((next_u32(&mut rng) & 79) as i32),
+                    sun_tint_q8: (sun_tint - 12).clamp(154, 248),
                 });
             }
         }
@@ -1937,31 +1957,87 @@ pub fn build_palubicki_alder_skeleton(
         }
     }
 
-    // Ensure rich multi-tier outer canopy coverage (~128 crisp 3D leaf-spray clusters per alder)
-    // anchored strictly around the real Palubicki bough tips with golden-angle phyllotaxis!
+    // 4. Add 8 organic spreading lateral lower/mid riparian boughs radiating from the upper bole
+    //    so the alder forms a full broad Pacific Northwest canopy dome (never a skinny winter V-stick!).
+    for lb in 0..8usize {
+        let az = (lb as f64) * 2.399_963_229_728_653 + 0.42;
+        let ca = az.cos();
+        let sa = az.sin();
+        let tier_y = 440 + (lb as i32) * 110 + ((next_u32(&mut rng) & 31) as i32);
+        let reach = (240.0 + (1.0 - (lb as f64) * 0.06) * 220.0 + ((next_u32(&mut rng) & 63) as f64))
+            .clamp(210.0, 520.0);
+        let p_base = [((ca * 18.0) as i32), tier_y, ((sa * 18.0) as i32)];
+        let p_mid = [(ca * reach * 0.56) as i32, tier_y + 92 + ((next_u32(&mut rng) & 31) as i32), (sa * reach * 0.56) as i32];
+        let p_tip = [(ca * reach) as i32, tier_y + 188 + ((next_u32(&mut rng) & 47) as i32), (sa * reach) as i32];
+        prims.push(Wbvh1Prim::capsule(
+            p_base,
+            p_mid,
+            11,
+            7,
+            MicroMaterialId::AlderBark,
+            flags,
+            (lb * 59 + 211) as i32,
+            0,
+            [82, 68, 54],
+            220,
+        ));
+        prims.push(Wbvh1Prim::capsule(
+            p_mid,
+            p_tip,
+            7,
+            4,
+            MicroMaterialId::AlderBark,
+            flags,
+            (lb * 67 + 223) as i32,
+            0,
+            [78, 64, 50],
+            222,
+        ));
+        let dir = normalize_q12_int(i64::from(p_tip[0] - p_base[0]), i64::from(p_tip[1] - p_base[1]), i64::from(p_tip[2] - p_base[2]));
+        let sun_t = (188 + (tier_y - 420) / 14).clamp(166, 252);
+        anchors.push(TwigClusterAnchor {
+            pos_q8: p_mid,
+            dir_q12: dir,
+            order: 2,
+            sway8: 120,
+            scale_world_q8: 288 + ((next_u32(&mut rng) & 63) as i32),
+            sun_tint_q8: sun_t - 10,
+        });
+        anchors.push(TwigClusterAnchor {
+            pos_q8: p_tip,
+            dir_q12: dir,
+            order: 3,
+            sway8: 156,
+            scale_world_q8: 276 + ((next_u32(&mut rng) & 63) as i32),
+            sun_tint_q8: sun_t + 10,
+        });
+    }
+
+    // Ensure rich, dense, overlapping multi-tier outer canopy coverage (192 crisp 3D leaf-spray clusters
+    // per hero alder!) anchored strictly around the real Palubicki bough tips with golden-angle phyllotaxis!
     let base_anchors = anchors.clone();
     let mut extra_idx = 0usize;
-    while anchors.len() < 128 && !base_anchors.is_empty() {
+    while anchors.len() < 192 && !base_anchors.is_empty() {
         let src = base_anchors[extra_idx % base_anchors.len()];
         let ga = (extra_idx as f64) * 2.399_963_229_728_653;
-        let rad = 54.0 + ((next_u32(&mut rng) & 63) as f64);
-        let dy = (((next_u32(&mut rng) & 63) as i32) - 24) + 18;
+        let rad = 72.0 + ((next_u32(&mut rng) & 127) as f64);
+        let dy = (((next_u32(&mut rng) & 127) as i32) - 56) + 22;
         let off = [
             src.pos_q8[0] + (ga.cos() * rad) as i32,
-            (src.pos_q8[1] + dy).max(340),
+            (src.pos_q8[1] + dy).max(380),
             src.pos_q8[2] + (ga.sin() * rad) as i32,
         ];
         anchors.push(TwigClusterAnchor {
             pos_q8: off,
             dir_q12: normalize_q12_int(
-                i64::from(src.dir_q12[0]) + (ga.cos() * 1400.0) as i64,
-                i64::from(src.dir_q12[1]) + 420,
-                i64::from(src.dir_q12[2]) + (ga.sin() * 1400.0) as i64,
+                i64::from(src.dir_q12[0]) + (ga.cos() * 1650.0) as i64,
+                i64::from(src.dir_q12[1]) + 360,
+                i64::from(src.dir_q12[2]) + (ga.sin() * 1650.0) as i64,
             ),
             order: src.order.saturating_add(1),
             sway8: src.sway8.saturating_add(16),
-            scale_world_q8: 192 + ((next_u32(&mut rng) & 79) as i32),
-            sun_tint_q8: (src.sun_tint_q8 + ((extra_idx as i32 & 15) - 7)).clamp(158, 255),
+            scale_world_q8: 256 + ((next_u32(&mut rng) & 95) as i32),
+            sun_tint_q8: (src.sun_tint_q8 + ((extra_idx as i32 & 31) - 14)).clamp(162, 255),
         });
         extra_idx += 1;
     }
@@ -2026,27 +2102,29 @@ pub fn build_palubicki_spruce_skeleton(
         ));
     }
 
-    // 9 irregular organic bough tiers (zero stacked flat plates: variable gaps, drooping mid-span, upturned tips!).
-    let tier_heights = [380, 520, 680, 840, 1010, 1180, 1360, 1540, 1700];
+    // 12 lush irregular organic PNW evergreen bough tiers (sweeping skirt from 1.0 m up to dense spire,
+    // zero stacked flat plates: drooping mid-span, upturned sunlit tips, 3 overlapping plumes per bough!).
+    let tier_heights = [260, 390, 520, 660, 800, 940, 1080, 1220, 1360, 1500, 1630, 1740];
     for (ti, &ty) in tier_heights.iter().enumerate() {
         let frac = (ti as f64) / ((tier_heights.len() - 1) as f64);
-        let n_boughs = if frac < 0.65 { 5usize } else { 4usize };
-        let base_reach = (420.0 * (1.0 - 0.78 * frac) + 62.0).clamp(58.0, 440.0);
+        let n_boughs = if frac < 0.55 { 6usize } else if frac < 0.85 { 5usize } else { 4usize };
+        let base_reach = (460.0 * (1.0 - 0.78 * frac) + 74.0).clamp(68.0, 480.0);
         let tier_phase = (ti as f64) * 1.18 + ((next_u32(&mut rng) & 63) as f64) * 0.015;
         for bi in 0..n_boughs {
             let az = tier_phase
                 + (bi as f64) * (std::f64::consts::TAU / (n_boughs as f64))
                 + (((next_u32(&mut rng) & 63) as f64) - 32.0) * 0.008;
-            let reach = base_reach * (0.82 + ((next_u32(&mut rng) & 63) as f64) * 0.0055);
+            let reach = base_reach * (0.84 + ((next_u32(&mut rng) & 63) as f64) * 0.005);
             let ca = az.cos();
             let sa = az.sin();
             let y_base = ty + (((next_u32(&mut rng) & 31) as i32) - 16);
-            let sag = if frac < 0.72 { -78.0 * (1.0 - frac) - 12.0 } else { 28.0 };
-            let tip_lift = if frac < 0.72 { sag * 0.45 + 34.0 } else { sag + 48.0 };
-            let p_mid = [(ca * reach * 0.56) as i32, y_base + sag as i32, (sa * reach * 0.56) as i32];
+            let sag = if frac < 0.74 { -84.0 * (1.0 - frac) - 14.0 } else { 24.0 };
+            let tip_lift = if frac < 0.74 { sag * 0.48 + 38.0 } else { sag + 46.0 };
+            let p_inner = [(ca * reach * 0.32) as i32, y_base + (sag * 0.55) as i32, (sa * reach * 0.32) as i32];
+            let p_mid = [(ca * reach * 0.64) as i32, y_base + sag as i32, (sa * reach * 0.64) as i32];
             let p_tip = [(ca * reach) as i32, y_base + tip_lift as i32, (sa * reach) as i32];
-            let r0 = (16.0 * (1.0 - 0.62 * frac) + 5.0) as i32;
-            let r1 = (r0 * 2 / 3).max(3);
+            let r0 = (13.0 * (1.0 - 0.62 * frac) + 4.0) as i32;
+            let r1 = (r0 * 2 / 3).max(2);
             prims.push(Wbvh1Prim::capsule(
                 [0, y_base, 0],
                 p_mid,
@@ -2063,7 +2141,7 @@ pub fn build_palubicki_spruce_skeleton(
                 p_mid,
                 p_tip,
                 r1,
-                3,
+                2,
                 MicroMaterialId::SpruceBark,
                 flags,
                 (ti * 29 + bi * 11 + 5) as i32,
@@ -2073,51 +2151,63 @@ pub fn build_palubicki_spruce_skeleton(
             ));
             let dir = normalize_q12_int(i64::from(p_tip[0]), i64::from(p_tip[1] - y_base), i64::from(p_tip[2]));
             let sway = (48 + (frac * 96.0) as i32).clamp(48, 168) as u8;
-            let sun_t = (176 + (frac * 72.0) as i32).clamp(164, 248);
-            let sc = (248.0 * (1.0 - 0.42 * frac) + 72.0) as i32;
+            let sun_t = (180 + (frac * 70.0) as i32).clamp(168, 250);
+            let sc = (380.0 * (1.0 - 0.44 * frac) + 128.0) as i32;
+            // 3 dense overlapping evergreen bough plumes from inner collar -> mid-bough -> sunlit tip!
+            anchors.push(TwigClusterAnchor {
+                pos_q8: p_inner,
+                dir_q12: dir,
+                order: 1,
+                sway8: sway.saturating_sub(24),
+                scale_world_q8: (sc * 92) / 100,
+                sun_tint_q8: (sun_t - 26).clamp(146, 236),
+            });
             anchors.push(TwigClusterAnchor {
                 pos_q8: p_mid,
                 dir_q12: dir,
-                order: 1,
-                sway8: sway.saturating_sub(12),
+                order: 2,
+                sway8: sway.saturating_sub(10),
                 scale_world_q8: sc,
-                sun_tint_q8: sun_t - 16,
+                sun_tint_q8: sun_t - 10,
             });
             anchors.push(TwigClusterAnchor {
                 pos_q8: p_tip,
                 dir_q12: dir,
-                order: 2,
+                order: 3,
                 sway8: sway,
-                scale_world_q8: (sc * 88) / 100,
-                sun_tint_q8: sun_t + 10,
+                scale_world_q8: (sc * 94) / 100,
+                sun_tint_q8: (sun_t + 14).clamp(176, 255),
             });
         }
     }
-    // Feathered spire crown leader plume at the very top.
-    anchors.push(TwigClusterAnchor {
-        pos_q8: [0, 1810, 0],
-        dir_q12: [0, 4096, 0],
-        order: 3,
-        sway8: 164,
-        scale_world_q8: 152,
-        sun_tint_q8: 252,
-    });
+    // 4 feathered spire crown leader plumes at the top apex so the conifer peak looks lush & alive!
+    for ci in 0..4usize {
+        let ang = (ci as f64) * std::f64::consts::FRAC_PI_2 + 0.35;
+        anchors.push(TwigClusterAnchor {
+            pos_q8: [(ang.cos() * 22.0) as i32, 1770 + (ci as i32) * 22, (ang.sin() * 22.0) as i32],
+            dir_q12: normalize_q12_int((ang.cos() * 1200.0) as i64, 3800, (ang.sin() * 1200.0) as i64),
+            order: 3,
+            sway8: 164,
+            scale_world_q8: 210 - (ci as i32) * 16,
+            sun_tint_q8: 252,
+        });
+    }
 
     (skeleton, prims, anchors)
 }
 
-/// Build **BLAS 9: Sub-mm `Q10` 3D Spruce Needle-Spray Plume** (`3` woody lateral shoots +
-/// `32` crisp 3D angled blue-green Sitka/Engelmann spruce needle fans = `64` `PRIM_TRI`s).
+/// Build **BLAS 9: Sub-mm `Q10` Lush 3D Spruce Needle-Spray Bough Plume** (`3` fine woody lateral shoots +
+/// `56` dense overlapping 3D V-angled Sitka/Douglas spruce needle-spray fronds = `112` `PRIM_TRI`s).
 pub fn build_spruce_needle_plume_blas(seed: u32) -> Vec<Wbvh1Prim> {
-    let mut prims = Vec::with_capacity(68);
+    let mut prims = Vec::with_capacity(116);
     let mut rng = seed ^ 0x594E_E01E;
     let bark_flags = MAT_FLAG_POROUS_WETTABLE | MAT_FLAG_WIND_SWAYABLE;
     let needle_flags = MAT_FLAG_DOUBLE_SIDED | MAT_FLAG_TRANSLUCENT_SSS | MAT_FLAG_WIND_SWAYABLE;
 
     let shoots: [([i32; 3], [i32; 3], i32, i32); 3] = [
-        ([0, 0, 0], [360, 28, 0], 9, 4),
-        ([96, 8, 0], [276, -18, 168], 6, 3),
-        ([112, 8, 0], [284, -14, -164], 6, 3),
+        ([-48, 0, 0], [420, 22, 0], 6, 3),
+        ([84, 6, 0], [320, -24, 210], 5, 2),
+        ([96, 6, 0], [328, -20, -206], 5, 2),
     ];
     for (si, &(p0, p1, r0, r1)) in shoots.iter().enumerate() {
         prims.push(Wbvh1Prim::capsule(
@@ -2129,73 +2219,78 @@ pub fn build_spruce_needle_plume_blas(seed: u32) -> Vec<Wbvh1Prim> {
             bark_flags,
             (si * 31 + 9) as i32,
             0,
-            [68, 52, 40],
+            [64, 48, 36],
             228,
         ));
     }
 
-    // 32 layered V-angled 3D needle-spray fans radiating forward & outward along the 3 shoots!
-    for ni in 0..32usize {
+    // 56 dense layered V-angled 3D evergreen needle fronds radiating outward, upward & draping slightly!
+    let n_fronds = 56usize;
+    for ni in 0..n_fronds {
         let (s0, s1, _, _) = shoots[ni % shoots.len()];
-        let frac = 0.16 + 0.84 * ((ni / shoots.len()) as f64) / 10.0;
+        let frac = 0.08 + 0.92 * ((ni / shoots.len()) as f64) / ((n_fronds / shoots.len()).max(1) as f64);
         let base = [
             s0[0] + (f64::from(s1[0] - s0[0]) * frac) as i32,
             s0[1] + (f64::from(s1[1] - s0[1]) * frac) as i32,
             s0[2] + (f64::from(s1[2] - s0[2]) * frac) as i32,
         ];
         let side = if (ni & 1) == 0 { 1.0 } else { -1.0 };
-        let az = side * (0.58 + ((next_u32(&mut rng) & 31) as f64) * 0.014);
-        let len = 84.0 + ((next_u32(&mut rng) & 31) as f64) * 1.4;
-        let w = 26.0 + ((next_u32(&mut rng) & 15) as f64);
-        let lift = 28.0 + (((next_u32(&mut rng) & 31) as f64) - 12.0);
+        let az = side * (0.48 + ((next_u32(&mut rng) & 63) as f64) * 0.014);
+        let len = 132.0 + ((next_u32(&mut rng) & 31) as f64) * 2.2;
+        let w = 48.0 + ((next_u32(&mut rng) & 31) as f64) * 0.85;
+        let lift = if (ni % 3) == 0 {
+            -26.0 - ((next_u32(&mut rng) & 31) as f64) * 0.9 // Natural PNW drooping evergreen drape!
+        } else {
+            28.0 + (((next_u32(&mut rng) & 31) as f64) - 10.0) * 1.4
+        };
         let tip = [
             base[0] + (az.cos() * len) as i32,
             base[1] + lift as i32,
             base[2] + (az.sin() * len) as i32,
         ];
         let wing_l = [
-            base[0] + (az.cos() * len * 0.48 - az.sin() * w) as i32,
-            base[1] + (lift * 0.6 + 14.0) as i32,
-            base[2] + (az.sin() * len * 0.48 + az.cos() * w) as i32,
+            base[0] + (az.cos() * len * 0.46 - az.sin() * w) as i32,
+            base[1] + (lift * 0.55 + 24.0) as i32,
+            base[2] + (az.sin() * len * 0.46 + az.cos() * w) as i32,
         ];
         let wing_r = [
-            base[0] + (az.cos() * len * 0.48 + az.sin() * w) as i32,
-            base[1] + (lift * 0.35 - 12.0) as i32,
-            base[2] + (az.sin() * len * 0.48 - az.cos() * w) as i32,
+            base[0] + (az.cos() * len * 0.46 + az.sin() * w) as i32,
+            base[1] + (lift * 0.35 - 18.0) as i32,
+            base[2] + (az.sin() * len * 0.46 - az.cos() * w) as i32,
         ];
-        let v = ((next_u32(&mut rng) & 23) as i32) - 10;
+        let v = ((next_u32(&mut rng) & 31) as i32) - 12;
+        let tip_boost = (frac * 18.0) as i32;
         let col = [
-            (28 + (v >> 1)).clamp(16, 56) as u8,
-            (66 + v).clamp(38, 108) as u8,
-            (34 + (v >> 1)).clamp(20, 68) as u8,
+            (28 + (v >> 1) + (tip_boost >> 1)).clamp(18, 66) as u8,
+            (72 + v + tip_boost).clamp(44, 124) as u8,
+            (36 + (v >> 1) + (tip_boost >> 2)).clamp(22, 74) as u8,
         ];
-        if let Some(t1) = Wbvh1Prim::triangle(base, wing_l, tip, MicroMaterialId::SpruceNeedle, needle_flags, col, 148, None) {
+        if let Some(t1) = Wbvh1Prim::triangle(base, wing_l, tip, MicroMaterialId::SpruceNeedle, needle_flags, col, 142, None) {
             prims.push(t1);
         }
-        if let Some(t2) = Wbvh1Prim::triangle(base, tip, wing_r, MicroMaterialId::SpruceNeedle, needle_flags, col, 152, None) {
+        if let Some(t2) = Wbvh1Prim::triangle(base, tip, wing_r, MicroMaterialId::SpruceNeedle, needle_flags, col, 148, None) {
             prims.push(t2);
         }
     }
     prims
 }
 
-/// Build **BLAS 1: Sub-mm `Q10` (`1 m = 1024`) Crisp 3D Folded Serrated Alder Leaf-Spray Cluster**.
-/// Contains 4 forked woody twigs (`PRIM_CAPSULE`) + **36 individual 3D V-folded ovate alder leaves**
-/// (`72` crisp double-sided `PRIM_TRI`s with midrib crease, pointed apex, phyllotactic twist,
-/// and natural sunlit/shaded chlorophyll variation). When instanced ~192× on the Palubicki alder,
-/// yields **~6,912 individual crisp 3D leaves (`13,824` triangles)** casting real dappled shadows!
+/// Build **BLAS 1: Sub-mm `Q10` (`1 m = 1024`) Lush 3D Folded Serrated Alder Leaf-Spray Cluster**.
+/// Contains 4 forked slender woody twigs (`PRIM_CAPSULE`) + **56 individual 3D V-folded ovate alder leaves**
+/// (`112` crisp double-sided `PRIM_TRI`s with midrib crease, pointed apex, phyllotactic dome spread,
+/// and natural sunlit/shaded chlorophyll variation).
 pub fn build_alder_leaf_spray_blas(seed: u32) -> Vec<Wbvh1Prim> {
-    let mut prims = Vec::with_capacity(80);
+    let mut prims = Vec::with_capacity(120);
     let mut rng = seed ^ 0x1EAF_594A;
     let bark_flags = MAT_FLAG_POROUS_WETTABLE | MAT_FLAG_WIND_SWAYABLE;
     let leaf_flags = MAT_FLAG_DOUBLE_SIDED | MAT_FLAG_TRANSLUCENT_SSS | MAT_FLAG_WIND_SWAYABLE;
 
-    // Central + 3 forked twigs in local Q10 (span ~0.52 m = 532 Q10 units).
+    // Central + 3 forked slender twigs in local Q10 (span ~0.72 m lush canopy spray).
     let twigs: [([i32; 3], [i32; 3], i32, i32); 4] = [
-        ([0, 0, 0], [0, 380, 48], 10, 5),
-        ([0, 120, 12], [210, 290, 96], 7, 4),
-        ([0, 190, 22], [-200, 340, -72], 7, 4),
-        ([0, 270, 34], [86, 440, -148], 6, 3),
+        ([0, 0, 0], [0, 440, 56], 8, 4),
+        ([0, 120, 12], [268, 320, 124], 6, 3),
+        ([0, 190, 22], [-256, 376, -96], 6, 3),
+        ([0, 280, 36], [116, 496, -196], 5, 3),
     ];
     for (ti, &(p0, p1, r0, r1)) in twigs.iter().enumerate() {
         prims.push(Wbvh1Prim::capsule(
@@ -2212,21 +2307,21 @@ pub fn build_alder_leaf_spray_blas(seed: u32) -> Vec<Wbvh1Prim> {
         ));
     }
 
-    // 36 individual 3D V-folded ovate alder leaves distributed along the 4 twigs!
-    let n_leaves = 36usize;
+    // 56 individual broad 3D V-folded ovate alder leaves distributed densely along the 4 twigs!
+    let n_leaves = 56usize;
     for li in 0..n_leaves {
         let (t0, t1, _, _) = twigs[li % twigs.len()];
-        let frac = 0.22 + 0.78 * ((li / twigs.len()) as f64) / ((n_leaves / twigs.len()).max(1) as f64);
+        let frac = 0.14 + 0.86 * ((li / twigs.len()) as f64) / ((n_leaves / twigs.len()).max(1) as f64);
         let stem = [
             t0[0] + ((f64::from(t1[0] - t0[0]) * frac) as i32),
             t0[1] + ((f64::from(t1[1] - t0[1]) * frac) as i32),
             t0[2] + ((f64::from(t1[2] - t0[2]) * frac) as i32),
         ];
         let az = (li as f64) * 2.399_963_229_728_653 + ((next_u32(&mut rng) & 31) as f64) * 0.015;
-        let pitch = 0.18 + ((next_u32(&mut rng) & 63) as f64) * 0.010;
-        let len = 82.0 + ((next_u32(&mut rng) & 31) as f64) * 1.4; // ~8-12 cm alder leaf in Q10!
-        let half_w = len * 0.42; // Broad ovate Alnus rubra leaf proportion
-        let fold = len * 0.12; // Natural V-crease along midrib
+        let pitch = 0.08 + ((next_u32(&mut rng) & 63) as f64) * 0.013;
+        let len = 112.0 + ((next_u32(&mut rng) & 31) as f64) * 1.9; // ~11-17 cm broad lush Alnus rubra leaf!
+        let half_w = len * 0.48; // Full ovate red-alder proportion
+        let fold = len * 0.14; // Natural V-crease along midrib
 
         let ca = az.cos();
         let sa = az.sin();
@@ -2245,16 +2340,16 @@ pub fn build_alder_leaf_spray_blas(seed: u32) -> Vec<Wbvh1Prim> {
         };
 
         let p_base = pt(8.0, 0.0, 0.0);
-        let p_tip = pt(len, 0.0, -len * 0.14); // Gentle natural tip droop
+        let p_tip = pt(len, 0.0, -len * 0.16); // Gentle natural tip droop
         let p_left = pt(len * 0.46, -half_w, fold);
         let p_right = pt(len * 0.46, half_w, fold);
 
-        // Natural alder chlorophyll palette (sunlit yellow-green tips to rich deep emerald interiors).
-        let sun_var = ((next_u32(&mut rng) & 31) as i32) - 12;
-        let r = (56 + (sun_var >> 1) + (li as i32 & 7)).clamp(30, 108) as u8;
-        let g = (108 + sun_var + ((li as i32 % 5) * 3)).clamp(62, 162) as u8;
+        // Natural alder chlorophyll palette (sunlit olive-green outer leaves to deep emerald interiors).
+        let sun_var = ((next_u32(&mut rng) & 31) as i32) - 10;
+        let r = (54 + (sun_var >> 1) + (li as i32 & 7)).clamp(30, 112) as u8;
+        let g = (112 + sun_var + ((li as i32 % 5) * 3)).clamp(66, 168) as u8;
         let b = (34 + (sun_var >> 2)).clamp(18, 68) as u8;
-        let rough = (118 + ((next_u32(&mut rng) & 31) as i32)).clamp(96, 164) as u8;
+        let rough = (114 + ((next_u32(&mut rng) & 31) as i32)).clamp(94, 160) as u8;
 
         if let Some(t_l) = Wbvh1Prim::triangle(
             p_base,
@@ -2275,8 +2370,8 @@ pub fn build_alder_leaf_spray_blas(seed: u32) -> Vec<Wbvh1Prim> {
             MicroMaterialId::AlderLeaf,
             leaf_flags,
             [
-                r.saturating_add(4),
-                g.saturating_add(6),
+                r.saturating_add(5),
+                g.saturating_add(7),
                 b.saturating_add(2),
             ],
             rough,
@@ -2523,25 +2618,25 @@ pub fn build_sword_fern_blas(seed: u32) -> Vec<Wbvh1Prim> {
     prims
 }
 
-/// Build **BLAS 5: Riparian Grass / Sedge Tussock** (`Q10` local space: `24` gracefully arching
-/// tapered 3D sedge/grass blades = `48` double-sided `PRIM_TRI`s).
+/// Build **BLAS 5: Lush Riparian Grass / Sedge Tussock** (`Q10` local space: `36` gracefully arching
+/// tapered 3D sedge/meadow-grass blades = ~`90` double-sided `PRIM_TRI`s).
 pub fn build_riparian_sedge_blas(seed: u32) -> Vec<Wbvh1Prim> {
-    let mut prims = Vec::with_capacity(48);
+    let mut prims = Vec::with_capacity(96);
     let mut rng = seed ^ 0x5ED9_E001;
     let flags = MAT_FLAG_DOUBLE_SIDED | MAT_FLAG_TRANSLUCENT_SSS | MAT_FLAG_WIND_SWAYABLE;
-    let n_blades = 24usize;
+    let n_blades = 36usize;
 
     for bi in 0..n_blades {
         let az = (bi as f64) * 2.399_963_229_728_653 + ((next_u32(&mut rng) & 31) as f64) * 0.02;
-        let rad0 = 14.0 + ((next_u32(&mut rng) & 63) as f64) * 1.1;
-        let h_blade = 240.0 + ((next_u32(&mut rng) & 127) as f64) * 2.2; // 24-52 cm riparian sedge
-        let bend = 110.0 + ((next_u32(&mut rng) & 63) as f64) * 2.4;
+        let rad0 = 12.0 + ((next_u32(&mut rng) & 127) as f64) * 0.92;
+        let h_blade = 210.0 + ((next_u32(&mut rng) & 127) as f64) * 2.5; // 21-53 cm organic sedge/meadow tussock
+        let bend = 124.0 + ((next_u32(&mut rng) & 63) as f64) * 2.6;
         let ca = az.cos();
         let sa = az.sin();
         let rx = -sa;
         let rz = ca;
-        let w0 = 13.0;
-        let w1 = 7.0;
+        let w0 = 16.0;
+        let w1 = 8.5;
 
         let bx = ca * rad0;
         let bz = sa * rad0;
@@ -2549,25 +2644,25 @@ pub fn build_riparian_sedge_blas(seed: u32) -> Vec<Wbvh1Prim> {
         let my = h_blade * 0.58;
         let mz = bz + sa * bend * 0.45;
         let tx = bx + ca * bend;
-        let ty = h_blade * 0.88;
+        let ty = h_blade * 0.86;
         let tz = bz + sa * bend;
 
-        let b_l = [(bx - rx * w0) as i32, -8, (bz - rz * w0) as i32];
-        let b_r = [(bx + rx * w0) as i32, -8, (bz + rz * w0) as i32];
+        let b_l = [(bx - rx * w0) as i32, -10, (bz - rz * w0) as i32];
+        let b_r = [(bx + rx * w0) as i32, -10, (bz + rz * w0) as i32];
         let m_l = [(mx - rx * w1) as i32, my as i32, (mz - rz * w1) as i32];
         let m_r = [(mx + rx * w1) as i32, my as i32, (mz + rz * w1) as i32];
         let tip = [tx as i32, ty as i32, tz as i32];
 
         let tone = ((next_u32(&mut rng) & 31) as i32) - 14;
         let col_lo = [
-            (58 + (tone >> 1)).clamp(32, 112) as u8,
-            (92 + tone).clamp(54, 146) as u8,
-            (32 + (tone >> 2)).clamp(18, 62) as u8,
+            (54 + (tone >> 1)).clamp(30, 108) as u8,
+            (94 + tone).clamp(56, 148) as u8,
+            (30 + (tone >> 2)).clamp(16, 60) as u8,
         ];
         let col_hi = [
-            (78 + (tone >> 1)).clamp(44, 138) as u8,
-            (116 + tone).clamp(68, 168) as u8,
-            (40 + (tone >> 2)).clamp(22, 74) as u8,
+            (78 + (tone >> 1)).clamp(44, 142) as u8,
+            (118 + tone).clamp(70, 172) as u8,
+            (38 + (tone >> 2)).clamp(20, 72) as u8,
         ];
 
         if let Some(t1) = Wbvh1Prim::triangle(b_l, b_r, m_r, MicroMaterialId::RiparianSedge, flags, col_lo, 146, None) {
@@ -2587,33 +2682,34 @@ pub fn build_riparian_sedge_blas(seed: u32) -> Vec<Wbvh1Prim> {
 }
 
 /// Build **BLAS 6: Conifer Duff / Fallen Pine Needles & Flood-Wrack Twig Cluster** (`Q10` local space):
-/// `12` crisp fallen twigs/pine-needle stems (`PRIM_CAPSULE`) + `4` Morton `4×4×4` sparse needle-duff
-/// occupancy micro-bricks (`PRIM_BRICK_4X4X4`).
+/// `14` crisp fallen twigs/pine-needle stems (`PRIM_CAPSULE`) + `4` low ground-hugging Morton `4×4×4`
+/// sparse needle-duff occupancy micro-bricks (`PRIM_BRICK_4X4X4`, fine `28` Q10 grain, 1 flat layer so
+/// zero blocky cubes protrude on banks!).
 pub fn build_duff_wrack_blas(seed: u32) -> Vec<Wbvh1Prim> {
-    let mut prims = Vec::with_capacity(20);
+    let mut prims = Vec::with_capacity(22);
     let mut rng = seed ^ 0xD0FF_44A7;
     let flags = MAT_FLAG_POROUS_WETTABLE;
 
-    // 12 criss-crossed fallen twigs & conifer needle clusters casting micro-shadows.
-    for i in 0..12usize {
+    // 14 criss-crossed fallen twigs & conifer needle stems hugging the forest floor.
+    for i in 0..14usize {
         let ang = (i as f64) * 2.399_963_229_728_653 + ((next_u32(&mut rng) & 63) as f64) * 0.02;
         let cx = (((next_u32(&mut rng) & 255) as i32) - 128) * 2;
         let cz = (((next_u32(&mut rng) & 255) as i32) - 128) * 2;
         let len = 84.0 + ((next_u32(&mut rng) & 63) as f64) * 2.2;
-        let p0 = [cx - (ang.cos() * len * 0.5) as i32, 6, cz - (ang.sin() * len * 0.5) as i32];
-        let p1 = [cx + (ang.cos() * len * 0.5) as i32, 14 + ((next_u32(&mut rng) & 15) as i32), cz + (ang.sin() * len * 0.5) as i32];
-        let is_wrack = (i % 3) == 0;
+        let p0 = [cx - (ang.cos() * len * 0.5) as i32, 3, cz - (ang.sin() * len * 0.5) as i32];
+        let p1 = [cx + (ang.cos() * len * 0.5) as i32, 9 + ((next_u32(&mut rng) & 7) as i32), cz + (ang.sin() * len * 0.5) as i32];
+        let is_wrack = (i % 4) == 0;
         let mat = if is_wrack {
             MicroMaterialId::ExposedRootWrack
         } else {
             MicroMaterialId::ConiferDuff
         };
-        let col = if is_wrack { [88, 72, 54] } else { [82, 54, 34] };
+        let col = if is_wrack { [88, 72, 54] } else { [86, 62, 38] };
         prims.push(Wbvh1Prim::capsule(
             p0,
             p1,
-            if is_wrack { 11 } else { 5 },
-            if is_wrack { 6 } else { 3 },
+            if is_wrack { 8 } else { 4 },
+            if is_wrack { 4 } else { 2 },
             mat,
             flags,
             (i * 53 + 11) as i32,
@@ -2623,31 +2719,27 @@ pub fn build_duff_wrack_blas(seed: u32) -> Vec<Wbvh1Prim> {
         ));
     }
 
-    // 4 Morton 4×4×4 sparse needle-duff carpet bricks hugging the forest floor.
-    let brick_offsets = [[-224, -8, -224], [16, -8, -208], [-208, -8, 16], [24, -8, 24]];
+    // 4 flat ground-hugging Morton 4×4×4 sparse conifer-needle carpet bricks (1 low layer, 28 Q10 grain!).
+    let brick_offsets = [[-168, -18, -168], [24, -18, -156], [-156, -18, 24], [32, -18, 32]];
     for (bi, &bmin) in brick_offsets.iter().enumerate() {
         let mut mask = 0u64;
         for vz in 0..4u32 {
             for vx in 0..4u32 {
-                // Ground layer mostly filled with organic gaps; layer 1 tufted needles.
                 let h = next_u32(&mut rng) & 15;
-                if h >= 3 {
+                if h >= 4 {
                     mask |= 1u64 << morton_4x4x4(vx, 0, vz);
-                }
-                if h >= 10 {
-                    mask |= 1u64 << morton_4x4x4(vx, 1, vz);
                 }
             }
         }
         if let Some(b) = Wbvh1Prim::brick_4x4x4(
             bmin,
-            48,
+            28,
             mask,
             MicroMaterialId::ConiferDuff,
             flags,
             (bi * 71 + 5) as i32,
-            [0, 320, 0],
-            [76, 52, 34],
+            [0, 420, 0],
+            [82, 60, 38],
             238,
         ) {
             prims.push(b);
@@ -2665,14 +2757,14 @@ pub fn build_root_moss_blas(seed: u32) -> Vec<Wbvh1Prim> {
     // 6 gnarled crawling surface root segments.
     let pts = [
         [-280, -10, -40],
-        [-140, 26, 20],
-        [0, 38, -16],
-        [130, 22, 34],
+        [-140, 22, 20],
+        [0, 32, -16],
+        [130, 18, 34],
         [270, -14, 12],
-        [40, 24, 145],
+        [40, 20, 145],
         [150, -12, 245],
     ];
-    let pairs = [(0, 1, 28, 22), (1, 2, 22, 20), (2, 3, 20, 16), (3, 4, 16, 9), (2, 5, 16, 12), (5, 6, 12, 7)];
+    let pairs = [(0, 1, 24, 18), (1, 2, 18, 16), (2, 3, 16, 13), (3, 4, 13, 8), (2, 5, 14, 10), (5, 6, 10, 6)];
     for (idx, &(a, b, r0, r1)) in pairs.iter().enumerate() {
         prims.push(Wbvh1Prim::capsule(
             pts[a],
@@ -2688,28 +2780,24 @@ pub fn build_root_moss_blas(seed: u32) -> Vec<Wbvh1Prim> {
         ));
     }
 
-    // 6 domed velvety Morton 4×4×4 sparse moss pillows nestled along the damp root ridges.
+    // 6 fine-grain velvety Morton 4×4×4 sparse moss pillows nestled along the damp root ridges (`vs=24`).
     let moss_offsets = [
-        [-176, 4, -80],
-        [-64, 12, -96],
-        [48, 8, -72],
-        [-96, 6, 40],
-        [24, 10, 64],
-        [120, 0, -24],
+        [-152, -4, -68],
+        [-52, 4, -80],
+        [44, 0, -60],
+        [-80, 0, 34],
+        [20, 4, 52],
+        [104, -6, -20],
     ];
     for (mi, &bmin) in moss_offsets.iter().enumerate() {
         let mut mask = 0u64;
-        for vy in 0..3u32 {
+        for vy in 0..2u32 {
             for vz in 0..4u32 {
                 for vx in 0..4u32 {
                     let dx = (vx as i32) * 2 - 3;
                     let dz = (vz as i32) * 2 - 3;
                     let r2 = dx * dx + dz * dz;
-                    let max_r2 = match vy {
-                        0 => 14,
-                        1 => 10,
-                        _ => 4,
-                    };
+                    let max_r2 = if vy == 0 { 14 } else { 6 };
                     if r2 <= max_r2 && ((next_u32(&mut rng) & 7) != 0 || vy == 0) {
                         mask |= 1u64 << morton_4x4x4(vx, vy, vz);
                     }
@@ -2719,13 +2807,13 @@ pub fn build_root_moss_blas(seed: u32) -> Vec<Wbvh1Prim> {
         let g = (94 + ((next_u32(&mut rng) & 23) as i32)) as u8;
         if let Some(b) = Wbvh1Prim::brick_4x4x4(
             bmin,
-            36,
+            24,
             mask,
             MicroMaterialId::RiparianMoss,
             flags,
             (mi * 89 + 17) as i32,
-            [0, 440, 0],
-            [36, g, 28],
+            [0, 460, 0],
+            [38, g, 30],
             242,
         ) {
             prims.push(b);
@@ -2815,11 +2903,11 @@ impl Default for RiverbankPatchConfig {
         Self {
             seed: 0x42A1_DE52,
             module_name: "MicroRiverbankPatch".to_string(),
-            max_cobbles_per_cell: 14,
-            max_sedge_per_cell: 6,
+            max_cobbles_per_cell: 18,
+            max_sedge_per_cell: 14,
             max_duff_per_cell: 4,
-            max_ferns_per_cell: 3,
-            max_roots_moss_per_cell: 3,
+            max_ferns_per_cell: 6,
+            max_roots_moss_per_cell: 4,
             include_hero_alder: true,
         }
     }
@@ -3204,8 +3292,8 @@ pub fn build_riverbank_micro_patch_with_scans(
 
         // Place BOTH hero Palubicki Red Alders (`#372` landmarks: left foreground + far shoreline).
         let alder_sites: [([i32; 2], f64, i32, usize); 2] = [
-            ([-1350, 4500], 0.35, 4096, twig_anchors.len()),       // Full 5.5 m foreground hero alder
-            ([-460, 6500], 2.15, 3480, twig_anchors.len().min(96)), // 4.7 m far-shoreline alder
+            ([-1350, 4500], 0.35, 4096, twig_anchors.len()),        // Full 5.55 m foreground hero alder
+            ([-460, 6500], 2.15, 3560, twig_anchors.len().min(152)), // 4.8 m lush far-shoreline alder
         ];
         for (site_i, &([ax, az], yaw_site, scale_site, max_clusters)) in alder_sites.iter().enumerate() {
             let (bed_y, _) = sampler.sample_bed_and_water(ax, az);
@@ -3239,7 +3327,7 @@ pub fn build_riverbank_micro_patch_with_scans(
                     + ((ai as f64) * 1.17);
                 let pitch = ((f64::from(anchor.dir_q12[1]) / 4096.0).clamp(-0.6, 0.7)) * 0.65;
                 let roll = (((next_u32(&mut rng) & 63) as f64) - 32.0) * 0.015;
-                let fwd_scale = (1024 * anchor.scale_world_q8 * scale_site / (256 * 4096)).clamp(580, 1540);
+                let fwd_scale = (1024 * anchor.scale_world_q8 * scale_site / (256 * 4096)).clamp(720, 1840);
                 let sway_factor = f64::from(anchor.sway8) / 255.0;
                 let leaf_xform = Pga16TransformQ12::from_pga16_angles_and_scale(
                     yaw,
@@ -3267,7 +3355,7 @@ pub fn build_riverbank_micro_patch_with_scans(
                     (site_i as u8) * 16,
                 );
                 scatter.alder_leaf_clusters += 1;
-                scatter.effective_leaves += 36;
+                scatter.effective_leaves += 56;
                 scatter.effective_triangles += spray_tris;
                 scatter.effective_capsules += spray_caps;
             }
@@ -3275,8 +3363,8 @@ pub fn build_riverbank_micro_patch_with_scans(
 
         // Place BOTH hero PNW Spruces (`#372` landmarks: left mid-bank + far-right sapling).
         let spruce_sites: [([i32; 2], f64, i32, usize); 2] = [
-            ([-1450, 5600], 0.85, 4096, spruce_anchors.len()),         // 7.2 m mature PNW spruce
-            ([560, 6600], 2.75, 2240, spruce_anchors.len().min(56)),   // 3.9 m far-right spruce sapling
+            ([-1450, 5600], 0.85, 4096, spruce_anchors.len()),          // 7.2 m lush mature PNW spruce
+            ([560, 6600], 2.75, 2460, spruce_anchors.len().min(132)),   // 4.3 m lush far-right spruce
         ];
         for &([sx, sz], yaw_site, scale_site, max_plumes) in &spruce_sites {
             let (bed_y, _) = sampler.sample_bed_and_water(sx, sz);
@@ -3308,7 +3396,7 @@ pub fn build_riverbank_micro_patch_with_scans(
                 let yaw = yaw_site + f64::from(anchor.dir_q12[2]).atan2(f64::from(anchor.dir_q12[0]));
                 let pitch = ((f64::from(anchor.dir_q12[1]) / 4096.0).clamp(-0.45, 0.55)) * 0.5;
                 let roll = (((pi as i32 & 7) - 3) as f64) * 0.06;
-                let fwd_scale = (1024 * anchor.scale_world_q8 * scale_site / (256 * 4096)).clamp(480, 1480);
+                let fwd_scale = (1024 * anchor.scale_world_q8 * scale_site / (256 * 4096)).clamp(580, 1880);
                 let pl_xform = Pga16TransformQ12::from_pga16_angles_and_scale(
                     yaw,
                     pitch,
@@ -3320,7 +3408,7 @@ pub fn build_riverbank_micro_patch_with_scans(
                 let st = anchor.sun_tint_q8;
                 let tint = [
                     ((218 * st) >> 8).clamp(140, 245) as u8,
-                    ((242 * st) >> 8).clamp(158, 255) as u8,
+                    ((244 * st) >> 8).clamp(162, 255) as u8,
                     ((226 * st) >> 8).clamp(148, 248) as u8,
                 ];
                 builder.add_instance(
@@ -3335,7 +3423,7 @@ pub fn build_riverbank_micro_patch_with_scans(
                     0,
                 );
                 scatter.spruce_needle_plumes += 1;
-                scatter.effective_leaves += 32;
+                scatter.effective_leaves += 56;
                 scatter.effective_triangles += plume_tris;
                 scatter.effective_capsules += plume_caps;
             }
@@ -3372,9 +3460,9 @@ pub fn build_riverbank_micro_patch_with_scans(
             Some((rx, rz, by, bw))
         };
 
-        // A. Stratified Granite Boulders on rocky/mineral bank transitions (`soil`, `shore_pebble`, `exposed_roots`).
-        let boulder_want = if cell.water_q8 <= 42 && (cell.soil < 188 || pebble_score >= 36 || cell.exposed_roots >= 120) {
-            if pebble_score >= 96 || cell.exposed_roots >= 200 { 2usize } else { 1usize }
+        // A. Stratified Granite & Mossy Boulders on rocky/mineral bank transitions (`soil`, `shore_pebble`, `exposed_roots`).
+        let boulder_want = if cell.water_q8 <= 42 && (cell.soil < 200 || pebble_score >= 28 || cell.exposed_roots >= 96) {
+            if pebble_score >= 76 || cell.exposed_roots >= 160 { 2usize } else { 1usize }
         } else {
             0usize
         };
@@ -3414,13 +3502,13 @@ pub fn build_riverbank_micro_patch_with_scans(
         // B. Dense 3D River Cobbles & Pebbles strictly driven by committed `shore_grade` (`pebble`, `wet_bank`),
         //    `water_q8` (submerged riverbed stones for Snell refraction!), and low `soil`!
         let cobble_driver = pebble_score
-            + if wet_bank { 72 } else { 0 }
-            + (cell.water_q8 * 2).min(140)
-            + (192 - cell.soil).max(0) / 2;
+            + if wet_bank { 88 } else { 0 }
+            + (cell.water_q8 * 2).min(160)
+            + (196 - cell.soil).max(0) / 2;
         let cobble_count = if pebble_score >= 16 || wet_bank || cell.water_q8 > 0 {
-            let scaled = (cobble_driver * (cfg.max_cobbles_per_cell as i32) + 96) / 224;
+            let scaled = (cobble_driver * (cfg.max_cobbles_per_cell as i32) + 96) / 210;
             (scaled as usize).clamp(
-                if cell.water_q8 >= 20 || pebble_score >= 64 { 6 } else { 2 },
+                if cell.water_q8 >= 20 || pebble_score >= 64 { 8 } else { 3 },
                 cfg.max_cobbles_per_cell,
             )
         } else {
@@ -3431,8 +3519,8 @@ pub fn build_riverbank_micro_patch_with_scans(
                 let yaw = ((next_u32(&mut rng) & 1023) as f64) * (std::f64::consts::TAU / 1024.0);
                 let pitch = (((next_u32(&mut rng) & 63) as f64) - 32.0) * 0.012;
                 let roll = (((next_u32(&mut rng) & 63) as f64) - 32.0) * 0.012;
-                // BLAS 3 is Q9 (~0.54 m half-width at 2048); sc in 260..720 -> realistic 7-20 cm river cobbles!
-                let sc = 260 + ((next_u32(&mut rng) % 460) as i32);
+                // BLAS 3 is Q9 (~0.54 m half-width at 2048); sc in 240..760 -> realistic 6-22 cm river cobbles!
+                let sc = 240 + ((next_u32(&mut rng) % 520) as i32);
                 let xform = Pga16TransformQ12::from_pga16_angles_and_scale(yaw, pitch, roll, 0.0, 0.0, sc);
                 let warm = next_u32(&mut rng) & 3;
                 let base_t = 196 + ((next_u32(&mut rng) & 47) as u8);
@@ -3457,24 +3545,25 @@ pub fn build_riverbank_micro_patch_with_scans(
             }
         }
 
-        // C. Crisp 3D Sword Fern Rosettes driven strictly by committed `fern`, shaded moist `conifer_duff` / `exposed_roots`!
+        // C. Lush 3D Sword Fern Rosettes driven strictly by committed `fern`, shaded moist `conifer_duff`,
+        //    `exposed_roots`, `moss`, and `bank_damp` (organic forest-edge & shaded-bank understory!).
         let fern_driver = cell.fern * 4
-            + if cell.water_q8 == 0 && (cell.conifer_duff >= 48 || cell.exposed_roots >= 96) {
-                (cell.conifer_duff / 4) + (cell.exposed_roots / 4)
+            + if cell.water_q8 <= 6 && (cell.conifer_duff >= 32 || cell.exposed_roots >= 64 || cell.moss >= 24 || cell.bank_damp >= 64) {
+                (cell.conifer_duff / 3) + (cell.exposed_roots / 3) + cell.moss + (cell.bank_damp / 4)
             } else {
                 0
             };
-        let fern_count = if cell.water_q8 <= 4 && fern_driver >= 28 {
-            let scaled = (fern_driver * (cfg.max_ferns_per_cell as i32) + 48) / 144;
-            (scaled as usize).clamp(1, cfg.max_ferns_per_cell)
+        let fern_count = if cell.water_q8 <= 8 && fern_driver >= 24 {
+            let scaled = (fern_driver * (cfg.max_ferns_per_cell as i32) + 48) / 136;
+            (scaled as usize).clamp(2, cfg.max_ferns_per_cell)
         } else {
             0
         };
         for _ in 0..fern_count {
             if let Some((rx, rz, by, bw)) = pick_xy(&mut rng) {
-                if bw <= 6 {
+                if bw <= 8 {
                     let yaw = ((next_u32(&mut rng) & 1023) as f64) * (std::f64::consts::TAU / 1024.0);
-                    let sc = 760 + ((next_u32(&mut rng) % 440) as i32); // Q10 -> ~0.75-1.15× sword fern
+                    let sc = 880 + ((next_u32(&mut rng) % 560) as i32); // Q10 -> lush 0.85-1.40× PNW sword fern
                     let xform = Pga16TransformQ12::from_pga16_angles_and_scale(
                         yaw,
                         0.0,
@@ -3487,7 +3576,7 @@ pub fn build_riverbank_micro_patch_with_scans(
                     builder.add_instance(
                         blas_fern,
                         0,
-                        [rx, by - 2, rz],
+                        [rx, by - 3, rz],
                         xform,
                         [gt.saturating_sub(14), gt, gt.saturating_sub(22)],
                         96,
@@ -3502,17 +3591,19 @@ pub fn build_riverbank_micro_patch_with_scans(
             }
         }
 
-        // D. Riparian Grass / Sedge Tussocks driven strictly by committed `grass`, `sedge`, and shallow wet bank margins
-        //    (respecting `conifer_duff >= 64` ecological grass suppression from `phase40_watershed.Wrela`!).
-        let riparian_margin_sedge = if (1..=42).contains(&cell.water_q8) || (wet_bank && pebble_score >= 24) {
-            36
+        // D. Lush Riparian Sedge & Meadow Grass Tussocks driven strictly by committed `grass`, `sedge`,
+        //    and shallow wet bank margins (organic banks & meadow transition instead of bare heightfield!).
+        let riparian_margin_sedge = if (1..=42).contains(&cell.water_q8) || (wet_bank && pebble_score >= 16) {
+            68
         } else {
             0
         };
-        let herb_mass = cell.sedge * 2 + riparian_margin_sedge + if cell.conifer_duff < 64 { cell.grass } else { 0 };
+        let herb_mass = cell.sedge * 3
+            + riparian_margin_sedge
+            + if cell.conifer_duff < 64 { cell.grass * 3 } else { 0 };
         let sedge_count = if cell.water_q8 <= 42 && herb_mass > 0 {
-            let scaled = (herb_mass * (cfg.max_sedge_per_cell as i32) + 32) / 96;
-            (scaled as usize).clamp(1, cfg.max_sedge_per_cell)
+            let scaled = (herb_mass * (cfg.max_sedge_per_cell as i32) + 48) / 88;
+            (scaled as usize).clamp(4, cfg.max_sedge_per_cell)
         } else {
             0
         };
@@ -3520,7 +3611,7 @@ pub fn build_riverbank_micro_patch_with_scans(
             if let Some((rx, rz, by, bw)) = pick_xy(&mut rng) {
                 if bw <= 32 {
                     let yaw = ((next_u32(&mut rng) & 1023) as f64) * (std::f64::consts::TAU / 1024.0);
-                    let sc = 720 + ((next_u32(&mut rng) % 480) as i32);
+                    let sc = 820 + ((next_u32(&mut rng) % 620) as i32);
                     let xform = Pga16TransformQ12::from_pga16_angles_and_scale(
                         yaw,
                         0.0,
@@ -3529,13 +3620,13 @@ pub fn build_riverbank_micro_patch_with_scans(
                         (wind_tz + bend_z * 0.45).clamp(-0.45, 0.45),
                         sc,
                     );
-                    let gt = 208 + ((next_u32(&mut rng) & 43) as u8);
+                    let gt = 204 + ((next_u32(&mut rng) & 47) as u8);
                     builder.add_instance(
                         blas_sedge,
                         0,
-                        [rx, by - 2, rz],
+                        [rx, by - 4, rz],
                         xform,
-                        [gt, gt, gt.saturating_sub(18)],
+                        [gt, gt, gt.saturating_sub(20)],
                         148,
                         cell_id,
                         ScatterKind::RiparianSedge,
@@ -3547,10 +3638,10 @@ pub fn build_riverbank_micro_patch_with_scans(
             }
         }
 
-        // E. Conifer Duff / Fallen Pine Needles & Flood-Wrack Twigs driven strictly by
-        //    committed `conifer_duff`, `wrack_load`, and `shore_grade` litter channel!
-        let duff_driver = cell.conifer_duff.max(cell.wrack_load).max(litter_score);
-        let duff_count = if cell.water_q8 <= 10 && duff_driver >= 20 {
+        // E. Conifer Duff / Fallen Pine Needles & Flood-Wrack Twigs tucked strictly under real conifer
+        //    duff / wet-bank wrack cells (`conifer_duff`, `wrack_load`, or strong shore litter)!
+        let duff_driver = cell.conifer_duff.max(cell.wrack_load).max(if wet_bank { litter_score } else { litter_score / 2 });
+        let duff_count = if cell.water_q8 <= 10 && duff_driver >= 32 {
             let scaled = (duff_driver * (cfg.max_duff_per_cell as i32) + 63) / 160;
             (scaled as usize).clamp(1, cfg.max_duff_per_cell)
         } else {
@@ -3558,15 +3649,15 @@ pub fn build_riverbank_micro_patch_with_scans(
         };
         for _ in 0..duff_count {
             if let Some((rx, rz, by, bw)) = pick_xy(&mut rng) {
-                if bw <= 12 {
+                if bw <= 10 {
                     let yaw = ((next_u32(&mut rng) & 1023) as f64) * (std::f64::consts::TAU / 1024.0);
-                    let sc = 780 + ((next_u32(&mut rng) % 420) as i32);
+                    let sc = 760 + ((next_u32(&mut rng) % 380) as i32);
                     let xform = Pga16TransformQ12::from_pga16_angles_and_scale(yaw, 0.0, 0.0, 0.0, 0.0, sc);
                     let t = 204 + ((next_u32(&mut rng) & 43) as u8);
                     builder.add_instance(
                         blas_duff,
                         0,
-                        [rx, by - 2, rz],
+                        [rx, by - 4, rz],
                         xform,
                         [t, t.saturating_sub(10), t.saturating_sub(20)],
                         0,
@@ -3742,9 +3833,195 @@ fn push_beveled_box_tris(
     add_quad([x0, y_bev, z1], [x0, y_bot, z1], [x1, y_bot, z1], [x1, y_bev, z1], side_col, roughness);
 }
 
+/// Emit a yaw-rotated beveled 3D rectangular prism (18 crisp `PRIM_TRI`s) for angled desk journals/books.
+#[allow(clippy::too_many_arguments)]
+fn push_beveled_rotated_box_tris(
+    out: &mut Vec<Wbvh1Prim>,
+    cx: i32,
+    y_bot: i32,
+    y_top: i32,
+    cz: i32,
+    hx: i32,
+    hz: i32,
+    bevel: i32,
+    yaw_rad: f64,
+    mat_id: MicroMaterialId,
+    flags: u16,
+    albedo: [u8; 3],
+    roughness: u8,
+) {
+    let b = bevel.clamp(1, hx.min(hz).min((y_top - y_bot).max(2) / 2).max(1));
+    let y_bev = y_top - b;
+    let ca = yaw_rad.cos();
+    let sa = yaw_rad.sin();
+    let xform = |lx: i32, y: i32, lz: i32| -> [i32; 3] {
+        [
+            cx + (f64::from(lx) * ca - f64::from(lz) * sa).round() as i32,
+            y,
+            cz + (f64::from(lx) * sa + f64::from(lz) * ca).round() as i32,
+        ]
+    };
+    let mut add_quad = |a: [i32; 3], bb: [i32; 3], c: [i32; 3], d: [i32; 3], col: [u8; 3], rgh: u8| {
+        if let Some(t1) = Wbvh1Prim::triangle(a, bb, c, mat_id, flags, col, rgh, None) {
+            out.push(t1);
+        }
+        if let Some(t2) = Wbvh1Prim::triangle(a, c, d, mat_id, flags, col, rgh, None) {
+            out.push(t2);
+        }
+    };
+    let ix = hx - b;
+    let iz = hz - b;
+    let bev_col = [
+        albedo[0].saturating_add(8),
+        albedo[1].saturating_add(8),
+        albedo[2].saturating_add(6),
+    ];
+    let bev_rgh = roughness.saturating_sub(14);
+    let side_col = [
+        albedo[0].saturating_sub(14),
+        albedo[1].saturating_sub(14),
+        albedo[2].saturating_sub(12),
+    ];
+    // Top face (+Y)
+    add_quad(
+        xform(-ix, y_top, -iz),
+        xform(-ix, y_top, iz),
+        xform(ix, y_top, iz),
+        xform(ix, y_top, -iz),
+        albedo,
+        roughness,
+    );
+    // 4 chamfered upper bevels
+    add_quad(xform(-hx, y_bev, -hz), xform(-hx, y_bev, hz), xform(-ix, y_top, iz), xform(-ix, y_top, -iz), bev_col, bev_rgh);
+    add_quad(xform(ix, y_top, -iz), xform(ix, y_top, iz), xform(hx, y_bev, hz), xform(hx, y_bev, -hz), bev_col, bev_rgh);
+    add_quad(xform(-hx, y_bev, -hz), xform(-ix, y_top, -iz), xform(ix, y_top, -iz), xform(hx, y_bev, -hz), bev_col, bev_rgh);
+    add_quad(xform(-ix, y_top, iz), xform(-hx, y_bev, hz), xform(hx, y_bev, hz), xform(ix, y_top, iz), bev_col, bev_rgh);
+    // 4 vertical side faces
+    add_quad(xform(-hx, y_bot, -hz), xform(-hx, y_bot, hz), xform(-hx, y_bev, hz), xform(-hx, y_bev, -hz), side_col, roughness);
+    add_quad(xform(hx, y_bev, -hz), xform(hx, y_bev, hz), xform(hx, y_bot, hz), xform(hx, y_bot, -hz), side_col, roughness);
+    add_quad(xform(-hx, y_bot, -hz), xform(-hx, y_bev, -hz), xform(hx, y_bev, -hz), xform(hx, y_bot, -hz), side_col, roughness);
+    add_quad(xform(-hx, y_bev, hz), xform(-hx, y_bot, hz), xform(hx, y_bot, hz), xform(hx, y_bev, hz), side_col, roughness);
+}
+
+/// Emit a smooth-normal turned frustum/lathe ring (`segs * 2` `PRIM_TRI`s) with exact analytical
+/// outward Q9 cone/cylinder normals (eliminating flat-facet stepping on lamp shades & brass collars!).
+#[allow(clippy::too_many_arguments)]
+fn push_smooth_lathe_frustum_tris(
+    out: &mut Vec<Wbvh1Prim>,
+    cx: i32,
+    cz: i32,
+    y_bot: i32,
+    y_top: i32,
+    r_bot: f64,
+    r_top: f64,
+    segs: usize,
+    mat_id: MicroMaterialId,
+    flags: u16,
+    albedo: [u8; 3],
+    roughness: u8,
+) {
+    let dy = f64::from(y_top - y_bot);
+    let dr = r_bot - r_top; // positive when bottom is wider than top -> outward normal tilts upward
+    let slope_len = (dy * dy + dr * dr).sqrt().max(1e-6);
+    let nr = dy / slope_len;
+    let ny = dr / slope_len;
+    for s in 0..segs {
+        let a0 = (s as f64) * std::f64::consts::TAU / (segs as f64);
+        let a1 = ((s + 1) as f64) * std::f64::consts::TAU / (segs as f64);
+        let amid = 0.5 * (a0 + a1);
+        let t0 = [cx + (a0.cos() * r_top).round() as i32, y_top, cz + (a0.sin() * r_top).round() as i32];
+        let t1 = [cx + (a1.cos() * r_top).round() as i32, y_top, cz + (a1.sin() * r_top).round() as i32];
+        let b0 = [cx + (a0.cos() * r_bot).round() as i32, y_bot, cz + (a0.sin() * r_bot).round() as i32];
+        let b1 = [cx + (a1.cos() * r_bot).round() as i32, y_bot, cz + (a1.sin() * r_bot).round() as i32];
+        let n_q9 = normalize_q9_int(
+            (amid.cos() * nr * 4096.0).round() as i64,
+            (ny * 4096.0).round() as i64,
+            (amid.sin() * nr * 4096.0).round() as i64,
+        );
+        if let Some(q1) = Wbvh1Prim::triangle(t0, b0, b1, mat_id, flags, albedo, roughness, Some(n_q9)) {
+            out.push(q1);
+        }
+        if let Some(q2) = Wbvh1Prim::triangle(t0, b1, t1, mat_id, flags, albedo, roughness, Some(n_q9)) {
+            out.push(q2);
+        }
+    }
+}
+
+/// Emit a smooth-normal high-tessellation UV sphere (`rings` × `sectors`) with exact analytical
+/// radial Q9 unit normals (optional equatorial brass engraving band) for razor-smooth reflections & props!
+#[allow(clippy::too_many_arguments)]
+fn push_smooth_uv_sphere_tris(
+    out: &mut Vec<Wbvh1Prim>,
+    center: [i32; 3],
+    radius: f64,
+    rings: usize,
+    sectors: usize,
+    mat_id: MicroMaterialId,
+    flags: u16,
+    albedo: [u8; 3],
+    eq_band_albedo: Option<[u8; 3]>,
+    roughness: u8,
+) {
+    let pt = |phi: f64, theta: f64| -> [i32; 3] {
+        let sp = phi.sin();
+        let cp = phi.cos();
+        [
+            center[0] + (radius * sp * theta.cos()).round() as i32,
+            center[1] + (radius * cp).round() as i32,
+            center[2] + (radius * sp * theta.sin()).round() as i32,
+        ]
+    };
+    let smooth_n = |a: [i32; 3], b: [i32; 3], c: [i32; 3]| -> [i32; 3] {
+        let mx = i64::from(a[0] + b[0] + c[0]) - 3 * i64::from(center[0]);
+        let my = i64::from(a[1] + b[1] + c[1]) - 3 * i64::from(center[1]);
+        let mz = i64::from(a[2] + b[2] + c[2]) - 3 * i64::from(center[2]);
+        normalize_q9_int(mx * 16, my * 16, mz * 16)
+    };
+    let eq_ring = rings / 2;
+    for r in 0..rings {
+        let phi0 = (r as f64) * std::f64::consts::PI / (rings as f64);
+        let phi1 = ((r + 1) as f64) * std::f64::consts::PI / (rings as f64);
+        let col = if let Some(eq_c) = eq_band_albedo {
+            if r == eq_ring || r + 1 == eq_ring {
+                // Subtle equatorial meridian inlay band on the survey sphere!
+                [
+                    ((u16::from(albedo[0]) * 3 + u16::from(eq_c[0])) / 4) as u8,
+                    ((u16::from(albedo[1]) * 3 + u16::from(eq_c[1])) / 4) as u8,
+                    ((u16::from(albedo[2]) * 3 + u16::from(eq_c[2])) / 4) as u8,
+                ]
+            } else {
+                albedo
+            }
+        } else {
+            albedo
+        };
+        for s in 0..sectors {
+            let t0 = (s as f64) * std::f64::consts::TAU / (sectors as f64);
+            let t1 = ((s + 1) as f64) * std::f64::consts::TAU / (sectors as f64);
+            let p00 = pt(phi0, t0);
+            let p01 = pt(phi0, t1);
+            let p10 = pt(phi1, t0);
+            let p11 = pt(phi1, t1);
+            if r > 0 {
+                let n = smooth_n(p00, p10, p11);
+                if let Some(tri) = Wbvh1Prim::triangle(p00, p10, p11, mat_id, flags, col, roughness, Some(n)) {
+                    out.push(tri);
+                }
+            }
+            if r + 1 < rings {
+                let n = smooth_n(p00, p11, p01);
+                if let Some(tri) = Wbvh1Prim::triangle(p00, p11, p01, mat_id, flags, col, roughness, Some(n)) {
+                    out.push(tri);
+                }
+            }
+        }
+    }
+}
+
 /// Build the Northlight **Study & Terrace Micro-Geometry Companion (`WBVH1`)** aligned 1:1 to
 /// `browser_walk.Wrela`'s study desk (`y=183`, `z in [117..371]`), north stone deck (`y=0`,
-/// `z in [1068..1616]`), brass desk lamp (`(-138, 301, 229)`), survey plinth (`(128, 196, 287)`),
+/// `z in [1068..1616]`), brass desk lamp (`(-138, 301, 229)`), survey plinth & smooth brass sphere
+/// (`(128, 250, 287)`), beveled paper stack & tilted journal (`(-159, 191..222, 292)`),
 /// open folio (`(-9, 196, 194)`), and real CC0 mossy boulders flanking the terrace rim!
 pub fn build_study_terrace_micro_patch(
     scans: Option<&ExternalCc0Scans>,
@@ -3752,7 +4029,7 @@ pub fn build_study_terrace_micro_patch(
 ) -> Result<StudyTerraceMicroPatch, String> {
     let mut builder = Wbvh1Builder::new();
     let mut rng = seed ^ 0x570D_7E44;
-    let mut arch_prims = Vec::with_capacity(640);
+    let mut arch_prims = Vec::with_capacity(1150);
 
     // 1. Beveled Stone Patio Slabs on Northlight outdoor stone deck (`x in [-920..+920], z in [1072..1612], y in [-14..+2]`).
     let mut slab_count = 0usize;
@@ -3824,37 +4101,95 @@ pub fn build_study_terrace_micro_patch(
         }
     }
 
-    // 3. Turned Antique Brass Desk Lamp (`(-138, 301, 229)`), Survey Plinth & Collar (`(128, 196, 287)`),
+    // 3. Turned Antique Brass Desk Lamp (`(-138, 301, 229)`), Smooth Frosted Lamp Bulb (`r=11`),
+    //    Survey Plinth, Turned Brass Collar & High-Tessellation Smooth Brass Sphere (`(128, 250, 287), r=38`),
+    //    Crisp 3-Tier Beveled Cotton Paper Stack + Rotated Leather Field Journal (`(-159, 191..222, 292)`),
     //    and Open Survey Folio & Pen (`(-9, 196, 194)`).
     let pre_fixture = arch_prims.len();
-    // Lamp foot + gooseneck shaft/arm/elbow (`PRIM_CAPSULE`) + 12-faceted conical brass shade (`PRIM_TRI`)
+    // Lamp foot + gooseneck shaft/arm/elbow (`PRIM_CAPSULE`)
     push_beveled_box_tris(&mut arch_prims, -169, 191, 199, 167, 33, 26, 2, MicroMaterialId::DefaultStone, 0, [176, 142, 74], 76);
     arch_prims.push(Wbvh1Prim::capsule([-183, 199, 184], [-183, 362, 184], 4, 4, MicroMaterialId::DefaultStone, 0, 11, 0, [186, 152, 82], 64));
     arch_prims.push(Wbvh1Prim::capsule([-183, 362, 184], [-138, 362, 184], 4, 4, MicroMaterialId::DefaultStone, 0, 13, 0, [186, 152, 82], 64));
     arch_prims.push(Wbvh1Prim::capsule([-138, 362, 184], [-138, 362, 229], 4, 4, MicroMaterialId::DefaultStone, 0, 17, 0, [186, 152, 82], 64));
     arch_prims.push(Wbvh1Prim::capsule([-138, 362, 229], [-138, 332, 229], 8, 9, MicroMaterialId::DefaultStone, 0, 19, 0, [178, 144, 76], 72));
-    // 12-segment chamfered antique green/brass desk lamp shade
-    let segs = 12usize;
-    for s in 0..segs {
-        let a0 = (s as f64) * std::f64::consts::TAU / (segs as f64);
-        let a1 = ((s + 1) as f64) * std::f64::consts::TAU / (segs as f64);
-        let r_top = 14.0;
-        let r_bot = 49.0;
-        let t0 = [-138 + (a0.cos() * r_top) as i32, 334, 229 + (a0.sin() * r_top) as i32];
-        let t1 = [-138 + (a1.cos() * r_top) as i32, 334, 229 + (a1.sin() * r_top) as i32];
-        let b0 = [-138 + (a0.cos() * r_bot) as i32, 301, 229 + (a0.sin() * r_bot) as i32];
-        let b1 = [-138 + (a1.cos() * r_bot) as i32, 301, 229 + (a1.sin() * r_bot) as i32];
-        if let Some(q1) = Wbvh1Prim::triangle(t0, b0, b1, MicroMaterialId::DefaultStone, MAT_FLAG_DOUBLE_SIDED, [42, 92, 66], 68, None) {
-            arch_prims.push(q1);
-        }
-        if let Some(q2) = Wbvh1Prim::triangle(t0, b1, t1, MicroMaterialId::DefaultStone, MAT_FLAG_DOUBLE_SIDED, [42, 92, 66], 68, None) {
-            arch_prims.push(q2);
-        }
-    }
-    // Survey plinth & turned brass collar (`(128, 196, 287)`)
+    // 24-segment smooth-normal antique green bankers/study lamp shade + turned brass rim bead!
+    push_smooth_lathe_frustum_tris(
+        &mut arch_prims,
+        -138,
+        229,
+        302,
+        334,
+        49.0,
+        14.0,
+        24,
+        MicroMaterialId::DefaultStone,
+        MAT_FLAG_DOUBLE_SIDED,
+        [40, 90, 64],
+        64,
+    );
+    push_smooth_lathe_frustum_tris(
+        &mut arch_prims,
+        -138,
+        229,
+        299,
+        302,
+        50.0,
+        49.0,
+        24,
+        MicroMaterialId::DefaultStone,
+        MAT_FLAG_DOUBLE_SIDED,
+        [192, 158, 86],
+        52,
+    );
+    // Smooth-normal frosted tungsten lamp bulb (`r=11`, strictly inside analytic primary `r=12` -> zero Z-fighting!)
+    push_smooth_uv_sphere_tris(
+        &mut arch_prims,
+        [-138, 294, 229],
+        11.0,
+        6,
+        12,
+        MicroMaterialId::DefaultStone,
+        0,
+        [252, 228, 176],
+        None,
+        28,
+    );
+    // Survey walnut plinth + 16-segment smooth-normal turned antique brass collar + high-tessellation brass sphere (`r=38`)!
     push_beveled_box_tris(&mut arch_prims, 128, 191, 201, 287, 54, 46, 3, MicroMaterialId::AlderBark, 0, [78, 52, 34], 98);
-    arch_prims.push(Wbvh1Prim::capsule([128, 201, 287], [128, 216, 287], 16, 14, MicroMaterialId::DefaultStone, 0, 23, 0, [196, 162, 86], 58));
-    // Open survey folio cover + cream cotton paper sheets + pen (`(-9, 196, 194)`)
+    push_smooth_lathe_frustum_tris(
+        &mut arch_prims,
+        128,
+        287,
+        201,
+        215,
+        21.0,
+        17.0,
+        16,
+        MicroMaterialId::DefaultStone,
+        0,
+        [196, 162, 86],
+        54,
+    );
+    push_smooth_uv_sphere_tris(
+        &mut arch_prims,
+        [128, 250, 287],
+        38.0,
+        8,
+        16,
+        MicroMaterialId::DefaultStone,
+        0,
+        [218, 176, 94],
+        Some([164, 126, 66]),
+        34,
+    );
+    // Clean 3-tier beveled cotton paper stack (`(-159, 191..210, 292)`, wraps SDF `box(38,9,31)` cleanly!)
+    push_beveled_box_tris(&mut arch_prims, -159, 191, 198, 292, 40, 33, 1, MicroMaterialId::DefaultStone, 0, [230, 222, 204], 212);
+    push_beveled_box_tris(&mut arch_prims, -158, 198, 204, 291, 39, 32, 1, MicroMaterialId::DefaultStone, 0, [224, 216, 198], 214);
+    push_beveled_box_tris(&mut arch_prims, -160, 204, 210, 293, 39, 32, 1, MicroMaterialId::DefaultStone, 0, [234, 226, 208], 210);
+    // Clean rotated beveled leather-bound field journal atop the paper stack (`(-162, 210..223, 286)`, wraps SDF `journal`!)
+    push_beveled_rotated_box_tris(&mut arch_prims, -162, 210, 221, 286, 37, 30, 1, 0.125, MicroMaterialId::DefaultStone, 0, [226, 218, 200], 212);
+    push_beveled_rotated_box_tris(&mut arch_prims, -162, 220, 223, 286, 38, 31, 1, 0.125, MicroMaterialId::ExposedRootWrack, 0, [74, 48, 32], 168);
+    // Open survey folio cover + cream cotton paper sheets + brass fountain pen (`(-9, 196, 194)`)
     push_beveled_box_tris(&mut arch_prims, -9, 191, 194, 194, 65, 44, 1, MicroMaterialId::ExposedRootWrack, 0, [68, 46, 32], 192);
     push_beveled_box_tris(&mut arch_prims, -41, 194, 199, 194, 30, 41, 1, MicroMaterialId::DefaultStone, 0, [224, 214, 192], 216);
     push_beveled_box_tris(&mut arch_prims, 23, 194, 199, 194, 30, 41, 1, MicroMaterialId::DefaultStone, 0, [222, 212, 190], 216);

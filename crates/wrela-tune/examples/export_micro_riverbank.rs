@@ -11,7 +11,7 @@ use wrela_host::WrelaHost;
 use wrela_tune::micro_geo_exporter::{
     build_riverbank_micro_patch_with_scans, build_study_terrace_micro_patch,
     export_wrela_pbr_measured_atlas, normalize_q12_int, sample_default_riverbank_cells,
-    wbvh1_trace, ExternalCc0Scans, RiverbankPatchConfig, ValleyCellMicroSample,
+    wbvh1_trace_with_steps, ExternalCc0Scans, RiverbankPatchConfig, ValleyCellMicroSample,
 };
 use wrela_tune::oracle::{Operation, OracleClient};
 use wrela_tune::photogrammetry_ingest::{decode_polyhaven_pbr_surface, sha256_hex};
@@ -98,6 +98,7 @@ fn main() {
 
     let args: Vec<String> = std::env::args().collect();
     let live_mode = args.iter().any(|a| a == "--live-valley");
+    let skip_pbr = args.iter().any(|a| a == "--skip-pbr");
     let cache_dir: Option<PathBuf> = args
         .windows(2)
         .find(|w| w[0] == "--cc0-cache")
@@ -180,6 +181,18 @@ fn main() {
         patch.external_scan_receipts.len(),
     );
 
+    println!(
+        "  scatter: alder_clusters={} spruce_plumes={} boulders={} cobbles={} ferns={} sedges={} duff={} root_moss={}",
+        patch.scatter.alder_leaf_clusters,
+        patch.scatter.spruce_needle_plumes,
+        patch.scatter.granite_boulders,
+        patch.scatter.river_cobbles,
+        patch.scatter.sword_ferns,
+        patch.scatter.riparian_sedges,
+        patch.scatter.duff_wrack_clusters,
+        patch.scatter.exposed_root_moss,
+    );
+
     // 2. Export `micro_study_terrace.Wrela` + `.json` (Northlight study desk + beveled patio slabs + brass lamp + mossy terrace boulders)!
     let st = build_study_terrace_micro_patch(ext_scans.as_ref(), cfg.seed ^ 0x570D)
         .expect("build study/terrace micro patch");
@@ -221,36 +234,38 @@ fn main() {
     );
 
     // 3. Export `pbr_measured_atlas.Wrela` + `.json` from 4 real Poly Haven 1K CC0 PBR texture sets!
-    if let Some(dir) = cache_dir.as_ref() {
-        let tex_root = dir.join("textures");
-        let assets = ["slab_tiles", "oak_wood_planks", "river_small_rocks", "moss_wood"];
-        let mut surfaces = Vec::with_capacity(assets.len());
-        for asset in assets {
-            let surf = decode_polyhaven_pbr_surface(asset, &tex_root.join(asset), 64)
-                .unwrap_or_else(|e| panic!("decode Poly Haven PBR {asset}: {e}"));
-            eprintln!(
-                "  PBR {asset:<18}: 64x64 mean_rgb={:?} mean_rough={} diff_sha={}",
-                surf.mean_rgb,
-                surf.mean_roughness,
-                &surf.diffuse_sha256[..12],
+    if !skip_pbr {
+        if let Some(dir) = cache_dir.as_ref() {
+            let tex_root = dir.join("textures");
+            let assets = ["slab_tiles", "oak_wood_planks", "river_small_rocks", "moss_wood"];
+            let mut surfaces = Vec::with_capacity(assets.len());
+            for asset in assets {
+                let surf = decode_polyhaven_pbr_surface(asset, &tex_root.join(asset), 64)
+                    .unwrap_or_else(|e| panic!("decode Poly Haven PBR {asset}: {e}"));
+                eprintln!(
+                    "  PBR {asset:<18}: 64x64 mean_rgb={:?} mean_rough={} diff_sha={}",
+                    surf.mean_rgb,
+                    surf.mean_roughness,
+                    &surf.diffuse_sha256[..12],
+                );
+                surfaces.push(surf);
+            }
+            let (atlas_src, atlas_receipt) =
+                export_wrela_pbr_measured_atlas("PbrMeasuredAtlas", &surfaces)
+                    .expect("export pbr_measured_atlas");
+            let atlas_path = mat_dir.join("pbr_measured_atlas.Wrela");
+            fs::write(&atlas_path, &atlas_src).expect("write pbr_measured_atlas.Wrela");
+            fs::write(
+                mat_dir.join("pbr_measured_atlas.json"),
+                serde_json::to_string_pretty(&atlas_receipt).unwrap() + "\n",
+            )
+            .expect("write pbr_measured_atlas.json");
+            println!(
+                "Exported {}: {} B (4 x 64x64 = 16384 texels x 2 planes = 128 KB)",
+                atlas_path.display(),
+                atlas_src.len(),
             );
-            surfaces.push(surf);
         }
-        let (atlas_src, atlas_receipt) =
-            export_wrela_pbr_measured_atlas("PbrMeasuredAtlas", &surfaces)
-                .expect("export pbr_measured_atlas");
-        let atlas_path = mat_dir.join("pbr_measured_atlas.Wrela");
-        fs::write(&atlas_path, &atlas_src).expect("write pbr_measured_atlas.Wrela");
-        fs::write(
-            mat_dir.join("pbr_measured_atlas.json"),
-            serde_json::to_string_pretty(&atlas_receipt).unwrap() + "\n",
-        )
-        .expect("write pbr_measured_atlas.json");
-        println!(
-            "Exported {}: {} B (4 x 64x64 = 16384 texels x 2 planes = 128 KB)",
-            atlas_path.display(),
-            atlas_src.len(),
-        );
     }
 
     // 4. Diagnostic ray-trace audit across all 3 Northlight hero cameras (`#372`) on BOTH WBVH1 patches!
@@ -261,11 +276,17 @@ fn main() {
     ] {
         let mut rb_hits = 0usize;
         let mut st_hits = 0usize;
+        let mut rb_max_tlas = 0usize;
+        let mut rb_max_blas = 0usize;
+        let mut st_max_tlas = 0usize;
+        let mut st_max_blas = 0usize;
         let mut mat_counts = [0usize; 12];
         for gy in -16..=16 {
             for gx in -24..=24 {
                 let d = normalize_q12_int(gx * 110, gy * 90 - 420, 4096);
-                let h = wbvh1_trace(&patch.bvh_words, cam[0], cam[1], cam[2], d[0], d[1], d[2], 7680);
+                let (h, rt, rb) = wbvh1_trace_with_steps(&patch.bvh_words, cam[0], cam[1], cam[2], d[0], d[1], d[2], 7680);
+                rb_max_tlas = rb_max_tlas.max(rt);
+                rb_max_blas = rb_max_blas.max(rb);
                 if h[0] >= 0 {
                     rb_hits += 1;
                     let m = (h[3] & 0x3FFF) as usize;
@@ -273,14 +294,16 @@ fn main() {
                         mat_counts[m] += 1;
                     }
                 }
-                let hs = wbvh1_trace(&st.bvh_words, cam[0], cam[1], cam[2], d[0], d[1], d[2], 7680);
+                let (hs, st_t, st_b) = wbvh1_trace_with_steps(&st.bvh_words, cam[0], cam[1], cam[2], d[0], d[1], d[2], 7680);
+                st_max_tlas = st_max_tlas.max(st_t);
+                st_max_blas = st_max_blas.max(st_b);
                 if hs[0] >= 0 {
                     st_hits += 1;
                 }
             }
         }
         println!(
-            "Camera {name:<9} {:?}: riverbank_hits={rb_hits}/1617 study_terrace_hits={st_hits}/1617 | rb_mats={mat_counts:?}",
+            "Camera {name:<9} {:?}: riverbank_hits={rb_hits}/1617 (steps tlas<={rb_max_tlas} blas<={rb_max_blas}) study_terrace_hits={st_hits}/1617 (steps tlas<={st_max_tlas} blas<={st_max_blas}) | rb_mats={mat_counts:?}",
             cam
         );
     }
