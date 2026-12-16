@@ -1,0 +1,44 @@
+// Phase 40 P3/P10: Cancellation-safe lunar + solar tidal potential and
+// conservative finite-volume coastal water exchange (moving coastline).
+module Ocean {
+  // Leading tidal potential proportional to (3*(n.r)^2 - |n|^2*|r|^2) / scale.
+  // Positive at BOTH sub-body and antipodal poles, negative transversely, zero at center.
+  step body_tide(cx: i32, cy: i32, cz: i32, bx: i32, by: i32, bz: i32, amp: i32) -> i32 {
+    if amp == 0 { 0 } else {
+      let dot = (cx * bx + cy * by + cz * bz) >> 7;
+      let r2 = (cx * cx + cy * cy + cz * cz) >> 7;
+      let b2 = (bx * bx + by * by + bz * bz) >> 7;
+      let quad = (3 * dot * dot - r2 * b2) >> 14;
+      (quad * amp) >> 3
+    }
+  }
+
+  // Combined lunar + solar tidal head (P3 ratio: lunar ~24, solar ~11 -> 0.458x).
+  step tidal_head(
+      cx: i32, cy: i32, cz: i32,
+      mx: i32, my: i32, mz: i32, lunar_amp: i32,
+      sx: i32, sy: i32, sz: i32, solar_amp: i32) -> i32 {
+    body_tide(cx, cy, cz, mx, my, mz, lunar_amp) +
+    body_tide(cx, cy, cz, sx, sy, sz, solar_amp)
+  }
+
+  // Antisymmetric pairwise ocean flux across a shared cubed-sphere face.
+  // Geopotential phi = bed + water - tide drives flow toward positive tidal bulges
+  // while keeping a level ocean with zero tide strictly at rest (0 flux).
+  // Bounded by 1/4 of donor water so four simultaneous faces can never overdraw stock.
+  step face_exchange(
+      bed_a: i32, water_a: i32, tide_a: i32,
+      bed_b: i32, water_b: i32, tide_b: i32) -> i32 {
+    let phi_a = bed_a + water_a - tide_a;
+    let phi_b = bed_b + water_b - tide_b;
+    let diff = phi_b - phi_a;
+    let mag = abs(diff) >> 2;
+    let to_a = clamp(water_b >> 2, 0, clamp((4096 - water_a) >> 2, 0, 32));
+    let to_b = clamp(water_a >> 2, 0, clamp((4096 - water_b) >> 2, 0, 32));
+    if diff > 0 {
+      if water_b > 0 { clamp(mag, 0, to_a) } else { 0 }
+    } else {
+      if diff < 0 && water_a > 0 { 0 - clamp(mag, 0, to_b) } else { 0 }
+    }
+  }
+}

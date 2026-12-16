@@ -1,0 +1,174 @@
+// Phase 40 P1/P10: Whole-planet Earth-size cubed-sphere geometry and gravity.
+// Pure integer arithmetic, zero floats. 6 faces x (4x4) = 96 connected cells:
+//   0 = +X, 1 = +Z, 2 = -X, 3 = -Z (equatorial belt), 4 = +Y (north pole), 5 = -Y (south pole).
+// Every directed neighbor edge across all 12 face seams is a strict bijection.
+module Planet {
+  step earth_radius_m() -> i32 { 6371000 }
+
+  // P1 DE440 spherical nonrotating gravity in mm/s^2: g(h) = g0 * (R / (R + h))^2.
+  // Evaluated in 100 m hectometre units (R = earth_radius_m() / 100 = 63710 hm) at 2x
+  // fixed-point precision without 32-bit overflow: g(0) = 9820 mm/s^2, g(5000 m) = 9805 mm/s^2.
+  step gravity_mm_s2(alt_m: i32) -> i32 {
+    let r_hm = earth_radius_m() / 100;
+    let h_hm = clamp(alt_m / 100, 0, 100000);
+    let denom = r_hm + h_hm;
+    let half = denom >> 1;
+    let step1 = (19640 * r_hm + half) / denom;
+    let step2 = (step1 * r_hm + half) / denom;
+    (step2 + 1) >> 1
+  }
+
+  // Integer square root for nonnegative n <= 1_000_000_000.
+  step isqrt(n: i32) -> i32 {
+    if n <= 0 { 0 } else {
+      let state = repeat(max: 16, bits = 1073741824) {
+        let b = bits >> 15;
+        let q = bits & 32767;
+        let u = q + b;
+        let ok = u <= 32767 && u * u <= n;
+        ((b >> 1) << 15) | (if ok { u } else { q })
+      };
+      state & 32767
+    }
+  }
+
+  // P1 unrefracted geometric horizon in metres for eye height in cm (eye_cm = 165 -> 1.65 m).
+  // d = sqrt(2 * R * h) = sqrt((earth_radius_m() / 50) * eye_cm) -> horizon_m(165) == 4585 m.
+  step horizon_m(eye_cm: i32) -> i32 {
+    isqrt(clamp(eye_cm, 0, 8000) * (earth_radius_m() / 50))
+  }
+
+  // Cubed-sphere 4x4 cell indexing: cid = face * 16 + v * 4 + u in 0..95.
+  step face_of(cid: i32) -> i32 { cid >> 4 }
+  step u_of(cid: i32) -> i32 { cid & 3 }
+  step v_of(cid: i32) -> i32 { (cid >> 2) & 3 }
+  step cell_id(f: i32, u: i32, v: i32) -> i32 { (f << 4) | (v << 2) | u }
+
+  // 3D cube-projected unit coordinates in [-128, +128] for astronomical & tidal dot products.
+  step cube_x(cid: i32) -> i32 {
+    let f = face_of(cid);
+    let a = u_of(cid) * 64 - 96;
+    if f == 0 { 128 } else {
+      if f == 1 { 0 - a } else {
+        if f == 2 { -128 } else { a }
+      }
+    }
+  }
+  step cube_y(cid: i32) -> i32 {
+    let f = face_of(cid);
+    let b = v_of(cid) * 64 - 96;
+    if f == 4 { 128 } else { if f == 5 { -128 } else { b } }
+  }
+  step cube_z(cid: i32) -> i32 {
+    let f = face_of(cid);
+    let a = u_of(cid) * 64 - 96;
+    let b = v_of(cid) * 64 - 96;
+    if f == 0 { a } else {
+      if f == 1 { 128 } else {
+        if f == 2 { 0 - a } else {
+          if f == 3 { -128 } else { if f == 4 { b } else { 0 - b } }
+        }
+      }
+    }
+  }
+
+  // Exact bijective 4-neighbor adjacency across all 6 cubed-sphere faces (384 directed edges).
+  step neighbor_e(cid: i32) -> i32 {
+    let f = face_of(cid);
+    let u = u_of(cid);
+    let v = v_of(cid);
+    if u < 3 { cell_id(f, u + 1, v) } else {
+      if f < 4 { cell_id((f + 1) & 3, 0, v) } else {
+        if f == 4 { cell_id(0, v, 3) } else { cell_id(0, 3 - v, 0) }
+      }
+    }
+  }
+
+  step neighbor_w(cid: i32) -> i32 {
+    let f = face_of(cid);
+    let u = u_of(cid);
+    let v = v_of(cid);
+    if u > 0 { cell_id(f, u - 1, v) } else {
+      if f < 4 { cell_id((f + 3) & 3, 3, v) } else {
+        if f == 4 { cell_id(2, 3 - v, 3) } else { cell_id(2, v, 0) }
+      }
+    }
+  }
+
+  step neighbor_n(cid: i32) -> i32 {
+    let f = face_of(cid);
+    let u = u_of(cid);
+    let v = v_of(cid);
+    if v < 3 { cell_id(f, u, v + 1) } else {
+      if f == 0 { cell_id(4, 3, u) } else {
+        if f == 1 { cell_id(4, 3 - u, 3) } else {
+          if f == 2 { cell_id(4, 0, 3 - u) } else {
+            if f == 3 { cell_id(4, u, 0) } else {
+              if f == 4 { cell_id(1, 3 - u, 3) } else { cell_id(3, u, 0) }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  step neighbor_s(cid: i32) -> i32 {
+    let f = face_of(cid);
+    let u = u_of(cid);
+    let v = v_of(cid);
+    if v > 0 { cell_id(f, u, v - 1) } else {
+      if f == 0 { cell_id(5, 3, 3 - u) } else {
+        if f == 1 { cell_id(5, 3 - u, 0) } else {
+          if f == 2 { cell_id(5, 0, u) } else {
+            if f == 3 { cell_id(5, u, 3) } else {
+              if f == 4 { cell_id(3, u, 3) } else { cell_id(1, 3 - u, 0) }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Closed divergence-free global wind permutation (mode 0: zonal + polar rings; mode 1: meridional).
+  // Every cell has exactly one upwind and one downwind neighbor (strict bijection on 0..95).
+  step wind_upwind(cid: i32, mode: i32) -> i32 {
+    let f = face_of(cid);
+    let u = u_of(cid);
+    let v = v_of(cid);
+    if mode == 0 {
+      // Zonal belt on faces 0..3 (west->east circumnavigation); closed 4x4 loops on poles 4,5.
+      if f < 4 { neighbor_w(cid) } else {
+        let low = if u < v { u } else { v };
+        let high = if u > v { u } else { v };
+        let edge = if low + high < 4 { low } else { 3 - high };
+        let last = 3 - edge;
+        if v == edge && u > edge { cell_id(f, u - 1, v) } else {
+          if u == last && v > edge { cell_id(f, u, v - 1) } else {
+            if v == last && u < last { cell_id(f, u + 1, v) } else { cell_id(f, u, v + 1) }
+          }
+        }
+      }
+    } else {
+      // Meridional polar crossing rings: (0 -> 4 -> 2 -> 5 -> 0) and (1 -> 4? closed 16-cell rings).
+      // Use exact disjoint closed cycles: faces (0,4,2,5) cross poles vertically, faces (1,3) swirl.
+      if f == 0 {
+        if v > 0 { cell_id(0, u, v - 1) } else { cell_id(5, 3, 3 - u) }
+      } else {
+        if f == 4 {
+          if u < 3 { cell_id(4, u + 1, v) } else { cell_id(0, v, 3) }
+        } else {
+          if f == 2 {
+            if v < 3 { cell_id(2, u, v + 1) } else { cell_id(4, 0, 3 - u) }
+          } else {
+            if f == 5 {
+              if u > 0 { cell_id(5, u - 1, v) } else { cell_id(2, v, 0) }
+            } else {
+              // Faces 1 and 3: closed local circulation.
+              if u > 0 { cell_id(f, u - 1, v) } else { cell_id(f, 3, v) }
+            }
+          }
+        }
+      }
+    }
+  }
+}
