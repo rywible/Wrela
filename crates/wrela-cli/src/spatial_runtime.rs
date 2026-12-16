@@ -1,23 +1,34 @@
 //! Phase 44 Production Graduation Bridge (`wrela-cli::spatial_runtime`):
 //! Graduates `wrela_host::spatial_os` (`HomeWorldSession`, `DualSuperblock`,
 //! `Pi5ResourceEnvelope`), `wrela_host::time_schedule` (`Tick64`, `RolloverQueue`),
-//! and `wrela_host::hashlife_dag` (`HashlifeDagCache`) directly onto **real compiled
-//! `.Wrela` worlds** (`FrontierWorld.Wrela`, `phase40_watershed.Wrela`, or any checked
-//! `.Wrela` cartridge) executing through the verified `ParIR -> Wasmtime` runtime.
+//! `wrela_host::hashlife_dag` (`HashlifeDagCache`), `wrela_host::archipelago`
+//! (`SharedBasePages`, `CowPageOverlay`, `CowMemoryReport`), and
+//! `wrela_host::parareal_sched` (`PararealScheduler`, `TimeWarpSystem`, `HistoryCursor`)
+//! directly onto **real compiled `.Wrela` worlds** (`FrontierWorld.Wrela`,
+//! `phase40_watershed.Wrela`, or any checked `.Wrela` cartridge) executing through
+//! the verified `ParIR -> Wasmtime` runtime.
 //!
 //! Zero standalone Rust mini-worlds: every tick executes the real compiled Wasmtime
 //! cartridge (`WrelaInstance::step_v2`), every `DualSuperblock` root hash commits real
 //! `.Wrela` linear-memory bytes, every cold restore spawns a fresh `WrelaInstance`,
-//! and every `HashlifeDag` deduplication measurement runs on real committed `.Wrela`
-//! state pages (explicitly distinguishing exact structural hits from cross-page halo
-//! invalidations).
+//! every `Archipelago` island shares real `.Wrela` base pages via CoW with zero cross-island
+//! bleed, every `Parareal` window runs real compiled `.Wrela` fine steps in parallel across
+//! worker threads, and every `HashlifeDag` deduplication measurement runs on real committed
+//! `.Wrela` state pages.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
-use wrela_host::archipelago::SharedBasePages;
+use wrela_host::archipelago::{
+    ArchipelagoError, CowMemoryReport, CowPageOverlay, SharedBasePages,
+};
 use wrela_host::hashlife_dag::{HashlifeDagCache, HashlifeTileKey, HashlifeTileResult};
+use wrela_host::parareal_sched::{
+    run_serial, CanonicalBytes, HistoryCursor, PararealConfig, PararealError, PararealMetrics,
+    PararealScheduler, StopEvent, TimeWarpSystem,
+};
 use wrela_host::spatial_os::{
     DualSuperblock, HomeRestoreReceipt, HomeWorldSession, PhysicalIntent, Pi5ResourceEnvelope,
     SpatialOsError, SuperblockSlot,
@@ -39,6 +50,9 @@ pub enum SpatialRuntimeError {
     Host(String),
     SpatialOs(SpatialOsError),
     Schedule(ScheduleError),
+    Archipelago(ArchipelagoError),
+    Parareal(PararealError),
+    InvalidColumn(String),
     ClockDesync {
         host_lo: u32,
         wasm_lo: u32,
@@ -70,6 +84,9 @@ impl fmt::Display for SpatialRuntimeError {
             Self::Host(s) => write!(f, "spatial runtime host error: {s}"),
             Self::SpatialOs(e) => write!(f, "{e}"),
             Self::Schedule(e) => write!(f, "schedule error: {e:?}"),
+            Self::Archipelago(e) => write!(f, "archipelago error: {e}"),
+            Self::Parareal(e) => write!(f, "parareal error: {e}"),
+            Self::InvalidColumn(s) => write!(f, "invalid compiled column: {s}"),
             Self::ClockDesync { host_lo, wasm_lo } => {
                 write!(f, "Tick64 low-word desync: host={host_lo} != wasm={wasm_lo}")
             }
@@ -114,6 +131,18 @@ impl From<SpatialOsError> for SpatialRuntimeError {
 impl From<ScheduleError> for SpatialRuntimeError {
     fn from(e: ScheduleError) -> Self {
         Self::Schedule(e)
+    }
+}
+
+impl From<ArchipelagoError> for SpatialRuntimeError {
+    fn from(e: ArchipelagoError) -> Self {
+        Self::Archipelago(e)
+    }
+}
+
+impl From<PararealError> for SpatialRuntimeError {
+    fn from(e: PararealError) -> Self {
+        Self::Parareal(e)
     }
 }
 
@@ -245,6 +274,75 @@ impl CompiledWrelaWorld {
         env.seed_bundle_bytes = (self.wasm_bytes.len() + self.init_state_bytes.len()) as u64;
         env
     }
+
+    /// Deterministic fingerprint identifying this compiled `.Wrela` artifact for thread-local
+    /// `WrelaInstance` reuse without ever sharing mutable linear memory across worlds.
+    pub fn world_fingerprint(&self) -> u64 {
+        let mut h = fnv1a_64(&self.wasm_bytes);
+        h ^= fnv1a_64(&self.init_state_bytes).rotate_left(17);
+        h ^= (self.layout.state_bytes as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h
+    }
+
+    /// Resolve the exact byte offset of an `i32` state column lane `(field_name, index)`
+    /// directly from the Lean-verified V2 ABI manifest.
+    pub fn state_column_i32_offset(
+        &self,
+        field_name: &str,
+        index: usize,
+    ) -> Result<usize, SpatialRuntimeError> {
+        let cols = self
+            .abi_metadata
+            .get("columns")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| SpatialRuntimeError::InvalidColumn("missing ABI columns array".into()))?;
+        let field_prefixed = format!("field.{field_name}");
+        let entity_prefixed = format!("entity.{field_name}");
+        for col in cols {
+            let name = col.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let seg = col.get("seg").and_then(|v| v.as_str()).unwrap_or("");
+            if seg == "state"
+                && (name == field_name || name == field_prefixed || name == entity_prefixed)
+            {
+                let off = col
+                    .get("off")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| SpatialRuntimeError::InvalidColumn(format!("{field_name}: missing off")))?
+                    as usize;
+                let elem_bytes = col
+                    .get("elemBytes")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize;
+                let elem_mult = col
+                    .get("elemMult")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize;
+                let card = col.get("card").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                if elem_bytes != 4 || elem_mult != 1 {
+                    return Err(SpatialRuntimeError::InvalidColumn(format!(
+                        "{field_name}: expected scalar i32 (elemBytes=4, elemMult=1), got ({elem_bytes}, {elem_mult})"
+                    )));
+                }
+                if index >= card {
+                    return Err(SpatialRuntimeError::InvalidColumn(format!(
+                        "{field_name}[{index}] out of bounds (card={card})"
+                    )));
+                }
+                let byte_off = off + index * 4;
+                if byte_off + 4 > self.init_state_bytes.len() {
+                    return Err(SpatialRuntimeError::InvalidColumn(format!(
+                        "{field_name}[{index}] offset {byte_off} exceeds state_bytes {}",
+                        self.init_state_bytes.len()
+                    )));
+                }
+                return Ok(byte_off);
+            }
+        }
+        Err(SpatialRuntimeError::InvalidColumn(format!(
+            "state column `{field_name}` not found in compiled ABI for {}",
+            self.world_name
+        )))
+    }
 }
 
 /// Durable checkpoint entry keyed by `DualSuperblock.wal_head`.
@@ -281,14 +379,19 @@ pub struct ColdRestoreReport {
     pub restored_branch: String,
 }
 
+/// Slice raw `.Wrela` state bytes into `SharedBasePages` (`page_words` i32 words/page).
+fn state_bytes_to_shared_pages_with(state_bytes: &[u8], page_words: usize) -> SharedBasePages {
+    let words = bytes_to_i32_words(state_bytes);
+    let pw = page_words.max(1);
+    let num_pages = words.len().div_ceil(pw).max(1);
+    SharedBasePages::new(num_pages, pw, |p, w| {
+        words.get(p * pw + w).copied().unwrap_or(0)
+    })
+}
+
 /// Slice raw `.Wrela` state bytes into `SharedBasePages` (`SPATIAL_PAGE_WORDS` i32 words/page).
 fn state_bytes_to_shared_pages(state_bytes: &[u8]) -> SharedBasePages {
-    let words = bytes_to_i32_words(state_bytes);
-    let page_words = SPATIAL_PAGE_WORDS;
-    let num_pages = words.len().div_ceil(page_words).max(1);
-    SharedBasePages::new(num_pages, page_words, |p, w| {
-        words.get(p * page_words + w).copied().unwrap_or(0)
-    })
+    state_bytes_to_shared_pages_with(state_bytes, SPATIAL_PAGE_WORDS)
 }
 
 #[inline]
@@ -525,8 +628,10 @@ impl LiveWrelaSpatialSession {
         Ok(())
     }
 
-    /// Return to Home: pauses the active child branch with `PAUSED (Δτ = 0)` and restores
-    /// Home's exact bit-for-bit `.Wrela` `WrelaInstance` linear memory with zero back-leak.
+    /// Return to Home: pauses the active child branch with `PAUSED (Δτ = 0)`, restores
+    /// Home's exact bit-for-bit `.Wrela` `WrelaInstance` linear memory with zero back-leak,
+    /// and immediately commits a fresh monotonic `DualSuperblock` checkpoint anchored on Home
+    /// so an immediate power-loss tear recovers Home without requiring an extra step.
     pub fn return_home_live(&mut self) -> Result<HomeRestoreReceipt, SpatialRuntimeError> {
         let active_br = self.session.active_branch.clone();
         self.branch_vms.insert(
@@ -543,6 +648,7 @@ impl LiveWrelaSpatialSession {
             self.active_vm.output_mut().copy_from_slice(&home_output);
             self.tick64 = home_tick64;
         }
+        self.commit_durable_checkpoint()?;
         Ok(receipt)
     }
 
@@ -912,5 +1018,708 @@ pub fn measure_wrela_page_hashlife_dedup(
         peak_dag_bytes: content_dag.metrics.peak_bytes_used + trans_dag.metrics.peak_bytes_used,
         wasm_step_us: wasm_us.max(1),
         dag_lookup_insert_us: dag_us.max(1),
+    })
+}
+
+
+// ============================================================================
+// M6 Graduation 1: `Archipelago` CoW (`SharedBasePages` + `CowPageOverlay`)
+// Directly on Real Compiled `.Wrela` Worlds (Rule #214: Zero Rust Mini-Worlds)
+// ============================================================================
+
+/// One isolated live `.Wrela` island inside [`LiveWrelaArchipelago`], storing ONLY its
+/// sparse Copy-on-Write page diffs against the immutable shared compiled initial state.
+#[derive(Clone, Debug)]
+pub struct LiveWrelaIsland {
+    pub id: u32,
+    pub name: String,
+    pub overlay: CowPageOverlay,
+    pub tick64: Tick64,
+    pub state_hash: u64,
+    pub output_hash: u64,
+}
+
+/// Honest CoW memory-sharing report across `N` live compiled `.Wrela` islands.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ArchipelagoCowReport {
+    pub world_name: String,
+    pub state_bytes_per_island: usize,
+    pub page_words: usize,
+    pub total_private_pages: usize,
+    pub total_shared_pages: usize,
+    pub host_report: CowMemoryReport,
+}
+
+impl ArchipelagoCowReport {
+    pub fn compression_ratio(&self) -> f64 {
+        if self.host_report.total_actual_bytes == 0 {
+            0.0
+        } else {
+            (self.host_report.unshared_dense_bytes as f64)
+                / (self.host_report.total_actual_bytes as f64)
+        }
+    }
+}
+
+/// Multi-island Copy-on-Write runtime graduating `wrela_host::archipelago::{SharedBasePages,
+/// CowPageOverlay, CowMemoryReport}` directly onto real compiled `.Wrela` worlds executing via
+/// `WrelaInstance::step_v2` with strict zero-telepathy isolation across islands.
+pub struct LiveWrelaArchipelago {
+    pub compiled: CompiledWrelaWorld,
+    pub base_pages: SharedBasePages,
+    pub page_words: usize,
+    pub islands: Vec<LiveWrelaIsland>,
+    pub fuel_per_tick: u64,
+    /// Reusable Wasmtime execution harness whose `state`, `input`, `output`, `eval`, and
+    /// `scratch` segments are completely overwritten/zeroed before every island step so zero
+    /// bytes can leak between islands.
+    exec_vm: WrelaInstance,
+}
+
+impl LiveWrelaArchipelago {
+    /// Spawn `num_islands` isolated live `.Wrela` islands sharing one immutable `SharedBasePages`
+    /// copy of `compiled.init_state_bytes` (`0` private CoW pages at creation).
+    pub fn new(
+        compiled: CompiledWrelaWorld,
+        num_islands: usize,
+        page_words: usize,
+        fuel_per_tick: u64,
+    ) -> Result<Self, SpatialRuntimeError> {
+        let pw = page_words.max(1);
+        let base_pages = state_bytes_to_shared_pages_with(&compiled.init_state_bytes, pw);
+        let exec_vm = compiled.instantiate(&compiled.init_state_bytes)?;
+        let init_lo = u32::from_le_bytes(compiled.init_state_bytes[..4].try_into().unwrap());
+        let init_tick64 = Tick64::new(0, init_lo);
+        let init_state_hash = fnv1a_64(&compiled.init_state_bytes);
+        let init_output_hash = fnv1a_64(exec_vm.output());
+
+        let mut islands = Vec::with_capacity(num_islands);
+        for id in 0..num_islands {
+            islands.push(LiveWrelaIsland {
+                id: id as u32,
+                name: format!("{}_island_{id}", compiled.world_name),
+                overlay: CowPageOverlay::new(&base_pages),
+                tick64: init_tick64,
+                state_hash: init_state_hash,
+                output_hash: init_output_hash,
+            });
+        }
+
+        Ok(Self {
+            compiled,
+            base_pages,
+            page_words: pw,
+            islands,
+            fuel_per_tick,
+            exec_vm,
+        })
+    }
+
+    fn island_ref(&self, island_id: usize) -> Result<&LiveWrelaIsland, SpatialRuntimeError> {
+        self.islands
+            .get(island_id)
+            .ok_or(SpatialRuntimeError::Archipelago(
+                ArchipelagoError::UnknownIsland(island_id as u32),
+            ))
+    }
+
+    fn island_mut(
+        &mut self,
+        island_id: usize,
+    ) -> Result<&mut LiveWrelaIsland, SpatialRuntimeError> {
+        self.islands
+            .get_mut(island_id)
+            .ok_or(SpatialRuntimeError::Archipelago(
+                ArchipelagoError::UnknownIsland(island_id as u32),
+            ))
+    }
+
+    /// Materialize island `island_id`'s full `.Wrela` state linear-memory image from its
+    /// sparse `CowPageOverlay` + `SharedBasePages`.
+    pub fn materialize_island_state(
+        &self,
+        island_id: usize,
+    ) -> Result<Vec<u8>, SpatialRuntimeError> {
+        let island = self.island_ref(island_id)?;
+        let state_len = self.compiled.init_state_bytes.len();
+        let total_words = state_len.div_ceil(4);
+        let mut out = vec![0u8; state_len];
+        for w_idx in 0..total_words {
+            let page = w_idx / self.page_words;
+            let off = w_idx % self.page_words;
+            let word = island.overlay.read_word(page, off)?;
+            let le = word.to_le_bytes();
+            let byte_off = w_idx * 4;
+            let avail = (state_len - byte_off).min(4);
+            out[byte_off..byte_off + avail].copy_from_slice(&le[..avail]);
+        }
+        Ok(out)
+    }
+
+    /// Read a compiled scalar `i32` state column lane directly from island `island_id`'s CoW view.
+    pub fn read_island_field_i32(
+        &self,
+        island_id: usize,
+        field_name: &str,
+        index: usize,
+    ) -> Result<i32, SpatialRuntimeError> {
+        let byte_off = self.compiled.state_column_i32_offset(field_name, index)?;
+        let word_idx = byte_off / 4;
+        let page = word_idx / self.page_words;
+        let off = word_idx % self.page_words;
+        let island = self.island_ref(island_id)?;
+        Ok(island.overlay.read_word(page, off)?)
+    }
+
+    /// Write a compiled scalar `i32` state column lane into ONLY island `island_id`'s private
+    /// `CowPageOverlay` (copy-on-write cloning ONLY that single page without touching the
+    /// shared base or any other island).
+    pub fn write_island_field_i32(
+        &mut self,
+        island_id: usize,
+        field_name: &str,
+        index: usize,
+        value: i32,
+    ) -> Result<(), SpatialRuntimeError> {
+        let byte_off = self.compiled.state_column_i32_offset(field_name, index)?;
+        let word_idx = byte_off / 4;
+        let page = word_idx / self.page_words;
+        let off = word_idx % self.page_words;
+        {
+            let island = self.island_mut(island_id)?;
+            if island.overlay.read_word(page, off)? != value {
+                island.overlay.write_word(page, off, value)?;
+            }
+        }
+        let state = self.materialize_island_state(island_id)?;
+        let hash = fnv1a_64(&state);
+        self.island_mut(island_id)?.state_hash = hash;
+        Ok(())
+    }
+
+    /// Advance ONLY island `island_id` by `n_ticks` real compiled `.Wrela` Wasmtime ticks
+    /// (with optional per-tick `@input` channel payload such as `env_drive`), committing ONLY
+    /// modified words back into that island's sparse `CowPageOverlay`.
+    pub fn step_island(
+        &mut self,
+        island_id: usize,
+        n_ticks: u64,
+        channel_input: Option<(&str, &[u8])>,
+    ) -> Result<(), SpatialRuntimeError> {
+        let pre_state = self.materialize_island_state(island_id)?;
+        let mut tick64 = self.island_ref(island_id)?.tick64;
+
+        self.exec_vm.state_mut().copy_from_slice(&pre_state);
+        for _ in 0..n_ticks {
+            self.exec_vm.input_mut().fill(0);
+            self.exec_vm.output_mut().fill(0);
+            self.exec_vm.eval_seg_mut().fill(0);
+            self.exec_vm.scratch_mut().fill(0);
+            if let Some((ch_name, payload)) = channel_input {
+                let pushed = self
+                    .exec_vm
+                    .push_channel(ch_name, payload)
+                    .map_err(SpatialRuntimeError::Host)?;
+                if !pushed {
+                    return Err(SpatialRuntimeError::Host(format!(
+                        "channel `{ch_name}` full for island {island_id}"
+                    )));
+                }
+            }
+            self.exec_vm
+                .step_v2(self.fuel_per_tick)
+                .map_err(SpatialRuntimeError::Host)?;
+            tick64 = tick64.next()?;
+            let wasm_lo = u32::from_le_bytes(self.exec_vm.state()[..4].try_into().unwrap());
+            if wasm_lo != tick64.lo {
+                return Err(SpatialRuntimeError::ClockDesync {
+                    host_lo: tick64.lo,
+                    wasm_lo,
+                });
+            }
+        }
+
+        let post_bytes = self.exec_vm.state().to_vec();
+        let post_words = bytes_to_i32_words(&post_bytes);
+        let post_state_hash = fnv1a_64(&post_bytes);
+        let post_output_hash = fnv1a_64(self.exec_vm.output());
+        let page_words = self.page_words;
+
+        let island = self.island_mut(island_id)?;
+        for (w_idx, &new_word) in post_words.iter().enumerate() {
+            let page = w_idx / page_words;
+            let off = w_idx % page_words;
+            if island.overlay.read_word(page, off)? != new_word {
+                island.overlay.write_word(page, off, new_word)?;
+            }
+        }
+        island.tick64 = tick64;
+        island.state_hash = post_state_hash;
+        island.output_hash = post_output_hash;
+        Ok(())
+    }
+
+    /// Compute honest R2 CoW memory sharing accounting (charging shared base pages, all
+    /// private CoW pages, and `BTreeMap`/`Vec` index metadata).
+    pub fn memory_report(&self) -> ArchipelagoCowReport {
+        let num_islands = self.islands.len();
+        let num_pages = self.base_pages.num_pages();
+        let page_bytes = self.page_words * std::mem::size_of::<i32>();
+        let shared_base_bytes = self.base_pages.byte_size();
+        let mut total_private_cow_bytes = 0usize;
+        let mut total_index_overhead_bytes = 0usize;
+        let mut total_private_pages = 0usize;
+        for isl in &self.islands {
+            total_private_pages += isl.overlay.private_page_count();
+            total_private_cow_bytes += isl.overlay.private_data_bytes();
+            total_index_overhead_bytes += isl.overlay.index_overhead_bytes();
+        }
+        let total_actual_bytes =
+            shared_base_bytes + total_private_cow_bytes + total_index_overhead_bytes;
+        let unshared_dense_bytes = num_islands * self.compiled.init_state_bytes.len();
+        let compression_ratio_x100 = if total_actual_bytes == 0 {
+            0
+        } else {
+            ((unshared_dense_bytes as u128 * 100) / total_actual_bytes as u128) as u64
+        };
+        let total_pages_all_islands = num_islands * num_pages;
+        let total_shared_pages = total_pages_all_islands.saturating_sub(total_private_pages);
+
+        ArchipelagoCowReport {
+            world_name: self.compiled.world_name.clone(),
+            state_bytes_per_island: self.compiled.init_state_bytes.len(),
+            page_words: self.page_words,
+            total_private_pages,
+            total_shared_pages,
+            host_report: CowMemoryReport {
+                num_islands,
+                num_pages,
+                page_bytes,
+                shared_base_bytes,
+                total_private_cow_bytes,
+                total_index_overhead_bytes,
+                total_actual_bytes,
+                unshared_dense_bytes,
+                compression_ratio_x100,
+            },
+        }
+    }
+}
+
+// ============================================================================
+// M6 Graduation 2: Speculative Parallel-in-Time `PararealScheduler`
+// Directly on Real Compiled `.Wrela` Worlds (Rule #214: Zero Rust Mini-Worlds)
+// ============================================================================
+
+thread_local! {
+    /// Per-worker-thread cached `WrelaInstance` keyed by `CompiledWrelaWorld::world_fingerprint()`.
+    /// Zero mutable state is shared across worker threads; every `fine_step` overwrites `state`
+    /// and zeroes `input`/`output`/`eval`/`scratch` before invoking `step_v2`.
+    static TL_PARAREAL_VM: RefCell<Option<(u64, WrelaInstance)>> = const { RefCell::new(None) };
+}
+
+/// Canonical full linear-memory state of a real compiled `.Wrela` world for S6 `Parareal`
+/// exact structural verification (`Eq` compares every byte; FNV-1a is a fast rejection filter only).
+#[derive(Clone, PartialEq, Eq)]
+pub struct WrelaCanonicalState {
+    pub state_bytes: Vec<u8>,
+}
+
+impl WrelaCanonicalState {
+    pub fn tick_lo(&self) -> u32 {
+        u32::from_le_bytes(self.state_bytes[..4].try_into().unwrap())
+    }
+
+    pub fn state_hash(&self) -> u64 {
+        fnv1a_64(&self.state_bytes)
+    }
+}
+
+impl fmt::Debug for WrelaCanonicalState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "WrelaCanonicalState(len={}, tick={}, hash={:#018x})",
+            self.state_bytes.len(),
+            self.tick_lo(),
+            self.state_hash()
+        )
+    }
+}
+
+impl CanonicalBytes for WrelaCanonicalState {
+    fn write_canonical(&self, out: &mut Vec<u8>) {
+        self.state_bytes.write_canonical(out);
+    }
+}
+
+/// Deterministic S6 monitor continuation state folded across real compiled `.Wrela` ticks.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WrelaDetectorState {
+    pub cumulative_digest: u64,
+}
+
+impl WrelaDetectorState {
+    #[inline]
+    pub fn fold_event(&self, ev: &WrelaTickEvent) -> Self {
+        let mut h = if self.cumulative_digest == 0 {
+            14_695_981_039_346_656_037u64
+        } else {
+            self.cumulative_digest
+        };
+        for b in ev.tick_lo.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(1_099_511_628_211);
+        }
+        for b in ev.state_hash.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(1_099_511_628_211);
+        }
+        for b in ev.output_hash.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(1_099_511_628_211);
+        }
+        Self {
+            cumulative_digest: h,
+        }
+    }
+}
+
+impl CanonicalBytes for WrelaDetectorState {
+    fn write_canonical(&self, out: &mut Vec<u8>) {
+        self.cumulative_digest.write_canonical(out);
+    }
+}
+
+/// Per-tick external physical forcing input for a compiled `.Wrela` world.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WrelaTickInput {
+    pub tick_index: usize,
+    pub channel_push: Option<(String, Vec<u8>)>,
+}
+
+/// Ordered committed per-tick observation emitted by real `.Wrela` fine execution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WrelaTickEvent {
+    pub tick_lo: u32,
+    pub state_hash: u64,
+    pub output_hash: u64,
+}
+
+impl CanonicalBytes for WrelaTickEvent {
+    fn write_canonical(&self, out: &mut Vec<u8>) {
+        self.tick_lo.write_canonical(out);
+        self.state_hash.write_canonical(out);
+        self.output_hash.write_canonical(out);
+    }
+}
+
+/// Optional deterministic S6 `FirstStop` trigger watching a compiled `i32` state column lane.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WrelaFirstStopRule {
+    pub byte_offset: usize,
+    pub threshold_ge: i32,
+    pub reason: String,
+}
+
+/// Untrusted coarse window predictor for `LiveWrelaPararealSystem`.
+/// Correctness NEVER depends on predictor accuracy; every accepted boundary is verified by
+/// exact byte-for-byte `WrelaCanonicalState` structural `Eq`.
+#[derive(Clone, Debug)]
+pub enum WrelaCoarsePredictor {
+    /// Naive predictor: advances only the 32-bit Wasm tick word by `inputs.len()`.
+    ClockAdvanceOnly,
+    /// Adversarial predictor: advances the clock AND intentionally corrupts one physical byte.
+    AdversarialCorruptByte { byte_offset: usize, xor_mask: u8 },
+    /// Warm unshocked/nominal baseline trajectory (`states[t]`, `detectors[t]`).
+    /// When the live trajectory matches the warm manifold, predicts exact window boundaries;
+    /// when a mid-horizon shock perturbs the world, triggers genuine S6 boundary rejection & rollback!
+    WarmBaselineTrajectory {
+        states: Vec<Vec<u8>>,
+        detectors: Vec<WrelaDetectorState>,
+    },
+}
+
+/// `TimeWarpSystem` implementation wrapping a REAL compiled `.Wrela` cartridge (`WrelaInstance`).
+pub struct LiveWrelaPararealSystem {
+    pub compiled: CompiledWrelaWorld,
+    pub world_fingerprint: u64,
+    pub fuel_per_tick: u64,
+    pub predictor: WrelaCoarsePredictor,
+    pub first_stop_rule: Option<WrelaFirstStopRule>,
+}
+
+impl LiveWrelaPararealSystem {
+    pub fn new(
+        compiled: CompiledWrelaWorld,
+        fuel_per_tick: u64,
+        predictor: WrelaCoarsePredictor,
+    ) -> Self {
+        let world_fingerprint = compiled.world_fingerprint();
+        Self {
+            compiled,
+            world_fingerprint,
+            fuel_per_tick,
+            predictor,
+            first_stop_rule: None,
+        }
+    }
+
+    pub fn with_first_stop_rule(mut self, rule: WrelaFirstStopRule) -> Self {
+        self.first_stop_rule = Some(rule);
+        self
+    }
+
+    /// Record a real compiled `.Wrela` warm baseline trajectory over `inputs` (for testing
+    /// steady-state parallel acceptance AND mid-horizon shock invalidation/rollback).
+    pub fn record_warm_baseline(
+        compiled: &CompiledWrelaWorld,
+        inputs: &[WrelaTickInput],
+        fuel_per_tick: u64,
+    ) -> Result<WrelaCoarsePredictor, SpatialRuntimeError> {
+        let mut vm = compiled.instantiate(&compiled.init_state_bytes)?;
+        let mut states = Vec::with_capacity(inputs.len() + 1);
+        let mut detectors = Vec::with_capacity(inputs.len() + 1);
+        states.push(vm.state().to_vec());
+        let mut det = WrelaDetectorState::default();
+        detectors.push(det.clone());
+
+        for inp in inputs {
+            vm.input_mut().fill(0);
+            vm.output_mut().fill(0);
+            vm.eval_seg_mut().fill(0);
+            vm.scratch_mut().fill(0);
+            if let Some((ch, payload)) = &inp.channel_push {
+                let ok = vm
+                    .push_channel(ch, payload)
+                    .map_err(SpatialRuntimeError::Host)?;
+                if !ok {
+                    return Err(SpatialRuntimeError::Host(format!(
+                        "warm baseline channel `{ch}` full at tick {}",
+                        inp.tick_index
+                    )));
+                }
+            }
+            vm.step_v2(fuel_per_tick)
+                .map_err(SpatialRuntimeError::Host)?;
+            let post = vm.state().to_vec();
+            let ev = WrelaTickEvent {
+                tick_lo: u32::from_le_bytes(post[..4].try_into().unwrap()),
+                state_hash: fnv1a_64(&post),
+                output_hash: fnv1a_64(vm.output()),
+            };
+            det = det.fold_event(&ev);
+            states.push(post);
+            detectors.push(det.clone());
+        }
+
+        Ok(WrelaCoarsePredictor::WarmBaselineTrajectory { states, detectors })
+    }
+}
+
+impl TimeWarpSystem for LiveWrelaPararealSystem {
+    type State = WrelaCanonicalState;
+    type Detector = WrelaDetectorState;
+    type Input = WrelaTickInput;
+    type Event = WrelaTickEvent;
+
+    fn fine_step(&self, state: &Self::State, input: &Self::Input) -> (Self::State, Self::Event) {
+        TL_PARAREAL_VM.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let needs_init = match slot.as_ref() {
+                Some((fp, _)) => *fp != self.world_fingerprint,
+                None => true,
+            };
+            if needs_init {
+                let vm = self
+                    .compiled
+                    .instantiate(&self.compiled.init_state_bytes)
+                    .expect("instantiate thread-local compiled WrelaInstance");
+                *slot = Some((self.world_fingerprint, vm));
+            }
+            let (_, vm) = slot.as_mut().unwrap();
+            vm.state_mut().copy_from_slice(&state.state_bytes);
+            vm.input_mut().fill(0);
+            vm.output_mut().fill(0);
+            vm.eval_seg_mut().fill(0);
+            vm.scratch_mut().fill(0);
+            if let Some((ch, payload)) = &input.channel_push {
+                let ok = vm
+                    .push_channel(ch, payload)
+                    .expect("push_channel on compiled WrelaInstance");
+                assert!(ok, "input channel `{ch}` full at tick {}", input.tick_index);
+            }
+            vm.step_v2(self.fuel_per_tick)
+                .expect("step_v2 on compiled WrelaInstance");
+            let post_bytes = vm.state().to_vec();
+            let tick_lo = u32::from_le_bytes(post_bytes[..4].try_into().unwrap());
+            let state_hash = fnv1a_64(&post_bytes);
+            let output_hash = fnv1a_64(vm.output());
+            (
+                WrelaCanonicalState {
+                    state_bytes: post_bytes,
+                },
+                WrelaTickEvent {
+                    tick_lo,
+                    state_hash,
+                    output_hash,
+                },
+            )
+        })
+    }
+
+    fn observe_monitor(
+        &self,
+        detector: &Self::Detector,
+        _before: &Self::State,
+        after: &Self::State,
+        event: &Self::Event,
+    ) -> (Self::Detector, Vec<String>) {
+        let next_det = detector.fold_event(event);
+        let mut reasons = Vec::new();
+        if let Some(rule) = &self.first_stop_rule {
+            if rule.byte_offset + 4 <= after.state_bytes.len() {
+                let val = i32::from_le_bytes(
+                    after.state_bytes[rule.byte_offset..rule.byte_offset + 4]
+                        .try_into()
+                        .unwrap(),
+                );
+                if val >= rule.threshold_ge {
+                    reasons.push(rule.reason.clone());
+                }
+            }
+        }
+        (next_det, reasons)
+    }
+
+    fn coarse_predict_window(
+        &self,
+        start_world: &Self::State,
+        start_detector: &Self::Detector,
+        inputs: &[Self::Input],
+    ) -> (Self::State, Self::Detector) {
+        let mut pred_bytes = start_world.state_bytes.clone();
+        let next_tick = start_world.tick_lo().wrapping_add(inputs.len() as u32);
+        match &self.predictor {
+            WrelaCoarsePredictor::ClockAdvanceOnly => {
+                pred_bytes[..4].copy_from_slice(&next_tick.to_le_bytes());
+                (
+                    WrelaCanonicalState {
+                        state_bytes: pred_bytes,
+                    },
+                    start_detector.clone(),
+                )
+            }
+            WrelaCoarsePredictor::AdversarialCorruptByte {
+                byte_offset,
+                xor_mask,
+            } => {
+                pred_bytes[..4].copy_from_slice(&next_tick.to_le_bytes());
+                if *byte_offset < pred_bytes.len() {
+                    pred_bytes[*byte_offset] ^= *xor_mask;
+                }
+                (
+                    WrelaCanonicalState {
+                        state_bytes: pred_bytes,
+                    },
+                    start_detector.clone(),
+                )
+            }
+            WrelaCoarsePredictor::WarmBaselineTrajectory { states, detectors } => {
+                if let Some(first) = inputs.first() {
+                    let start_t = first.tick_index;
+                    let end_t = start_t + inputs.len();
+                    if let (Some(base_start), Some(base_end), Some(det_end)) = (
+                        states.get(start_t),
+                        states.get(end_t),
+                        detectors.get(end_t),
+                    ) {
+                        if start_world.state_bytes == *base_start {
+                            return (
+                                WrelaCanonicalState {
+                                    state_bytes: base_end.clone(),
+                                },
+                                det_end.clone(),
+                            );
+                        }
+                    }
+                }
+                pred_bytes[..4].copy_from_slice(&next_tick.to_le_bytes());
+                (
+                    WrelaCanonicalState {
+                        state_bytes: pred_bytes,
+                    },
+                    start_detector.clone(),
+                )
+            }
+        }
+    }
+}
+
+/// Honest empirical comparison of `PararealScheduler` vs uninterrupted serial `WrelaInstance`
+/// execution on a real compiled `.Wrela` world.
+#[derive(Clone, Debug)]
+pub struct LivePararealReport {
+    pub world_name: String,
+    pub total_ticks: usize,
+    pub window_size: usize,
+    pub num_threads: usize,
+    pub serial_us: u64,
+    pub parareal_us: u64,
+    pub speedup: f64,
+    pub metrics: PararealMetrics,
+    pub bit_exact_state: bool,
+    pub bit_exact_events: bool,
+    pub bit_exact_stop: bool,
+    pub final_state_hash: u64,
+    pub stop_event: Option<StopEvent>,
+}
+
+/// Execute both exact serial reference (`run_serial`) and speculative `PararealScheduler` on a
+/// real compiled `.Wrela` world, verifying bit-exact state, ordered events, detector digest,
+/// and `FirstStop` seal while honestly reporting wall-clock timing and rollback overhead.
+pub fn run_live_wrela_parareal(
+    sys: &LiveWrelaPararealSystem,
+    inputs: &[WrelaTickInput],
+    config: PararealConfig,
+) -> Result<LivePararealReport, SpatialRuntimeError> {
+    let init_cursor = HistoryCursor::new(
+        WrelaCanonicalState {
+            state_bytes: sys.compiled.init_state_bytes.clone(),
+        },
+        WrelaDetectorState::default(),
+    );
+
+    let t_serial = Instant::now();
+    let serial_cursor = run_serial(sys, init_cursor.clone(), inputs);
+    let serial_us = (t_serial.elapsed().as_micros() as u64).max(1);
+
+    let scheduler = PararealScheduler::new(config.clone())?;
+    let t_par = Instant::now();
+    let (par_cursor, metrics) = scheduler.run(sys, init_cursor, inputs)?;
+    let parareal_us = (t_par.elapsed().as_micros() as u64).max(1);
+
+    let bit_exact_state = par_cursor.world == serial_cursor.world
+        && par_cursor.detector == serial_cursor.detector
+        && par_cursor.committed_ticks == serial_cursor.committed_ticks
+        && par_cursor.attempted_ticks == serial_cursor.attempted_ticks;
+    let bit_exact_events = par_cursor.committed_events == serial_cursor.committed_events;
+    let bit_exact_stop = par_cursor.stop == serial_cursor.stop;
+    let final_state_hash = par_cursor.world.state_hash();
+
+    Ok(LivePararealReport {
+        world_name: sys.compiled.world_name.clone(),
+        total_ticks: inputs.len(),
+        window_size: config.window_size,
+        num_threads: config.num_threads,
+        serial_us,
+        parareal_us,
+        speedup: (serial_us as f64) / (parareal_us as f64),
+        metrics,
+        bit_exact_state,
+        bit_exact_events,
+        bit_exact_stop,
+        final_state_hash,
+        stop_event: par_cursor.stop,
     })
 }
