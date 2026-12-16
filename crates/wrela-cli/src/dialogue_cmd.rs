@@ -1,11 +1,13 @@
-//! Live `wrela dialogue [--bind ADDR] [--seed N] [--check] [--gpu]` CLI subcommand mounting
-//! `wrela_web::dialogue_server::DialogueSessionServer` directly on the genuine 3.25M-parameter
-//! pure-integer `RealMindDialogueResident` (`AgentMindV2`), optionally paired with the
-//! shadow-verified hardware GPU `2*E8` MoE co-processor (`GpuCoprocessorDialogueResident` /
-//! `wrela_gpu::mind_gpu`) pending a direct MoE dispatch hook inside `wrela-host::real_mind::backbone`.
+//! Live `wrela dialogue [--bind ADDR] [--seed N] [--check] [--gpu] [--oracle BIN]` CLI
+//! subcommand mounting `wrela_web::dialogue_server::DialogueSessionServer` directly on
+//! **REAL COMPILED `cartridges/showcase/DialogueFrontier.Wrela` (Wasmtime)** (`WrelaDialogueSessionBackend`,
+//! Rule #214) paired with the genuine 3.25M-parameter pure-integer `RealMindDialogueResident`
+//! (`AgentMindV2`), optionally paired with the shadow-verified hardware GPU `2*E8` MoE co-processor
+//! (`GpuCoprocessorDialogueResident` / `wrela_gpu::mind_gpu`).
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -13,14 +15,48 @@ use std::thread;
 use std::time::Duration;
 
 use wrela_cli::mind_gpu_bridge::{
-    default_real_mind_study_room_with_resident, GpuCoprocessorDialogueResident,
-    GpuDialogueTelemetry, LiveRealMindBackend, GPU_DIALOGUE_EXECUTION_MODE,
+    GpuCoprocessorDialogueResident, GpuDialogueTelemetry, GPU_DIALOGUE_EXECUTION_MODE,
+};
+use wrela_cli::wrela_dialogue_world::{
+    gallery_object_center_mm, CompiledDialogueFrontier, WrelaDialogueConfig,
+    WrelaDialogueSessionBackend,
 };
 use wrela_gpu::mind_gpu::MindGpuEngine;
 use wrela_gpu::GpuContext;
 use wrela_host::real_mind::backbone::MindAccounting;
 use wrela_host::real_mind::RealMindDialogueResident;
+use wrela_tune::oracle::OracleClient;
 use wrela_web::dialogue_server::{DialogueSessionServer, SleepResponse, TalkResponse};
+
+const PHYSICS_BACKEND_LABEL: &str = "compiled_wrela_dialogue_frontier";
+
+fn resolve_dialogue_cartridge() -> PathBuf {
+    let rel = PathBuf::from("cartridges/showcase/DialogueFrontier.Wrela");
+    if rel.exists() {
+        return rel;
+    }
+    let up = PathBuf::from("../../cartridges/showcase/DialogueFrontier.Wrela");
+    if up.exists() {
+        return up;
+    }
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../cartridges/showcase/DialogueFrontier.Wrela")
+}
+
+fn compile_dialogue_frontier(oracle_bin: Option<&Path>) -> Result<CompiledDialogueFrontier, String> {
+    let default_oracle =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/.lake/build/bin/wrela-oracle");
+    let client = if let Some(explicit) = oracle_bin {
+        OracleClient::discover(Some(explicit))
+    } else {
+        OracleClient::discover(None).or_else(|_| OracleClient::discover(Some(&default_oracle)))
+    }
+    .map_err(|e| format!("discover wrela-oracle: {e}"))?;
+    let mut worker = client
+        .spawn_worker()
+        .map_err(|e| format!("spawn wrela-oracle worker: {e}"))?;
+    let path = resolve_dialogue_cartridge();
+    CompiledDialogueFrontier::compile(&mut worker, &path)
+}
 
 fn http_json_request(
     addr: SocketAddr,
@@ -73,18 +109,19 @@ fn run_self_check(
             return Err("GET /api/state verification failed".into());
         }
 
-        // 2. POST /api/point at basalt_stone.
-        let (st, pt_body) = http_json_request(
-            addr,
-            "POST",
-            "/api/point",
-            Some(r#"{"target_mm":[-1200,1200,2000]}"#),
-        )?;
-        if st != 200 || !pt_body.contains("\"basalt_stone\"") {
-            return Err(format!("POST /api/point failed (status={st})"));
+        // 2. POST /api/point at gallery_artifact_00 inside compiled DialogueFrontier.Wrela.
+        let obj0 = gallery_object_center_mm(0);
+        let obj1 = gallery_object_center_mm(1);
+        let pt_req = serde_json::json!({ "target_mm": obj0 }).to_string();
+        let (st, pt_body) = http_json_request(addr, "POST", "/api/point", Some(&pt_req))?;
+        if st != 200
+            || !pt_body.contains("\"gallery_artifact_00\"")
+            || !pt_body.contains("\"dual_los_clear\":true")
+        {
+            return Err(format!("POST /api/point failed (status={st}, body={pt_body})"));
         }
 
-        // 3. POST /api/talk — awake ostensive teaching turn #1 (basalt_stone).
+        // 3. POST /api/talk — awake ostensive teaching turn #1 (gallery_artifact_00).
         let (st, talk1_body) = http_json_request(
             addr,
             "POST",
@@ -106,13 +143,13 @@ fn run_self_check(
             return Err("energy conservation drift on /api/talk #1".into());
         }
 
-        // 4. POST /api/talk — awake ostensive teaching turn #2 (amber_vessel).
-        let (st, talk2_body) = http_json_request(
-            addr,
-            "POST",
-            "/api/talk",
-            Some(r#"{"text":"warm amber","point_target_mm":[0,1200,2000]}"#),
-        )?;
+        // 4. POST /api/talk — awake ostensive teaching turn #2 (gallery_artifact_01).
+        let talk2_req = serde_json::json!({
+            "text": "warm amber",
+            "point_target_mm": obj1,
+        })
+        .to_string();
+        let (st, talk2_body) = http_json_request(addr, "POST", "/api/talk", Some(&talk2_req))?;
         if st != 200 {
             return Err(format!("POST /api/talk #2 failed (status={st})"));
         }
@@ -145,12 +182,12 @@ fn run_self_check(
         }
 
         // 6. POST /api/talk — silent pointing eval query (zero weight updates!).
-        let (st, query_body) = http_json_request(
-            addr,
-            "POST",
-            "/api/talk",
-            Some(r#"{"text":"","point_target_mm":[-1200,1200,2000]}"#),
-        )?;
+        let query_req = serde_json::json!({
+            "text": "",
+            "point_target_mm": obj0,
+        })
+        .to_string();
+        let (st, query_body) = http_json_request(addr, "POST", "/api/talk", Some(&query_req))?;
         if st != 200 {
             return Err(format!("POST /api/talk query failed (status={st})"));
         }
@@ -208,6 +245,7 @@ fn run_self_check(
         Ok(serde_json::json!({
             "ok": true,
             "service": "wrela-real-mind-dialogue",
+            "physics_backend": PHYSICS_BACKEND_LABEL,
             "resident": "real-mind-v2",
             "gpu": use_gpu,
             "backend": backend_label,
@@ -253,15 +291,17 @@ pub fn run_dialogue_cli(args: &[String]) -> ExitCode {
     let mut seed: u64 = 0xD1A1_2026;
     let mut self_check = false;
     let mut use_gpu = false;
+    let mut oracle_bin: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
                 eprintln!(
-                    "usage: wrela dialogue [--bind 127.0.0.1:8787] [--seed N] [--check] [--gpu]\n\
-                     Launches the live HTTP/JSON + SSE DialogueSessionServer backed by the\n\
-                     3.25M-parameter pure-integer RealMindDialogueResident (AgentMindV2).\n\
+                    "usage: wrela dialogue [--bind 127.0.0.1:8787] [--seed N] [--check] [--gpu] [--oracle BIN]\n\
+                     Launches the live HTTP/JSON + SSE DialogueSessionServer backed by REAL COMPILED\n\
+                     cartridges/showcase/DialogueFrontier.Wrela (Wasmtime) and the 3.25M-parameter\n\
+                     pure-integer RealMindDialogueResident (AgentMindV2).\n\
                      Pass --gpu to attach the live shadow-verified hardware GPU 2*E8 MoE\n\
                      co-processor (wrela_gpu::mind_gpu) with isolated VRAM expert sync and\n\
                      fail-closed 0-LSB checking (pending a direct backbone dispatch hook)."
@@ -284,6 +324,14 @@ pub fn run_dialogue_cli(args: &[String]) -> ExitCode {
                 };
                 seed = s;
             }
+            "--oracle" => {
+                i += 1;
+                let Some(p) = args.get(i) else {
+                    eprintln!("error: --oracle requires a path");
+                    return ExitCode::from(2);
+                };
+                oracle_bin = Some(PathBuf::from(p));
+            }
             "--check" => {
                 self_check = true;
                 bind_addr = "127.0.0.1:0".to_string();
@@ -298,6 +346,14 @@ pub fn run_dialogue_cli(args: &[String]) -> ExitCode {
         }
         i += 1;
     }
+
+    let compiled = match compile_dialogue_frontier(oracle_bin.as_deref()) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: failed to compile DialogueFrontier.Wrela: {e}");
+            return ExitCode::from(1);
+        }
+    };
 
     let (server, acc, gpu_telemetry_handle, backend_label, adapter_name) = if use_gpu {
         let ctx = match GpuContext::acquire() {
@@ -328,11 +384,19 @@ pub fn run_dialogue_cli(args: &[String]) -> ExitCode {
         let tel_handle = resident.telemetry_handle();
         let backend_label = format!("{}-mind-gpu", tel.adapter_backend.to_ascii_lowercase());
         let adapter_name = Some(tel.adapter_name);
-        let world = default_real_mind_study_room_with_resident(resident);
-        let server = match DialogueSessionServer::start(
-            &bind_addr,
-            Box::new(LiveRealMindBackend::new(world)),
+        let backend = match WrelaDialogueSessionBackend::new(
+            &compiled,
+            WrelaDialogueConfig::default(),
+            "real-mind-v2",
+            resident,
         ) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("error: failed to instantiate DialogueFrontier.Wrela --gpu backend: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        let server = match DialogueSessionServer::start(&bind_addr, Box::new(backend)) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("error: failed to start wrela dialogue --gpu server on {bind_addr}: {e}");
@@ -343,11 +407,19 @@ pub fn run_dialogue_cli(args: &[String]) -> ExitCode {
     } else {
         let resident = RealMindDialogueResident::new(1, seed);
         let acc = resident.accounting();
-        let world = default_real_mind_study_room_with_resident(resident);
-        let server = match DialogueSessionServer::start(
-            &bind_addr,
-            Box::new(LiveRealMindBackend::new(world)),
+        let backend = match WrelaDialogueSessionBackend::new(
+            &compiled,
+            WrelaDialogueConfig::default(),
+            "real-mind-v2",
+            resident,
         ) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("error: failed to instantiate DialogueFrontier.Wrela backend: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        let server = match DialogueSessionServer::start(&bind_addr, Box::new(backend)) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("error: failed to start wrela dialogue server on {bind_addr}: {e}");
@@ -365,6 +437,7 @@ pub fn run_dialogue_cli(args: &[String]) -> ExitCode {
         "{}",
         serde_json::json!({
             "service": "wrela-real-mind-dialogue",
+            "physics_backend": PHYSICS_BACKEND_LABEL,
             "url": server.base_url(),
             "resident": "real-mind-v2",
             "gpu": use_gpu,
