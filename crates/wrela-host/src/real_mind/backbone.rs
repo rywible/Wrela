@@ -430,10 +430,136 @@ fn nearest_shifted_d8(target_q8: &[i32; 8], odd: bool) -> ([i8; 8], i64) {
     (out, total_err)
 }
 
+/// Exact 28 unordered index pairs `(i, j)` with `0 <= i < j < 8` for Type-1 `2*E8` first-shell points.
+const E8_SHELL_PAIRS: [(usize, usize); 28] = [
+    (0, 1), (0, 2), (0, 3), (0, 4), (0, 5), (0, 6), (0, 7),
+    (1, 2), (1, 3), (1, 4), (1, 5), (1, 6), (1, 7),
+    (2, 3), (2, 4), (2, 5), (2, 6), (2, 7),
+    (3, 4), (3, 5), (3, 6), (3, 7),
+    (4, 5), (4, 6), (4, 7),
+    (5, 6), (5, 7),
+    (6, 7),
+];
+
+/// Maximum valid codebook index in the 241-point Conway-Sloane `2*E8` first-shell codebook
+/// (`0` = zero vector, `1..=112` = `(±2, ±2, 0^6)` permutations, `113..=240` = `(±1)^8` even minus count).
+pub const E8_SHELL_CODEBOOK_MAX: u8 = 240;
+
+/// Decode a compact `1.0 bit/weight` (`1 byte / 8 weights`) `2*E8` first-shell codebook index
+/// (`0..=240`) into its exact `2*E8` integer lattice vector `[i8; 8]` (100% satisfies `is_valid_2e8_point`).
+#[inline]
+pub fn decode_2e8_shell_index(idx: u8) -> [i8; 8] {
+    if idx == 0 || idx > E8_SHELL_CODEBOOK_MAX {
+        return [0i8; 8];
+    }
+    if idx <= 112 {
+        let k = (idx - 1) as usize;
+        let (i, j) = E8_SHELL_PAIRS[k >> 2];
+        let signs = k & 3;
+        let mut out = [0i8; 8];
+        out[i] = if (signs & 1) == 0 { 2 } else { -2 };
+        out[j] = if (signs & 2) == 0 { 2 } else { -2 };
+        return out;
+    }
+    let m = idx - 113; // 0..128
+    let mut out = [0i8; 8];
+    let mut neg_cnt = 0u32;
+    for k in 0..7 {
+        if ((m >> k) & 1) != 0 {
+            out[k] = -1;
+            neg_cnt += 1;
+        } else {
+            out[k] = 1;
+        }
+    }
+    out[7] = if (neg_cnt & 1) != 0 { -1 } else { 1 };
+    out
+}
+
+/// Exact O(8) pure-integer nearest-neighbor quantizer onto the 241-point Conway-Sloane `2*E8`
+/// first-shell codebook (`1 byte / 8 weights = 1.0 bit/weight`), minimizing exact `i64` squared
+/// error `sum_i (src_q10[i] - (q[i] * row_scale_q10) / 2)^2`!
+pub fn quantize_2e8_shell_index(src_q10: &[i16; 8], row_scale_q10: u16) -> u8 {
+    let s = row_scale_q10 as i64;
+    if s == 0 {
+        return 0;
+    }
+    // Every non-zero point q has ||q||^2 == 8, so error_q = ||t||^2 - s * dot(t, q) + 2 * s^2.
+    // Non-zero beats zero iff dot(t, q) > 2 * s.
+    let zero_thresh = 2 * s;
+
+    // 1. Best Type-1 `(±2, ±2, 0^6)` vector: pick top-2 largest |t[k]|
+    let mut best1 = 0usize;
+    let mut best2 = 1usize;
+    if (src_q10[1] as i64).abs() > (src_q10[0] as i64).abs() {
+        best1 = 1;
+        best2 = 0;
+    }
+    for k in 2..8 {
+        let ak = (src_q10[k] as i64).abs();
+        if ak > (src_q10[best1] as i64).abs() {
+            best2 = best1;
+            best1 = k;
+        } else if ak > (src_q10[best2] as i64).abs() {
+            best2 = k;
+        }
+    }
+    let (i_lo, j_hi) = if best1 < best2 {
+        (best1, best2)
+    } else {
+        (best2, best1)
+    };
+    let dot_type1 = 2 * ((src_q10[i_lo] as i64).abs() + (src_q10[j_hi] as i64).abs());
+    let mut pair_idx = 0usize;
+    for (pi, &(a, b)) in E8_SHELL_PAIRS.iter().enumerate() {
+        if a == i_lo && b == j_hi {
+            pair_idx = pi;
+            break;
+        }
+    }
+    let s1 = if src_q10[i_lo] < 0 { 1usize } else { 0usize };
+    let s2 = if src_q10[j_hi] < 0 { 2usize } else { 0usize };
+    let idx_type1 = (1 + (pair_idx << 2) + s1 + s2) as u8;
+
+    // 2. Best Type-2 `(±1)^8` vector with even minus count
+    let mut neg_mask = 0u8;
+    let mut neg_cnt = 0u32;
+    let mut dot_type2 = 0i64;
+    let mut min_k = 0usize;
+    let mut min_abs = i64::MAX;
+    for k in 0..8 {
+        let v = src_q10[k] as i64;
+        let av = v.abs();
+        dot_type2 += av;
+        if v < 0 {
+            neg_mask |= 1u8 << k;
+            neg_cnt += 1;
+        }
+        if av < min_abs {
+            min_abs = av;
+            min_k = k;
+        }
+    }
+    if (neg_cnt & 1) != 0 {
+        neg_mask ^= 1u8 << min_k;
+        dot_type2 -= 2 * min_abs;
+    }
+    let idx_type2 = 113 + (neg_mask & 0x7F);
+
+    if dot_type1 >= dot_type2 && dot_type1 > zero_thresh {
+        idx_type1
+    } else if dot_type2 > zero_thresh {
+        idx_type2
+    } else {
+        0
+    }
+}
+
 /// Pure-integer E8-quantized weight matrix (`rows x cols`, `cols % 8 == 0`).
 /// Forward pass uses strictly the quantized `(q: i8, scales: u16)` E8 representation;
 /// `master: Vec<i16>` stores high-precision Q10 accumulator weights for straight-through
-/// E-Prop / Sleep Integer-Muon updates, re-quantized into `2*E8` after updates.
+/// E-Prop / Sleep Integer-Muon updates, re-quantized into `2*E8` after updates (may be empty
+/// in compact inference-only `WMIND02` loads and materialized lazily via `ensure_master`).
 #[derive(Clone, Debug)]
 pub struct E8QuantizedMatrix {
     pub rows: usize,
@@ -461,6 +587,40 @@ impl E8QuantizedMatrix {
         };
         mat.requantize_all();
         mat
+    }
+
+    /// Construct a compact inference-only `E8QuantizedMatrix` with empty `master` (zero dense
+    /// `i16` memory overhead for large `500M`/`2B` `WMIND02` inference loads!).
+    pub fn new_inference_packed(rows: usize, cols: usize, q: Vec<i8>, scales: Vec<u16>) -> Self {
+        debug_assert_eq!(q.len(), rows * cols);
+        debug_assert_eq!(scales.len() * 8, rows * cols);
+        Self {
+            rows,
+            cols,
+            q,
+            scales,
+            master: Vec::new(),
+        }
+    }
+
+    /// Materialize Q10 `master` weights lazily from `(q, scales)` if currently empty (e.g. when
+    /// resuming online E-Prop or Sleep BPTT on a compact `WMIND02` checkpoint).
+    pub fn ensure_master(&mut self) {
+        if self.master.len() == self.q.len() {
+            return;
+        }
+        let len = self.q.len();
+        let mut master = vec![0i16; len];
+        let blocks = len / 8;
+        for b in 0..blocks {
+            let sc = self.scales[b] as i32;
+            let base = b * 8;
+            for k in 0..8 {
+                let w = ((self.q[base + k] as i32) * sc) >> 1;
+                master[base + k] = clamp_i16(w);
+            }
+        }
+        self.master = master;
     }
 
     /// Re-quantize all 8-element blocks from `master` (Q10) into exact `2*E8` codes + scales.
@@ -692,6 +852,146 @@ impl MindConfig {
             spatial_bases: 16,
             seed,
         }
+    }
+
+    /// 500M+ sparse `2*E8` MoE scale preset (`d_model = 512, L = 8, E = 56, d_expert = 1024,
+    /// vocab = 1024` — **~543M** learned pure-integer parameters, **~25.2M** active MACs/tick,
+    /// **~88 MiB** packed `WMIND02` `PackedE8Shell1Bit`!). Locked `#477`/`#478` with `@foundation`.
+    pub const fn scale_500m(seed: u64) -> Self {
+        Self {
+            d_model: 512,
+            num_layers: 8,
+            num_experts: 56,
+            d_expert: 1024,
+            vocab_size: 1024,
+            mem_key_dim: 64,
+            mem_slots: 4096,
+            semantic_slots: 512,
+            spatial_bases: 16,
+            seed,
+        }
+    }
+
+    /// 2B+ sparse `2*E8` MoE scale preset (`d_model = 768, L = 12, E = 96, d_expert = 1024,
+    /// vocab = 2048` — **~2.08B** learned pure-integer parameters, **~66.9M** active MACs/tick,
+    /// **~316 MiB** packed `WMIND02` `PackedE8Shell1Bit`!). Locked `#477`/`#478` with `@foundation`.
+    pub const fn scale_2b(seed: u64) -> Self {
+        Self {
+            d_model: 768,
+            num_layers: 12,
+            num_experts: 96,
+            d_expert: 1024,
+            vocab_size: 2048,
+            mem_key_dim: 64,
+            mem_slots: 4096,
+            semantic_slots: 512,
+            spatial_bases: 16,
+            seed,
+        }
+    }
+
+    /// Zero-allocation exact parameter, byte, and active-MAC accounting matching `PureIntBackbone::accounting`.
+    pub fn accounting_estimate(&self) -> MindAccounting {
+        let d = self.d_model;
+        let l = self.num_layers;
+        let e = self.num_experts;
+        let de = self.d_expert;
+        let v = self.vocab_size;
+        let mk = self.mem_key_dim;
+        let sb = self.spatial_bases;
+
+        let ssm_params = l * (4 * d * d + 3 * d);
+        let moe_router_params = l * (e * d + e);
+        let moe_expert_weight_params = l * e * (2 * d * de + de + d);
+        let moe_scale_params = l * e * ((2 * d * de) / 8);
+
+        let ssm_bytes = l * ((4 * d * d + 2 * d) * 2 + d * 4);
+        let router_bytes = moe_router_params * 2;
+        let e8_q_bytes = l * e * (2 * d * de + (de + d) * 2) + moe_scale_params * 2;
+        let e8_master_bytes = l * e * (2 * d * de) * 2;
+
+        let lang_enc_dec_params =
+            v * d + MAX_POS_LEN * d + 2 * d * d + d + 2 * d * d + d + v * d + v;
+        let lang_bytes = (lang_enc_dec_params - d) * 2 + d * 4;
+
+        let memory_proj_params = 2 * mk * d + 2 * d * d;
+        let memory_proj_bytes = memory_proj_params * 2;
+
+        let sensory_spatial_params = d * SENSORY_FLAT_DIM
+            + d
+            + d * SENSORY_FLAT_DIM
+            + 2 * d * SENSORY_FLAT_DIM
+            + d * d
+            + d * sb
+            + sb
+            + MOTOR_DIM * d
+            + MOTOR_DIM
+            + sb * d
+            + sb
+            + sb * GRID_CELLS * GRID_CELLS
+            + sb * GRID_COLORS * GRID_COLORS
+            + GRID_CELLS * GRID_COLORS * d
+            + GRID_CELLS * GRID_COLORS;
+        let sensory_spatial_bytes = sensory_spatial_params * 2;
+
+        let weight_quantized_bytes =
+            ssm_bytes + router_bytes + e8_q_bytes + lang_bytes + memory_proj_bytes + sensory_spatial_bytes;
+        let weight_total_bytes = weight_quantized_bytes + e8_master_bytes;
+
+        let total_weight_params = ssm_params
+            + moe_expert_weight_params
+            + moe_router_params
+            + lang_enc_dec_params
+            + memory_proj_params
+            + sensory_spatial_params;
+        let total_learned_params = total_weight_params + moe_scale_params;
+
+        let slot_bytes = mk * 2 + d * 2 + 16;
+        let episodic_memory_bytes = (self.mem_slots + self.semantic_slots) * slot_bytes;
+        let recurrent_state_bytes = l * d * 4;
+        let total_resident_bytes = weight_total_bytes + episodic_memory_bytes + recurrent_state_bytes;
+
+        let du = d as u64;
+        let active_macs_per_tick = (SENSORY_FLAT_DIM as u64 * du)
+            + (l as u64) * (4 * du * du + (e as u64 * du) + 4 * du * de as u64)
+            + (2 * mk as u64 * du + 2 * du * du);
+
+        MindAccounting {
+            total_weight_params,
+            total_e8_scale_params: moe_scale_params,
+            total_learned_params,
+            ssm_params,
+            moe_expert_weight_params,
+            moe_router_params,
+            lang_enc_dec_params,
+            memory_proj_params,
+            sensory_spatial_params,
+            weight_quantized_bytes,
+            weight_total_bytes,
+            episodic_memory_slots: self.mem_slots,
+            semantic_memory_slots: self.semantic_slots,
+            episodic_memory_bytes,
+            total_resident_bytes,
+            active_macs_per_tick,
+        }
+    }
+
+    /// Exact estimated packed byte size for `WMIND02` `PackedE8Shell1Bit` (`~1.01 bits/expert-weight`
+    /// + dense SSM/embed/router weights, zero dense `i16` master weights, zero BPTT momenta!).
+    pub fn estimated_wmind02_shell_bytes(&self) -> usize {
+        let acct = self.accounting_estimate();
+        let d = self.d_model;
+        let l = self.num_layers;
+        let e = self.num_experts;
+        let de = self.d_expert;
+        let expert_shell_bytes = l * e * (((2 * d * de) / 8) + (de + d) * 2 + (de + d) * 2);
+        let non_expert_bytes = (acct.ssm_params
+            + acct.moe_router_params
+            + acct.lang_enc_dec_params
+            + acct.memory_proj_params
+            + acct.sensory_spatial_params)
+            * 2;
+        expert_shell_bytes + non_expert_bytes + 4096
     }
 }
 
