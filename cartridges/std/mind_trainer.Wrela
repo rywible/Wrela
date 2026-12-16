@@ -1,0 +1,106 @@
+// Phase 45 (Wave 2.1): Wrela-Authored Pure-Integer Batched GPU Sequence Trainer
+//
+// Defines the exact zero-float forward, 1-bit LandauerTape activation mask,
+// Huber sequence loss & subgradient, reverse-mode BPTT adjoint (VJP), and
+// Q15 Newton-Schulz Integer-Muon update rules compiled directly by
+// `WrelaBackends.ParADCode` into bit-exact WGSL (Metal/Vulkan) and Wasm32.
+//
+// Strictly pure-integer and blanket-clean: zero `@world` accesses, zero floats.
+import "std/pred_lang.Wrela" as PredLang;
+
+module MindTrainer {
+  // Sign-symmetric right shift toward zero (zero negative-sign rounding bias).
+  step sym_shr(x: i32, shift: i32) -> i32 {
+    let sh = clamp(shift, 0, 30);
+    let mag = abs(x) >> sh;
+    if x < 0 { 0 - mag } else { mag }
+  }
+
+  // Forward ordered selective-SSM sequence step (delegates directly to PredLang).
+  step bptt_step_forward(h_prev: i32, drv_q12: i32, a_q15: i32, b_q15: i32) -> i32 {
+    PredLang.ssm_step_q15(h_prev, drv_q12, a_q15, b_q15)
+  }
+
+  // Exact 1-bit LandauerTape saturation mask: 1 iff pre-clamp state stays strictly
+  // inside the active linear region [-32768, 32767], else 0 (saturated).
+  step bptt_active_mask(h_prev: i32, drv_q12: i32, a_q15: i32, b_q15: i32) -> i32 {
+    let a = clamp(a_q15, 0, 32700);
+    let b = clamp(b_q15, -32700, 32700);
+    let rec = (clamp(h_prev, -32768, 32767) * a) >> 15;
+    let drv = (clamp(drv_q12, -32768, 32767) * b) >> 15;
+    let raw = rec + drv;
+    if raw >= -32768 && raw <= 32767 { 1 } else { 0 }
+  }
+
+  // Doubled Huber sequence prediction loss (delegates directly to PredLang).
+  step huber_loss_val(pred: i32, target: i32, delta: i32) -> i32 {
+    let err = clamp(pred - target, -4096, 4096);
+    PredLang.huber_doubled(err, delta)
+  }
+
+  // Exact integer subgradient of 0.5 * huber_doubled(pred - target, delta)
+  // with respect to `pred`: clamp(pred - target, -d, +d).
+  step huber_loss_grad(pred: i32, target: i32, delta: i32) -> i32 {
+    let d = max(1, clamp(delta, 1, 1024));
+    let err = clamp(pred - target, -4096, 4096);
+    clamp(err, 0 - d, d)
+  }
+
+  // Exact reverse-mode VJP of `bptt_step_forward` gated by 1-bit `active_bit`.
+  // Packed fiber8<i32> lanes:
+  //   0: dh_prev   (recurrent adjoint passed to t-1)
+  //   1: d_drv     (input drive adjoint for outer-product weight gradient)
+  //   2: da_grad   (adjoint w.r.t. a_q15)
+  //   3: db_grad   (adjoint w.r.t. b_q15)
+  //   4: dh_eff    (gated state adjoint)
+  //   5..7: 0
+  step bptt_step_adjoint(
+    dh_next: i32,
+    h_prev: i32,
+    drv_q12: i32,
+    a_q15: i32,
+    b_q15: i32,
+    active_bit: i32
+  ) -> fiber8<i32> {
+    let a = clamp(a_q15, 0, 32700);
+    let b = clamp(b_q15, -32700, 32700);
+    let dh_eff = if active_bit != 0 { clamp(dh_next, -32768, 32767) } else { 0 };
+    let dh_prev = clamp((dh_eff * a) >> 15, -32768, 32767);
+    let d_drv = clamp((dh_eff * b) >> 15, -32768, 32767);
+    let da_grad = clamp((dh_eff * clamp(h_prev, -32768, 32767)) >> 15, -32768, 32767);
+    let db_grad = clamp((dh_eff * clamp(drv_q12, -32768, 32767)) >> 15, -32768, 32767);
+    pack8_i32(dh_prev, d_drv, da_grad, db_grad, dh_eff, 0, 0, 0)
+  }
+
+  // Pure-integer EMA momentum update for Integer-Muon.
+  step muon_momentum_step(mom: i32, grad: i32, beta_q12: i32) -> i32 {
+    let beta = clamp(beta_q12, 0, 4095);
+    let m_clamped = clamp(mom, -524288, 524287);
+    let decayed = sym_shr(m_clamped * beta, 12);
+    clamp(decayed + clamp(grad, -524288, 524287), -524288, 524287)
+  }
+
+  // Pure-integer Q15 matrix Newton-Schulz polynomial combine:
+  //   X_{k+1} = (3 * X_k - X_k * (X_k^T * X_k)) / 2  (in Q15).
+  step muon_ns_combine_q15(x_q15: i32, xg_q15: i32) -> i32 {
+    let xc = clamp(x_q15, -65536, 65536);
+    let xgc = clamp(xg_q15, -65536, 65536);
+    clamp(sym_shr(3 * xc - xgc, 1), -32768, 32767)
+  }
+
+  // Decoupled weight decay + orthogonalized Integer-Muon master Q10 weight step.
+  step muon_weight_update(
+    w_q10: i32,
+    ns_dir_q15: i32,
+    lr_q12: i32,
+    wd_shift: i32,
+    max_abs_w: i32
+  ) -> i32 {
+    let lim = max(1, clamp(max_abs_w, 1, 16384));
+    let lr = clamp(lr_q12, 0, 16384);
+    let sh = clamp(wd_shift, 0, 15);
+    let decay = if sh > 0 { sym_shr(w_q10, sh) } else { 0 };
+    let step_delta = sym_shr(clamp(ns_dir_q15, -32768, 32767) * lr, 16);
+    clamp(w_q10 - decay - step_delta, 0 - lim, lim)
+  }
+}
