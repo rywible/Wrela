@@ -31,6 +31,7 @@ pub mod invariant_solver;
 pub mod landauer;
 pub mod leech_pga;
 pub mod lightcone;
+pub mod micro_geo_exporter;
 pub mod net_cert;
 pub mod optical_miner;
 pub mod photogrammetry_ingest;
