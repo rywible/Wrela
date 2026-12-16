@@ -1,5 +1,12 @@
 import "std/delta_flux.Wrela" as Flux;
 import "std/branch.Wrela" as Branch;
+import "std/optical_tt.Wrela" as TT;
+import "std/observe_holo.Wrela" as Holo;
+import "std/botany.Wrela" as Plants;
+import "std/world_regions.Wrela" as Hydro;
+import "std/materials/holo_alder.Wrela" as HoloAlder;
+import "std/materials/holo_spruce.Wrela" as HoloSpruce;
+import "std/materials/holo_boulder.Wrela" as HoloBoulder;
 import "std/materials/bark_128.Wrela" as Bark;
 import "std/materials/soil_128.Wrela" as Soil;
 import "std/materials/rock_64.Wrela" as Rock;
@@ -1008,7 +1015,8 @@ world BrowserWalk {
   }
 
   step @snapshot herbs(j:idx<Valley__Cell>, x:i32,h:i32,z:i32,water_q8:i32) -> i32 {
-    let grass = Valley__grass[j];
+    let duff_supp = Plants__grass_suppressed_by_duff(Valley__conifer_duff[j], Valley__underlight[j]);
+    let grass = if duff_supp { 0 } else { Valley__grass[j] };
     let fern = Valley__fern[j];
     let sedge = Valley__sedge[j];
     let shrub = Valley__shrub[j];
@@ -1084,9 +1092,12 @@ world BrowserWalk {
     else { ((Cinema__hash2(u * 31 + 53, v * 17 + 11) - 128) * 164) >> 7 }
   }
 
-  // Sculpted high-frequency billowing 3D leaf-cluster crowns (ZERO smooth balloons, ZERO bare sticks!).
-  step whorl(x:i32,h:i32,z:i32,canopy:i32,seed:i32,genome:i32,fir:bool,extent:i32)->i32 {
-    // Compact smooth 3D multi-scale bough billowing + crisp high-frequency leaf-tuft lace (zero View__sine bloat!)
+  // Palubicki (2009) / Shinozaki (1964) Pipe-Model biological tree skeleton & terminal
+  // bud cluster envelopes driven by committed Valley__crown_dna, Valley__bud_export_meta,
+  // and std/botany.Wrela (apical dominance, phototropic steering, octant self-pruning,
+  // wind sway, exposed root flares, and drowned-snag exclusion in submerged channels).
+  step whorl(x:i32,h:i32,z:i32,canopy:i32,seed:i32,genome:i32,fir:bool,extent:i32,
+             pruned_mask:i32,leaf_dens:i32)->i32 {
     let w_a = abs(((x * 3 + z * 2 + seed * 17) & 511) - 256) - 128;
     let w_b = abs(((x * 4 - h * 3 - z * 5 + seed * 29) & 511) - 256) - 128;
     let s_billow = (w_a + w_b) >> 1;
@@ -1094,10 +1105,12 @@ world BrowserWalk {
     let clump_macro = (mottling((x + seed * 5) >> 5, (h + seed * 3) >> 5, (z - seed * 3) >> 5) - 128);
     let clump_fine = (mottling(x >> 2, h >> 2, z >> 2) - 128);
     let ruff = ((s_billow * 5) >> 3) + s_tuft + (clump_macro >> 2) + (clump_fine >> 3);
-    let hole = (s_tuft + (clump_fine >> 1) - 18) >> 1;
-    let skirt_n = (s_billow >> 1) + (norm2(x, z) >> 3);
-    let lower = (if fir { canopy >> 3 } else { (canopy * (24 + (genome & 15))) >> 8 }) + skirt_n;
-    if h < lower || h >= canopy - 12 { 8192 } else {
+    let hole = (s_tuft + (clump_fine >> 1) - 16) >> 1;
+    // Lower-crown octant self-pruning strictly from committed Valley__crown_dna pruned_mask!
+    let oct = (if x >= 0 { 1 } else { 0 }) | (if z >= 0 { 2 } else { 0 }) | (if abs(x) > abs(z) { 4 } else { 0 });
+    let oct_pruned = ((pruned_mask >> oct) & 1) != 0;
+    let lower = if fir { (canopy * 3) >> 4 } else { (canopy * (28 + (genome & 15))) >> 8 };
+    if h < lower || h >= canopy - 10 || leaf_dens <= 0 { 8192 } else {
       if fir {
         let level = (h + (seed & 127)) >> 7;
         let y = (h + (seed & 127)) & 127;
@@ -1112,83 +1125,116 @@ world BrowserWalk {
         let r_along = if use_b { along2 } else { along };
         let r_across = if use_b { angle } else { across };
         let ordinal = (level * 139 + seed + (if angle < 0 { 101 } else { 0 }) + (if use_b { 53 } else { 0 })) & 255;
-        let span = clamp(extent + (ordinal >> 2) - 44, 54, 390);
+        let base_span = clamp(extent + (ordinal >> 2) - 44, 54, 390);
+        // Self-pruned shaded lower octant leaves short bare dead stub (zero needles!).
+        let pruned = oct_pruned && h < (canopy * 6) >> 4;
+        let span = if pruned { min(base_span, 56) } else { base_span };
         let droop = ((r_along * r_along) >> 10) - (r_along >> 2);
         let twig_y = y - 68 + droop + ((r_across * ((ordinal & 15) - 7)) >> 5);
         let branch = max(r_along - span, max(abs(r_across), abs(twig_y)) - clamp((span - r_along) >> 4, 2, 10));
-        let taper = clamp(((span - r_along) * 44) / max(1, span) + 10, 6, 54);
-        let crown = max(max(abs(twig_y - 4) * 2 + (ruff >> 2) - 24, abs(r_across) - taper + (ruff >> 2)),
-                        r_along - span + (ruff >> 2));
-        min((branch << 2) + 2, (max(crown, hole) << 2) + 3)
+        if pruned {
+          (branch << 2) + 2
+        } else {
+          let taper = clamp(((span - r_along) * 44) / max(1, span) + 10, 6, 54);
+          let crown = max(max(abs(twig_y - 4) * 2 + (ruff >> 2) - 24, abs(r_across) - taper + (ruff >> 2)),
+                          r_along - span + (ruff >> 2));
+          min((branch << 2) + 2, (max(crown, hole) << 2) + 3)
+        }
       } else {
-        // Sculpted multi-bough asymmetric alder foliage clusters (skips fir View__sine completely!)
-        let width = 42 + ((genome >> 10) & 20) + (clamp(extent - 12, 64, 240) >> 3);
-        let c_mid = (canopy * 17) >> 5;
-        let ch = h - c_mid;
-        let ox1 = 126 + ((seed & 31) - 16);
-        let oz1 = 94 + (((seed >> 3) & 31) - 16);
-        let d1 = norm2(norm2(x - ox1, z - oz1), (ch + 44) * 5 >> 2) - (width + 18);
-        let d2 = norm2(norm2(x + ox1 + 22, z + oz1 - 28), (ch - 32) * 5 >> 2) - (width + 12);
-        let d3 = norm2(norm2(x - 42, z + 132), (ch - 92) * 5 >> 2) - (width + 6);
-        let d4 = norm2(norm2(x + 76, z - 118), (ch + 18) * 5 >> 2) - (width + 14);
-        let d5 = norm2(norm2(x - 22, z + 18), (ch - 134) * 5 >> 2) - (width + 4);
-        let d6 = norm2(norm2(x + 32, z - 36), (ch + 92) * 5 >> 2) - (width + 8);
-        let crown = min(min(min(d1, d2), min(d3, d4)), min(d5, d6)) + ruff;
-        (max(crown, hole) << 2) + 3
+        if oct_pruned && h < (canopy * 5) >> 4 { 8192 } else {
+          let width = 46 + ((genome >> 10) & 20) + (clamp(extent - 12, 64, 240) >> 3);
+          let c_mid = (canopy * 17) >> 5;
+          let ch = h - c_mid;
+          let ox1 = 122 + ((seed & 31) - 16);
+          let oz1 = 92 + (((seed >> 3) & 31) - 16);
+          let d1 = norm2(norm2(x - ox1, z - oz1), (ch + 38) * 5 >> 2) - (width + 18);
+          let d2 = norm2(norm2(x + ox1 + 20, z + oz1 - 24), (ch - 34) * 5 >> 2) - (width + 14);
+          let d3 = norm2(norm2(x - 40, z + 128), (ch - 90) * 5 >> 2) - (width + 8);
+          let d4 = norm2(norm2(x + 74, z - 114), (ch + 16) * 5 >> 2) - (width + 14);
+          let d5 = norm2(norm2(x - 20, z + 18), (ch - 134) * 5 >> 2) - (width + 6);
+          let d6 = norm2(norm2(x + 30, z - 34), (ch + 88) * 5 >> 2) - (width + 10);
+          let crown = min(min(min(d1, d2), min(d3, d4)), min(d5, d6)) + ruff;
+          (max(crown, hole) << 2) + 3
+        }
       }
     }
   }
 
-  // Unique per-tree rotated asymmetric gnarled trunk with flared root buttresses
-  // terminating cleanly INSIDE the billowing leaf crown (ZERO bare Y-slingshots!).
-  step crown_form(x:i32,h:i32,z:i32,canopy:i32,seed:i32,genome:i32,fir:bool)->i32 {
-    // Rotate each tree's branching frame by its unique deterministic azimuth!
+  // Unified Palubicki / Pipe-Model biological skeleton consuming committed Valley__crown_dna,
+  // Valley__bud_export_meta, Valley__exposed_roots, and std/botany.Wrela pipe/steering laws!
+  step crown_form(x:i32,h:i32,z:i32,canopy:i32,seed:i32,genome:i32,
+                  dna:i32,bud_meta:i32,exp_roots:i32,wx:i32,wz:i32,snag:bool)->i32 {
+    let fir = Plants__crown_is_conifer(dna) == 1;
+    let trunk_area = max(4, Plants__crown_trunk_area(dna));
+    let photo_x = Plants__crown_photo_x(dna);
+    let photo_z = Plants__crown_photo_z(dna);
+    let pruned_mask = Plants__crown_pruned_mask(dna);
+    let leaf_dens = (bud_meta >> 8) & 255;
     let az_phase = (seed * 317) & 65535;
     let az_s = View__sine(az_phase);
     let az_c = View__sine(az_phase + 16384);
     let rx = (x * az_c - z * az_s) >> 12;
     let rz = (x * az_s + z * az_c) >> 12;
 
-    let level = clamp(h - (canopy >> 2), 0, canopy);
+    // Unified Q12 phototropic + wind-flagging branch steering from committed crown_dna!
+    let steer_x = Plants__branch_steer_q12(((seed & 63) - 32) << 4, photo_x << 5, wx, 0);
+    let steer_z = Plants__branch_steer_q12((((seed >> 5) & 31) - 15) << 4, photo_z << 5, wz, 0);
+    let level = clamp(h - (canopy >> 3), 0, canopy);
     let curve_q = (level * level) >> 13;
-    let lean = (((seed & 63) - 32) * level >> 9) + ((((seed >> 2) & 15) - 7) * curve_q >> 5);
-    let swing = ((((seed >> 5) & 31) - 15) * level >> 9) - ((((seed >> 4) & 15) - 7) * curve_q >> 5);
+    let lean = ((steer_x * level) >> 13) + ((((seed >> 2) & 15) - 7) * curve_q >> 5);
+    let swing = ((steer_z * level) >> 13) - ((((seed >> 4) & 15) - 7) * curve_q >> 5);
     let u = rx - lean;
     let v = rz - swing;
-    // Asymmetric natural alder branching: primary trunk leans one way while secondary limb
-    // splits higher & more slenderly at an organic angle - tapering inside the crown!
-    let split_h = (canopy * (5 + (seed & 3))) >> 4;
-    let branch_lvl = max(0, h - split_h);
+
+    // Shinozaki Pipe Model (Plants__pipe_child_area) + apical dominance split!
+    let fork1_h = (canopy * (5 + (seed & 3))) >> 4;
+    let fork2_h = (canopy * (8 + ((seed >> 2) & 3))) >> 4;
+    let branch_lvl = max(0, h - fork1_h);
+    let branch2_lvl = max(0, h - fork2_h);
+    let leader_a = Plants__pipe_child_area(trunk_area, true, fir, 128);
+    let side_a = Plants__pipe_child_area(trunk_area, false, fir, 128);
     let main_off = if fir { 0 } else { min((branch_lvl * 52) >> 8, canopy >> 4) };
     let side_off = if fir { 0 } else { min((branch_lvl * 124) >> 8, (canopy * 3) >> 5) };
     let side_z = if fir { 0 } else { (branch_lvl * (((seed >> 4) & 7) - 3) * 14) >> 8 };
+    let sub_off = if fir { 0 } else { min((branch2_lvl * 96) >> 8, canopy >> 4) };
+    // Exposed surface root buttress flares scale directly with committed Valley__exposed_roots!
     let root_h = clamp(104 - h, 0, 104);
     let root_lobe = abs(((u * 3 + v * 4 + (seed & 31)) & 63) - 32) +
                     abs(((u * 4 - v * 3 + ((seed >> 2) & 31)) & 63) - 32);
-    let flare = (root_h * (34 + (root_lobe >> 1))) >> 7;
+    let flare_gain = 26 + (exp_roots >> 3);
+    let flare = (root_h * (flare_gain + (root_lobe >> 1))) >> 7;
     let bark_flute = (mottling((u + seed) >> 2, h >> 3, v >> 2) - 128) >> 5;
-    let trunk_top = if fir { (canopy * 14) >> 4 } else { (canopy * 10) >> 4 };
-    let girth_main = clamp((trunk_top - h) * 7 >> 8, 3, 46) + flare + bark_flute;
-    let girth_side = clamp((trunk_top - h - 24) * 5 >> 8, 2, 26);
+    let trunk_top = if snag { (canopy * 6) >> 4 }
+                    else { if fir { (canopy * 14) >> 4 } else { (canopy * 10) >> 4 } };
+    let active_area = if h < fork1_h { trunk_area } else { max(4, leader_a) };
+    let girth_main = clamp((active_area >> 2) + ((trunk_top - h) >> 6), 3, 48) + flare + bark_flute;
+    let girth_side = clamp((side_a >> 2) + ((trunk_top - h - 20) >> 6), 2, 24);
+    let girth_sub = clamp((side_a >> 3) + ((trunk_top - h - 32) >> 6), 2, 16);
     let main_limb = max(norm2(u + main_off, v) - girth_main, h - trunk_top);
     let side_limb = if fir || branch_lvl <= 0 { 8192 }
                     else { max(norm2(u - side_off, v - side_z) - girth_side, h - (trunk_top - 16)) };
-    let bark = min(main_limb, side_limb);
+    let sub_limb = if fir || snag || branch2_lvl <= 0 { 8192 }
+                   else { max(norm2(u + main_off + sub_off, v + (sub_off >> 1)) - girth_sub, h - (trunk_top - 8)) };
+    let bark = min(min(main_limb, side_limb), sub_limb);
 
-    let broad = min(400, canopy * (62 + ((genome >> 11) & 15)) >> 8);
-    let extent = if fir { min(370, (canopy - h) * 7 >> 4) } else { broad - (abs(h - (canopy * 5 >> 3)) >> 3) };
-    let near = max(max(norm2(u, v) - extent - 140, (canopy >> 3) - h), h - canopy);
-    let bough = repeat(max: 1, gate = if near < 18 && h <= canopy { 0 } else { -1 }) {
-      if gate >= 0 { whorl(u, h, v, canopy, seed, genome, fir, extent) }
-      else { gate }
-    };
-    let cluster = if near < 18 && h <= canopy { bough } else { (max(10, near) << 2) + 3 };
-    let above = clamp(h - canopy, 0, 8192);
-    let canopy_gap = (canopy >> 3) - h;
-    let skip = if h > canopy { max(above, 4) } else {
-      if h < (canopy >> 3) { max(4, canopy_gap) } else { max(12, near) } };
-    let distance = min((bark << 2) + 2, min(cluster, (skip << 2) + 3));
-    max(((0 - h) << 2) | 2, distance)
+    if snag {
+      max(((0 - h) << 2) | 2, (bark << 2) + 2)
+    } else {
+      let broad = min(400, canopy * (62 + ((genome >> 11) & 15)) >> 8);
+      let extent = if fir { min(370, (canopy - h) * 7 >> 4) } else { broad - (abs(h - (canopy * 5 >> 3)) >> 3) };
+      let near = max(max(norm2(u, v) - extent - 140, (canopy >> 3) - h), h - canopy);
+      let bough = repeat(max: 1, gate = if near < 18 && h <= canopy { 0 } else { -1 }) {
+        if gate >= 0 { whorl(u, h, v, canopy, seed, genome, fir, extent, pruned_mask, leaf_dens) }
+        else { gate }
+      };
+      let cluster = if near < 18 && h <= canopy { bough } else { (max(10, near) << 2) + 3 };
+      let above = clamp(h - canopy, 0, 8192);
+      let canopy_gap = (canopy >> 3) - h;
+      let skip = if h > canopy { max(above, 4) } else {
+        if h < (canopy >> 3) { max(4, canopy_gap) } else { max(12, near) } };
+      let distance = min((bark << 2) + 2, min(cluster, (skip << 2) + 3));
+      max(((0 - h) << 2) | 2, distance)
+    }
   }
 
   // Bold stratified mossy granite outcrops & glacial hillside boulders + wet-shoreline river cobbles ONLY
@@ -1210,12 +1256,19 @@ world BrowserWalk {
       let rad = 84 + ((b_hash * 76) >> 8);
       let dx = gx - cx;
       let dz = gz - cz;
-      // Bold craggy angular Nordic granite outcrop slab (taller & deeply grounded, NEVER tiny flat discs!)
+      // Conservative fitted integer SDF collision hull scaled from HoloBoulder metadata!
+      let h_rad = max(64, HoloBoulder__hull_radius());
+      let hx_sc = max(64, HoloBoulder__hull_half_x());
+      let hy_sc = max(64, HoloBoulder__hull_half_y());
+      let hz_sc = max(64, HoloBoulder__hull_half_z());
       let dy = base_gap + (rad >> 3);
-      let r_ell = norm2(norm2(dx, dz), (dy * 3) >> 1);
-      let p1 = (dx * 132 + dy * 212 + dz * 96) >> 8;
-      let p2 = (0 - dx * 116 + dy * 218 - dz * 144) >> 8;
-      let p3 = (dx * 84 + dy * 172 - dz * 196) >> 8;
+      let sdx = (dx * h_rad) / hx_sc;
+      let sdy = (dy * h_rad) / hy_sc;
+      let sdz = (dz * h_rad) / hz_sc;
+      let r_ell = norm2(norm2(sdx, sdz), (sdy * 5) >> 2);
+      let p1 = (sdx * 132 + sdy * 212 + sdz * 96) >> 8;
+      let p2 = (0 - sdx * 116 + sdy * 218 - sdz * 144) >> 8;
+      let p3 = (sdx * 84 + sdy * 172 - sdz * 196) >> 8;
       let facet = max(max(p1, p2), p3) - ((rad * 196) >> 8);
       let strata = (mottling(gx >> 3, base_gap >> 2, gz >> 3) - 128) >> 4;
       max(r_ell - rad, facet) + strata
@@ -1267,7 +1320,15 @@ world BrowserWalk {
     let built=Valley__covered(x,z) ||
       (abs(x)<=1020 && z>=-620 && z<=1656) ||
       (abs(x-450)<=248 && z>=1560 && z<=2548);
-    let canopy = (Valley__tree_cm[j]*655)>>8;
+    let live_canopy = (Valley__tree_cm[j]*655)>>8;
+    let snag_stock = Valley__drowned_snag[j];
+    let bud_meta = Valley__bud_export_meta[j];
+    let health = (bud_meta >> 24) & 15;
+    // Committed submerged-channel drowning exclusion: living crowns NEVER grow out of
+    // drowned/anoxic river channels; drowned woody stock renders strictly as leafless snags!
+    let is_snag = health == 3 || (live_canopy == 0 && snag_stock > 0);
+    let canopy = if live_canopy > 0 { live_canopy }
+                 else { if snag_stock > 0 { clamp(160 + snag_stock * 36, 160, 520) } else { 0 } };
     let jx = tree_jx(u, v);
     let jz = tree_jz(u, v);
     let in_tree_h = canopy > 0 && h < canopy + 32 && norm2(ax - jx, az - jz) < 440;
@@ -1278,7 +1339,9 @@ world BrowserWalk {
         let family=if fir {
           max(Valley__fir_a[j],Valley__fir_b[j])
         } else { max(Valley__alder_a[j],Valley__alder_b[j]) };
-        crown_form(ax - jx, h, az - jz, canopy, strain, family, fir)
+        crown_form(ax - jx, h, az - jz, canopy, strain, family,
+                   Valley__crown_dna[j], bud_meta, Valley__exposed_roots[j],
+                   Valley__wind_x[j], Valley__wind_z[j], is_snag)
       } else { live }
     };
     let woody=if in_tree_h { tree>>2 } else { if canopy > 0 { max(16, max(h - canopy, norm2(ax - jx, az - jz) - 420)) } else { 2048 } };
@@ -1378,7 +1441,16 @@ world BrowserWalk {
     let groove=clamp((h+24)>>3,0,26);
     let lum=clamp(172+groove+((facing*3)>>3)-wet_ring,118,216);
     let base_b=multiply_albedo(bark,lum+10,lum+6,lum-4);
-    mix_rgb(base_b,rgb(58,94,36),(moss_patch*(256-wet_ring))>>9)
+    let is_snag = Valley__tree_cm[j] == 0 && Valley__drowned_snag[j] > 0;
+    // Bleached silver-grey water-logged wood on committed drowned snags vs mossy living trunks!
+    if is_snag {
+      let snag_col = rgb(clamp(124 + (facing >> 3) - wet_ring, 56, 168),
+                         clamp(120 + (facing >> 3) - wet_ring, 54, 162),
+                         clamp(112 + (facing >> 3) - wet_ring, 50, 154));
+      mix_rgb(base_b, snag_col, 176)
+    } else {
+      mix_rgb(base_b,rgb(58,94,36),(moss_patch*(256-wet_ring))>>9)
+    }
   }
 
   // Real 3D terrain normal from 4-tap finite-difference relief() gradient.
@@ -1471,6 +1543,12 @@ world BrowserWalk {
     let porous=bilerp(clay(i0),clay(i1),clay(i2),clay(i3),tx,tz);
     let loam=bilerp(Valley__soil[i0],Valley__soil[i1],Valley__soil[i2],Valley__soil[i3],tx,tz);
     let leaf_cov=bilerp(Valley__leaf_area[i0],Valley__leaf_area[i1],Valley__leaf_area[i2],Valley__leaf_area[i3],tx,tz);
+    let duff_b=bilerp(Valley__conifer_duff[i0],Valley__conifer_duff[i1],Valley__conifer_duff[i2],Valley__conifer_duff[i3],tx,tz);
+    let roots_b=bilerp(Valley__exposed_roots[i0],Valley__exposed_roots[i1],Valley__exposed_roots[i2],Valley__exposed_roots[i3],tx,tz);
+    let shore_w=Valley__shore_grade[j];
+    let s_pebble=Hydro__shore_pebble(shore_w);
+    let s_mud=Hydro__shore_mud(shore_w);
+    let s_litter=Hydro__shore_litter(shore_w);
     let mineral=bilerp(Valley__mineral[i0]*48,Valley__mineral[i1]*48,
                        Valley__mineral[i2]*48,Valley__mineral[i3]*48,tx,tz);
     let ice=bilerp(Valley__ice[i0],Valley__ice[i1],Valley__ice[i2],Valley__ice[i3],tx,tz);
@@ -1495,20 +1573,33 @@ world BrowserWalk {
     let ochre=mix_rgb(rgb(138,118,86),rgb(122,114,98),clamp(mineral-48,0,256));
     let sand=multiply_albedo(ochre,236+(tile>>2),236+(tile>>2),236+(tile>>2));
     let dirt=mix_rgb(a,sand,wash);
-    let bed_shingle=mix_rgb(dirt,shingle_col,if under { 204 } else { clamp((deposit>>1)+(porous>>1),0,132) });
+    let mud_col=rgb(52+(fbm_mid>>4),44+(fbm_mid>>4),34+(fbm_macro>>4));
+    let dirt_graded=mix_rgb(dirt,mud_col,clamp(s_mud,0,192));
+    let peb_mix=if under { clamp(160 + (s_pebble >> 1) - (s_mud >> 1), 84, 232) }
+                else { clamp((deposit>>1)+(porous>>1)+(s_pebble>>2),0,176) };
+    let bed_shingle=mix_rgb(dirt_graded,shingle_col,peb_mix);
     // Expose stratified dark granite scree ONLY on genuinely steep faces!
     let rock_mix=clamp(max(220-loam*7, (steep*5)>>2)+((tile)>>2)-24,0,240);
     let dry=mix_rgb(bed_shingle,b,rock_mix);
     // Rich multi-layered Nordic meadow tapestry: emerald moss, sunlit golden-olive grass,
-    // highland heather & russet fallen leaf litter under forest canopy!
+    // highland heather, russet leaf litter, and committed acidic pine-needle conifer duff rings!
     let moss_col=rgb(44+(fbm_mid>>3),88+(fbm_mid>>2),28+(fbm_macro>>4));
     let meadow_col=rgb(84+(fbm_detail>>3),102+(fbm_mid>>3),36+(fbm_macro>>4));
     let heather_col=rgb(78+(fbm_macro>>3),70+(fbm_mid>>4),46+(fbm_mid>>4));
     let litter_col=rgb(98+(fbm_mid>>3),66+(fbm_macro>>4),38+(fbm_mid>>4));
+    let duff_col=rgb(88+(fbm_detail>>3),50+(fbm_mid>>4),28+(fbm_macro>>5));
     let turf_blend=mix_rgb(meadow_col,moss_col,clamp(cover+(fbm_macro>>1)-28,0,256));
     let ground_veg=mix_rgb(turf_blend,heather_col,clamp((fbm_detail-132)*2,0,136));
-    let forest_floor=mix_rgb(ground_veg,litter_col,clamp((leaf_cov*3)>>2,0,148));
-    // Lush sweeping hillside grass/moss/heather tapestry (obliterates flat barren brown slopes!)
+    let forest_lit=mix_rgb(ground_veg,litter_col,clamp(((leaf_cov*3)>>2) + (s_litter>>2),0,172));
+    // Committed pine-needle conifer duff ring displaces bright turf cleanly beneath conifers!
+    let duff_w=if under { 0 } else { clamp((duff_b * 232) >> 8, 0, 224) };
+    let forest_duff=mix_rgb(forest_lit,duff_col,duff_w);
+    // Subtle gnarly exposed surface root ridges on duff rings & eroded slopes (Valley__exposed_roots)!
+    let root_rib=if !under && roots_b > 48 && fbm_detail > 144 {
+      clamp(((roots_b - 48) * (fbm_detail - 144)) >> 8, 0, 128)
+    } else { 0 };
+    let forest_floor=mix_rgb(forest_duff,rgb(76,56,38),root_rib);
+    // Lush sweeping hillside grass/moss/heather tapestry (suppressed where conifer duff dominates!)
     let slope_soft=clamp(256 - ((steep*5)>>2), 28, 256);
     let upland_cover=if under { 0 } else { clamp(max(cover, (slope_soft * clamp(148 + ((fbm_macro-112)), 96, 248)) >> 8), 0, 248) };
     let base=mix_rgb(dry,forest_floor,upland_cover);
@@ -1580,8 +1671,12 @@ world BrowserWalk {
           let sun_f = clamp(((rx_c*east_component(dir) - rz_c*north_component(dir))>>10),-40,64);
           let light = clamp(36+sun_f+speckle-(shadow>>2),0,118);
           let needles = Valley__fir[j] > Valley__alder[j];
-          let green = if needles { rgb(18+(light>>1),46+light,30+(light>>2)) }
-                      else { rgb(46+light,82+light,22+(light>>2)) };
+          let health_s = (Valley__bud_export_meta[j] >> 24) & 15;
+          let base_green = if needles { rgb(18+(light>>1),46+light,30+(light>>2)) }
+                           else { rgb(46+light,82+light,22+(light>>2)) };
+          // Committed physiological stress tint: drought (1) shifts warm ochre, anoxic (2) shifts olive-yellow.
+          let green = if health_s == 1 { mix_rgb(base_green, rgb(124, 96, 36), 96) }
+                      else { if health_s == 2 { mix_rgb(base_green, rgb(116, 108, 42), 112) } else { base_green } };
           if part==3 { green } else {
             let h_tip = clamp((y-relief(anchor,gx,gz))>>1,0,96);
             let m = clamp(-12 + ((h_tip*3)>>2) + speckle + (sun_f>>1) - (shadow>>2),-18,92);
@@ -1596,6 +1691,82 @@ world BrowserWalk {
     }
   }
 
+  // Compact reflection & shadow landscape marcher (exact terrain heightfield + Palubicki
+  // tree trunks & crowns with part tag 0=terrain, 2=bark, 3=canopy; zero grass-blade/cobble bloat).
+  step @snapshot refl_reach(anchor:idx<Valley__Cell>, x:i32, y:i32, z:i32, t:i32, sx:i32, sz:i32) -> i32 {
+    let gx = x + 28109;
+    let gz = 61952 - z;
+    let u = (gx + 512) >> 10;
+    let v = (gz + 512) >> 10;
+    let j = index_at(anchor, u + v * 64);
+    let ax = gx - (u << 10);
+    let az = gz - (v << 10);
+    let a = clamp(gx >> 10, 0, 62) + clamp(gz >> 10, 0, 62) * 64;
+    let ground = bilerp(
+      surface_height[index_at(anchor, a)],
+      surface_height[index_at(anchor, a + 1)],
+      surface_height[index_at(anchor, a + 64)],
+      surface_height[index_at(anchor, a + 65)],
+      gx & 1023, gz & 1023);
+    let base_gap = y - ground;
+    let live_canopy = (Valley__tree_cm[j] * 655) >> 8;
+    let is_snag = Valley__tree_cm[j] == 0 && Valley__drowned_snag[j] > 0;
+    let canopy = if live_canopy > 0 { live_canopy } else { if is_snag { clamp(160 + Valley__drowned_snag[j] * 36, 160, 520) } else { 0 } };
+    let has_tree = canopy > 0;
+    let jx = tree_jx(u, v);
+    let jz = tree_jz(u, v);
+    let h = y - (Valley__rock[j] + Valley__soil[j] - Valley__datum());
+    let rad = norm2(ax - jx, az - jz);
+    let fir = Valley__fir[j] > Valley__alder[j];
+    let trunk_d = max(rad - clamp((canopy - h) >> 5, 4, 34), h - ((canopy * 12) >> 4));
+    let c_rad = if fir { clamp(((canopy - h) * 7) >> 4, 24, 320) }
+                else { clamp((canopy * 5) >> 4, 48, 320) - (abs(h - ((canopy * 5) >> 3)) >> 2) };
+    let crown_d = if is_snag { 8192 }
+                  else { max(max(rad - c_rad, (canopy >> 3) - h), h - canopy) };
+    let woody = if has_tree { max(0 - h, min(trunk_d, crown_d)) } else { 2048 };
+    let gap = min(base_gap, woody);
+    let ex = if sx == 0 { 65536 } else { (abs(sx) * 512 - sx * ax + 255) >> 8 };
+    let ez = if sz == 0 { 65536 } else { (abs(sz) * 512 - sz * az + 255) >> 8 };
+    let min_step = if t > 6000 { 48 } else { if t > 2400 { 24 } else { 8 } };
+    let spacing = max(min_step, min(min(ex, ez), (gap * 3) >> 2));
+    let part = if woody <= 4 { if trunk_d <= crown_d { 2 } else { 3 } } else { 0 };
+    if gx < 512 || gx >= 64512 || gz < 512 || gz >= 64512 || y > 14200 { -1 }
+    else { if gap <= 4 { -2 - t - (part << 18) } else { t + spacing } }
+  }
+  step @snapshot refl_landscape(anchor:idx<Valley__Cell>, ox:i32, oy:i32, oz:i32,
+                                dx:i32, dy:i32, dz:i32, room_t:i32) -> i32 {
+    let invx = if dx == 0 { 0 } else { 1048576 / dx };
+    let invz = if dz == 0 { 0 } else { 1048576 / (0 - dz) };
+    let outdoors = oz > 1056 || oz < -584 || abs(ox) > 880;
+    repeat(max: 768, travel = if room_t < 0 || outdoors { 0 } else { -1 }) {
+      if travel >= 0 {
+        let next = refl_reach(anchor, ox + ((travel * dx) >> 12), oy + ((travel * dy) >> 12), oz + ((travel * dz) >> 12), travel, invx, invz);
+        if room_t >= 0 && travel >= room_t { -1 } else { next }
+      } else { travel }
+    }
+  }
+  step @snapshot refl_albedo(anchor:idx<Valley__Cell>, gx:i32, y:i32, gz:i32, part:i32) -> i32 {
+    let u = clamp((gx + 512) >> 10, 0, 63);
+    let v = clamp((gz + 512) >> 10, 0, 63);
+    let j = index_at(anchor, u + v * 64);
+    let tone = (mottling(gx >> 3, y >> 3, gz >> 3) - 128) >> 3;
+    if part == 2 {
+      rgb(68 + tone, 54 + tone, 42 + (tone >> 1))
+    } else {
+      if part == 3 {
+        let fir = Valley__fir[j] > Valley__alder[j];
+        if fir { rgb(24 + tone, 58 + tone, 36 + (tone >> 1)) }
+        else { rgb(54 + tone, 92 + tone, 28 + (tone >> 1)) }
+      } else {
+        let wet = Valley__water[j] > 0;
+        let cover = turf_area(j);
+        if wet { rgb(66 + tone, 72 + tone, 58 + tone) }
+        else { mix_rgb(rgb(96 + tone, 84 + tone, 66 + tone), rgb(62 + tone, 94 + tone, 34 + (tone >> 1)), clamp(cover + 72, 0, 232)) }
+      }
+    }
+  }
+
+  // Reflected ray hitting trees, banks, boulders or 8-band spectral sky!
   step @snapshot landscape(anchor:idx<Valley__Cell>,ox:i32,oy:i32,oz:i32,
                             dx:i32,dy:i32,dz:i32,room_t:i32) -> i32 {
     let invx = if dx == 0 { 0 } else { 1048576 / dx };
@@ -1651,6 +1822,10 @@ world BrowserWalk {
     let drive=clamp(52+(scale>>4),44,176);
     let impact=min(180,(Valley__rain[j]<<4)+(Valley__flow[j]));
     let exposed=min(256,176+(wet<<4));
+    // Committed surface_film damps capillary ripples on glassy stagnant pools; fast riffles stay lively!
+    let film_damp=clamp(256 - ((Valley__surface_film[j] * 3) >> 2), 64, 256);
+    let speed_boost=clamp(224 + (Valley__flow_speed[j] >> 2), 224, 340);
+    let wave_gain=(film_damp * speed_boost) >> 8;
     // Smooth distance low-pass filter kills high-frequency horizontal scanline stripes!
     let fine_aa=clamp(256-(dist>>4),24,256);
     let mid_aa=clamp(256-(dist>>5),64,256);
@@ -1663,12 +1838,15 @@ world BrowserWalk {
     let gz_s=((((w1*nz)>>8)-((w2*180)>>8))*mid_aa + (((w3*110-w4*130)>>8)*fine_aa))>>8;
     let ax=gx_s*drive + ((w3*impact*fine_aa)>>10);
     let az=gz_s*drive + ((w4*impact*fine_aa)>>10);
-    let sx=clamp(((ax>>11)*exposed)>>8,-920,920);
-    let sz=clamp(((az>>11)*exposed)>>8,-920,920);
+    let sx=clamp((((ax>>11)*exposed)>>8) * wave_gain >> 8,-920,920);
+    let sz=clamp((((az>>11)*exposed)>>8) * wave_gain >> 8,-920,920);
     (sx+2048)|((sz+2048)<<12)
   }
 
   // 8-band physical Beer-Lambert river column with Cauchy chromatic dispersion caustics!
+  // Driven strictly by committed Valley__suspended_sediment, Valley__dissolved_tannin & Valley__stagnation_ticks:
+  // fast aerated riffles stay crystal-clear alpine emerald with vivid caustics; calm stagnant pools
+  // turn murky tea/amber-olive with organic tannin absorption obscuring the submerged bed!
   step @snapshot submerged_hdr(anchor:idx<Valley__Cell>,earth:idx<Soil__Texel>,stone:idx<Rock__Texel>,
                   j:idx<Valley__Cell>,gx:i32,y:i32,gz:i32,wet:i32,tx:i32,ty:i32,tz:i32,stamp:i32,dir:i32)->i32 {
     let vertical=max(1024,0-ty);
@@ -1687,10 +1865,21 @@ world BrowserWalk {
     let day_g=68 + ((sun_vis * 134) >> 8);
     let day_b=76 + ((sun_vis * 132) >> 8);
     let bed_hdr=Cinema__hdr_scale(Cinema__rgb_to_hdr(returning), day_r, day_g, day_b);
-    // Clear glacial Nordic alpine river: cap suspended silt so riverbed cobbles & organic Cauchy caustics glow!
-    let sediment=clamp((Valley__load[j]<<4)/max(16,Valley__water[j]),0,48);
-    let caust_vis=(sun_vis * clamp(wet * 14, 24, 256)) >> 8;
-    Cinema__spectral_water_column_hdr(bed_hdr, length + 20, sediment, a, b, stamp, caust_vis)
+    let tannin=Valley__dissolved_tannin[j];
+    let stag=clamp(Valley__stagnation_ticks[j] >> 2, 0, 128);
+    let silt_q=clamp((Valley__suspended_sediment[j]<<4)/max(16,Valley__water[j]),0,64);
+    let sediment=clamp(silt_q + (tannin >> 2) + (stag >> 3), 0, 128);
+    let clarity=clamp(256 - ((tannin * 3) >> 2) - (stag >> 1), 32, 256);
+    let caust_vis=((sun_vis * clamp(wet * 14, 24, 256)) >> 8) * clarity >> 8;
+    let col_hdr=Cinema__spectral_water_column_hdr(bed_hdr, length + 20 + (tannin >> 2), sediment, a, b, stamp, caust_vis);
+    if tannin > 4 || stag > 8 {
+      let murk_w=clamp(((tannin * 3) >> 2) + (stag >> 1), 0, 188);
+      let tea_hdr=Cinema__hdr_pack(
+        (28 * sun_vis) >> 8,
+        (36 * sun_vis) >> 8,
+        (16 * sun_vis) >> 8);
+      Cinema__hdr_mix(col_hdr, tea_hdr, murk_w)
+    } else { col_hdr }
   }
 
   // Linear HDR physical river surface: 8-band Beer-Lambert + Cauchy caustics below,
@@ -1727,11 +1916,11 @@ world BrowserWalk {
     let dir=daylight_direction(anchor);
     let below_hdr=submerged_hdr(anchor,earth,stone,j,gx,y,gz,wet,tx,ty,tz,stamp,dir);
 
-    // Reflected ray hitting trees, banks, boulders or 8-band spectral sky!
+    // Reflected ray hitting trees, banks, or 8-band spectral sky!
     let bx=x+(rx>>9);
     let by=y+5;
     let bz=z+(rz>>9);
-    let reflected=landscape(anchor,bx,by,bz,rx,ry,rz,-1);
+    let reflected=refl_landscape(anchor,bx,by,bz,rx,ry,rz,-1);
     let key=0-reflected-2;
     let q=key&262143;
     // Sample deep Nordic cerulean upper sky vault with smooth calm-foreground transition into forest reflections
@@ -1741,8 +1930,8 @@ world BrowserWalk {
     let above_hdr=if reflected >= -1 {
       refl_sky
     } else {
-      let r_rgb=irradiance(anchor,rind,earth,stone,gx+(rx>>9)+((rx*q)>>12),by+((ry*q)>>12),
-                           gz-(rz>>9)-((rz*q)>>12),rx>>4,ry>>4,rz>>4,key>>18,q);
+      let r_rgb=refl_albedo(anchor,gx+(rx>>9)+((rx*q)>>12),by+((ry*q)>>12),
+                            gz-(rz>>9)-((rz*q)>>12),key>>18);
       // Coherently lit forest/bank reflection fading silkily into sapphire sky over distance (zero hard cliff!)
       let alt_s=clamp(altitude(dir)*3,64,256);
       let sunlit_refl=Cinema__hdr_scale(Cinema__rgb_to_hdr(r_rgb), (alt_s*200)>>8, (alt_s*218)>>8, (alt_s*204)>>8);
@@ -1750,13 +1939,21 @@ world BrowserWalk {
       Cinema__hdr_mix(sunlit_refl, refl_sky, dist_sky)
     };
 
-    // True physical water Schlick Fresnel (F0 = 6/256) smoothly revealing translucent emerald-caustic riverbed
-    // at steep view angles while mirroring crisp alpine sky & overhanging forest at grazing angles!
-    let raw_fres=clamp(Cinema__schlick_fresnel_q8(cosine>>4, 6), 18, 164);
-    let fresnel=(raw_fres * clamp(64 + wet * 12, 64, 232)) >> 8;
-    let boundary=Cinema__hdr_mix(below_hdr, above_hdr, fresnel);
+    // True physical water Schlick Fresnel (F0 = 6/256) + committed organic surface_film
+    // boosting glassy grazing reflectance & subtle iridescent sheen on stagnant pools
+    // while keeping deep peat/tannin water absorption clearly visible!
+    let film=Valley__surface_film[j];
+    let f_speed=Valley__flow_speed[j];
+    let raw_fres=clamp(Cinema__schlick_fresnel_q8(cosine>>4, 6 + (film >> 5)), 18, 168);
+    let fresnel=(raw_fres * clamp(64 + wet * 12 + (film >> 3), 64, 212)) >> 8;
+    let boundary_base=Cinema__hdr_mix(below_hdr, above_hdr, fresnel);
+    let boundary=if film > 8 {
+      let sheen_n=(Cinema__vnoise2_q8(gx, gz) * film) >> 12;
+      Cinema__hdr_add(boundary_base, Cinema__hdr_pack(sheen_n, (sheen_n * 204) >> 8, (sheen_n * 118) >> 8))
+    } else { boundary_base };
 
-    // Pinpoint crisp GGX sun-on-water microfacet sparkle (ONLY sharp tilted ripple crests flash golden!)
+    // Smooth cubic pinpoint sun-on-water specular sparkle (ZERO flat-top clamp plateau or binary cutoff!
+    // Smoothly rises from 0 at ndoth=240 to bright golden HDR sparkle at ndoth=256).
     let lx=east_component(dir);
     let ly=altitude(dir);
     let lz=north_component(dir);
@@ -1766,16 +1963,18 @@ world BrowserWalk {
     let h_x=lx+vx;
     let h_y=ly+vy;
     let h_z=lz+vz;
-    let h_len=max(1,length_q8((h_x*h_x+h_y*h_y+h_z*h_z)>>8));
-    let ndoth=clamp((((nx>>4)*h_x+(ny>>4)*h_y+(nz>>4)*h_z)>>4)/h_len,0,256);
-    let sun_clear=if reflected == -1 && ly > 0 && ndoth > 246 { 1 } else { 0 };
-    let ggx=if sun_clear==1 { Cinema__ggx_spec_q8(ndoth, 12) } else { 0 };
-    let glint=clamp((ggx * clamp(ly*2,0,256)) >> 11, 0, 260);
-    let sun_glint=Cinema__hdr_pack(glint, (glint*228)>>8, (glint*164)>>8);
+    let h_len=max(1,Cinema__isqrt16(h_x*h_x+h_y*h_y+h_z*h_z));
+    let ndoth=clamp(((nx>>4)*h_x+(ny>>4)*h_y+(nz>>4)*h_z)/h_len,0,256);
+    let sp=if reflected == -1 && ly > 0 { max(0, ndoth - 252) } else { 0 };
+    let sp3=sp * sp * sp;
+    let glint=clamp((sp3 * clamp(ly*2, 0, 256)) >> 4, 0, 360);
+    let sun_glint=Cinema__hdr_pack(glint, (glint*224)>>8, (glint*152)>>8);
 
-    // Subtle delicate shoreline capillary shimmer
+    // Subtle delicate shoreline capillary & fast-riffle aeration shimmer (zero foam on stagnant pools!)
     let foam_n=Cinema__fbm2_q8(gx<<1,gz<<1);
-    let foam=if wet<7 && foam_n>156 { clamp((7-wet)*((foam_n-156)>>3),0,28) } else { 0 };
+    let riffle_ok = f_speed > 12 && film < 16;
+    let foam=if wet<7 && foam_n>156 && film < 24 { clamp((7-wet)*((foam_n-156)>>3),0,28) }
+             else { if riffle_ok && wet < 24 && foam_n > 176 { clamp(((f_speed - 12) * (foam_n - 176)) >> 9, 0, 32) } else { 0 } };
     let foam_hdr=Cinema__hdr_pack(foam, foam, (foam*244)>>8);
     Cinema__hdr_add(Cinema__hdr_add(boundary, sun_glint), foam_hdr)
   }
@@ -1941,7 +2140,7 @@ world BrowserWalk {
                    x:i32,y:i32,z:i32,dx:i32,dy:i32,dz:i32,dir:i32,power:i32)->i32 {
     let q=to_i32(sdf_raymarch(gallery,vec3(to_fix16(x),to_fix16(y),to_fix16(z)),
       vec3(clamp(to_fix16(dx),-256,256),clamp(to_fix16(dy),-256,256),clamp(to_fix16(dz),-256,256)),44));
-    let terrain=landscape(anchor,x,y,z,dx<<4,dy<<4,dz<<4,q);
+    let terrain=refl_landscape(anchor,x,y,z,dx<<4,dy<<4,dz<<4,q);
     let hit=0-terrain-2;
     let t=if terrain< -1 { hit&262143 } else { q };
     let px=x+((t*dx)>>8);
@@ -1955,7 +2154,7 @@ world BrowserWalk {
         else { if on_desk { walnut(px,py,pz,dx,dy,dz,dir) } else { room(px,py,pz,dx,dy,dz,dir) } };
     let terrain_color=repeat(max: 1, gate=if out { 0 } else { -1 }) {
       if gate>=0 {
-        irradiance(anchor,rind,earth,stone,28109+px,py,61952-pz,dx,dy,dz,part,t)
+        refl_albedo(anchor,28109+px,py,61952-pz,part)
       } else { gate }
     };
     let surface=if out { terrain_color } else { inside };
@@ -2190,7 +2389,7 @@ world BrowserWalk {
       } else { gate }
     };
     let occluder=repeat(max: 1, gate=if q<0 { 0 } else { -1 }) {
-      if gate>=0 { landscape(anchor,x+((ax*12)>>8),y+((ay*12)>>8),z+((az*12)>>8),ax<<4,ay<<4,az<<4,-1) } else { gate }
+      if gate>=0 { refl_landscape(anchor,x+((ax*12)>>8),y+((ay*12)>>8),z+((az*12)>>8),ax<<4,ay<<4,az<<4,-1) } else { gate }
     };
     if q>=0 { 0 } else { if occluder== -1 { 256 } else { if occluder< -1 { 0 } else { -1 } } }
   }
@@ -2283,9 +2482,109 @@ world BrowserWalk {
   // - Multi-scale interior contact AO + hemisphere sky vault + DeltaFlux bounce + river bounce
   // - GGX microfacet specular on wet shorelines, boulders, walnut desk & lamp enamel
   // - Warm tungsten desk lamp pool!
+  // -------------------------------------------------------------------------
+  // Phase 42 Sec 5.2-5.3 Live 6D Plucker 3-Scale OpticalMera + DefectM + DeltaFluxGI
+  // Unified single-instance 6-core WTT2 contraction + signed-i32 DefectM binary search
+  // shared across ALL 3 distilled assets (HoloAlder 204.8k leaves, HoloSpruce 204.8k
+  // needles, HoloBoulder 320-tri CC0 .glb) x ALL 3 MERA scales (L0 Far, L1 Mid, L2 Close).
+  // -------------------------------------------------------------------------
+  step @snapshot holo_word(kind:i32, lvl:i32, addr:i32,
+                           ha:idx<HoloAlder__Slot>, hs:idx<HoloSpruce__Slot>, hb:idx<HoloBoulder__Slot>) -> i32 {
+    if kind == 0 {
+      let p = index_at(ha, addr);
+      if lvl <= 0 { HoloAlder__level0_words[p] } else { if lvl == 1 { HoloAlder__level1_words[p] } else { HoloAlder__level2_words[p] } }
+    } else {
+      if kind == 1 {
+        let p = index_at(hs, addr);
+        if lvl <= 0 { HoloSpruce__level0_words[p] } else { if lvl == 1 { HoloSpruce__level1_words[p] } else { HoloSpruce__level2_words[p] } }
+      } else {
+        let p = index_at(hb, addr);
+        if lvl <= 0 { HoloBoulder__level0_words[p] } else { if lvl == 1 { HoloBoulder__level1_words[p] } else { HoloBoulder__level2_words[p] } }
+      }
+    }
+  }
+  step @snapshot holo_core_step(kind:i32, lvl:i32, a:i32, x:fiber8<i32>, q:i32,
+                                ha:idx<HoloAlder__Slot>, hs:idx<HoloSpruce__Slot>, hb:idx<HoloBoulder__Slot>) -> fiber8<i32> {
+    let low = pack8_i32(
+      holo_word(kind, lvl, a + 0, ha, hs, hb), holo_word(kind, lvl, a + 2, ha, hs, hb),
+      holo_word(kind, lvl, a + 4, ha, hs, hb), holo_word(kind, lvl, a + 6, ha, hs, hb),
+      holo_word(kind, lvl, a + 8, ha, hs, hb), holo_word(kind, lvl, a + 10, ha, hs, hb),
+      holo_word(kind, lvl, a + 12, ha, hs, hb), holo_word(kind, lvl, a + 14, ha, hs, hb));
+    let high = pack8_i32(
+      holo_word(kind, lvl, a + 1, ha, hs, hb), holo_word(kind, lvl, a + 3, ha, hs, hb),
+      holo_word(kind, lvl, a + 5, ha, hs, hb), holo_word(kind, lvl, a + 7, ha, hs, hb),
+      holo_word(kind, lvl, a + 9, ha, hs, hb), holo_word(kind, lvl, a + 11, ha, hs, hb),
+      holo_word(kind, lvl, a + 13, ha, hs, hb), holo_word(kind, lvl, a + 15, ha, hs, hb));
+    TT__apply_core(x, low, high, q)
+  }
+  // Signed-i32 binary search over sorted asset DefectM keys[0..defect_count()).
+  // Returns index >= 0 if hit, or -1 if miss.
+  step @snapshot holo_defect_index(kind:i32, target:i32,
+                                   da:idx<HoloAlder__DefectSlot>, ds:idx<HoloSpruce__DefectSlot>, db:idx<HoloBoulder__DefectSlot>) -> i32 {
+    let n_def = if kind == 0 { HoloAlder__defect_count() } else { if kind == 1 { HoloSpruce__defect_count() } else { HoloBoulder__defect_count() } };
+    let span_end = max(0, n_def - 1);
+    let bounds = repeat(max: 10, st = span_end << 16) {
+      let lo_i = st & 65535;
+      let hi_i = (st >> 16) & 65535;
+      let mid_i = (lo_i + hi_i) >> 1;
+      let mk = if kind == 0 { HoloAlder__defect_keys[index_at(da, mid_i)] }
+               else { if kind == 1 { HoloSpruce__defect_keys[index_at(ds, mid_i)] }
+               else { HoloBoulder__defect_keys[index_at(db, mid_i)] } };
+      if lo_i >= hi_i { st }
+      else { if mk < target { (hi_i << 16) | (mid_i + 1) } else { (mid_i << 16) | lo_i } }
+    };
+    let hit_i = bounds & 65535;
+    let hk = if kind == 0 { HoloAlder__defect_keys[index_at(da, hit_i)] }
+             else { if kind == 1 { HoloSpruce__defect_keys[index_at(ds, hit_i)] }
+             else { HoloBoulder__defect_keys[index_at(db, hit_i)] } };
+    if n_def > 0 && hk == target { hit_i } else { -1 }
+  }
+  // Full 3-scale OpticalMera + 6-core OpticalTT + DefectM contraction.
+  // Fails closed (returns lane 7 = 255 sentinel) if WTT2 header or shifts [-2,12] are invalid!
+  step @snapshot eval_holo_mera(kind:i32, lvl:i32, key30:i32,
+                                ha:idx<HoloAlder__Slot>, da:idx<HoloAlder__DefectSlot>,
+                                hs:idx<HoloSpruce__Slot>, ds:idx<HoloSpruce__DefectSlot>,
+                                hb:idx<HoloBoulder__Slot>, db:idx<HoloBoulder__DefectSlot>) -> fiber8<i32> {
+    let w0 = holo_word(kind, lvl, 0, ha, hs, hb);
+    let w1 = holo_word(kind, lvl, 1, ha, hs, hb);
+    let w2 = holo_word(kind, lvl, 2, ha, hs, hb);
+    if !TT__wtt2_header_ok(w0, w1, w2) {
+      pack8_i32(0, 0, 0, 0, 255, 128, 128, 255)
+    } else {
+      let a0 = 11 + 2 * (key30 & 31);
+      let x0 = TT__first(holo_word(kind, lvl, a0, ha, hs, hb), holo_word(kind, lvl, a0 + 1, ha, hs, hb), TT__byte_at(w1, 0));
+      let x1 = holo_core_step(kind, lvl, 75 + 16 * ((key30 >> 5) & 31), x0, TT__byte_at(w1, 1), ha, hs, hb);
+      let x2 = holo_core_step(kind, lvl, 587 + 16 * ((key30 >> 10) & 31), x1, TT__byte_at(w1, 2), ha, hs, hb);
+      let x3 = holo_core_step(kind, lvl, 1099 + 16 * ((key30 >> 15) & 31), x2, TT__byte_at(w1, 3), ha, hs, hb);
+      let x4 = holo_core_step(kind, lvl, 1611 + 16 * ((key30 >> 20) & 31), x3, TT__byte_at(w2, 0), ha, hs, hb);
+      let x5 = holo_core_step(kind, lvl, 2123 + 16 * ((key30 >> 25) & 31), x4, TT__byte_at(w2, 1), ha, hs, hb);
+      let d_idx = holo_defect_index(kind, Holo__defect_key(lvl, key30), da, ds, db);
+      let d_lo = if d_idx < 0 { 0 } else {
+        if kind == 0 { HoloAlder__defect_lo[index_at(da, d_idx)] }
+        else { if kind == 1 { HoloSpruce__defect_lo[index_at(ds, d_idx)] }
+        else { HoloBoulder__defect_lo[index_at(db, d_idx)] } }
+      };
+      let d_hi = if d_idx < 0 { 0 } else {
+        if kind == 0 { HoloAlder__defect_hi[index_at(da, d_idx)] }
+        else { if kind == 1 { HoloSpruce__defect_hi[index_at(ds, d_idx)] }
+        else { HoloBoulder__defect_hi[index_at(db, d_idx)] } }
+      };
+      Holo__mera_finalize8(
+        x5,
+        holo_word(kind, lvl, 2635, ha, hs, hb), holo_word(kind, lvl, 2636, ha, hs, hb),
+        holo_word(kind, lvl, 2637, ha, hs, hb), holo_word(kind, lvl, 2638, ha, hs, hb),
+        holo_word(kind, lvl, 2639, ha, hs, hb), holo_word(kind, lvl, 2640, ha, hs, hb),
+        holo_word(kind, lvl, 2641, ha, hs, hb), holo_word(kind, lvl, 2642, ha, hs, hb),
+        d_lo, d_hi)
+    }
+  }
+
   step @snapshot illuminate_hdr(anchor:idx<Valley__Cell>,grove:idx<Grove>,hall:idx<Hall>,study:idx<Study>,
+                    ha:idx<HoloAlder__Slot>, da:idx<HoloAlder__DefectSlot>,
+                    hs:idx<HoloSpruce__Slot>, ds:idx<HoloSpruce__DefectSlot>,
+                    hb:idx<HoloBoulder__Slot>, db:idx<HoloBoulder__DefectSlot>,
                     x:i32,y:i32,z:i32,dx:i32,dy:i32,dz:i32,
-                    surface:i32,valley:bool,part:i32,shade:i32,dir:i32,power:i32)->i32 {
+                    surface:i32,valley:bool,part:i32,shade:i32,dir:i32,power:i32,range:i32)->i32 {
     if shade < 0 { -1 } else {
       let gx=x+28109;
       let gz=61952-z;
@@ -2302,32 +2601,58 @@ world BrowserWalk {
       let exposure=(fill*fill)>>8;
       let sunset=clamp(124-alt,0,124);
 
-      // True 3D surface normal N (Q8) including large granite outcrops & sculpted 3D leaf clusters!
+      // Single unified Phase 42 Sec 5.2-5.3 3-Scale OpticalMera + 6-Core OpticalTT + DefectM
+      // evaluation shared across BOTH 204.8k-leaf Palubicki canopies (part==3 -> HoloAlder/HoloSpruce)
+      // AND 3D CC0 photogrammetry boulders (part==8 -> HoloBoulder), failing closed strictly on invalid cert!
+      let want_holo = valley && (part == 3 || part == 8);
+      let holo_kind = if part == 8 { 2 } else { if Valley__fir[j] > Valley__alder[j] { 1 } else { 0 } };
+      let mera_lvl = Holo__mera_select_level(range, 3840, 512);
+      let h_u = (gx + 512) >> 10;
+      let h_v = (gz + 512) >> 10;
+      let c_bed = Valley__rock[j] + Valley__soil[j] - Valley__datum();
+      let c_mid = c_bed + ((Valley__tree_cm[j] * 350) >> 8);
+      let b_x = gx >> 9;
+      let b_z = gz >> 9;
+      let b_cx = (b_x << 9) + 96 + ((mottling(b_x, 73, b_z) * 320) >> 8);
+      let b_cz = (b_z << 9) + 96 + ((mottling(b_x, 131, b_z) * 320) >> 8);
+      let loc_x = if part == 8 { gx - b_cx } else { gx - (h_u << 10) - tree_jx(h_u, h_v) };
+      let loc_y = if part == 8 { y - surface_height[j] } else { y - c_mid };
+      let loc_z = if part == 8 { gz - b_cz } else { gz - (h_v << 10) - tree_jz(h_u, h_v) };
+      let bound_r = if part == 8 { max(64, HoloBoulder__hull_radius()) }
+                    else { if holo_kind == 1 { max(64, HoloSpruce__hull_radius()) } else { max(64, HoloAlder__hull_radius()) } };
+      let h_key30 = Holo__plucker_key30(loc_x, loc_y, loc_z, dx << 4, dy << 4, dz << 4, lx, ly, lz, bound_r);
+      let holo_ch = if want_holo {
+        eval_holo_mera(holo_kind, mera_lvl, h_key30, ha, da, hs, ds, hb, db)
+      } else { pack8_i32(0, 0, 0, 0, 255, 128, 128, 255) };
+      let holo_mat = lane8_i32(holo_ch, 7);
+      let holo_op = lane8_i32(holo_ch, 3);
+      let holo_valid = want_holo && holo_mat != 255 && holo_op > 16;
+
+      // True 3D surface normal N (Q8) enhanced with distilled OpticalMera micro-normals (lanes 5..6)!
       let n_pack=if valley {
         if part==8 {
-          let bx=gx>>9; let bz=gz>>9;
-          let cx=(bx<<9)+128+((mottling(bx,73,bz)*256)>>8);
-          let cz=(bz<<9)+128+((mottling(bx,131,bz)*256)>>8);
-          let rx_b=clamp((gx-cx)*2,-220,220);
-          let rz_b=clamp((gz-cz)*2,-220,220);
+          let rx_b=clamp((gx-b_cx)*2,-220,220);
+          let rz_b=clamp((gz-b_cz)*2,-220,220);
           let fac=(Cinema__hash2((gx>>3),(gz>>3)+(y>>2))-128)>>1;
-          let bnx=clamp(rx_b+fac,-210,210);
-          let bnz=clamp(rz_b-fac,-210,210);
-          let bny=clamp(256-((abs(bnx)+abs(bnz))>>2),112,256);
+          let h_nx = if holo_valid { (lane8_i32(holo_ch, 5) - 128) } else { 0 };
+          let h_ny = if holo_valid { (lane8_i32(holo_ch, 6) - 128) } else { 0 };
+          let bnx=clamp(rx_b + fac + (h_nx >> 1), -220, 220);
+          let bnz=clamp(rz_b - fac + (h_ny >> 1), -220, 220);
+          let bny=clamp(256-((abs(bnx)+abs(bnz))>>2), 112, 256);
           Flux__bands(256+bnx, 256+bny, 256-bnz)
         } else {
           if part==0 { terrain_normal_pack(anchor,gx,gz) }
           else {
             if part==3 {
-              // Bold 3D billowing leaf-cluster normal + radial crown direction -> dramatic sunlit crown depth!
-              let u_t=(gx+512)>>10;
-              let v_t=(gz+512)>>10;
-              let c_rx=clamp((gx-(u_t<<10)-tree_jx(u_t,v_t))>>1, -180, 180);
-              let c_rz=clamp((gz-(v_t<<10)-tree_jz(u_t,v_t))>>1, -180, 180);
+              // 3D Palubicki crown normal refined with distilled 204.8k-leaf OpticalMera micro-normal!
+              let c_rx=clamp((gx-(h_u<<10)-tree_jx(h_u,h_v))>>1, -180, 180);
+              let c_rz=clamp((gz-(h_v<<10)-tree_jz(h_u,h_v))>>1, -180, 180);
               let ln1=(Cinema__vnoise2_q8(gx<<1, gz<<1) - 128) + ((mottling(gx>>4, y>>4, gz>>4) - 128)>>1);
               let ln2=(Cinema__vnoise2_q8((gx>>1)+37, (y<<1)+gz) - 128);
-              let cnx=clamp(c_rx + ln1, -240, 240);
-              let cnz=clamp(-c_rz + ln2, -240, 240);
+              let h_nx = if holo_valid { (lane8_i32(holo_ch, 5) - 128) } else { 0 };
+              let h_ny = if holo_valid { (lane8_i32(holo_ch, 6) - 128) } else { 0 };
+              let cnx=clamp(c_rx + ln1 + (h_nx >> 1), -240, 240);
+              let cnz=clamp(-c_rz + ln2 + (h_ny >> 1), -240, 240);
               let cny=clamp(88 + ((y - surface_height[j])>>3) + ((ln1+ln2)>>1), -128, 256);
               Flux__bands(256+cnx, 256+cny, 256+cnz)
             } else { Flux__bands(256 - (dx>>2), 256 + 196, 256 - (dz>>2)) }
@@ -2346,16 +2671,23 @@ world BrowserWalk {
       if is_foliage {
         let f_kind=if part==3 { if Valley__fir[j]>Valley__alder[j] { 1 } else { 0 } }
                    else { if part==6 { 2 } else { if part==5 { 3 } else { 4 } } };
-        // True 3D leaf-cluster variation (horizontal + vertical!) -> crisp sculpted 3D crown modeling!
         let leaf_var=(Cinema__vnoise2_q8(gx<<1, gz<<1) + mottling(gx>>3, y>>3, gz>>3)) >> 1;
         let sky_ao=clamp(62 + ((ny+256)>>2) + ((leaf_var-128)>>1) - (Valley__leaf_area[j]>>3), 24, 212);
         let s_hdr=Cinema__spectral_foliage_hdr(f_kind, ndotl, back_dot, sun_vis, leaf_var, sky_ao);
-        let base_lin=Cinema__rgb_to_hdr(surface);
-        // Fuse 8-band spectral chlorophyll emission with fine mottling albedo texture
+        // Couple certified 3-scale OpticalMera (HoloAlder / HoloSpruce) + live 3-level DeltaFluxGI!
+        let surf_eff = if part == 3 && holo_valid {
+          let h_coupled = Holo__couple_delta_flux_rgb(holo_ch, transported, sun_vis, fill, back_dot);
+          let mix_w = if mera_lvl == 2 { 156 } else { if mera_lvl == 1 { 128 } else { 96 } };
+          mix_rgb(surface, h_coupled, (mix_w * holo_op) >> 8)
+        } else { surface };
+        let base_lin=Cinema__rgb_to_hdr(surf_eff);
+        let gi_r = (Flux__red(transported) * Cinema__hdr_r(base_lin)) >> 9;
+        let gi_g = (Flux__green(transported) * Cinema__hdr_g(base_lin)) >> 9;
+        let gi_b = (Flux__blue(transported) * Cinema__hdr_b(base_lin)) >> 9;
         Cinema__hdr_pack(
-          ((Cinema__hdr_r(s_hdr)*210 + ((Cinema__hdr_r(base_lin)*(72 + sun_vis))>>8)*70)>>8),
-          ((Cinema__hdr_g(s_hdr)*210 + ((Cinema__hdr_g(base_lin)*(72 + sun_vis))>>8)*70)>>8),
-          ((Cinema__hdr_b(s_hdr)*210 + ((Cinema__hdr_b(base_lin)*(72 + sun_vis))>>8)*70)>>8)
+          ((Cinema__hdr_r(s_hdr)*192 + ((Cinema__hdr_r(base_lin)*(72 + sun_vis))>>8)*88)>>8) + gi_r,
+          ((Cinema__hdr_g(s_hdr)*192 + ((Cinema__hdr_g(base_lin)*(72 + sun_vis))>>8)*88)>>8) + gi_g,
+          ((Cinema__hdr_b(s_hdr)*192 + ((Cinema__hdr_b(base_lin)*(72 + sun_vis))>>8)*88)>>8) + gi_b
         )
       } else {
         // Hemisphere sky vault ambient (cool sapphire zenith, warm mossy/earth ground bounce!)
@@ -2395,7 +2727,13 @@ world BrowserWalk {
         let ind_g=Flux__green(transported) + ((lamp*212)>>8) + riv_b;
         let ind_b=Flux__blue(transported) + ((lamp*128)>>8) + riv_b;
 
-        let alb=Cinema__rgb_to_hdr(surface);
+        // Couple certified 3D CC0 photogrammetry HoloBoulder albedo when part == 8!
+        let surf_solid = if part == 8 && holo_valid {
+          let h_b_rgb = rgb(lane8_i32(holo_ch, 0), lane8_i32(holo_ch, 1), lane8_i32(holo_ch, 2));
+          let b_mix_w = if mera_lvl == 2 { 148 } else { if mera_lvl == 1 { 116 } else { 84 } };
+          mix_rgb(surface, h_b_rgb, (b_mix_w * holo_op) >> 8)
+        } else { surface };
+        let alb=Cinema__rgb_to_hdr(surf_solid);
         let tot_r=(Cinema__hdr_r(alb) * (amb_r + sun_r + ind_r)) >> 8;
         let tot_g=(Cinema__hdr_g(alb) * (amb_g + sun_g + ind_g)) >> 8;
         let tot_b=(Cinema__hdr_b(alb) * (amb_b + sun_b + ind_b)) >> 8;
@@ -2403,8 +2741,8 @@ world BrowserWalk {
         // Microfacet GGX specular highlight on glistening wet bank/boulders, desk, lamp enamel & stone
         let vx=0-dx; let vy=0-dy; let vz=0-dz;
         let hx_s=lx+vx; let hy_s=ly+vy; let hz_s=lz+vz;
-        let hl_s=max(1,length_q8((hx_s*hx_s+hy_s*hy_s+hz_s*hz_s)>>8));
-        let ndoth=clamp(((nx*hx_s+ny*hy_s+nz*hz_s)>>4)/hl_s,0,256);
+        let hl_s=max(1,Cinema__isqrt16(hx_s*hx_s+hy_s*hy_s+hz_s*hz_s));
+        let ndoth=clamp((nx*hx_s+ny*hy_s+nz*hz_s)/hl_s,0,256);
         let is_wet_rock=valley && part==8 && (Valley__water[j]>0 || (y-free_surface(anchor,gx,gz))<44);
         let rough=if is_wet_rock { 84 } else { if part==8 { 148 } else { if !valley && y>=189 && y<=192 { 78 } else { 196 } } };
         let spec_s=if sun_vis>0 && ndotl>0 && rough<160 {
@@ -2437,7 +2775,10 @@ world BrowserWalk {
                      u: i32, v: i32, direction: i32, phase: i32,
                      origin: idx<Valley__Cell>, tile:idx<Wood__Texel>, actor:idx<Visitor>,
                      rind:idx<Bark__Texel>, earth:idx<Soil__Texel>, stone:idx<Rock__Texel>,
-                     grove:idx<Grove>, hall:idx<Hall>, study:idx<Study>, stamp:idx<Exposure>) -> i32 {
+                     grove:idx<Grove>, hall:idx<Hall>, study:idx<Study>, stamp:idx<Exposure>,
+                     ha:idx<HoloAlder__Slot>, da:idx<HoloAlder__DefectSlot>,
+                     hs:idx<HoloSpruce__Slot>, ds:idx<HoloSpruce__DefectSlot>,
+                     hb:idx<HoloBoulder__Slot>, db:idx<HoloBoulder__DefectSlot>) -> i32 {
     let n = (a*a + b*b + c*c + qw*qw) >> 5;
     let rx = (((qw*qw+a*a-b*b-c*c)>>5)*u + ((a*b-qw*c)>>4)*v + 256*(a*c+qw*b)) / n;
     let ry = (((a*b+qw*c)>>4)*u + ((qw*qw-a*a+b*b-c*c)>>5)*v + 256*(b*c-qw*a)) / n;
@@ -2502,8 +2843,8 @@ world BrowserWalk {
     let power = lamp_light[actor];
     let lit_hdr = repeat(max: 1, gate = if shaded { 0 } else { -1 }) {
       if gate>=0 {
-        illuminate_hdr(origin,grove,hall,study,tx,ty,tz,dx,dy,dz,object_color,terrain,part,
-                       if height>0 { shadow } else { 0 },direction,power)
+        illuminate_hdr(origin,grove,hall,study,ha,da,hs,ds,hb,db,tx,ty,tz,dx,dy,dz,object_color,terrain,part,
+                       if height>0 { shadow } else { 0 },direction,power,range)
       } else { gate }
     };
     // Emissive warm incandescent lamp bulb (>600 HDR linear -> authentic red-amber 35mm film halation!)
@@ -2568,7 +2909,10 @@ world BrowserWalk {
   step @snapshot gallery_pixel(ox: i32, oy: i32, oz: i32, a: i32, b: i32, c: i32, qw: i32,
                      x: i32, y: i32, w: i32, h: i32, origin: idx<Valley__Cell>, tile:idx<Wood__Texel>, actor:idx<Visitor>,
                      rind:idx<Bark__Texel>, earth:idx<Soil__Texel>, stone:idx<Rock__Texel>,
-                     grove:idx<Grove>, hall:idx<Hall>, study:idx<Study>, stamp:idx<Exposure>) -> i32 {
+                     grove:idx<Grove>, hall:idx<Hall>, study:idx<Study>, stamp:idx<Exposure>,
+                     ha:idx<HoloAlder__Slot>, da:idx<HoloAlder__DefectSlot>,
+                     hs:idx<HoloSpruce__Slot>, ds:idx<HoloSpruce__DefectSlot>,
+                     hb:idx<HoloBoulder__Slot>, db:idx<HoloBoulder__DefectSlot>) -> i32 {
     let direction=daylight_direction(origin);
     let u_ndc = ((x+x+1-w)*256) / w;
     let v_ndc = ((h-1-y-y)*256) / h;
@@ -2582,7 +2926,7 @@ world BrowserWalk {
         if phase >= 2 { acc } else {
           let su = u + (if phase == 0 { (0 - (du * 3)) >> 3 } else { (du * 3) >> 3 });
           let sv = v + (if phase == 0 { (0 - dv) >> 3 } else { dv >> 3 });
-          let ray_h = sample_ray_hdr(ox,oy,oz,a,b,c,qw,su,sv,direction,phase,origin,tile,actor,rind,earth,stone,grove,hall,study,stamp);
+          let ray_h = sample_ray_hdr(ox,oy,oz,a,b,c,qw,su,sv,direction,phase,origin,tile,actor,rind,earth,stone,grove,hall,study,stamp,ha,da,hs,ds,hb,db);
           if ray_h < 0 { -1 } else {
             let need_more = (ray_h & 1073741824) != 0;
             let raw_c = ray_h & 1073741823;
