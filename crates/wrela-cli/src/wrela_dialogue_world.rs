@@ -24,6 +24,11 @@ use crate::mind_gpu_bridge::{
     cpu_layer_moe_top2_ref, GpuDialogueTelemetry, RealMindGpuResident,
     DEFAULT_GPU_DIALOGUE_MAX_BATCH_TICKS, GPU_DIALOGUE_EXECUTION_MODE,
 };
+use wrela_flash::gutenberg_pack::{
+    pack_curriculum_to_cold_bank, starter_curriculum_corpus, CurriculumManifest, CurriculumStage,
+    LibraryAccessPolicy, LibraryPager, SEALED_EVAL_ZONE,
+};
+use wrela_flash::{OpfsMemorySlabStore, FLASH_SLAB_MIN_BYTES};
 use wrela_gpu::mind_gpu::MindGpuEngine;
 use wrela_gpu::GpuError;
 use wrela_host::dialogue_channel::{
@@ -33,16 +38,22 @@ use wrela_host::dialogue_channel::{
     UtteranceEnergyCost, Vec3Mm, DEFAULT_TOKEN_INTENSITY_MJ, MAX_POINTING_RANGE_MM,
     TOKEN_ARTICULATION_HEAT_MJ, UTTERANCE_INIT_HEAT_MJ,
 };
-use wrela_host::real_mind::backbone::{MindAccounting, MindConfig};
-use wrela_host::real_mind::RealMindDialogueResident;
+use wrela_host::real_mind::backbone::{
+    clamp_i16, MindAccounting, MindConfig, GRID_CELLS, GRID_COLORS, MAX_UTT_LEN, SENSORY_GRID_DIM,
+    SENSORY_POINT_DIM, SENSORY_PROPRIO_DIM, SENSORY_RAY_DIM,
+};
+use wrela_host::real_mind::{RealMindDialogueResident, SensoryPacket};
 use wrela_host::{CartridgeManifest, WrelaHost, WrelaInstance};
 use wrela_tune::oracle::{Operation, OracleWorker};
 use wrela_tune::world::World;
 use wrela_web::dialogue_server::{
     AcousticArrivalDto, ApiError, ChatterRequest, ChatterResponse, CheckpointRequest,
-    CheckpointResponse, DialogueSessionBackend, EnergyLedgerDto, KBankConceptSummaryDto,
-    ListenerPointingLosDto, LookRequest, LookResponse, MoveRequest, MoveResponse, OpaqueWallDto,
-    PointRequest, PointResponse, PointingHitDto, ReceivedTokenDto, ResidentCheckpointSummaryDto,
+    CheckpointResponse, ChessActionResponse, ChessCapturedPieceDto, ChessRequest,
+    ChessResidentViewDto, ChessStateDto, DialogueSessionBackend, EnergyLedgerDto,
+    KBankConceptSummaryDto, LibraryCatalogDto, LibraryE4ReceiptDto, LibraryReadRequest,
+    LibraryReadResponse, LibraryResidentReadDto, LibraryVolumeDto, ListenerPointingLosDto,
+    LookRequest, LookResponse, MoveRequest, MoveResponse, OpaqueWallDto, PointRequest,
+    PointResponse, PointingHitDto, ReceivedTokenDto, ResidentCheckpointSummaryDto,
     ResidentExchangeDto, ResidentPublicStateDto, ResidentTalkOutcomeDto, ScrollRequest,
     ScrollResponse, ScrollShelfSummaryDto, SessionStateDto, SleepReportDto, SleepRequest,
     SleepResponse, TalkRequest, TalkResponse, TokenDto, VillageInfoDto, VillageZoneDto,
@@ -1338,6 +1349,155 @@ fn pack_village_speaker_cmd(
         | ((i32::from(speaker_source) & 3) << 24)
 }
 
+fn pack_village_chess_cmd(op: u8, src_sq: u8, dst_sq: u8, actor: u8) -> i32 {
+    (i32::from(op) & 3)
+        | ((i32::from(src_sq) & 63) << 2)
+        | ((i32::from(dst_sq) & 63) << 8)
+        | ((i32::from(actor) & 3) << 14)
+}
+
+fn pack_village_library_cmd(
+    lib_op: u8,
+    vol_id: u32,
+    page_idx: u16,
+    license_open: bool,
+    eval_unlocked: bool,
+) -> i32 {
+    (i32::from(lib_op) & 3)
+        | (((vol_id as i32) & 16_383) << 2)
+        | ((i32::from(page_idx) & 7) << 16)
+        | (i32::from(license_open) << 19)
+        | (i32::from(eval_unlocked) << 20)
+}
+
+/// Parse algebraic chess square (`"a1"`..`"h8"`) or numeric index (`"0"`..`"63"`) -> `0..63`.
+pub fn parse_chess_square(s: &str) -> Option<u8> {
+    let trimmed = s.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() == 2 {
+        let f = bytes[0].to_ascii_lowercase();
+        let r = bytes[1];
+        if (b'a'..=b'h').contains(&f) && (b'1'..=b'8').contains(&r) {
+            let file = f - b'a';
+            let rank = r - b'1';
+            return Some(rank * 8 + file);
+        }
+    }
+    if let Ok(n) = trimmed.parse::<u8>() {
+        if n < 64 {
+            return Some(n);
+        }
+    }
+    None
+}
+
+/// Format physical square index `0..63` (`rank*8 + file`) as algebraic coordinate (`"a1"`..`"h8"`).
+pub fn format_chess_square(sq: u8) -> String {
+    let clamped = sq.min(63);
+    let file = (b'a' + (clamped & 7)) as char;
+    let rank = (b'1' + (clamped >> 3)) as char;
+    format!("{file}{rank}")
+}
+
+fn chess_piece_symbol(kind: i32) -> &'static str {
+    match kind {
+        1 => "P",
+        2 => "R",
+        3 => "N",
+        4 => "B",
+        5 => "Q",
+        6 => "K",
+        7 => "p",
+        8 => "r",
+        9 => "n",
+        10 => "b",
+        11 => "q",
+        12 => "k",
+        _ => ".",
+    }
+}
+
+fn chess_piece_color(kind: i32) -> &'static str {
+    match kind {
+        1..=6 => "light",
+        7..=12 => "dark",
+        _ => "empty",
+    }
+}
+
+fn format_chess_ascii_board(
+    squares: &[i32; 64],
+    tray: &[ChessCapturedPieceDto],
+    on_board: u32,
+    in_tray: u32,
+    human_in_reach: bool,
+) -> String {
+    let mut out = String::with_capacity(512);
+    out.push_str("    a b c d e f g h\n");
+    out.push_str("  +-----------------+\n");
+    for rank in (0..8usize).rev() {
+        out.push_str(&format!("{} | ", rank + 1));
+        for file in 0..8usize {
+            let sym = chess_piece_symbol(squares[rank * 8 + file]);
+            out.push_str(sym);
+            out.push(' ');
+        }
+        out.push_str(&format!("| {}\n", rank + 1));
+    }
+    out.push_str("  +-----------------+\n");
+    out.push_str("    a b c d e f g h\n");
+    let tray_syms: Vec<&str> = tray.iter().map(|p| p.symbol.as_str()).collect();
+    let total = on_board + in_tray;
+    let drift = (total as i32) - 32;
+    out.push_str(&format!(
+        "Pieces: on_board={on_board} + in_tray={in_tray} = {total}/32 (drift={drift}) | tray=[{}] | human_reach={}",
+        tray_syms.join(" "),
+        if human_in_reach { "courtyard_table_ok" } else { "blocked_or_out_of_reach" }
+    ));
+    out
+}
+
+fn curriculum_stage_label(stage: CurriculumStage) -> &'static str {
+    match stage {
+        CurriculumStage::Stage1PrimersLexicon => "Stage 1: Modern Primers, Lexicon & Chess Rulebook",
+        CurriculumStage::Stage2SimpleWikiOpenTextbooks => {
+            "Stage 2: Simple Wikipedia & Open Textbooks (OpenStax/LibreTexts/MIT OCW)"
+        }
+        CurriculumStage::Stage3FullKnowledgeClassics => {
+            "Stage 3: English Wikipedia, Open Science & Gutenberg Classics"
+        }
+        CurriculumStage::SealedEvalZone15 => "Zone 15: Sealed Held-Out Evaluation Wing (E4 Isolated)",
+    }
+}
+
+fn shelf_address_to_vm_vol_id(zone: u8, aisle: u16, shelf: u8, slot: u8) -> u32 {
+    u32::from(zone) * 640 + u32::from(aisle) * 40 + u32::from(shelf) * 8 + u32::from(slot)
+}
+
+fn extract_read_aloud_tokens(text: &str, max_words: usize) -> Vec<String> {
+    const STOPWORDS: [&str; 18] = [
+        "the", "and", "for", "that", "with", "from", "this", "into", "when", "have", "will",
+        "each", "also", "over", "than", "such", "only", "upon",
+    ];
+    let mut out = Vec::with_capacity(max_words);
+    for raw in text.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if raw.len() < 4 {
+            continue;
+        }
+        let low = raw.to_ascii_lowercase();
+        if STOPWORDS.contains(&low.as_str()) {
+            continue;
+        }
+        if !out.contains(&low) {
+            out.push(low);
+            if out.len() >= max_words {
+                break;
+            }
+        }
+    }
+    out
+}
+
 struct VillageResidentSlot {
     spec: VillageResidentSpec,
     resident: VillageMindResident,
@@ -1393,6 +1553,10 @@ pub struct WrelaVillageSessionBackend {
     recent_exchanges: Vec<ResidentExchangeDto>,
     scroll_slots: Vec<Vec<i32>>,
     scroll_last_event: String,
+    library_store: OpfsMemorySlabStore,
+    library_pager: LibraryPager,
+    library_manifest: CurriculumManifest,
+    last_chess_move_notation: Option<String>,
     vm_agent_count: usize,
     vm_initial_energy_mj: i32,
     vm_has_village_channels: bool,
@@ -1512,6 +1676,21 @@ impl WrelaVillageSessionBackend {
             Vec::new()
         };
 
+        let mut library_store = OpfsMemorySlabStore::default();
+        let corpus = starter_curriculum_corpus();
+        let (library_catalog, library_manifest) =
+            pack_curriculum_to_cold_bank(&corpus, &mut library_store, FLASH_SLAB_MIN_BYTES)
+                .map_err(|e| format!("mount 3-stage open library failed: {e}"))?;
+        if library_manifest.e4_receipt.intersecting_windows != 0 {
+            return Err(format!(
+                "E4 Zone 15 isolation failed: {} intersecting windows",
+                library_manifest.e4_receipt.intersecting_windows
+            ));
+        }
+        let library_pager =
+            LibraryPager::new(library_catalog, LibraryAccessPolicy::default())
+                .map_err(|e| format!("init bounded-RAM LibraryPager failed: {e}"))?;
+
         let mut this = Self {
             vm,
             manifest,
@@ -1539,6 +1718,10 @@ impl WrelaVillageSessionBackend {
             recent_exchanges: Vec::new(),
             scroll_slots: vec![Vec::new(); 1],
             scroll_last_event: "idle".to_string(),
+            library_store,
+            library_pager,
+            library_manifest,
+            last_chess_move_notation: None,
             vm_agent_count,
             vm_initial_energy_mj,
             vm_has_village_channels,
@@ -1668,6 +1851,24 @@ impl WrelaVillageSessionBackend {
                     "VillageDialogue residents_energy_closed violated: sum={rsum} != 60000"
                 ));
             }
+            if abi_field_count(&self.abi_meta, "piece_on_board") == Some(32) {
+                let mut psum: i32 = 0;
+                for p in 0..32usize {
+                    let ob = self.vm.read_field::<i32>("piece_on_board", p)?;
+                    let tr = self.vm.read_field::<i32>("piece_in_tray", p)?;
+                    if ob < 0 || tr < 0 {
+                        return Err(format!(
+                            "VillageDialogue negative chess piece count on pid={p}: on_board={ob} in_tray={tr}"
+                        ));
+                    }
+                    psum += ob + tr;
+                }
+                if psum != 32 {
+                    return Err(format!(
+                        "VillageDialogue chess_pieces_closed violated: sum={psum} != 32"
+                    ));
+                }
+            }
             return Ok(());
         }
         if abi_field_count(&self.abi_meta, "speaker_energy_mj").is_none() {
@@ -1704,10 +1905,12 @@ impl WrelaVillageSessionBackend {
         Ok(())
     }
 
-    /// Step the compiled Wasmtime VM (`VillageDialogue.Wrela` when `vm_has_village_channels` is true).
+    /// Step the compiled Wasmtime VM (`VillageDialogue.Wrela` when `vm_has_village_channels` is true)
+    /// with optional additive `chess_cmd` and `library_cmd` words (`0 = idle`).
     /// `speaker_source`: `0=Human`, `1=Agent 0`, `2=Agent 1`, `3=Agent 2`.
     /// `scroll_cmd`: `0=idle`, `1=read (2 mJ)`, `2=inscribe (5 mJ, word in tok_ids[0])`.
-    fn step_vm_village(
+    #[allow(clippy::too_many_arguments)]
+    fn step_vm_village_ext(
         &mut self,
         speaker_source: u8,
         tok_cnt: u8,
@@ -1715,6 +1918,8 @@ impl WrelaVillageSessionBackend {
         pointed_obj_id: u8,
         tok_ids: [i32; 3],
         scroll_cmd: u8,
+        chess_cmd: i32,
+        library_cmd: i32,
     ) -> Result<(), String> {
         if self.vm_has_village_channels {
             let vcfg = pack_village_cfg(self.config, scroll_cmd);
@@ -1726,6 +1931,8 @@ impl WrelaVillageSessionBackend {
             self.try_push_i32_channel("speaker_tok0", tok_ids[0])?;
             self.try_push_i32_channel("speaker_tok1", tok_ids[1])?;
             self.try_push_i32_channel("speaker_tok2", tok_ids[2])?;
+            self.try_push_i32_channel("chess_cmd", chess_cmd)?;
+            self.try_push_i32_channel("library_cmd", library_cmd)?;
         } else {
             let cfg = self.config.pack_cfg();
             let nearest_d_mm = self
@@ -1748,6 +1955,27 @@ impl WrelaVillageSessionBackend {
             .map_err(|e| format!("VillageDialogue step_v2 failed: {e}"))?;
         self.local_tick = self.local_tick.saturating_add(1);
         self.verify_vm_conservation()
+    }
+
+    fn step_vm_village(
+        &mut self,
+        speaker_source: u8,
+        tok_cnt: u8,
+        tok_intensity: u8,
+        pointed_obj_id: u8,
+        tok_ids: [i32; 3],
+        scroll_cmd: u8,
+    ) -> Result<(), String> {
+        self.step_vm_village_ext(
+            speaker_source,
+            tok_cnt,
+            tok_intensity,
+            pointed_obj_id,
+            tok_ids,
+            scroll_cmd,
+            0,
+            0,
+        )
     }
 
     fn step_vm_human(
@@ -2316,6 +2544,262 @@ impl WrelaVillageSessionBackend {
             exchanges.push(ex);
         }
         exchanges
+    }
+
+    fn human_chess_in_reach(&self) -> bool {
+        let hx = (self.human_pose.position_mm.x / 100).clamp(-240, 240);
+        let hz = (self.human_pose.position_mm.z / 100).clamp(-140, 200);
+        let clear = !self.config.wall_present || hx > -49;
+        clear && (hx - 30).abs() <= 60 && (hz - 35).abs() <= 60
+    }
+
+    fn read_chess_squares(&self) -> [i32; 64] {
+        let mut squares = [0i32; 64];
+        if abi_field_count(&self.abi_meta, "chess_sq_piece") == Some(64) {
+            for (sq, slot) in squares.iter_mut().enumerate() {
+                *slot = self.vm.read_field::<i32>("chess_sq_piece", sq).unwrap_or(0);
+            }
+        }
+        squares
+    }
+
+    fn build_chess_state_dto(&self) -> Result<ChessStateDto, ApiError> {
+        if abi_field_count(&self.abi_meta, "chess_sq_piece") != Some(64) {
+            return Err(ApiError::BadRequest(
+                "mounted cartridge does not expose 64-square physical 3D chessboard".to_string(),
+            ));
+        }
+        let squares = self.read_chess_squares();
+        let mut on_board: u32 = 0;
+        let mut in_tray: u32 = 0;
+        let mut captured_tray = Vec::new();
+        for pid in 0..32usize {
+            let ob = self.vm.read_field::<i32>("piece_on_board", pid).unwrap_or(0).max(0) as u32;
+            let tr = self.vm.read_field::<i32>("piece_in_tray", pid).unwrap_or(0).max(0) as u32;
+            on_board += ob;
+            in_tray += tr;
+            if tr > 0 {
+                let kind = self.vm.read_field::<i32>("piece_kind", pid).unwrap_or(0);
+                captured_tray.push(ChessCapturedPieceDto {
+                    piece_id: pid as u32,
+                    kind,
+                    symbol: chess_piece_symbol(kind).to_string(),
+                    color: chess_piece_color(kind).to_string(),
+                });
+            }
+        }
+        let pieces_closed_total = on_board + in_tray;
+        let pieces_conservation_drift = (pieces_closed_total as i32) - 32;
+        let board_digest = self.vm.read_field::<i32>("chess_board_digest", 0).unwrap_or(0);
+        let moves_applied = self.vm.read_field::<i32>("chess_moves_applied", 0).unwrap_or(0);
+        let last_move_pack = self.vm.read_field::<i32>("chess_last_move_pack", 0).unwrap_or(0);
+        let human_in_reach = self.human_chess_in_reach();
+
+        let mut resident_views = Vec::with_capacity(self.residents.len());
+        for (idx, slot) in self.residents.iter().enumerate() {
+            let obs_dig = self
+                .vm
+                .read_field::<i32>("obs_chess_board_digest", idx)
+                .unwrap_or(0);
+            let obs_last = self
+                .vm
+                .read_field::<i32>("obs_chess_last_move", idx)
+                .unwrap_or(0);
+            let obs_tray = self
+                .vm
+                .read_field::<i32>("obs_chess_tray_count", idx)
+                .unwrap_or(0);
+            let obs_reach = self
+                .vm
+                .read_field::<i32>("obs_chess_in_reach", idx)
+                .unwrap_or(0);
+            resident_views.push(ChessResidentViewDto {
+                resident_id: slot.spec.resident_id,
+                resident_name: slot.resident.name().to_string(),
+                sees_board: obs_dig != 0,
+                in_reach: obs_reach != 0,
+                board_digest: obs_dig,
+                last_move_pack: obs_last,
+                tray_count: obs_tray,
+            });
+        }
+
+        let ascii_board =
+            format_chess_ascii_board(&squares, &captured_tray, on_board, in_tray, human_in_reach);
+        Ok(ChessStateDto {
+            ok: true,
+            tick: self.current_tick(),
+            squares: squares.to_vec(),
+            ascii_board,
+            board_digest,
+            on_board_count: on_board,
+            in_tray_count: in_tray,
+            pieces_closed_total,
+            pieces_conservation_drift,
+            moves_applied,
+            last_move_pack,
+            last_move_notation: self.last_chess_move_notation.clone(),
+            human_in_reach,
+            captured_tray,
+            resident_views,
+            human_energy_ledger: self.speaker_ledger_dto(),
+        })
+    }
+
+    /// Run resident `slot_idx`'s genuine `AgentMindV2` pure-integer backbone (CPU or attached
+    /// Metal/Vulkan `RealMindGpuResident`) strictly on its physically permitted `@sensorium`
+    /// chessboard observation to select `(src_sq, dst_sq)` with ZERO hardcoded chess legality engine!
+    fn choose_resident_chess_move(&mut self, slot_idx: usize) -> (u8, u8, u64, bool) {
+        let obs_dig = self
+            .vm
+            .read_field::<i32>("obs_chess_board_digest", slot_idx)
+            .unwrap_or(0);
+        let obs_last = self
+            .vm
+            .read_field::<i32>("obs_chess_last_move", slot_idx)
+            .unwrap_or(0);
+        let obs_tray = self
+            .vm
+            .read_field::<i32>("obs_chess_tray_count", slot_idx)
+            .unwrap_or(0);
+        let obs_reach = self
+            .vm
+            .read_field::<i32>("obs_chess_in_reach", slot_idx)
+            .unwrap_or(0);
+        let obs_energy = self
+            .vm
+            .read_field::<i32>("obs_self_energy_mj", slot_idx)
+            .unwrap_or(0);
+
+        let sees_board = obs_dig != 0;
+        let in_reach = obs_reach != 0;
+
+        // Strictly zero-telepathy observation: occluded residents receive ALL ZERO squares!
+        let obs_squares = if sees_board {
+            self.read_chess_squares()
+        } else {
+            [0i32; 64]
+        };
+
+        let mut grid_patch = [0i16; SENSORY_GRID_DIM];
+        let mut obs_grid_u8 = [0u8; GRID_CELLS];
+        let mut rank_counts = [0i32; 8];
+        let mut file_counts = [0i32; 8];
+        let mut light_cnt = 0i32;
+        let mut dark_cnt = 0i32;
+        for sq in 0..64usize {
+            let k = obs_squares[sq].clamp(0, 12);
+            if sq < SENSORY_GRID_DIM {
+                grid_patch[sq] = clamp_i16(k * 256);
+            }
+            if sq < GRID_CELLS {
+                obs_grid_u8[sq] = if k == 0 {
+                    0
+                } else {
+                    1 + (((k - 1) as u8) % ((GRID_COLORS as u8).saturating_sub(1).max(1)))
+                };
+            }
+            if k > 0 {
+                rank_counts[sq >> 3] += 1;
+                file_counts[sq & 7] += 1;
+                if k <= 6 {
+                    light_cnt += 1;
+                } else {
+                    dark_cnt += 1;
+                }
+            }
+        }
+
+        let mut ray_features = [0i16; SENSORY_RAY_DIM];
+        if sees_board {
+            for r in 0..8usize {
+                ray_features[r] = clamp_i16(rank_counts[r] * 384 - 1024);
+                ray_features[8 + r] = clamp_i16(file_counts[r] * 384 - 1024);
+            }
+            ray_features[16] = clamp_i16((obs_dig & 4095) - 2048);
+            ray_features[17] = clamp_i16(((obs_dig >> 12) & 4095) - 2048);
+            ray_features[18] = clamp_i16((obs_last & 4095) - 2048);
+            ray_features[19] = clamp_i16(((obs_last >> 12) & 4095) - 2048);
+            ray_features[20] = clamp_i16(obs_tray * 128);
+            ray_features[21] = clamp_i16(light_cnt * 128);
+            ray_features[22] = clamp_i16(dark_cnt * 128);
+            ray_features[23] = if in_reach { 1024 } else { -1024 };
+        } else {
+            for v in &mut ray_features {
+                *v = -1200;
+            }
+        }
+
+        let pos = self.residents[slot_idx].spec.pose.position_mm;
+        let mut proprio = [0i16; SENSORY_PROPRIO_DIM];
+        proprio[0] = if sees_board { 256 } else { -256 };
+        proprio[1] = if in_reach { 256 } else { -256 };
+        proprio[2] = clamp_i16((obs_energy / 16).clamp(-2048, 2048));
+        proprio[3] = clamp_i16((pos.x / 8).clamp(-2048, 2048));
+        proprio[4] = clamp_i16((pos.y / 8).clamp(-2048, 2048));
+        proprio[5] = clamp_i16((pos.z / 8).clamp(-2048, 2048));
+
+        let pkt = SensoryPacket {
+            ray_features,
+            pointing_coords: [0i16; SENSORY_POINT_DIM],
+            acoustic_tokens: [0u16; MAX_UTT_LEN],
+            acoustic_len: 0,
+            proprioception: proprio,
+            grid_patch,
+            grid_len: if sees_board { 64 } else { 0 },
+        };
+
+        // Run resident's live `PureIntBackbone` (+ attached GPU `RealMindGpuResident` if `--gpu`)!
+        let (act, trace) = self.residents[slot_idx]
+            .resident
+            .inner
+            .mind
+            .observe_tick(&pkt);
+        let spatial = self.residents[slot_idx]
+            .resident
+            .inner
+            .mind
+            .backbone
+            .predict_spatial_grid(&trace.latent_h, &obs_grid_u8);
+        let mind_energy_mj = u64::from(act.energy_spent_mj);
+
+        let d = trace.latent_h.len().max(1);
+        let mut best_src: Option<(i32, u8)> = None;
+        for sq in 0..64usize {
+            if sees_board && obs_squares[sq] <= 0 {
+                continue;
+            }
+            let h0 = trace.latent_h[sq % d];
+            let h1 = trace.latent_h[(sq * 7 + 13) % d];
+            let sp = i32::from(spatial.pred_grid[sq]);
+            let score = h0
+                .wrapping_add(h1 >> 2)
+                .wrapping_add(sp * 193)
+                .wrapping_add(i32::from(act.motor_cmd[sq & 3]));
+            if best_src.is_none_or(|(best_s, _)| score > best_s) {
+                best_src = Some((score, sq as u8));
+            }
+        }
+        let src_sq = best_src.map(|(_, s)| s).unwrap_or(0);
+
+        let mut best_dst: Option<(i32, u8)> = None;
+        for dst in 0..64usize {
+            if dst as u8 == src_sq {
+                continue;
+            }
+            let h2 = trace.latent_h[(dst + 31) % d];
+            let h3 = trace.latent_h[(dst * 11 + 5) % d];
+            let sp = i32::from(spatial.pred_grid[dst]);
+            let score = h2
+                .wrapping_add(h3 >> 2)
+                .wrapping_add(sp * 257)
+                .wrapping_add(i32::from(act.motor_cmd[(dst + 1) & 3]));
+            if best_dst.is_none_or(|(best_s, _)| score > best_s) {
+                best_dst = Some((score, dst as u8));
+            }
+        }
+        let dst_sq = best_dst.map(|(_, s)| s).unwrap_or((src_sq + 8) & 63);
+        (src_sq, dst_sq, mind_energy_mj, sees_board && in_reach)
     }
 }
 
@@ -2934,6 +3418,531 @@ impl DialogueSessionBackend for WrelaVillageSessionBackend {
                 occupied_slots: occupied,
                 last_event: self.scroll_last_event.clone(),
             },
+        })
+    }
+
+    fn get_chess_state(&self) -> Result<ChessStateDto, ApiError> {
+        self.build_chess_state_dto()
+    }
+
+    fn chess_action(&mut self, req: ChessRequest) -> Result<ChessActionResponse, ApiError> {
+        if !self.vm_has_village_channels || !abi_has_channel(&self.abi_meta, "chess_cmd") {
+            return Err(ApiError::BadRequest(
+                "mounted cartridge does not expose @input chess_cmd".to_string(),
+            ));
+        }
+        let action = req.action.trim().to_ascii_lowercase();
+        match action.as_str() {
+            "" | "state" | "show" => {
+                let state = self.build_chess_state_dto()?;
+                Ok(ChessActionResponse {
+                    ok: true,
+                    executed: false,
+                    action: "state".to_string(),
+                    actor: "observer".to_string(),
+                    from_square: None,
+                    to_square: None,
+                    captured_piece: None,
+                    reason: None,
+                    resident_mind_energy_mj: None,
+                    state,
+                })
+            }
+            "move" => {
+                let from_s = req.from.as_deref().ok_or_else(|| {
+                    ApiError::BadRequest("chess move requires 'from' square (e.g. e2)".to_string())
+                })?;
+                let to_s = req.to.as_deref().ok_or_else(|| {
+                    ApiError::BadRequest("chess move requires 'to' square (e.g. e4)".to_string())
+                })?;
+                let src_sq = parse_chess_square(from_s).ok_or_else(|| {
+                    ApiError::BadRequest(format!("invalid source square '{from_s}' (expected a1..h8)"))
+                })?;
+                let dst_sq = parse_chess_square(to_s).ok_or_else(|| {
+                    ApiError::BadRequest(format!("invalid destination square '{to_s}' (expected a1..h8)"))
+                })?;
+
+                let squares_before = self.read_chess_squares();
+                let src_kind = squares_before[usize::from(src_sq)];
+                let dst_kind = squares_before[usize::from(dst_sq)];
+                let moves_before = self.vm.read_field::<i32>("chess_moves_applied", 0).unwrap_or(0);
+                let in_reach = self.human_chess_in_reach();
+                let human_avail = self.speaker_ledger_dto().available_mj;
+
+                let ccmd = pack_village_chess_cmd(1, src_sq, dst_sq, 0);
+                self.step_vm_village_ext(
+                    0,
+                    0,
+                    DEFAULT_TOKEN_INTENSITY_MJ as u8,
+                    255,
+                    [0, 0, 0],
+                    0,
+                    ccmd,
+                    0,
+                )
+                .map_err(ApiError::BadRequest)?;
+
+                let moves_after = self.vm.read_field::<i32>("chess_moves_applied", 0).unwrap_or(0);
+                let executed = moves_after > moves_before;
+                let from_fmt = format_chess_square(src_sq);
+                let to_fmt = format_chess_square(dst_sq);
+                let captured = if executed && dst_kind > 0 {
+                    Some(chess_piece_symbol(dst_kind).to_string())
+                } else {
+                    None
+                };
+                let reason = if executed {
+                    let note = match captured.as_deref() {
+                        Some(cap) => format!("human: {from_fmt} -> {to_fmt} (capture {cap})"),
+                        None => format!("human: {from_fmt} -> {to_fmt}"),
+                    };
+                    self.last_chess_move_notation = Some(note);
+                    None
+                } else if !in_reach {
+                    Some("human_out_of_reach_or_blocked_by_wall".to_string())
+                } else if src_sq == dst_sq {
+                    Some("same_source_and_destination".to_string())
+                } else if src_kind <= 0 {
+                    Some("empty_source_square".to_string())
+                } else if human_avail < 2 {
+                    Some("insufficient_energy".to_string())
+                } else {
+                    Some("physical_precondition_failed".to_string())
+                };
+                let state = self.build_chess_state_dto()?;
+                Ok(ChessActionResponse {
+                    ok: true,
+                    executed,
+                    action: "move".to_string(),
+                    actor: "human".to_string(),
+                    from_square: Some(from_fmt),
+                    to_square: Some(to_fmt),
+                    captured_piece: captured,
+                    reason,
+                    resident_mind_energy_mj: None,
+                    state,
+                })
+            }
+            "reset" => {
+                let moves_before = self.vm.read_field::<i32>("chess_moves_applied", 0).unwrap_or(0);
+                let in_reach = self.human_chess_in_reach();
+                let ccmd = pack_village_chess_cmd(2, 0, 0, 0);
+                self.step_vm_village_ext(
+                    0,
+                    0,
+                    DEFAULT_TOKEN_INTENSITY_MJ as u8,
+                    255,
+                    [0, 0, 0],
+                    0,
+                    ccmd,
+                    0,
+                )
+                .map_err(ApiError::BadRequest)?;
+                let moves_after = self.vm.read_field::<i32>("chess_moves_applied", 0).unwrap_or(0);
+                let executed = moves_after > moves_before;
+                if executed {
+                    self.last_chess_move_notation = Some("human: reset_board_from_tray".to_string());
+                }
+                let reason = if executed {
+                    None
+                } else if !in_reach {
+                    Some("human_out_of_reach_or_blocked_by_wall".to_string())
+                } else {
+                    Some("reset_rejected".to_string())
+                };
+                let state = self.build_chess_state_dto()?;
+                Ok(ChessActionResponse {
+                    ok: true,
+                    executed,
+                    action: "reset".to_string(),
+                    actor: "human".to_string(),
+                    from_square: None,
+                    to_square: None,
+                    captured_piece: None,
+                    reason,
+                    resident_mind_energy_mj: None,
+                    state,
+                })
+            }
+            "place_from_tray" => {
+                let pid = req.piece_id.ok_or_else(|| {
+                    ApiError::BadRequest("place_from_tray requires piece_id (0..31)".to_string())
+                })?;
+                if pid >= 32 {
+                    return Err(ApiError::BadRequest(format!(
+                        "piece_id {pid} out of range (expected 0..31)"
+                    )));
+                }
+                let to_s = req.to.as_deref().ok_or_else(|| {
+                    ApiError::BadRequest("place_from_tray requires 'to' square".to_string())
+                })?;
+                let dst_sq = parse_chess_square(to_s).ok_or_else(|| {
+                    ApiError::BadRequest(format!("invalid destination square '{to_s}'"))
+                })?;
+                let moves_before = self.vm.read_field::<i32>("chess_moves_applied", 0).unwrap_or(0);
+                let ccmd = pack_village_chess_cmd(3, pid as u8, dst_sq, 0);
+                self.step_vm_village_ext(
+                    0,
+                    0,
+                    DEFAULT_TOKEN_INTENSITY_MJ as u8,
+                    255,
+                    [0, 0, 0],
+                    0,
+                    ccmd,
+                    0,
+                )
+                .map_err(ApiError::BadRequest)?;
+                let moves_after = self.vm.read_field::<i32>("chess_moves_applied", 0).unwrap_or(0);
+                let executed = moves_after > moves_before;
+                let to_fmt = format_chess_square(dst_sq);
+                if executed {
+                    self.last_chess_move_notation = Some(format!("human: tray[{pid}] -> {to_fmt}"));
+                }
+                let reason = if executed {
+                    None
+                } else {
+                    Some("tray_piece_unavailable_or_destination_occupied_or_out_of_reach".to_string())
+                };
+                let state = self.build_chess_state_dto()?;
+                Ok(ChessActionResponse {
+                    ok: true,
+                    executed,
+                    action: "place_from_tray".to_string(),
+                    actor: "human".to_string(),
+                    from_square: Some(format!("tray[{pid}]")),
+                    to_square: Some(to_fmt),
+                    captured_piece: None,
+                    reason,
+                    resident_mind_energy_mj: None,
+                    state,
+                })
+            }
+            "turn" => {
+                let res_id = req.resident_id.unwrap_or(0);
+                let idx = self
+                    .residents
+                    .iter()
+                    .position(|r| r.spec.resident_id == res_id)
+                    .ok_or_else(|| ApiError::BadRequest(format!("unknown resident_id {res_id}")))?;
+                let actor_name = self.residents[idx].resident.name().to_string();
+                let (src_sq, dst_sq, mind_energy_mj, can_see_and_reach) =
+                    self.choose_resident_chess_move(idx);
+                let squares_before = self.read_chess_squares();
+                let dst_kind = squares_before[usize::from(dst_sq)];
+                let moves_before = self.vm.read_field::<i32>("chess_moves_applied", 0).unwrap_or(0);
+
+                // Submit physical grasp-and-place via compiled `VillageDialogue.Wrela` (`actor = 1..3`)!
+                // Even if occluded/out-of-reach, the VM enforces physical reach fail-closed.
+                let ccmd = pack_village_chess_cmd(1, src_sq, dst_sq, (idx as u8) + 1);
+                self.step_vm_village_ext(
+                    0,
+                    0,
+                    DEFAULT_TOKEN_INTENSITY_MJ as u8,
+                    255,
+                    [0, 0, 0],
+                    0,
+                    ccmd,
+                    0,
+                )
+                .map_err(ApiError::BadRequest)?;
+
+                let moves_after = self.vm.read_field::<i32>("chess_moves_applied", 0).unwrap_or(0);
+                let executed = moves_after > moves_before;
+                let from_fmt = format_chess_square(src_sq);
+                let to_fmt = format_chess_square(dst_sq);
+                let captured = if executed && dst_kind > 0 {
+                    Some(chess_piece_symbol(dst_kind).to_string())
+                } else {
+                    None
+                };
+                let reason = if executed {
+                    let note = match captured.as_deref() {
+                        Some(cap) => format!("{actor_name}: {from_fmt} -> {to_fmt} (capture {cap})"),
+                        None => format!("{actor_name}: {from_fmt} -> {to_fmt}"),
+                    };
+                    self.last_chess_move_notation = Some(note);
+                    None
+                } else if !can_see_and_reach {
+                    Some("resident_occluded_or_out_of_reach".to_string())
+                } else {
+                    Some("resident_move_precondition_failed".to_string())
+                };
+                let state = self.build_chess_state_dto()?;
+                Ok(ChessActionResponse {
+                    ok: true,
+                    executed,
+                    action: "turn".to_string(),
+                    actor: actor_name,
+                    from_square: Some(from_fmt),
+                    to_square: Some(to_fmt),
+                    captured_piece: captured,
+                    reason,
+                    resident_mind_energy_mj: Some(mind_energy_mj),
+                    state,
+                })
+            }
+            other => Err(ApiError::BadRequest(format!(
+                "unknown chess action '{other}' (expected state|move|turn|reset|place_from_tray)"
+            ))),
+        }
+    }
+
+    fn get_library_catalog(&self) -> Result<LibraryCatalogDto, ApiError> {
+        let volumes: Vec<LibraryVolumeDto> = self
+            .library_manifest
+            .entries
+            .iter()
+            .map(|e| LibraryVolumeDto {
+                volume_id: e.volume_id,
+                vm_shelf_vol_id: shelf_address_to_vm_vol_id(
+                    e.address.zone,
+                    e.address.aisle,
+                    e.address.shelf,
+                    e.address.slot,
+                ),
+                title: e.title.clone(),
+                stage: e.stage as u8,
+                stage_label: curriculum_stage_label(e.stage).to_string(),
+                zone: e.address.zone,
+                sealed: e.address.zone == SEALED_EVAL_ZONE,
+                license_spdx: e.license.spdx_id().to_string(),
+                source_collection: e.source_collection.clone(),
+                page_count: e.page_count,
+                glyph_word: e.glyph_word,
+                content_sha256: e.content_sha256.clone(),
+            })
+            .collect();
+        let e4 = &self.library_manifest.e4_receipt;
+        Ok(LibraryCatalogDto {
+            ok: true,
+            tick: self.current_tick(),
+            rulebook_volume_id: 2,
+            zone15_sealed: true,
+            e4_receipt: LibraryE4ReceiptDto {
+                open_volume_count: e4.open_volume_count,
+                zone15_volume_count: e4.zone15_volume_count,
+                open_windows_indexed: e4.open_windows_indexed,
+                zone15_windows_checked: e4.zone15_windows_checked,
+                intersecting_windows: e4.intersecting_windows,
+                manifest_sha256: self.library_manifest.manifest_sha256.clone(),
+            },
+            stage1_count: self
+                .library_manifest
+                .stage_count(CurriculumStage::Stage1PrimersLexicon),
+            stage2_count: self
+                .library_manifest
+                .stage_count(CurriculumStage::Stage2SimpleWikiOpenTextbooks),
+            stage3_count: self
+                .library_manifest
+                .stage_count(CurriculumStage::Stage3FullKnowledgeClassics),
+            sealed_count: self
+                .library_manifest
+                .stage_count(CurriculumStage::SealedEvalZone15),
+            pager_resident_bytes: self.library_pager.resident_bytes(),
+            pager_slab_reads: self.library_pager.slab_reads,
+            pager_cache_hits: self.library_pager.cache_hits,
+            volumes,
+        })
+    }
+
+    fn read_library(&mut self, req: LibraryReadRequest) -> Result<LibraryReadResponse, ApiError> {
+        if !self.vm_has_village_channels || !abi_has_channel(&self.abi_meta, "library_cmd") {
+            return Err(ApiError::BadRequest(
+                "mounted cartridge does not expose @input library_cmd".to_string(),
+            ));
+        }
+        let is_rulebook = req.rulebook.unwrap_or(false);
+        let vol_id = if is_rulebook { 2 } else { req.volume_id };
+        let page = req.page.unwrap_or(0);
+        let read_aloud = req.read_aloud.unwrap_or(true);
+
+        // Fail-closed E4 Zone 15 enforcement across BOTH `LibraryPager` AND compiled `VillageDialogue.Wrela`!
+        let catalog_is_zone15 = self
+            .library_manifest
+            .find(vol_id)
+            .is_some_and(|e| e.address.zone == SEALED_EVAL_ZONE);
+        if vol_id >= 9600 || catalog_is_zone15 {
+            let vm_vol_id = if vol_id >= 9600 {
+                vol_id.min(10_239)
+            } else {
+                9600
+            };
+            let lcmd = pack_village_library_cmd(1, vm_vol_id, page, true, false);
+            let _ = self.step_vm_village_ext(
+                0,
+                0,
+                DEFAULT_TOKEN_INTENSITY_MJ as u8,
+                255,
+                [0, 0, 0x1357_2468],
+                0,
+                0,
+                lcmd,
+            );
+            // Verify LibraryPager also rejects sealed Zone 15 when volume is in catalog.
+            if catalog_is_zone15 {
+                let _ = self
+                    .library_pager
+                    .read_page(vol_id, page, &self.library_store);
+            }
+            return Err(ApiError::Forbidden(format!(
+                "Zone 15 sealed evaluation wing denied fail-closed for volume {vol_id} (E4 isolation active)"
+            )));
+        }
+
+        let entry = self
+            .library_manifest
+            .find(vol_id)
+            .cloned()
+            .ok_or_else(|| ApiError::BadRequest(format!("unknown library volume_id {vol_id}")))?;
+        if !entry.license.is_open_admitted() {
+            return Err(ApiError::Forbidden(format!(
+                "volume {vol_id} rejected: non-open license {}",
+                entry.license.spdx_id()
+            )));
+        }
+        let text = self
+            .library_pager
+            .read_page(vol_id, page, &self.library_store)
+            .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+
+        let vm_shelf_vol_id = shelf_address_to_vm_vol_id(
+            entry.address.zone,
+            entry.address.aisle,
+            entry.address.shelf,
+            entry.address.slot,
+        );
+        let lib_op = if is_rulebook { 2u8 } else { 1u8 };
+        let lcmd = pack_village_library_cmd(lib_op, vm_shelf_vol_id, page, true, false);
+        self.step_vm_village_ext(
+            0,
+            0,
+            DEFAULT_TOKEN_INTENSITY_MJ as u8,
+            255,
+            [0, 0, entry.glyph_word],
+            0,
+            0,
+            lcmd,
+        )
+        .map_err(ApiError::BadRequest)?;
+
+        // Capture per-resident ShelfBrick optics & `policy blanket(a)` PredLang/Socratic telemetry
+        // immediately after the physical library_cmd tick!
+        let mut shelf_obs: Vec<(i32, i32, bool, i32)> = Vec::with_capacity(self.residents.len());
+        for idx in 0..self.residents.len() {
+            let obs_glyph = self
+                .vm
+                .read_field::<i32>("obs_library_glyph", idx)
+                .unwrap_or(0);
+            let obs_zone = self
+                .vm
+                .read_field::<i32>("obs_library_zone", idx)
+                .unwrap_or(-1);
+            let draft_grounded = self
+                .vm
+                .read_field::<i32>("mind_draft_grounded", idx)
+                .unwrap_or(0)
+                != 0;
+            let socratic_chord = self
+                .vm
+                .read_field::<i32>("mind_socratic_chord", idx)
+                .unwrap_or(0);
+            shelf_obs.push((obs_glyph, obs_zone, draft_grounded, socratic_chord));
+        }
+
+        // Optionally read 3 salient page tokens aloud through physical inverse-square acoustics
+        // so residents within earshot physically hear & ground the page vocabulary!
+        let aloud_words = if read_aloud {
+            extract_read_aloud_tokens(&text, 3)
+        } else {
+            Vec::new()
+        };
+        let mut resident_heard: Vec<Vec<String>> = vec![Vec::new(); self.residents.len()];
+        let mut resident_replies: Vec<String> = vec![String::new(); self.residents.len()];
+        let mut tokens_read_aloud = Vec::new();
+        if !aloud_words.is_empty() {
+            let required_mj = UTTERANCE_INIT_HEAT_MJ
+                + (aloud_words.len() as u64)
+                    * (TOKEN_ARTICULATION_HEAT_MJ + u64::from(DEFAULT_TOKEN_INTENSITY_MJ));
+            if self.speaker_ledger_dto().available_mj >= required_mj {
+                let mut tok_ids = [0i32; 3];
+                for (i, w) in aloud_words.iter().take(3).enumerate() {
+                    tok_ids[i] = self.intern_symbol(w);
+                }
+                self.step_vm_human(
+                    aloud_words.len() as u8,
+                    DEFAULT_TOKEN_INTENSITY_MJ as u8,
+                    255,
+                    tok_ids,
+                )
+                .map_err(ApiError::BadRequest)?;
+                tokens_read_aloud = aloud_words.clone();
+                for idx in 0..self.residents.len() {
+                    let (turn, _) = self.build_sensory_turn_for_resident(
+                        idx,
+                        self.human_pose.position_mm,
+                        &aloud_words,
+                        DEFAULT_TOKEN_INTENSITY_MJ,
+                        None,
+                    );
+                    let heard_syms: Vec<String> = turn
+                        .acoustic_arrival
+                        .received_tokens
+                        .iter()
+                        .map(|t| t.token.symbol.clone())
+                        .collect();
+                    let resp = self.residents[idx].resident.observe_and_respond(&turn);
+                    self.residents[idx].last_heard_count = heard_syms.len();
+                    if !resp.utterance_tokens.is_empty() {
+                        let tr = resp
+                            .utterance_tokens
+                            .iter()
+                            .map(|t| t.symbol.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        let dtos: Vec<TokenDto> =
+                            resp.utterance_tokens.iter().map(Self::token_dto).collect();
+                        self.residents[idx].last_utterance = tr.clone();
+                        self.residents[idx].last_tokens = dtos;
+                        resident_replies[idx] = tr;
+                    }
+                    resident_heard[idx] = heard_syms;
+                }
+            }
+        }
+
+        let mut resident_reads = Vec::with_capacity(self.residents.len());
+        for (idx, slot) in self.residents.iter().enumerate() {
+            let (obs_glyph, obs_zone, draft_grounded, socratic_chord) = shelf_obs[idx];
+            resident_reads.push(LibraryResidentReadDto {
+                resident_id: slot.spec.resident_id,
+                resident_name: slot.resident.name().to_string(),
+                obs_library_glyph: obs_glyph,
+                obs_library_zone: obs_zone,
+                shelf_visible: obs_glyph != 0,
+                mind_draft_grounded: draft_grounded,
+                mind_socratic_chord: socratic_chord,
+                heard_words: resident_heard[idx].clone(),
+                response_transcript: resident_replies[idx].clone(),
+            });
+        }
+
+        Ok(LibraryReadResponse {
+            ok: true,
+            tick: self.current_tick(),
+            volume_id: entry.volume_id,
+            vm_shelf_vol_id,
+            title: entry.title,
+            stage: entry.stage as u8,
+            zone: entry.address.zone,
+            license_spdx: entry.license.spdx_id().to_string(),
+            page,
+            page_count: entry.page_count,
+            glyph_word: entry.glyph_word,
+            content_sha256: entry.content_sha256,
+            text,
+            tokens_read_aloud,
+            resident_reads,
+            human_energy_ledger: self.speaker_ledger_dto(),
         })
     }
 }
