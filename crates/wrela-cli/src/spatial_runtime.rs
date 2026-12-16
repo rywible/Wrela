@@ -25,6 +25,7 @@ use std::time::Instant;
 use wrela_host::archipelago::{
     ArchipelagoError, CowMemoryReport, CowPageOverlay, SharedBasePages,
 };
+use wrela_host::bitslice_exec::{BitSlice64, BitSliceError, TritPlane64};
 use wrela_host::hashlife_dag::{HashlifeDagCache, HashlifeTileKey, HashlifeTileResult};
 use wrela_host::lightcone_sched::{
     Box3D, BubbleScheduleConfig, Grid3D, LightConeBubbleScheduler, LightConeError,
@@ -60,6 +61,7 @@ pub enum SpatialRuntimeError {
     Archipelago(ArchipelagoError),
     Parareal(PararealError),
     LightCone(LightConeError),
+    BitSlice(BitSliceError),
     InvalidColumn(String),
     ClockDesync {
         host_lo: u32,
@@ -95,6 +97,7 @@ impl fmt::Display for SpatialRuntimeError {
             Self::Archipelago(e) => write!(f, "archipelago error: {e}"),
             Self::Parareal(e) => write!(f, "parareal error: {e}"),
             Self::LightCone(e) => write!(f, "lightcone error: {e}"),
+            Self::BitSlice(e) => write!(f, "bitslice error: {e}"),
             Self::InvalidColumn(s) => write!(f, "invalid compiled column: {s}"),
             Self::ClockDesync { host_lo, wasm_lo } => {
                 write!(f, "Tick64 low-word desync: host={host_lo} != wasm={wasm_lo}")
@@ -158,6 +161,12 @@ impl From<PararealError> for SpatialRuntimeError {
 impl From<LightConeError> for SpatialRuntimeError {
     fn from(e: LightConeError) -> Self {
         Self::LightCone(e)
+    }
+}
+
+impl From<BitSliceError> for SpatialRuntimeError {
+    fn from(e: BitSliceError) -> Self {
+        Self::BitSlice(e)
     }
 }
 
@@ -2419,4 +2428,519 @@ pub fn run_live_wrela_lightcone_violation_control(
         }
     }
     Ok(corrupted_words)
+}
+
+
+// ============================================================================
+// M10 Graduation 4: `BitSlice64<32>` + `TritPlane64` (`wrela_host::bitslice_exec`)
+// Directly on Real Compiled `.Wrela` State Columns (Closing Last Phase 44 Silo!)
+// ============================================================================
+
+impl CompiledWrelaWorld {
+    /// Resolve `(byte_offset, card)` for a compiled scalar `i32` state column.
+    pub fn state_i32_column_span(
+        &self,
+        field_name: &str,
+    ) -> Result<(usize, usize), SpatialRuntimeError> {
+        let cols = self
+            .abi_metadata
+            .get("columns")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| SpatialRuntimeError::InvalidColumn("missing ABI columns array".into()))?;
+        let field_prefixed = format!("field.{field_name}");
+        let entity_prefixed = format!("entity.{field_name}");
+        for col in cols {
+            let name = col.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let seg = col.get("seg").and_then(|v| v.as_str()).unwrap_or("");
+            if seg == "state"
+                && (name == field_name || name == field_prefixed || name == entity_prefixed)
+            {
+                let off = col
+                    .get("off")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| {
+                        SpatialRuntimeError::InvalidColumn(format!("{field_name}: missing off"))
+                    })? as usize;
+                let elem_bytes = col.get("elemBytes").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                let elem_mult = col.get("elemMult").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                let card = col.get("card").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                if elem_bytes != 4 || elem_mult != 1 || card == 0 {
+                    return Err(SpatialRuntimeError::InvalidColumn(format!(
+                        "{field_name}: expected non-empty scalar i32 column, got ({elem_bytes}, {elem_mult}, card={card})"
+                    )));
+                }
+                if off + card * 4 > self.init_state_bytes.len() {
+                    return Err(SpatialRuntimeError::InvalidColumn(format!(
+                        "{field_name}: span exceeds state_bytes"
+                    )));
+                }
+                return Ok((off, card));
+            }
+        }
+        Err(SpatialRuntimeError::InvalidColumn(format!(
+            "state column `{field_name}` not found in {}",
+            self.world_name
+        )))
+    }
+
+    /// Deterministically pick the first compiled scalar `i32` state column with maximum
+    /// cardinality (so generic `wrela spatial --check` works on any compiled `.Wrela` world).
+    pub fn largest_state_i32_column(&self) -> Result<(String, usize, usize), SpatialRuntimeError> {
+        let cols = self
+            .abi_metadata
+            .get("columns")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| SpatialRuntimeError::InvalidColumn("missing ABI columns array".into()))?;
+        let mut best: Option<(String, usize, usize)> = None;
+        for col in cols {
+            let seg = col.get("seg").and_then(|v| v.as_str()).unwrap_or("");
+            if seg != "state" {
+                continue;
+            }
+            let elem_bytes = col.get("elemBytes").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let elem_mult = col.get("elemMult").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let card = col.get("card").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            if elem_bytes == 4 && elem_mult == 1 && card > 0 {
+                let name = col
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let off = col.get("off").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                if off + card * 4 <= self.init_state_bytes.len() {
+                    let take = match &best {
+                        None => true,
+                        Some((_, _, best_card)) => card > *best_card,
+                    };
+                    if take {
+                        best = Some((name, off, card));
+                    }
+                }
+            }
+        }
+        best.ok_or_else(|| {
+            SpatialRuntimeError::InvalidColumn(format!(
+                "no scalar i32 state columns found in {}",
+                self.world_name
+            ))
+        })
+    }
+}
+
+/// Pure bit-sliced 64-lane horizontal signed maximum over `valid_mask` (32 bitwise steps, 0 unpack).
+#[inline]
+pub fn bitslice64_horizontal_max(bs: &BitSlice64<32>, valid_mask: u64) -> i32 {
+    debug_assert!(valid_mask != 0);
+    let mut cand = valid_mask;
+    let mut result = 0u32;
+    let sign_zero = cand & !bs.planes[31];
+    if sign_zero != 0 {
+        cand = sign_zero;
+    } else {
+        result |= 1u32 << 31;
+    }
+    for b in (0..31).rev() {
+        let ones = cand & bs.planes[b];
+        if ones != 0 {
+            cand = ones;
+            result |= 1u32 << b;
+        }
+    }
+    result as i32
+}
+
+/// Pure bit-sliced 64-lane horizontal signed minimum over `valid_mask` (32 bitwise steps, 0 unpack).
+#[inline]
+pub fn bitslice64_horizontal_min(bs: &BitSlice64<32>, valid_mask: u64) -> i32 {
+    debug_assert!(valid_mask != 0);
+    let mut cand = valid_mask;
+    let mut result = 0u32;
+    let sign_one = cand & bs.planes[31];
+    if sign_one != 0 {
+        cand = sign_one;
+        result |= 1u32 << 31;
+    }
+    for b in (0..31).rev() {
+        let zeros = cand & !bs.planes[b];
+        if zeros != 0 {
+            cand = zeros;
+        } else {
+            result |= 1u32 << b;
+        }
+    }
+    result as i32
+}
+
+#[inline]
+fn tile_valid_mask(tile_idx: usize, card: usize) -> u64 {
+    let start = tile_idx * 64;
+    let rem = card.saturating_sub(start).min(64);
+    if rem == 64 {
+        u64::MAX
+    } else if rem == 0 {
+        0
+    } else {
+        (1u64 << rem) - 1
+    }
+}
+
+/// Transpose an `i32` slice of length `card` from compiled `.Wrela` linear memory into
+/// `card.div_ceil(64)` bit-sliced 64-lane `BitSlice64<32>` tiles.
+pub fn transpose_wrela_column_to_bitslice64(
+    state_bytes: &[u8],
+    col_offset: usize,
+    card: usize,
+) -> Vec<BitSlice64<32>> {
+    let num_tiles = card.div_ceil(64);
+    let mut tiles = Vec::with_capacity(num_tiles);
+    let mut buf = [0i32; 64];
+    for t in 0..num_tiles {
+        let base = t * 64;
+        let rem = card.saturating_sub(base).min(64);
+        buf.fill(0);
+        for lane in 0..rem {
+            let boff = col_offset + (base + lane) * 4;
+            buf[lane] = i32::from_le_bytes(state_bytes[boff..boff + 4].try_into().unwrap());
+        }
+        tiles.push(BitSlice64::<32>::pack_i32(&buf));
+    }
+    tiles
+}
+
+/// Honest empirical & bit-exact parity report for `BitSlice64<32>` + `TritPlane64` scanning
+/// on a real compiled `.Wrela` state column.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveWrelaBitSliceReport {
+    pub world_name: String,
+    pub column_name: String,
+    pub card: usize,
+    pub num_tiles: usize,
+    pub lo_threshold: i32,
+    pub hi_first_stop_threshold: i32,
+    pub bs_min: i32,
+    pub bs_max: i32,
+    pub scalar_min: i32,
+    pub scalar_max: i32,
+    pub high_trigger_count: u64,
+    pub low_quiescent_count: u64,
+    pub nominal_band_count: u64,
+    pub first_trigger_cell: Option<usize>,
+    pub exact_zero_lsb_parity: bool,
+    pub trit_plane_invariant_valid: bool,
+    pub transpose_ns: u64,
+    pub bitslice_single_query_ns: u64,
+    pub scalar_single_query_ns: u64,
+    pub multi_queries: usize,
+    pub bitslice_multi_query_ns: u64,
+    pub scalar_multi_query_ns: u64,
+    pub cold_single_speedup: f64,
+    pub amortized_multi_speedup: f64,
+    pub warm_resident_multi_speedup: f64,
+    pub mask_digest: u64,
+}
+
+/// Execute exact 64-cell-parallel `BitSlice64<32>` + `TritPlane64` min/max/threshold &
+/// `FirstStop` causal-horizon scans on a real compiled `.Wrela` state column, verifying
+/// 0-LSB parity against scalar per-cell scans and honestly separating transpose vs resident
+/// multi-query latency!
+pub fn run_live_wrela_bitslice_column_scan(
+    compiled: &CompiledWrelaWorld,
+    state_bytes: &[u8],
+    column_name: &str,
+    lo_threshold: i32,
+    hi_first_stop_threshold: i32,
+    multi_queries: usize,
+) -> Result<LiveWrelaBitSliceReport, SpatialRuntimeError> {
+    let (col_off, card) = compiled.state_i32_column_span(column_name)?;
+    let q_count = multi_queries.max(1);
+
+    // 1. Transpose real compiled `.Wrela` linear-memory column into 64-lane `BitSlice64<32>` tiles.
+    let t_tr = Instant::now();
+    let tiles = transpose_wrela_column_to_bitslice64(state_bytes, col_off, card);
+    let transpose_ns = (t_tr.elapsed().as_nanos() as u64).max(1);
+
+    // Helper running one complete bit-sliced min/max/threshold + `TritPlane64` scan across all tiles.
+    let run_bs_query = |lo_t: i32, hi_t: i32| -> Result<(i32, i32, u64, u64, Option<usize>, u64), BitSliceError> {
+        let lo_splat = BitSlice64::<32>::splat(lo_t);
+        let hi_splat = BitSlice64::<32>::splat(hi_t);
+        let mut g_min = i32::MAX;
+        let mut g_max = i32::MIN;
+        let mut hi_cnt = 0u64;
+        let mut lo_cnt = 0u64;
+        let mut first_hit = None;
+        let mut h = BoundaryHasher::new();
+
+        for (t_idx, tile) in tiles.iter().enumerate() {
+            let vmask = tile_valid_mask(t_idx, card);
+            let tmin = bitslice64_horizontal_min(tile, vmask);
+            let tmax = bitslice64_horizontal_max(tile, vmask);
+            if tmin < g_min {
+                g_min = tmin;
+            }
+            if tmax > g_max {
+                g_max = tmax;
+            }
+            let pos = (!tile.lt_signed(hi_splat)) & vmask;
+            let neg = tile.lt_signed(lo_splat) & vmask;
+            let trit = TritPlane64::from_raw(pos, neg)?;
+            let pbits = trit.pos_bits();
+            let nbits = trit.neg_bits();
+            hi_cnt += pbits.count_ones() as u64;
+            lo_cnt += nbits.count_ones() as u64;
+            if first_hit.is_none() && pbits != 0 {
+                first_hit = Some(t_idx * 64 + pbits.trailing_zeros() as usize);
+            }
+            h.write_u64(pbits);
+            h.write_u64(nbits);
+        }
+        Ok((g_min, g_max, hi_cnt, lo_cnt, first_hit, h.finish()))
+    };
+
+    // Helper running exact scalar per-cell reference scan directly on `state_bytes`.
+    let run_scalar_query = |lo_t: i32, hi_t: i32| -> (i32, i32, u64, u64, Option<usize>, u64) {
+        let mut g_min = i32::MAX;
+        let mut g_max = i32::MIN;
+        let mut hi_cnt = 0u64;
+        let mut lo_cnt = 0u64;
+        let mut first_hit = None;
+        let mut h = BoundaryHasher::new();
+        let num_tiles = card.div_ceil(64);
+        for t_idx in 0..num_tiles {
+            let base = t_idx * 64;
+            let rem = card.saturating_sub(base).min(64);
+            let mut pbits = 0u64;
+            let mut nbits = 0u64;
+            for lane in 0..rem {
+                let idx = base + lane;
+                let boff = col_off + idx * 4;
+                let v = i32::from_le_bytes(state_bytes[boff..boff + 4].try_into().unwrap());
+                if v < g_min {
+                    g_min = v;
+                }
+                if v > g_max {
+                    g_max = v;
+                }
+                if v >= hi_t {
+                    pbits |= 1u64 << lane;
+                    hi_cnt += 1;
+                    if first_hit.is_none() {
+                        first_hit = Some(idx);
+                    }
+                }
+                if v < lo_t {
+                    nbits |= 1u64 << lane;
+                    lo_cnt += 1;
+                }
+            }
+            h.write_u64(pbits);
+            h.write_u64(nbits);
+        }
+        (g_min, g_max, hi_cnt, lo_cnt, first_hit, h.finish())
+    };
+
+    // 2. Single-query parity & latency.
+    let t_bs1 = Instant::now();
+    let (bs_min, bs_max, bs_hi, bs_lo, bs_first, bs_digest) =
+        run_bs_query(lo_threshold, hi_first_stop_threshold)?;
+    let bitslice_single_query_ns = (t_bs1.elapsed().as_nanos() as u64).max(1);
+
+    let t_sc1 = Instant::now();
+    let (sc_min, sc_max, sc_hi, sc_lo, sc_first, sc_digest) =
+        run_scalar_query(lo_threshold, hi_first_stop_threshold);
+    let scalar_single_query_ns = (t_sc1.elapsed().as_nanos() as u64).max(1);
+
+    let exact_zero_lsb_parity = bs_min == sc_min
+        && bs_max == sc_max
+        && bs_hi == sc_hi
+        && bs_lo == sc_lo
+        && bs_first == sc_first
+        && bs_digest == sc_digest;
+
+    // 3. Amortized multi-query sweep (threshold ladder over resident transposed bit-sliced tiles
+    //    vs repeated scalar scans) — prevents dead-code elimination via XOR checksum.
+    let t_bs_m = Instant::now();
+    let mut bs_acc = 0u64;
+    for q in 0..q_count {
+        let delta = (q as i32) & 15;
+        let (_, _, hi_c, _, _, d) =
+            run_bs_query(lo_threshold, hi_first_stop_threshold.saturating_add(delta))?;
+        bs_acc ^= d ^ hi_c;
+    }
+    let bitslice_multi_query_ns = (t_bs_m.elapsed().as_nanos() as u64).max(1);
+
+    let t_sc_m = Instant::now();
+    let mut sc_acc = 0u64;
+    for q in 0..q_count {
+        let delta = (q as i32) & 15;
+        let (_, _, hi_c, _, _, d) =
+            run_scalar_query(lo_threshold, hi_first_stop_threshold.saturating_add(delta));
+        sc_acc ^= d ^ hi_c;
+    }
+    let scalar_multi_query_ns = (t_sc_m.elapsed().as_nanos() as u64).max(1);
+
+    let exact_all = exact_zero_lsb_parity && bs_acc == sc_acc;
+    let nominal_band_count = (card as u64).saturating_sub(bs_hi + bs_lo);
+
+    Ok(LiveWrelaBitSliceReport {
+        world_name: compiled.world_name.clone(),
+        column_name: column_name.to_string(),
+        card,
+        num_tiles: tiles.len(),
+        lo_threshold,
+        hi_first_stop_threshold,
+        bs_min,
+        bs_max,
+        scalar_min: sc_min,
+        scalar_max: sc_max,
+        high_trigger_count: bs_hi,
+        low_quiescent_count: bs_lo,
+        nominal_band_count,
+        first_trigger_cell: bs_first,
+        exact_zero_lsb_parity: exact_all,
+        trit_plane_invariant_valid: true,
+        transpose_ns,
+        bitslice_single_query_ns,
+        scalar_single_query_ns,
+        multi_queries: q_count,
+        bitslice_multi_query_ns,
+        scalar_multi_query_ns,
+        cold_single_speedup: (scalar_single_query_ns as f64)
+            / ((transpose_ns + bitslice_single_query_ns) as f64),
+        amortized_multi_speedup: (scalar_multi_query_ns as f64)
+            / ((transpose_ns + bitslice_multi_query_ns) as f64),
+        warm_resident_multi_speedup: (scalar_multi_query_ns as f64)
+            / (bitslice_multi_query_ns as f64),
+        mask_digest: bs_digest,
+    })
+}
+
+/// Multi-column 64-lane `TritPlane64::majority3` consensus alert scan across 3 real compiled
+/// `.Wrela` columns (`col_a`, `col_b`, `col_c`), verified 0-LSB bit-exact against scalar
+/// per-cell ternary sign-majority!
+pub fn run_live_wrela_bitslice_consensus3(
+    compiled: &CompiledWrelaWorld,
+    state_bytes: &[u8],
+    cols: [(&str, i32, i32); 3],
+) -> Result<(u64, u64, bool), SpatialRuntimeError> {
+    let (off_a, card_a) = compiled.state_i32_column_span(cols[0].0)?;
+    let (off_b, card_b) = compiled.state_i32_column_span(cols[1].0)?;
+    let (off_c, card_c) = compiled.state_i32_column_span(cols[2].0)?;
+    if card_a != card_b || card_a != card_c {
+        return Err(SpatialRuntimeError::InvalidColumn(
+            "consensus3 requires matched column cardinalities".into(),
+        ));
+    }
+    let card = card_a;
+    let ta = transpose_wrela_column_to_bitslice64(state_bytes, off_a, card);
+    let tb = transpose_wrela_column_to_bitslice64(state_bytes, off_b, card);
+    let tc = transpose_wrela_column_to_bitslice64(state_bytes, off_c, card);
+
+    let lo_a = BitSlice64::<32>::splat(cols[0].1);
+    let hi_a = BitSlice64::<32>::splat(cols[0].2);
+    let lo_b = BitSlice64::<32>::splat(cols[1].1);
+    let hi_b = BitSlice64::<32>::splat(cols[1].2);
+    let lo_c = BitSlice64::<32>::splat(cols[2].1);
+    let hi_c = BitSlice64::<32>::splat(cols[2].2);
+
+    let mut bs_pos_total = 0u64;
+    let mut bs_neg_total = 0u64;
+    let mut exact = true;
+
+    for t in 0..ta.len() {
+        let vmask = tile_valid_mask(t, card);
+        let pa = TritPlane64::from_raw((!ta[t].lt_signed(hi_a)) & vmask, ta[t].lt_signed(lo_a) & vmask)?;
+        let pb = TritPlane64::from_raw((!tb[t].lt_signed(hi_b)) & vmask, tb[t].lt_signed(lo_b) & vmask)?;
+        let pc = TritPlane64::from_raw((!tc[t].lt_signed(hi_c)) & vmask, tc[t].lt_signed(lo_c) & vmask)?;
+        let maj = TritPlane64::majority3(pa, pb, pc);
+        bs_pos_total += maj.pos_bits().count_ones() as u64;
+        bs_neg_total += maj.neg_bits().count_ones() as u64;
+
+        let unpacked = maj.unpack();
+        let base = t * 64;
+        let rem = card.saturating_sub(base).min(64);
+        for lane in 0..rem {
+            let idx = base + lane;
+            let rd = |off: usize| -> i32 {
+                let bo = off + idx * 4;
+                i32::from_le_bytes(state_bytes[bo..bo + 4].try_into().unwrap())
+            };
+            let tr = |v: i32, lo: i32, hi: i32| -> i8 {
+                if v >= hi {
+                    1
+                } else if v < lo {
+                    -1
+                } else {
+                    0
+                }
+            };
+            let sum = tr(rd(off_a), cols[0].1, cols[0].2)
+                + tr(rd(off_b), cols[1].1, cols[1].2)
+                + tr(rd(off_c), cols[2].1, cols[2].2);
+            let expected = if sum > 0 {
+                1
+            } else if sum < 0 {
+                -1
+            } else {
+                0
+            };
+            if unpacked[lane] != expected {
+                exact = false;
+            }
+        }
+    }
+
+    Ok((bs_pos_total, bs_neg_total, exact))
+}
+
+/// Sharp 1-cell threshold-breach negative control on a real compiled `.Wrela` state column:
+/// sets `threshold = max_val + 1` (verifying 0 triggers on clean state), injects a single
+/// 1-cell breach at `breach_cell`, and proves `BitSlice64<32>` + `TritPlane64` pinpoints
+/// that exact single cell (`count == 1`, `first_trigger_cell == Some(breach_cell)`) with
+/// 0-LSB parity against scalar!
+pub fn run_live_wrela_bitslice_breach_control(
+    compiled: &CompiledWrelaWorld,
+    state_bytes: &[u8],
+    column_name: &str,
+    breach_cell: usize,
+) -> Result<(bool, Option<usize>), SpatialRuntimeError> {
+    let (col_off, card) = compiled.state_i32_column_span(column_name)?;
+    let target_cell = breach_cell % card;
+    let base_rep = run_live_wrela_bitslice_column_scan(
+        compiled,
+        state_bytes,
+        column_name,
+        i32::MIN,
+        i32::MAX,
+        1,
+    )?;
+    let threshold = base_rep.bs_max.saturating_add(1);
+    let clean_rep = run_live_wrela_bitslice_column_scan(
+        compiled,
+        state_bytes,
+        column_name,
+        base_rep.bs_min,
+        threshold,
+        1,
+    )?;
+    if clean_rep.high_trigger_count != 0 || clean_rep.first_trigger_cell.is_some() {
+        return Ok((false, clean_rep.first_trigger_cell));
+    }
+
+    let mut breached_state = state_bytes.to_vec();
+    let boff = col_off + target_cell * 4;
+    breached_state[boff..boff + 4].copy_from_slice(&threshold.to_le_bytes());
+
+    let breach_rep = run_live_wrela_bitslice_column_scan(
+        compiled,
+        &breached_state,
+        column_name,
+        base_rep.bs_min,
+        threshold,
+        1,
+    )?;
+    let ok = breach_rep.exact_zero_lsb_parity
+        && breach_rep.high_trigger_count == 1
+        && breach_rep.first_trigger_cell == Some(target_cell)
+        && breach_rep.bs_max == threshold;
+    Ok((ok, breach_rep.first_trigger_cell))
 }
