@@ -70,16 +70,20 @@ pub use neural_mill::{
     TOK_MI_NONINVASIVE, TOK_MI_ZERO, TOK_SLOT_0, TOK_SLOT_1,
 };
 pub use causal_discovery::{
-    choose_action_from_forecasts, encode_valley_sensory_packet,
-    encode_valley_sensory_packet_with_latent, entropy_bits_q12, expected_net_work_q12,
+    choose_action_from_forecasts, decode_latent_valley_scroll, encode_latent_valley_scroll,
+    encode_valley_sensory_packet, encode_valley_sensory_packet_with_latent,
+    encode_valley_sensory_packet_with_triple_latent, entropy_bits_q12, expected_net_work_q12,
     nll_bits_q12, outcome_class_from_rpm, predict_agent_mind_v2_with_latent_probs_q12,
-    predict_existing_agent_mind_v2_probs_q12, train_agent_mind_v2_with_latent_on_valley,
+    predict_agent_mind_v2_with_triple_latent_probs_q12, predict_existing_agent_mind_v2_probs_q12,
+    train_agent_mind_v2_with_latent_on_valley, train_agent_mind_v2_with_triple_latent_on_valley,
     train_existing_agent_mind_v2_on_valley, CausalInterventionReport, DiscoveredLatentState,
     DiscoverySearchReport, FixedHistoryPredictor, FixedHistoryState, LatentDiscoveryModel,
     LatentOp, PermittedSensorTick, ReactivePredictor, SensorEpisode, SensorTransition,
     SequentialDiscoveryReport, SequentialLatentDiscoveryModel, SequentialLatentState,
-    ValleyColdCheckpoint, BOS_VALLEY_FORECAST, CMD_GATE_PULSE, CMD_REST, ENERGY_PRICE_G_PER_MJ,
-    OUTCOME_CLASSES, SENSOR_CHANNELS, VALLEY_OUTCOME_TOKENS,
+    TripleDiscoveryReport, TripleLatentDiscoveryModel, TripleLatentState, ValleyColdCheckpoint,
+    BOS_VALLEY_FORECAST, CMD_DRAW_SLATE, CMD_GATE_PULSE, CMD_INSCRIBE_SCROLL, CMD_LIGHTS_OUT,
+    CMD_MOVE_TOKEN, CMD_READ_SCROLL, CMD_REST, ENERGY_PRICE_G_PER_MJ, OUTCOME_CLASSES,
+    SENSOR_CHANNELS, VALLEY_OUTCOME_TOKENS,
 };
 pub use spatial_reasoning::{
     compositional_demo_packets, eval_compositional_spatial_episode, sample_compositional_puzzle,

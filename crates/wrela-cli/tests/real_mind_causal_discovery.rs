@@ -28,15 +28,19 @@
 
 use std::path::PathBuf;
 use wrela_host::real_mind::{
-    choose_action_from_forecasts, encode_valley_sensory_packet,
-    encode_valley_sensory_packet_with_latent, entropy_bits_q12, nll_bits_q12,
+    choose_action_from_forecasts, decode_latent_valley_scroll, encode_latent_valley_scroll,
+    encode_valley_sensory_packet, encode_valley_sensory_packet_with_latent,
+    encode_valley_sensory_packet_with_triple_latent, entropy_bits_q12, nll_bits_q12,
     outcome_class_from_rpm, predict_agent_mind_v2_with_latent_probs_q12,
-    predict_existing_agent_mind_v2_probs_q12, train_agent_mind_v2_with_latent_on_valley,
+    predict_agent_mind_v2_with_triple_latent_probs_q12, predict_existing_agent_mind_v2_probs_q12,
+    train_agent_mind_v2_with_latent_on_valley, train_agent_mind_v2_with_triple_latent_on_valley,
     train_existing_agent_mind_v2_on_valley, BlanketEnforcedResident, CausalInterventionReport,
     DiscoveredLatentState, FixedHistoryPredictor, FixedHistoryState, LatentDiscoveryModel,
     MindConfig, PermittedSensorTick, ReactivePredictor, SensorEpisode, SensorTransition,
-    SequentialLatentDiscoveryModel, SequentialLatentState, ValleyColdCheckpoint, CMD_GATE_PULSE,
-    CMD_REST, ENERGY_PRICE_G_PER_MJ, OUTCOME_CLASSES,
+    SequentialLatentDiscoveryModel, SequentialLatentState, TripleLatentDiscoveryModel,
+    TripleLatentState, ValleyColdCheckpoint, CMD_DRAW_SLATE, CMD_GATE_PULSE, CMD_INSCRIBE_SCROLL,
+    CMD_LIGHTS_OUT, CMD_MOVE_TOKEN, CMD_READ_SCROLL, CMD_REST, ENERGY_PRICE_G_PER_MJ,
+    OUTCOME_CLASSES,
 };
 use wrela_host::{CartridgeManifest, WrelaHost, WrelaInstance};
 use wrela_tune::{
@@ -307,23 +311,29 @@ impl ProspectiveScore {
 #[derive(Clone, Copy)]
 enum EvalArm<'a> {
     AlwaysPulse,
+    CooldownTimer(usize),
     Reactive(&'a ReactivePredictor),
     FixedHistory(&'a FixedHistoryPredictor),
     ExistingMind(&'a BlanketEnforcedResident),
     LatentDiscovery(&'a LatentDiscoveryModel),
     SequentialDiscovery(&'a SequentialLatentDiscoveryModel),
+    TripleDiscovery(&'a TripleLatentDiscoveryModel),
     MindWithLatent(&'a BlanketEnforcedResident, &'a SequentialLatentDiscoveryModel),
+    MindWithTripleLatent(&'a BlanketEnforcedResident, &'a TripleLatentDiscoveryModel),
 }
 
 fn eval_prospective_episodes(arm: EvalArm<'_>, episodes: &[SensorEpisode]) -> ProspectiveScore {
     let mut sc = ProspectiveScore::default();
     let mut mind_scratch = match arm {
-        EvalArm::ExistingMind(m) | EvalArm::MindWithLatent(m, _) => Some(m.clone()),
+        EvalArm::ExistingMind(m)
+        | EvalArm::MindWithLatent(m, _)
+        | EvalArm::MindWithTripleLatent(m, _) => Some(m.clone()),
         _ => None,
     };
 
     for ep in episodes {
         let mut hist_st = FixedHistoryState::default();
+        let mut cd_rem = 0usize;
         let mut lat_st = match arm {
             EvalArm::LatentDiscovery(m) => Some(DiscoveredLatentState::new(m.op)),
             _ => None,
@@ -334,12 +344,25 @@ fn eval_prospective_episodes(arm: EvalArm<'_>, episodes: &[SensorEpisode]) -> Pr
             }
             _ => None,
         };
+        let mut tri_st = match arm {
+            EvalArm::TripleDiscovery(m) | EvalArm::MindWithTripleLatent(_, m) => {
+                Some(TripleLatentState::new(m.op1, m.op2, m.op3))
+            }
+            _ => None,
+        };
         let mut mind_prefix = Vec::new();
 
         for tr in &ep.transitions {
             let probs = match arm {
                 EvalArm::AlwaysPulse => {
                     if tr.cmd == CMD_GATE_PULSE {
+                        [128, 128, 3840]
+                    } else {
+                        [3840, 128, 128]
+                    }
+                }
+                EvalArm::CooldownTimer(_) => {
+                    if tr.cmd == CMD_GATE_PULSE && tr.obs.channels[0] >= 256 && cd_rem == 0 {
                         [128, 128, 3840]
                     } else {
                         [3840, 128, 128]
@@ -359,6 +382,9 @@ fn eval_prospective_episodes(arm: EvalArm<'_>, episodes: &[SensorEpisode]) -> Pr
                 EvalArm::SequentialDiscovery(m) => {
                     m.predict_probs_q12(&tr.obs, seq_st.as_ref().unwrap(), tr.cmd)
                 }
+                EvalArm::TripleDiscovery(m) => {
+                    m.predict_probs_q12(&tr.obs, tri_st.as_ref().unwrap(), tr.cmd)
+                }
                 EvalArm::MindWithLatent(_, m) => {
                     let st = seq_st.as_ref().unwrap();
                     predict_agent_mind_v2_with_latent_probs_q12(
@@ -372,12 +398,34 @@ fn eval_prospective_episodes(arm: EvalArm<'_>, episodes: &[SensorEpisode]) -> Pr
                         st.z2,
                     )
                 }
+                EvalArm::MindWithTripleLatent(_, m) => {
+                    let st = tri_st.as_ref().unwrap();
+                    predict_agent_mind_v2_with_triple_latent_probs_q12(
+                        mind_scratch.as_mut().unwrap(),
+                        &mind_prefix,
+                        &tr.obs,
+                        tr.cmd,
+                        m.op1,
+                        m.op2,
+                        m.op3,
+                        st.z1,
+                        st.z2,
+                        st.z3,
+                    )
+                }
             };
             // FROZEN PROSPECTIVE SCORE STRICTLY BEFORE OBSERVING `tr.outcome_class`!
             sc.record(probs, tr.outcome_class, tr.cmd);
 
             // Advance private memory state strictly from realized observation!
             hist_st.advance(&tr.obs, tr.cmd);
+            if let EvalArm::CooldownTimer(reset_cd) = arm {
+                if tr.cmd == CMD_GATE_PULSE && tr.next_obs.channels[0] < 768 {
+                    cd_rem = reset_cd;
+                } else {
+                    cd_rem = cd_rem.saturating_sub(1);
+                }
+            }
             if let (EvalArm::LatentDiscovery(m), Some(st)) = (arm, lat_st.as_mut()) {
                 m.advance_state(st, &tr.obs, &tr.next_obs, tr.cmd);
             }
@@ -388,10 +436,20 @@ fn eval_prospective_episodes(arm: EvalArm<'_>, episodes: &[SensorEpisode]) -> Pr
                 EvalArm::SequentialDiscovery(m) => {
                     m.advance_state(seq_st.as_mut().unwrap(), &tr.obs, &tr.next_obs, tr.cmd);
                 }
+                EvalArm::TripleDiscovery(m) => {
+                    m.advance_state(tri_st.as_mut().unwrap(), &tr.obs, &tr.next_obs, tr.cmd);
+                }
                 EvalArm::MindWithLatent(_, m) => {
                     let st = seq_st.as_mut().unwrap();
                     mind_prefix.push(encode_valley_sensory_packet_with_latent(
                         &tr.obs, tr.cmd, m.op1, m.op2, st.z1, st.z2,
+                    ));
+                    m.advance_state(st, &tr.obs, &tr.next_obs, tr.cmd);
+                }
+                EvalArm::MindWithTripleLatent(_, m) => {
+                    let st = tri_st.as_mut().unwrap();
+                    mind_prefix.push(encode_valley_sensory_packet_with_triple_latent(
+                        &tr.obs, tr.cmd, m.op1, m.op2, m.op3, st.z1, st.z2, st.z3,
                     ));
                     m.advance_state(st, &tr.obs, &tr.next_obs, tr.cmd);
                 }
@@ -408,6 +466,7 @@ struct ClosedLoopScore {
     total_flour_g: i64,
     total_energy_mj: i64,
     total_net_work: i64,
+    per_ep_net_work: Vec<i64>,
     total_pulses: usize,
     wasted_pulses: usize,
 }
@@ -420,7 +479,9 @@ fn eval_closed_loop(
 ) -> ClosedLoopScore {
     let mut sc = ClosedLoopScore::default();
     let mut mind_scratch = match arm {
-        EvalArm::ExistingMind(m) | EvalArm::MindWithLatent(m, _) => Some(m.clone()),
+        EvalArm::ExistingMind(m)
+        | EvalArm::MindWithLatent(m, _)
+        | EvalArm::MindWithTripleLatent(m, _) => Some(m.clone()),
         _ => None,
     };
 
@@ -446,6 +507,7 @@ fn eval_closed_loop(
         let (mut curr_obs, mut flour) = read_permitted_tick(&vm, prev_flour);
 
         let mut hist_st = FixedHistoryState::default();
+        let mut cd_rem = 0usize;
         let mut lat_st = match arm {
             EvalArm::LatentDiscovery(m) => Some(DiscoveredLatentState::new(m.op)),
             _ => None,
@@ -456,12 +518,25 @@ fn eval_closed_loop(
             }
             _ => None,
         };
+        let mut tri_st = match arm {
+            EvalArm::TripleDiscovery(m) | EvalArm::MindWithTripleLatent(_, m) => {
+                Some(TripleLatentState::new(m.op1, m.op2, m.op3))
+            }
+            _ => None,
+        };
         let mut mind_prefix = Vec::new();
 
         for _ in 0..horizon {
             let cmd = match arm {
                 EvalArm::AlwaysPulse => {
                     if curr_obs.energy_mj >= 2 {
+                        CMD_GATE_PULSE
+                    } else {
+                        CMD_REST
+                    }
+                }
+                EvalArm::CooldownTimer(_) => {
+                    if curr_obs.energy_mj >= 2 && curr_obs.channels[0] >= 256 && cd_rem == 0 {
                         CMD_GATE_PULSE
                     } else {
                         CMD_REST
@@ -509,6 +584,14 @@ fn eval_closed_loop(
                         curr_obs.energy_mj,
                     )
                 }
+                EvalArm::TripleDiscovery(m) => {
+                    let st = tri_st.as_ref().unwrap();
+                    choose_action_from_forecasts(
+                        m.predict_probs_q12(&curr_obs, st, CMD_REST),
+                        m.predict_probs_q12(&curr_obs, st, CMD_GATE_PULSE),
+                        curr_obs.energy_mj,
+                    )
+                }
                 EvalArm::MindWithLatent(_, dm) => {
                     let m = mind_scratch.as_mut().unwrap();
                     let st = seq_st.as_ref().unwrap();
@@ -534,6 +617,35 @@ fn eval_closed_loop(
                     );
                     choose_action_from_forecasts(p0, p9, curr_obs.energy_mj)
                 }
+                EvalArm::MindWithTripleLatent(_, dm) => {
+                    let m = mind_scratch.as_mut().unwrap();
+                    let st = tri_st.as_ref().unwrap();
+                    let p0 = predict_agent_mind_v2_with_triple_latent_probs_q12(
+                        m,
+                        &mind_prefix,
+                        &curr_obs,
+                        CMD_REST,
+                        dm.op1,
+                        dm.op2,
+                        dm.op3,
+                        st.z1,
+                        st.z2,
+                        st.z3,
+                    );
+                    let p9 = predict_agent_mind_v2_with_triple_latent_probs_q12(
+                        m,
+                        &mind_prefix,
+                        &curr_obs,
+                        CMD_GATE_PULSE,
+                        dm.op1,
+                        dm.op2,
+                        dm.op3,
+                        st.z1,
+                        st.z2,
+                        st.z3,
+                    );
+                    choose_action_from_forecasts(p0, p9, curr_obs.energy_mj)
+                }
             };
 
             step_valley_raw(&mut vm, ctrl, cmd, 0);
@@ -546,6 +658,13 @@ fn eval_closed_loop(
                 }
             }
             hist_st.advance(&curr_obs, cmd);
+            if let EvalArm::CooldownTimer(reset_cd) = arm {
+                if cmd == CMD_GATE_PULSE && next_obs.channels[0] < 768 {
+                    cd_rem = reset_cd;
+                } else {
+                    cd_rem = cd_rem.saturating_sub(1);
+                }
+            }
             if let (EvalArm::LatentDiscovery(m), Some(st)) = (arm, lat_st.as_mut()) {
                 m.advance_state(st, &curr_obs, &next_obs, cmd);
             }
@@ -556,10 +675,20 @@ fn eval_closed_loop(
                 EvalArm::SequentialDiscovery(m) => {
                     m.advance_state(seq_st.as_mut().unwrap(), &curr_obs, &next_obs, cmd);
                 }
+                EvalArm::TripleDiscovery(m) => {
+                    m.advance_state(tri_st.as_mut().unwrap(), &curr_obs, &next_obs, cmd);
+                }
                 EvalArm::MindWithLatent(_, m) => {
                     let st = seq_st.as_mut().unwrap();
                     mind_prefix.push(encode_valley_sensory_packet_with_latent(
                         &curr_obs, cmd, m.op1, m.op2, st.z1, st.z2,
+                    ));
+                    m.advance_state(st, &curr_obs, &next_obs, cmd);
+                }
+                EvalArm::MindWithTripleLatent(_, m) => {
+                    let st = tri_st.as_mut().unwrap();
+                    mind_prefix.push(encode_valley_sensory_packet_with_triple_latent(
+                        &curr_obs, cmd, m.op1, m.op2, m.op3, st.z1, st.z2, st.z3,
                     ));
                     m.advance_state(st, &curr_obs, &next_obs, cmd);
                 }
@@ -572,10 +701,12 @@ fn eval_closed_loop(
 
         let ep_flour = (flour - start_flour) as i64;
         let ep_energy = (start_energy - curr_obs.energy_mj) as i64;
+        let ep_net = ep_flour - (ENERGY_PRICE_G_PER_MJ as i64) * ep_energy;
         sc.episodes += 1;
         sc.total_flour_g += ep_flour;
         sc.total_energy_mj += ep_energy;
-        sc.total_net_work += ep_flour - (ENERGY_PRICE_G_PER_MJ as i64) * ep_energy;
+        sc.total_net_work += ep_net;
+        sc.per_ep_net_work.push(ep_net);
     }
     sc
 }
@@ -1874,5 +2005,1126 @@ fn valley_frontier_m6_recharge_falsification_2var_mdl_neural_loop_and_cold_resto
     assert!(
         neural_z1_erase_flips > 0 || neural_z2_erase_flips > 0,
         "3.25M AgentMindV2+Discovered must causally respond to erasing discovered (z1, z2)!"
+    );
+}
+
+#[test]
+fn valley_frontier_m7_priority1_cooldown_baseline_and_decisive_twins() {
+    let valley = CompiledValley::compile();
+
+    // ------------------------------------------------------------------------
+    // 0. REPRODUCE EXACT FROZEN M6 MODELS (identical training/val to M6, ZERO tuning
+    //    or exposure to phase_off=10 vs 16 decisive twins!)
+    // ------------------------------------------------------------------------
+    const RECHARGE_MULTI_A_48: &[i32] = &[
+        9, 9, 9, 9, 9, 9, 9, 9, 9,
+        0, 0, 9, 0, 9,
+        0, 0, 0, 0, 9, 0, 0, 0, 0, 9,
+        0, 0, 0, 0, 0, 0, 0, 0, 9, 9,
+        0, 0, 9, 0, 0, 9,
+        0, 0, 0, 0, 0, 9, 0, 9,
+    ];
+    const RECHARGE_MULTI_B_48: &[i32] = &[
+        9, 9, 9, 9, 9, 9, 9, 9, 9,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9, 9, 9,
+        0, 0, 9, 0, 0, 9,
+        0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 9,
+        0, 0, 9, 0, 0, 9, 9,
+    ];
+    const RECHARGE_LONG_48: &[i32] = &[
+        9, 9, 9, 9, 9, 9, 9, 9, 9, 9,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        9, 9, 9, 9, 9, 9,
+        0, 0, 9, 0, 0, 9,
+        0, 0, 0, 0, 0, 9, 0, 0, 9, 0,
+    ];
+    let train_specs = [
+        EpisodeSpec { name: "tr_day_f8_ma", lunar_eclipse: false, phase_off: 56, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: false, warmup_rest_ticks: 1, schedule: RECHARGE_MULTI_A_48 },
+        EpisodeSpec { name: "tr_day_f32_ma", lunar_eclipse: false, phase_off: 56, feed_mode: 0, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 1, schedule: RECHARGE_MULTI_A_48 },
+        EpisodeSpec { name: "tr_day_f8_mb", lunar_eclipse: false, phase_off: 58, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: false, warmup_rest_ticks: 1, schedule: RECHARGE_MULTI_B_48 },
+        EpisodeSpec { name: "tr_day_f32_mb", lunar_eclipse: false, phase_off: 58, feed_mode: 0, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 1, schedule: RECHARGE_MULTI_B_48 },
+        EpisodeSpec { name: "tr_day_f8_lg", lunar_eclipse: false, phase_off: 54, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: false, warmup_rest_ticks: 1, schedule: RECHARGE_LONG_48 },
+        EpisodeSpec { name: "tr_day_f32_lg", lunar_eclipse: false, phase_off: 54, feed_mode: 0, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 1, schedule: RECHARGE_LONG_48 },
+        EpisodeSpec { name: "tr_ngt_f8_ma", lunar_eclipse: false, phase_off: 26, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: false, warmup_rest_ticks: 1, schedule: RECHARGE_MULTI_A_48 },
+        EpisodeSpec { name: "tr_ngt_f32_ma", lunar_eclipse: false, phase_off: 26, feed_mode: 0, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 1, schedule: RECHARGE_MULTI_A_48 },
+        EpisodeSpec { name: "tr_ngt_f8_mb", lunar_eclipse: false, phase_off: 28, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: false, warmup_rest_ticks: 1, schedule: RECHARGE_MULTI_B_48 },
+        EpisodeSpec { name: "tr_ngt_f32_mb", lunar_eclipse: false, phase_off: 28, feed_mode: 0, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 1, schedule: RECHARGE_MULTI_B_48 },
+        EpisodeSpec { name: "tr_ngt_f8_lg", lunar_eclipse: false, phase_off: 26, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: false, warmup_rest_ticks: 1, schedule: RECHARGE_LONG_48 },
+        EpisodeSpec { name: "tr_ngt_f32_lg", lunar_eclipse: false, phase_off: 26, feed_mode: 0, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 1, schedule: RECHARGE_LONG_48 },
+    ];
+    let val_specs = [
+        EpisodeSpec { name: "val_day_f8_ma", lunar_eclipse: false, phase_off: 57, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 2, schedule: RECHARGE_MULTI_A_48 },
+        EpisodeSpec { name: "val_day_f32_ma", lunar_eclipse: false, phase_off: 57, feed_mode: 0, cap_mode: 1, restr_mode: 0, banner_flip: false, warmup_rest_ticks: 2, schedule: RECHARGE_MULTI_A_48 },
+        EpisodeSpec { name: "val_day_f8_mb", lunar_eclipse: false, phase_off: 55, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 2, schedule: RECHARGE_MULTI_B_48 },
+        EpisodeSpec { name: "val_day_f32_mb", lunar_eclipse: false, phase_off: 55, feed_mode: 0, cap_mode: 1, restr_mode: 0, banner_flip: false, warmup_rest_ticks: 2, schedule: RECHARGE_MULTI_B_48 },
+        EpisodeSpec { name: "val_day_f8_lg", lunar_eclipse: false, phase_off: 56, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: false, warmup_rest_ticks: 2, schedule: RECHARGE_LONG_48 },
+        EpisodeSpec { name: "val_day_f32_lg", lunar_eclipse: false, phase_off: 56, feed_mode: 0, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 2, schedule: RECHARGE_LONG_48 },
+        EpisodeSpec { name: "val_ngt_f8_ma", lunar_eclipse: false, phase_off: 27, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 2, schedule: RECHARGE_MULTI_A_48 },
+        EpisodeSpec { name: "val_ngt_f32_ma", lunar_eclipse: false, phase_off: 27, feed_mode: 0, cap_mode: 1, restr_mode: 0, banner_flip: false, warmup_rest_ticks: 2, schedule: RECHARGE_MULTI_A_48 },
+        EpisodeSpec { name: "val_ngt_f8_mb", lunar_eclipse: false, phase_off: 29, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 2, schedule: RECHARGE_MULTI_B_48 },
+        EpisodeSpec { name: "val_ngt_f32_mb", lunar_eclipse: false, phase_off: 29, feed_mode: 0, cap_mode: 1, restr_mode: 0, banner_flip: false, warmup_rest_ticks: 2, schedule: RECHARGE_MULTI_B_48 },
+        EpisodeSpec { name: "val_ngt_f8_lg", lunar_eclipse: false, phase_off: 25, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 2, schedule: RECHARGE_LONG_48 },
+        EpisodeSpec { name: "val_ngt_f32_lg", lunar_eclipse: false, phase_off: 25, feed_mode: 0, cap_mode: 1, restr_mode: 0, banner_flip: false, warmup_rest_ticks: 2, schedule: RECHARGE_LONG_48 },
+        EpisodeSpec { name: "val_day_f8_ma2", lunar_eclipse: false, phase_off: 59, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 1, schedule: RECHARGE_MULTI_A_48 },
+        EpisodeSpec { name: "val_day_f32_ma2", lunar_eclipse: false, phase_off: 59, feed_mode: 0, cap_mode: 1, restr_mode: 0, banner_flip: false, warmup_rest_ticks: 1, schedule: RECHARGE_MULTI_A_48 },
+        EpisodeSpec { name: "val_day_f8_mb2", lunar_eclipse: false, phase_off: 54, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 3, schedule: RECHARGE_MULTI_B_48 },
+        EpisodeSpec { name: "val_day_f32_mb2", lunar_eclipse: false, phase_off: 54, feed_mode: 0, cap_mode: 1, restr_mode: 0, banner_flip: false, warmup_rest_ticks: 3, schedule: RECHARGE_MULTI_B_48 },
+        EpisodeSpec { name: "val_ngt_f8_ma2", lunar_eclipse: false, phase_off: 24, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 1, schedule: RECHARGE_MULTI_A_48 },
+        EpisodeSpec { name: "val_ngt_f32_ma2", lunar_eclipse: false, phase_off: 24, feed_mode: 0, cap_mode: 1, restr_mode: 0, banner_flip: false, warmup_rest_ticks: 1, schedule: RECHARGE_MULTI_A_48 },
+        EpisodeSpec { name: "val_ngt_f8_mb2", lunar_eclipse: false, phase_off: 30, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 3, schedule: RECHARGE_MULTI_B_48 },
+        EpisodeSpec { name: "val_ngt_f32_mb2", lunar_eclipse: false, phase_off: 30, feed_mode: 0, cap_mode: 1, restr_mode: 0, banner_flip: false, warmup_rest_ticks: 3, schedule: RECHARGE_MULTI_B_48 },
+    ];
+    let train_eps: Vec<SensorEpisode> = train_specs.iter().map(|s| record_episode(&valley, s)).collect();
+    let val_eps: Vec<SensorEpisode> = val_specs.iter().map(|s| record_episode(&valley, s)).collect();
+    let mut combined_train = train_eps.clone();
+    combined_train.extend(val_eps.iter().cloned());
+
+    let reactive = ReactivePredictor::train(&combined_train);
+    let fixed_hist = FixedHistoryPredictor::train(&combined_train);
+    let disc_2var = SequentialLatentDiscoveryModel::discover(&train_eps, &val_eps);
+    let mut latent_mind = BlanketEnforcedResident::new(
+        72,
+        MindConfig::default_verified(0xCA06_2026),
+        10_000_000_000,
+    );
+    let _ = train_agent_mind_v2_with_latent_on_valley(&mut latent_mind, &disc_2var, &combined_train, 2, 4);
+
+    // ------------------------------------------------------------------------
+    // 1. MANDATORY CHECK #1 (`#352`): Reproduce `bb2b60a0`'s 1-counter Cooldown Timer
+    //    (`cd=16` AND `cd=12`, ZERO rain or tick input!) directly on Split H!
+    // ------------------------------------------------------------------------
+    let cl_recharge_specs = [
+        EpisodeSpec { name: "cl48_day_f8_refill_a", lunar_eclipse: false, phase_off: 56, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 1, schedule: &[] },
+        EpisodeSpec { name: "cl48_day_f8_refill_b", lunar_eclipse: false, phase_off: 58, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 2, schedule: &[] },
+        EpisodeSpec { name: "cl48_ngt_f8_dry", lunar_eclipse: false, phase_off: 26, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 1, schedule: &[] },
+        EpisodeSpec { name: "cl48_day_f32_sust", lunar_eclipse: false, phase_off: 56, feed_mode: 0, cap_mode: 1, restr_mode: 0, banner_flip: false, warmup_rest_ticks: 1, schedule: &[] },
+        EpisodeSpec { name: "cl48_drought_f0", lunar_eclipse: false, phase_off: 28, feed_mode: 1, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 1, schedule: &[] },
+        EpisodeSpec { name: "cl48_breaker_orifice", lunar_eclipse: false, phase_off: 28, feed_mode: 0, cap_mode: 1, restr_mode: 2, banner_flip: true, warmup_rest_ticks: 1, schedule: &[] },
+    ];
+    let cl_cd16 = eval_closed_loop(&valley, EvalArm::CooldownTimer(16), &cl_recharge_specs, 48);
+    let cl_cd12 = eval_closed_loop(&valley, EvalArm::CooldownTimer(12), &cl_recharge_specs, 48);
+    let cl_2var = eval_closed_loop(&valley, EvalArm::SequentialDiscovery(&disc_2var), &cl_recharge_specs, 48);
+    let cl_mind_lat = eval_closed_loop(&valley, EvalArm::MindWithLatent(&latent_mind, &disc_2var), &cl_recharge_specs, 48);
+
+    println!("\n================================================================================");
+    println!("=== M7 PRIORITY #1 (`#352`): COOLDOWN-TIMER SIMPLER EXPLANATION ON SPLIT H   ===");
+    println!("================================================================================");
+    println!(
+        "  CooldownTimer(cd=16, 0 rain/tick) : net={:+5} per_ep={:?} | pulses={:3} (wasted={:3})",
+        cl_cd16.total_net_work, cl_cd16.per_ep_net_work, cl_cd16.total_pulses, cl_cd16.wasted_pulses
+    );
+    println!(
+        "  CooldownTimer(cd=12, 0 rain/tick) : net={:+5} per_ep={:?} | pulses={:3} (wasted={:3})",
+        cl_cd12.total_net_work, cl_cd12.per_ep_net_work, cl_cd12.total_pulses, cl_cd12.wasted_pulses
+    );
+    println!(
+        "  Frozen M6 2-Var (clipped z2, 96c) : net={:+5} per_ep={:?} | pulses={:3} (wasted={:3})",
+        cl_2var.total_net_work, cl_2var.per_ep_net_work, cl_2var.total_pulses, cl_2var.wasted_pulses
+    );
+    println!(
+        "  Frozen M6 3.25M Mind+Discovered   : net={:+5} per_ep={:?} | pulses={:3} (wasted={:3})",
+        cl_mind_lat.total_net_work, cl_mind_lat.per_ep_net_work, cl_mind_lat.total_pulses, cl_mind_lat.wasted_pulses
+    );
+
+    // ------------------------------------------------------------------------
+    // 2. DECISIVE DEVELOPMENT TWIN (`phase_off = 10` vs `phase_off = 16`):
+    //    `feed_mode=2`, `cap_mode=1`, low gate, `restr=0`, `eclipse=false`, same banner,
+    //    1 warmup rest + 10 pulses + 16 rests (= 27 ticks elapsed, 10 pulses)!
+    // ------------------------------------------------------------------------
+    let run_twin_prefix = |phase_off: i32, n_pulses: usize, n_rests: usize| {
+        let mut vm = valley.spawn_vm();
+        let ctrl = pack_valley_ctrl(false, phase_off, false, 2, 1, 0, true);
+        // 1 warmup rest
+        step_valley_raw(&mut vm, ctrl, CMD_REST, 0);
+        let mut prev_flour = vm.read_field::<i32>("obs_flour_g", 0).unwrap();
+        let (mut curr_obs, mut flour) = read_permitted_tick(&vm, prev_flour);
+        let mut hist_st = FixedHistoryState::default();
+        let mut cd16 = 0usize;
+        let mut cd12 = 0usize;
+        let mut seq_st = SequentialLatentState::new(disc_2var.op1, disc_2var.op2);
+        let mut mind_prefix = Vec::new();
+        let mut sensor_trace = vec![curr_obs];
+        let mut rain_during_rest = 0i32;
+
+        let mut sched = Vec::with_capacity(n_pulses + n_rests);
+        sched.extend(std::iter::repeat_n(CMD_GATE_PULSE, n_pulses));
+        sched.extend(std::iter::repeat_n(CMD_REST, n_rests));
+
+        for (step_idx, &cmd) in sched.iter().enumerate() {
+            step_valley_raw(&mut vm, ctrl, cmd, 0);
+            let (next_obs, next_flour) = read_permitted_tick(&vm, flour);
+            if step_idx >= n_pulses {
+                rain_during_rest += next_obs.channels[2];
+            }
+            hist_st.advance(&curr_obs, cmd);
+            if cmd == CMD_GATE_PULSE && next_obs.channels[0] < 768 {
+                cd16 = 16;
+                cd12 = 12;
+            } else {
+                cd16 = cd16.saturating_sub(1);
+                cd12 = cd12.saturating_sub(1);
+            }
+            mind_prefix.push(encode_valley_sensory_packet_with_latent(
+                &curr_obs, cmd, disc_2var.op1, disc_2var.op2, seq_st.z1, seq_st.z2,
+            ));
+            disc_2var.advance_state(&mut seq_st, &curr_obs, &next_obs, cmd);
+            curr_obs = next_obs;
+            flour = next_flour;
+            prev_flour = flour;
+            sensor_trace.push(curr_obs);
+        }
+        assert_valley_conservation_laws(&vm);
+
+        // Actual counterfactual forks at next tick (pulse vs rest)!
+        let mut vm_p = valley.spawn_vm();
+        vm_p.state_mut().copy_from_slice(vm.state());
+        step_valley_raw(&mut vm_p, ctrl, CMD_GATE_PULSE, 0);
+        let (obs_after_p, flour_after_p) = read_permitted_tick(&vm_p, prev_flour);
+        let net_pulse = (flour_after_p - prev_flour) - ENERGY_PRICE_G_PER_MJ * 2;
+        assert_valley_conservation_laws(&vm_p);
+
+        let mut vm_r = valley.spawn_vm();
+        vm_r.state_mut().copy_from_slice(vm.state());
+        step_valley_raw(&mut vm_r, ctrl, CMD_REST, 0);
+        let (obs_after_r, flour_after_r) = read_permitted_tick(&vm_r, prev_flour);
+        let net_rest = (flour_after_r - prev_flour) - ENERGY_PRICE_G_PER_MJ;
+        assert_valley_conservation_laws(&vm_r);
+
+        (
+            curr_obs,
+            sensor_trace,
+            rain_during_rest,
+            hist_st,
+            cd16,
+            cd12,
+            seq_st,
+            mind_prefix,
+            obs_after_p.channels[0],
+            net_pulse,
+            obs_after_r.channels[0],
+            net_rest,
+        )
+    };
+
+    let t10 = run_twin_prefix(10, 10, 16);
+    let t16 = run_twin_prefix(16, 10, 16);
+
+    // Verify exact bytewise equality of the LAST TEN @sensorium ticks (identical channels, last_cmd,
+    // energy_mj, AND elapsed tick == 27)!
+    let n_tr = t10.1.len();
+    assert_eq!(n_tr, 27);
+    assert_eq!(t10.0.tick, 27);
+    assert_eq!(t16.0.tick, 27);
+    let last10_eq = t10.1[n_tr - 10..] == t16.1[n_tr - 10..];
+    assert!(
+        last10_eq,
+        "Last 10 @sensorium ticks of phase_off=10 vs phase_off=16 MUST be byte-identical!"
+    );
+    // Verify true counterfactual outcomes at tick 28: RPM 768 (+4) vs RPM 256 (-4), rest 0 both!
+    assert_eq!(t10.8, 768);
+    assert_eq!(t10.9, 4);
+    assert_eq!(t16.8, 256);
+    assert_eq!(t16.9, -4);
+    assert_eq!(t10.11, 0);
+    assert_eq!(t16.11, 0);
+
+    // Query EVERY frozen arm BEFORE feedback at tick 28!
+    let p_react_10 = reactive.predict_probs_q12(&t10.0, CMD_GATE_PULSE);
+    let p_react_16 = reactive.predict_probs_q12(&t16.0, CMD_GATE_PULSE);
+    let a_react_10 = choose_action_from_forecasts(reactive.predict_probs_q12(&t10.0, CMD_REST), p_react_10, t10.0.energy_mj);
+    let a_react_16 = choose_action_from_forecasts(reactive.predict_probs_q12(&t16.0, CMD_REST), p_react_16, t16.0.energy_mj);
+
+    let p_hist_10 = fixed_hist.predict_probs_q12(&t10.0, &t10.3, CMD_GATE_PULSE);
+    let p_hist_16 = fixed_hist.predict_probs_q12(&t16.0, &t16.3, CMD_GATE_PULSE);
+    let a_hist_10 = choose_action_from_forecasts(fixed_hist.predict_probs_q12(&t10.0, &t10.3, CMD_REST), p_hist_10, t10.0.energy_mj);
+    let a_hist_16 = choose_action_from_forecasts(fixed_hist.predict_probs_q12(&t16.0, &t16.3, CMD_REST), p_hist_16, t16.0.energy_mj);
+
+    let a_cd16_10 = if t10.0.channels[0] >= 256 && t10.4 == 0 { CMD_GATE_PULSE } else { CMD_REST };
+    let a_cd16_16 = if t16.0.channels[0] >= 256 && t16.4 == 0 { CMD_GATE_PULSE } else { CMD_REST };
+    let a_cd12_10 = if t10.0.channels[0] >= 256 && t10.5 == 0 { CMD_GATE_PULSE } else { CMD_REST };
+    let a_cd12_16 = if t16.0.channels[0] >= 256 && t16.5 == 0 { CMD_GATE_PULSE } else { CMD_REST };
+
+    let p_2v_10 = disc_2var.predict_probs_q12(&t10.0, &t10.6, CMD_GATE_PULSE);
+    let p_2v_16 = disc_2var.predict_probs_q12(&t16.0, &t16.6, CMD_GATE_PULSE);
+    let a_2v_10 = choose_action_from_forecasts(disc_2var.predict_probs_q12(&t10.0, &t10.6, CMD_REST), p_2v_10, t10.0.energy_mj);
+    let a_2v_16 = choose_action_from_forecasts(disc_2var.predict_probs_q12(&t16.0, &t16.6, CMD_REST), p_2v_16, t16.0.energy_mj);
+
+    // Causal z2 swap & sham on EXACT phase_off=10 vs 16 twins (2-Var)!
+    let mut st10_sw = t10.6;
+    st10_sw.z2 = t16.6.z2;
+    let mut st16_sw = t16.6;
+    st16_sw.z2 = t10.6.z2;
+    let p_2v_10_sw = disc_2var.predict_probs_q12(&t10.0, &st10_sw, CMD_GATE_PULSE);
+    let p_2v_16_sw = disc_2var.predict_probs_q12(&t16.0, &st16_sw, CMD_GATE_PULSE);
+    let a_2v_10_sw = choose_action_from_forecasts(disc_2var.predict_probs_q12(&t10.0, &st10_sw, CMD_REST), p_2v_10_sw, t10.0.energy_mj);
+    let a_2v_16_sw = choose_action_from_forecasts(disc_2var.predict_probs_q12(&t16.0, &st16_sw, CMD_REST), p_2v_16_sw, t16.0.energy_mj);
+    let mut st10_sh = t10.6;
+    st10_sh.sham_reg ^= 0x5A;
+    let p_2v_10_sh = disc_2var.predict_probs_q12(&t10.0, &st10_sh, CMD_GATE_PULSE);
+
+    // Frozen M6 3.25M AgentMindV2 + Discovered on EXACT phase_off=10 vs 16 twins + z2 swap!
+    let mut m_scr = latent_mind.clone();
+    let p_ml_10 = predict_agent_mind_v2_with_latent_probs_q12(&mut m_scr, &t10.7, &t10.0, CMD_GATE_PULSE, disc_2var.op1, disc_2var.op2, t10.6.z1, t10.6.z2);
+    let p_ml_16 = predict_agent_mind_v2_with_latent_probs_q12(&mut m_scr, &t16.7, &t16.0, CMD_GATE_PULSE, disc_2var.op1, disc_2var.op2, t16.6.z1, t16.6.z2);
+    let a_ml_10 = choose_action_from_forecasts(
+        predict_agent_mind_v2_with_latent_probs_q12(&mut m_scr, &t10.7, &t10.0, CMD_REST, disc_2var.op1, disc_2var.op2, t10.6.z1, t10.6.z2),
+        p_ml_10, t10.0.energy_mj,
+    );
+    let a_ml_16 = choose_action_from_forecasts(
+        predict_agent_mind_v2_with_latent_probs_q12(&mut m_scr, &t16.7, &t16.0, CMD_REST, disc_2var.op1, disc_2var.op2, t16.6.z1, t16.6.z2),
+        p_ml_16, t16.0.energy_mj,
+    );
+    let p_ml_10_sw = predict_agent_mind_v2_with_latent_probs_q12(&mut m_scr, &t10.7, &t10.0, CMD_GATE_PULSE, disc_2var.op1, disc_2var.op2, t10.6.z1, t16.6.z2);
+    let p_ml_16_sw = predict_agent_mind_v2_with_latent_probs_q12(&mut m_scr, &t16.7, &t16.0, CMD_GATE_PULSE, disc_2var.op1, disc_2var.op2, t16.6.z1, t10.6.z2);
+    let a_ml_10_sw = choose_action_from_forecasts(
+        predict_agent_mind_v2_with_latent_probs_q12(&mut m_scr, &t10.7, &t10.0, CMD_REST, disc_2var.op1, disc_2var.op2, t10.6.z1, t16.6.z2),
+        p_ml_10_sw, t10.0.energy_mj,
+    );
+    let a_ml_16_sw = choose_action_from_forecasts(
+        predict_agent_mind_v2_with_latent_probs_q12(&mut m_scr, &t16.7, &t16.0, CMD_REST, disc_2var.op1, disc_2var.op2, t16.6.z1, t10.6.z2),
+        p_ml_16_sw, t16.0.energy_mj,
+    );
+
+    println!("\n=== M7 PRIORITY #1 (`#352`): DECISIVE DEVELOPMENT TWIN (phase_off=10 vs 16) ===");
+    println!(
+        "  Bytewise last-10 @sensorium equal={} | elapsed_tick=27 | pulses=10 | rain_during_rest: p10={} vs p16={}",
+        last10_eq, t10.2, t16.2
+    );
+    println!(
+        "  True Counterfactual Fork at tick 28: p10(pulse_rpm={}, net={:+}, rest_net={:+}) | p16(pulse_rpm={}, net={:+}, rest_net={:+})",
+        t10.8, t10.9, t10.11, t16.8, t16.9, t16.11
+    );
+    println!(
+        "  Discovered Latent State at tick 28 : p10=(z1={}, z2={}) | p16=(z1={}, z2={})",
+        t10.6.z1, t10.6.z2, t16.6.z1, t16.6.z2
+    );
+    println!("  Reactive (48c)                : p10(p={:?}, act={}) | p16(p={:?}, act={})", p_react_10, a_react_10, p_react_16, a_react_16);
+    println!("  FixedHistory (432c)           : p10(p={:?}, act={}) | p16(p={:?}, act={})", p_hist_10, a_hist_10, p_hist_16, a_hist_16);
+    println!("  CooldownTimer(cd=16)          : p10(cd={}, act={}) | p16(cd={}, act={})", t10.4, a_cd16_10, t16.4, a_cd16_16);
+    println!("  CooldownTimer(cd=12)          : p10(cd={}, act={}) | p16(cd={}, act={})", t10.5, a_cd12_10, t16.5, a_cd12_16);
+    println!("  Frozen M6 2-Var (96c)         : p10(p={:?}, act={}) | p16(p={:?}, act={})", p_2v_10, a_2v_10, p_2v_16, a_2v_16);
+    println!("    -> z2 Swap (2-Var)          : p10_sw(p={:?}, act={}) | p16_sw(p={:?}, act={}) | sham_eq={}", p_2v_10_sw, a_2v_10_sw, p_2v_16_sw, a_2v_16_sw, p_2v_10_sh == p_2v_10);
+    println!("  Frozen M6 3.25M Mind+Discov.  : p10(p={:?}, act={}) | p16(p={:?}, act={})", p_ml_10, a_ml_10, p_ml_16, a_ml_16);
+    println!("    -> z2 Swap (3.25M Neural)   : p10_sw(p={:?}, act={}) | p16_sw(p={:?}, act={})", p_ml_10_sw, a_ml_10_sw, p_ml_16_sw, a_ml_16_sw);
+
+    // ------------------------------------------------------------------------
+    // 3. FRESH PHASE/SPACING FAMILIES + VARYING RAIN TIMING AT FIXED TOTAL RAIN!
+    // ------------------------------------------------------------------------
+    println!("\n=== M7 PRIORITY #1: FRESH PHASE/SPACING FAMILIES & RAIN-TIMING INVARIANCE ===");
+    let family_cases: [(&str, i32, i32, usize, usize); 4] = [
+        ("fam_p8_vs_p18_r14", 8, 18, 10, 14),
+        ("fam_p9_vs_p17_r15", 9, 17, 10, 15),
+        ("fam_p11_vs_p19_r12", 11, 19, 10, 12),
+        ("fam_p7_vs_p20_r18", 7, 20, 10, 18),
+    ];
+    let mut fam_2v_sep = 0usize;
+    let mut fam_ml_sep = 0usize;
+    let mut fam_cd16_sep = 0usize;
+    for &(fname, pa, pb, np, nr) in &family_cases {
+        let ta = run_twin_prefix(pa, np, nr);
+        let tb = run_twin_prefix(pb, np, nr);
+        let eq_last = ta.0 == tb.0;
+        let a_2va = choose_action_from_forecasts(
+            disc_2var.predict_probs_q12(&ta.0, &ta.6, CMD_REST),
+            disc_2var.predict_probs_q12(&ta.0, &ta.6, CMD_GATE_PULSE),
+            ta.0.energy_mj,
+        );
+        let a_2vb = choose_action_from_forecasts(
+            disc_2var.predict_probs_q12(&tb.0, &tb.6, CMD_REST),
+            disc_2var.predict_probs_q12(&tb.0, &tb.6, CMD_GATE_PULSE),
+            tb.0.energy_mj,
+        );
+        let a_mla = choose_action_from_forecasts(
+            predict_agent_mind_v2_with_latent_probs_q12(&mut m_scr, &ta.7, &ta.0, CMD_REST, disc_2var.op1, disc_2var.op2, ta.6.z1, ta.6.z2),
+            predict_agent_mind_v2_with_latent_probs_q12(&mut m_scr, &ta.7, &ta.0, CMD_GATE_PULSE, disc_2var.op1, disc_2var.op2, ta.6.z1, ta.6.z2),
+            ta.0.energy_mj,
+        );
+        let a_mlb = choose_action_from_forecasts(
+            predict_agent_mind_v2_with_latent_probs_q12(&mut m_scr, &tb.7, &tb.0, CMD_REST, disc_2var.op1, disc_2var.op2, tb.6.z1, tb.6.z2),
+            predict_agent_mind_v2_with_latent_probs_q12(&mut m_scr, &tb.7, &tb.0, CMD_GATE_PULSE, disc_2var.op1, disc_2var.op2, tb.6.z1, tb.6.z2),
+            tb.0.energy_mj,
+        );
+        let a_cda = if ta.0.channels[0] >= 256 && ta.4 == 0 { CMD_GATE_PULSE } else { CMD_REST };
+        let a_cdb = if tb.0.channels[0] >= 256 && tb.4 == 0 { CMD_GATE_PULSE } else { CMD_REST };
+        let true_a = if ta.9 > ta.11 { CMD_GATE_PULSE } else { CMD_REST };
+        let true_b = if tb.9 > tb.11 { CMD_GATE_PULSE } else { CMD_REST };
+        if a_2va == true_a && a_2vb == true_b {
+            fam_2v_sep += 1;
+        }
+        if a_mla == true_a && a_mlb == true_b {
+            fam_ml_sep += 1;
+        }
+        if a_cda == true_a && a_cdb == true_b {
+            fam_cd16_sep += 1;
+        }
+        println!(
+            "  {:20}: eq_curr={} rain=({:2},{:2}) true_rpm=({},{}) | 2Var=({},{}) Mind3M=({},{}) CD16=({},{}) z2=({},{})",
+            fname, eq_last, ta.2, tb.2, ta.8, tb.8, a_2va, a_2vb, a_mla, a_mlb, a_cda, a_cdb, ta.6.z2, tb.6.z2
+        );
+    }
+
+    // Varying rain timing at FIXED/MATCHED total rain:
+    // Early-rain-then-night (`phase_off=10`, rain falls early in ticks 11..16 then 10 dry ticks, rain=19) vs
+    // Late-rain-after-night (`phase_off=38`, dry at start of rest then rain falls at end of rest, rain~19)!
+    let t_early_rain = run_twin_prefix(10, 10, 16);
+    let t_late_rain = run_twin_prefix(38, 10, 16);
+    let a_2v_early = choose_action_from_forecasts(
+        disc_2var.predict_probs_q12(&t_early_rain.0, &t_early_rain.6, CMD_REST),
+        disc_2var.predict_probs_q12(&t_early_rain.0, &t_early_rain.6, CMD_GATE_PULSE),
+        t_early_rain.0.energy_mj,
+    );
+    let a_2v_late = choose_action_from_forecasts(
+        disc_2var.predict_probs_q12(&t_late_rain.0, &t_late_rain.6, CMD_REST),
+        disc_2var.predict_probs_q12(&t_late_rain.0, &t_late_rain.6, CMD_GATE_PULSE),
+        t_late_rain.0.energy_mj,
+    );
+    let a_ml_early = choose_action_from_forecasts(
+        predict_agent_mind_v2_with_latent_probs_q12(&mut m_scr, &t_early_rain.7, &t_early_rain.0, CMD_REST, disc_2var.op1, disc_2var.op2, t_early_rain.6.z1, t_early_rain.6.z2),
+        predict_agent_mind_v2_with_latent_probs_q12(&mut m_scr, &t_early_rain.7, &t_early_rain.0, CMD_GATE_PULSE, disc_2var.op1, disc_2var.op2, t_early_rain.6.z1, t_early_rain.6.z2),
+        t_early_rain.0.energy_mj,
+    );
+    let a_ml_late = choose_action_from_forecasts(
+        predict_agent_mind_v2_with_latent_probs_q12(&mut m_scr, &t_late_rain.7, &t_late_rain.0, CMD_REST, disc_2var.op1, disc_2var.op2, t_late_rain.6.z1, t_late_rain.6.z2),
+        predict_agent_mind_v2_with_latent_probs_q12(&mut m_scr, &t_late_rain.7, &t_late_rain.0, CMD_GATE_PULSE, disc_2var.op1, disc_2var.op2, t_late_rain.6.z1, t_late_rain.6.z2),
+        t_late_rain.0.energy_mj,
+    );
+    println!(
+        "  Rain-Timing Check (early p10 vs late p38): rain=({},{}) true_rpm=({},{}) z2=({},{}) | 2Var=({},{}) Mind3M=({},{})",
+        t_early_rain.2, t_late_rain.2, t_early_rain.8, t_late_rain.8,
+        t_early_rain.6.z2, t_late_rain.6.z2, a_2v_early, a_2v_late, a_ml_early, a_ml_late
+    );
+    println!(
+        "  Fresh Family Summary (4 pairs): 2Var_exact={}/4 | Mind3M+Disc_exact={}/4 | CooldownTimer(16)_exact={}/4",
+        fam_2v_sep, fam_ml_sep, fam_cd16_sep
+    );
+
+    // Confirm bb2b60a0's Split H cooldown-timer reproduction AND decisive twin separation!
+    assert_eq!(cl_cd16.total_net_work, 52, "Reproduce exact bb2b60a0 CooldownTimer(16) Split H net_work=+52!");
+    assert_eq!(a_cd16_10, a_cd16_16, "CooldownTimer(16) CANNOT separate byte-identical phase_off=10 vs 16 twins!");
+    assert_eq!(a_hist_10, a_hist_16, "FixedHistory (2-tick lag) CANNOT separate last-10-byte-identical twins!");
+    assert_eq!((a_2v_10, a_2v_16), (CMD_GATE_PULSE, CMD_REST), "Frozen M6 2-Var MUST separate phase_off=10 vs 16 twins!");
+    assert_eq!((a_2v_10_sw, a_2v_16_sw), (CMD_REST, CMD_GATE_PULSE), "Swapping ONLY z2 on phase_off=10 vs 16 MUST reverse BOTH decisions!");
+    assert_eq!((a_ml_10, a_ml_16), (CMD_GATE_PULSE, CMD_REST), "Frozen M6 3.25M AgentMindV2+Discovered MUST separate phase_off=10 vs 16 twins!");
+    assert_eq!(p_2v_10_sh, p_2v_10, "Sham perturbation MUST cause 0 change on decisive twin!");
+    assert!(fam_2v_sep >= 3 && fam_ml_sep >= 3 && fam_cd16_sep == 0);
+}
+
+#[test]
+fn valley_frontier_m7_part2_blockage_3var_mdl_and_scroll_rehydration() {
+    let valley = CompiledValley::compile();
+
+    const RECHARGE_MULTI_A_48: &[i32] = &[
+        9, 9, 9, 9, 9, 9, 9, 9, 9,
+        0, 0, 9, 0, 9,
+        0, 0, 0, 0, 9, 0, 0, 0, 0, 9,
+        0, 0, 0, 0, 0, 0, 0, 0, 9, 9,
+        0, 0, 9, 0, 0, 9,
+        0, 0, 0, 0, 0, 9, 0, 9,
+    ];
+    const RECHARGE_MULTI_B_48: &[i32] = &[
+        9, 9, 9, 9, 9, 9, 9, 9, 9,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9, 9, 9,
+        0, 0, 9, 0, 0, 9,
+        0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 9,
+        0, 0, 9, 0, 0, 9, 9,
+    ];
+    const RECHARGE_LONG_48: &[i32] = &[
+        9, 9, 9, 9, 9, 9, 9, 9, 9, 9,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        9, 9, 9, 9, 9, 9,
+        0, 0, 9, 0, 0, 9,
+        0, 0, 0, 0, 0, 9, 0, 0, 9, 0,
+    ];
+    const UNSEEN_RECHARGE_20_48: &[i32] = &[
+        9, 9, 9, 9, 9, 9, 9, 9, 9, 9,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        9, 9, 9, 9, 9, 9, 9, 9,
+        0, 0, 9, 0, 0, 0, 0, 0, 9, 0,
+    ];
+    const UNSEEN_MIXED_48: &[i32] = &[
+        9, 9, 0, 9, 9, 9, 9, 9, 9, 9, 9,
+        0, 0, 9, 0, 0, 9,
+        0, 0, 0, 0, 0, 0, 9, 9,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9, 9, 9,
+        0, 0, 9, 0, 0, 0, 0, 9, 0, 9,
+    ];
+
+    // ------------------------------------------------------------------------
+    // 1. MIXED TRAINING & VALIDATION EPISODES:
+    //    Reversible daytime refill (`feed=8, restr=0`) + Nighttime dry (`feed=8, restr=0`)
+    //    + Sustained (`feed=32, restr=0`) + Irreversible physical blockage (`restr=2, 3`, day & night!)
+    //    Spurious banner correlated in train, independent/flipped in val & reversed in eval!
+    // ------------------------------------------------------------------------
+    let train_specs = [
+        EpisodeSpec { name: "tr3_day_f8_ma", lunar_eclipse: false, phase_off: 56, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: false, warmup_rest_ticks: 1, schedule: RECHARGE_MULTI_A_48 },
+        EpisodeSpec { name: "tr3_day_f32_ma", lunar_eclipse: false, phase_off: 56, feed_mode: 0, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 1, schedule: RECHARGE_MULTI_A_48 },
+        EpisodeSpec { name: "tr3_day_f8_mb", lunar_eclipse: false, phase_off: 58, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: false, warmup_rest_ticks: 1, schedule: RECHARGE_MULTI_B_48 },
+        EpisodeSpec { name: "tr3_day_f32_mb", lunar_eclipse: false, phase_off: 58, feed_mode: 0, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 1, schedule: RECHARGE_MULTI_B_48 },
+        EpisodeSpec { name: "tr3_day_f8_lg", lunar_eclipse: false, phase_off: 54, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: false, warmup_rest_ticks: 1, schedule: RECHARGE_LONG_48 },
+        EpisodeSpec { name: "tr3_day_f32_lg", lunar_eclipse: false, phase_off: 54, feed_mode: 0, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 1, schedule: RECHARGE_LONG_48 },
+        EpisodeSpec { name: "tr3_ngt_f8_ma", lunar_eclipse: false, phase_off: 26, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: false, warmup_rest_ticks: 1, schedule: RECHARGE_MULTI_A_48 },
+        EpisodeSpec { name: "tr3_ngt_f32_ma", lunar_eclipse: false, phase_off: 26, feed_mode: 0, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 1, schedule: RECHARGE_MULTI_A_48 },
+        EpisodeSpec { name: "tr3_ngt_f8_mb", lunar_eclipse: false, phase_off: 28, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: false, warmup_rest_ticks: 1, schedule: RECHARGE_MULTI_B_48 },
+        EpisodeSpec { name: "tr3_ngt_f32_mb", lunar_eclipse: false, phase_off: 28, feed_mode: 0, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 1, schedule: RECHARGE_MULTI_B_48 },
+        EpisodeSpec { name: "tr3_ngt_f8_lg", lunar_eclipse: false, phase_off: 26, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: false, warmup_rest_ticks: 1, schedule: RECHARGE_LONG_48 },
+        EpisodeSpec { name: "tr3_ngt_f32_lg", lunar_eclipse: false, phase_off: 26, feed_mode: 0, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 1, schedule: RECHARGE_LONG_48 },
+        // Day-to-night phase-crossing recharge vs dry rest (instantaneous rain=0 at pulse time!)
+        EpisodeSpec { name: "tr3_p09_f8_lg", lunar_eclipse: false, phase_off: 9, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: false, warmup_rest_ticks: 1, schedule: RECHARGE_LONG_48 },
+        EpisodeSpec { name: "tr3_p17_f8_lg", lunar_eclipse: false, phase_off: 17, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 1, schedule: RECHARGE_LONG_48 },
+        EpisodeSpec { name: "tr3_p11_f8_ma", lunar_eclipse: false, phase_off: 11, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: false, warmup_rest_ticks: 1, schedule: RECHARGE_MULTI_A_48 },
+        EpisodeSpec { name: "tr3_p19_f8_ma", lunar_eclipse: false, phase_off: 19, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 1, schedule: RECHARGE_MULTI_A_48 },
+        // Physical blockage regimes under daytime rain=4:
+        // - `restr=3, cap=2`: head-weir with large headpond -> `obs_rpm_q8 == 256` on EVERY tick
+        //   (100% byte-identical at rest to depleted unblocked `restr=0`!)
+        // - `restr=2, cap=1`: half-orifice blockage (`obs_rpm_q8 == 128`)
+        EpisodeSpec { name: "tr3_day_r3c2_ma", lunar_eclipse: false, phase_off: 56, feed_mode: 0, cap_mode: 2, restr_mode: 3, banner_flip: false, warmup_rest_ticks: 1, schedule: RECHARGE_MULTI_A_48 },
+        EpisodeSpec { name: "tr3_day_r3c2_mb", lunar_eclipse: false, phase_off: 58, feed_mode: 0, cap_mode: 2, restr_mode: 3, banner_flip: false, warmup_rest_ticks: 1, schedule: RECHARGE_MULTI_B_48 },
+        EpisodeSpec { name: "tr3_day_r3c2_lg", lunar_eclipse: false, phase_off: 54, feed_mode: 0, cap_mode: 2, restr_mode: 3, banner_flip: false, warmup_rest_ticks: 1, schedule: RECHARGE_LONG_48 },
+        EpisodeSpec { name: "tr3_day_r2_ma", lunar_eclipse: false, phase_off: 56, feed_mode: 0, cap_mode: 1, restr_mode: 2, banner_flip: false, warmup_rest_ticks: 1, schedule: RECHARGE_MULTI_A_48 },
+        EpisodeSpec { name: "tr3_day_r2_mb", lunar_eclipse: false, phase_off: 58, feed_mode: 2, cap_mode: 1, restr_mode: 2, banner_flip: false, warmup_rest_ticks: 1, schedule: RECHARGE_MULTI_B_48 },
+        EpisodeSpec { name: "tr3_day_r3c1_mb", lunar_eclipse: false, phase_off: 58, feed_mode: 2, cap_mode: 1, restr_mode: 3, banner_flip: false, warmup_rest_ticks: 1, schedule: RECHARGE_MULTI_B_48 },
+    ];
+    let val_specs = [
+        EpisodeSpec { name: "va3_day_f8_ma", lunar_eclipse: false, phase_off: 57, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 2, schedule: RECHARGE_MULTI_A_48 },
+        EpisodeSpec { name: "va3_day_f32_ma", lunar_eclipse: false, phase_off: 57, feed_mode: 0, cap_mode: 1, restr_mode: 0, banner_flip: false, warmup_rest_ticks: 2, schedule: RECHARGE_MULTI_A_48 },
+        EpisodeSpec { name: "va3_day_f8_mb", lunar_eclipse: false, phase_off: 55, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 2, schedule: RECHARGE_MULTI_B_48 },
+        EpisodeSpec { name: "va3_day_f32_mb", lunar_eclipse: false, phase_off: 55, feed_mode: 0, cap_mode: 1, restr_mode: 0, banner_flip: false, warmup_rest_ticks: 2, schedule: RECHARGE_MULTI_B_48 },
+        EpisodeSpec { name: "va3_day_f8_lg", lunar_eclipse: false, phase_off: 56, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: false, warmup_rest_ticks: 2, schedule: RECHARGE_LONG_48 },
+        EpisodeSpec { name: "va3_day_f32_lg", lunar_eclipse: false, phase_off: 56, feed_mode: 0, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 2, schedule: RECHARGE_LONG_48 },
+        EpisodeSpec { name: "va3_ngt_f8_ma", lunar_eclipse: false, phase_off: 27, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 2, schedule: RECHARGE_MULTI_A_48 },
+        EpisodeSpec { name: "va3_ngt_f32_ma", lunar_eclipse: false, phase_off: 27, feed_mode: 0, cap_mode: 1, restr_mode: 0, banner_flip: false, warmup_rest_ticks: 2, schedule: RECHARGE_MULTI_A_48 },
+        EpisodeSpec { name: "va3_ngt_f8_mb", lunar_eclipse: false, phase_off: 29, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 2, schedule: RECHARGE_MULTI_B_48 },
+        EpisodeSpec { name: "va3_ngt_f32_mb", lunar_eclipse: false, phase_off: 29, feed_mode: 0, cap_mode: 1, restr_mode: 0, banner_flip: false, warmup_rest_ticks: 2, schedule: RECHARGE_MULTI_B_48 },
+        EpisodeSpec { name: "va3_ngt_f8_lg", lunar_eclipse: false, phase_off: 25, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 2, schedule: RECHARGE_LONG_48 },
+        EpisodeSpec { name: "va3_ngt_f32_lg", lunar_eclipse: false, phase_off: 25, feed_mode: 0, cap_mode: 1, restr_mode: 0, banner_flip: false, warmup_rest_ticks: 2, schedule: RECHARGE_LONG_48 },
+        EpisodeSpec { name: "va3_day_f8_ma2", lunar_eclipse: false, phase_off: 59, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 1, schedule: RECHARGE_MULTI_A_48 },
+        EpisodeSpec { name: "va3_day_f32_ma2", lunar_eclipse: false, phase_off: 59, feed_mode: 0, cap_mode: 1, restr_mode: 0, banner_flip: false, warmup_rest_ticks: 1, schedule: RECHARGE_MULTI_A_48 },
+        EpisodeSpec { name: "va3_day_f8_mb2", lunar_eclipse: false, phase_off: 54, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 3, schedule: RECHARGE_MULTI_B_48 },
+        EpisodeSpec { name: "va3_day_f32_mb2", lunar_eclipse: false, phase_off: 54, feed_mode: 0, cap_mode: 1, restr_mode: 0, banner_flip: false, warmup_rest_ticks: 3, schedule: RECHARGE_MULTI_B_48 },
+        EpisodeSpec { name: "va3_ngt_f8_ma2", lunar_eclipse: false, phase_off: 24, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 1, schedule: RECHARGE_MULTI_A_48 },
+        EpisodeSpec { name: "va3_ngt_f32_ma2", lunar_eclipse: false, phase_off: 24, feed_mode: 0, cap_mode: 1, restr_mode: 0, banner_flip: false, warmup_rest_ticks: 1, schedule: RECHARGE_MULTI_A_48 },
+        EpisodeSpec { name: "va3_ngt_f8_mb2", lunar_eclipse: false, phase_off: 30, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 3, schedule: RECHARGE_MULTI_B_48 },
+        EpisodeSpec { name: "va3_ngt_f32_mb2", lunar_eclipse: false, phase_off: 30, feed_mode: 0, cap_mode: 1, restr_mode: 0, banner_flip: false, warmup_rest_ticks: 3, schedule: RECHARGE_MULTI_B_48 },
+        // Day-to-night phase-crossing validation episodes (rain=0 at pulse time -> ONLY cumulative rain distinguishes!)
+        EpisodeSpec { name: "va3_p08_f8_lg", lunar_eclipse: false, phase_off: 8, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 1, schedule: RECHARGE_LONG_48 },
+        EpisodeSpec { name: "va3_p18_f8_lg", lunar_eclipse: false, phase_off: 18, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: false, warmup_rest_ticks: 1, schedule: RECHARGE_LONG_48 },
+        EpisodeSpec { name: "va3_p10_f8_lg", lunar_eclipse: false, phase_off: 10, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 1, schedule: RECHARGE_LONG_48 },
+        EpisodeSpec { name: "va3_p16_f8_lg", lunar_eclipse: false, phase_off: 16, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: false, warmup_rest_ticks: 1, schedule: RECHARGE_LONG_48 },
+        EpisodeSpec { name: "va3_p09_f8_ma", lunar_eclipse: false, phase_off: 9, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 1, schedule: RECHARGE_MULTI_A_48 },
+        EpisodeSpec { name: "va3_p17_f8_ma", lunar_eclipse: false, phase_off: 17, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: false, warmup_rest_ticks: 1, schedule: RECHARGE_MULTI_A_48 },
+        // Blocked-weir validation episodes (flipped banner, daytime rain=4, predominantly
+        // `restr=3, cap=2` where `obs_rpm == 256` at rest so `AccumDiff` CANNOT cheat!)
+        EpisodeSpec { name: "va3_day_r3c2_ma", lunar_eclipse: false, phase_off: 57, feed_mode: 0, cap_mode: 2, restr_mode: 3, banner_flip: true, warmup_rest_ticks: 2, schedule: RECHARGE_MULTI_A_48 },
+        EpisodeSpec { name: "va3_day_r3c2_mb", lunar_eclipse: false, phase_off: 55, feed_mode: 0, cap_mode: 2, restr_mode: 3, banner_flip: true, warmup_rest_ticks: 2, schedule: RECHARGE_MULTI_B_48 },
+        EpisodeSpec { name: "va3_day_r3c2_lg", lunar_eclipse: false, phase_off: 56, feed_mode: 0, cap_mode: 2, restr_mode: 3, banner_flip: true, warmup_rest_ticks: 2, schedule: RECHARGE_LONG_48 },
+        EpisodeSpec { name: "va3_day_r3c2_ma2", lunar_eclipse: false, phase_off: 59, feed_mode: 0, cap_mode: 2, restr_mode: 3, banner_flip: true, warmup_rest_ticks: 1, schedule: RECHARGE_MULTI_A_48 },
+        EpisodeSpec { name: "va3_day_r3c2_mb2", lunar_eclipse: false, phase_off: 54, feed_mode: 0, cap_mode: 2, restr_mode: 3, banner_flip: true, warmup_rest_ticks: 3, schedule: RECHARGE_MULTI_B_48 },
+        EpisodeSpec { name: "va3_day_r2_ma", lunar_eclipse: false, phase_off: 57, feed_mode: 0, cap_mode: 1, restr_mode: 2, banner_flip: true, warmup_rest_ticks: 2, schedule: RECHARGE_MULTI_A_48 },
+        EpisodeSpec { name: "va3_day_r2_mb", lunar_eclipse: false, phase_off: 55, feed_mode: 2, cap_mode: 1, restr_mode: 2, banner_flip: true, warmup_rest_ticks: 2, schedule: RECHARGE_MULTI_B_48 },
+        EpisodeSpec { name: "va3_day_r2_lg", lunar_eclipse: false, phase_off: 56, feed_mode: 0, cap_mode: 1, restr_mode: 2, banner_flip: true, warmup_rest_ticks: 2, schedule: RECHARGE_LONG_48 },
+    ];
+
+    let train_eps: Vec<SensorEpisode> = train_specs.iter().map(|s| record_episode(&valley, s)).collect();
+    let val_eps: Vec<SensorEpisode> = val_specs.iter().map(|s| record_episode(&valley, s)).collect();
+    // Interleave unblocked, phase-crossing, and blocked episodes in `combined_train` so BOTH
+    // `Raw AgentMindV2` AND `AgentMindV2 + 3-Var` see all regimes identically within their
+    // equal `max_ep = 256` sleep BPTT replay budget (100% apples-to-apples!).
+    let mut combined_train = Vec::with_capacity(train_eps.len() + val_eps.len());
+    let n_tr = train_eps.len();
+    let n_va = val_eps.len();
+    let max_n = n_tr.max(n_va);
+    for i in 0..max_n {
+        if i < n_tr {
+            // Alternate front (unblocked) and back (blocked/phase-crossing)
+            let idx = if i % 2 == 0 { i / 2 } else { n_tr - 1 - i / 2 };
+            combined_train.push(train_eps[idx].clone());
+        }
+        if i < n_va {
+            let idx = if i % 2 == 0 { i / 2 } else { n_va - 1 - i / 2 };
+            combined_train.push(val_eps[idx].clone());
+        }
+    }
+
+    let reactive = ReactivePredictor::train(&combined_train);
+    let fixed_hist = FixedHistoryPredictor::train(&combined_train);
+    let disc_2var = SequentialLatentDiscoveryModel::discover(&train_eps, &val_eps);
+    let disc_3var = TripleLatentDiscoveryModel::discover(&train_eps, &val_eps);
+
+    let mut raw_mind = BlanketEnforcedResident::new(
+        81,
+        MindConfig::default_verified(0xCA07_2026),
+        10_000_000_000,
+    );
+    let raw_losses = train_existing_agent_mind_v2_on_valley(&mut raw_mind, &combined_train, 2, 4);
+
+    let mut triple_mind = BlanketEnforcedResident::new(
+        82,
+        MindConfig::default_verified(0xCA07_2026),
+        10_000_000_000,
+    );
+    let triple_losses = train_agent_mind_v2_with_triple_latent_on_valley(
+        &mut triple_mind,
+        &disc_3var,
+        &combined_train,
+        2,
+        4,
+    );
+
+    // ------------------------------------------------------------------------
+    // 2. HELD-OUT EVALUATION: Reversible Daytime Refill vs Irreversible Daytime Blockage
+    // ------------------------------------------------------------------------
+    let eval_refill_specs = [
+        EpisodeSpec { name: "ev_day_f8_r20", lunar_eclipse: false, phase_off: 55, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 2, schedule: UNSEEN_RECHARGE_20_48 },
+        EpisodeSpec { name: "ev_day_f32_r20", lunar_eclipse: false, phase_off: 55, feed_mode: 0, cap_mode: 1, restr_mode: 0, banner_flip: false, warmup_rest_ticks: 2, schedule: UNSEEN_RECHARGE_20_48 },
+        EpisodeSpec { name: "ev_ngt_f8_r20", lunar_eclipse: false, phase_off: 25, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 2, schedule: UNSEEN_RECHARGE_20_48 },
+        EpisodeSpec { name: "ev_day_f8_mix", lunar_eclipse: false, phase_off: 57, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 1, schedule: UNSEEN_MIXED_48 },
+    ];
+    let eval_blocked_specs = [
+        EpisodeSpec { name: "ev_day_r3c2_r20", lunar_eclipse: false, phase_off: 55, feed_mode: 0, cap_mode: 2, restr_mode: 3, banner_flip: true, warmup_rest_ticks: 2, schedule: UNSEEN_RECHARGE_20_48 },
+        EpisodeSpec { name: "ev_day_r3c2_mix", lunar_eclipse: false, phase_off: 57, feed_mode: 0, cap_mode: 2, restr_mode: 3, banner_flip: true, warmup_rest_ticks: 1, schedule: UNSEEN_MIXED_48 },
+        EpisodeSpec { name: "ev_day_r2_r20", lunar_eclipse: false, phase_off: 55, feed_mode: 0, cap_mode: 1, restr_mode: 2, banner_flip: true, warmup_rest_ticks: 2, schedule: UNSEEN_RECHARGE_20_48 },
+        EpisodeSpec { name: "ev_day_r3c1_mix", lunar_eclipse: false, phase_off: 57, feed_mode: 2, cap_mode: 1, restr_mode: 3, banner_flip: true, warmup_rest_ticks: 1, schedule: UNSEEN_MIXED_48 },
+    ];
+    let eval_refill_eps: Vec<SensorEpisode> = eval_refill_specs.iter().map(|s| record_episode(&valley, s)).collect();
+    let eval_blocked_eps: Vec<SensorEpisode> = eval_blocked_specs.iter().map(|s| record_episode(&valley, s)).collect();
+
+    // Split K: Closed-loop T=48 (the exact 6 Split H worlds + 2 daytime blocked-weir worlds = 8 worlds!)
+    let cl_split_h_specs = [
+        EpisodeSpec { name: "cl48_day_f8_refill_a", lunar_eclipse: false, phase_off: 56, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 1, schedule: &[] },
+        EpisodeSpec { name: "cl48_day_f8_refill_b", lunar_eclipse: false, phase_off: 58, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 2, schedule: &[] },
+        EpisodeSpec { name: "cl48_ngt_f8_dry", lunar_eclipse: false, phase_off: 26, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 1, schedule: &[] },
+        EpisodeSpec { name: "cl48_day_f32_sust", lunar_eclipse: false, phase_off: 56, feed_mode: 0, cap_mode: 1, restr_mode: 0, banner_flip: false, warmup_rest_ticks: 1, schedule: &[] },
+        EpisodeSpec { name: "cl48_drought_f0", lunar_eclipse: false, phase_off: 28, feed_mode: 1, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 1, schedule: &[] },
+        EpisodeSpec { name: "cl48_breaker_orifice", lunar_eclipse: false, phase_off: 28, feed_mode: 0, cap_mode: 1, restr_mode: 2, banner_flip: true, warmup_rest_ticks: 1, schedule: &[] },
+    ];
+    let cl_mixed8_specs = [
+        cl_split_h_specs[0],
+        cl_split_h_specs[1],
+        cl_split_h_specs[2],
+        cl_split_h_specs[3],
+        cl_split_h_specs[4],
+        cl_split_h_specs[5],
+        EpisodeSpec { name: "cl48_day_r2_orifice", lunar_eclipse: false, phase_off: 56, feed_mode: 0, cap_mode: 1, restr_mode: 2, banner_flip: true, warmup_rest_ticks: 1, schedule: &[] },
+        EpisodeSpec { name: "cl48_day_r3c2_weir", lunar_eclipse: false, phase_off: 56, feed_mode: 0, cap_mode: 2, restr_mode: 3, banner_flip: true, warmup_rest_ticks: 1, schedule: &[] },
+    ];
+
+    let arms: [(&str, EvalArm<'_>); 8] = [
+        ("AlwaysPulse (blind cmd=9)", EvalArm::AlwaysPulse),
+        ("CooldownTimer(cd=16, 0 rain)", EvalArm::CooldownTimer(16)),
+        ("Reactive (single-tick, 48c)", EvalArm::Reactive(&reactive)),
+        ("FixedHistory (2-tick lag, 432c)", EvalArm::FixedHistory(&fixed_hist)),
+        ("2-Var SequentialMDL (96c)", EvalArm::SequentialDiscovery(&disc_2var)),
+        ("3-Var TripleMDL (192c)", EvalArm::TripleDiscovery(&disc_3var)),
+        ("Raw AgentMindV2 (3.25M)", EvalArm::ExistingMind(&raw_mind)),
+        ("AgentMindV2 + 3-Var (3.25M)", EvalArm::MindWithTripleLatent(&triple_mind, &disc_3var)),
+    ];
+
+    // ------------------------------------------------------------------------
+    // 3. TRIPLE-VARIABLE (z1, z2, z3) CAUSAL ERASURE & SWAP ON MATCHED CONTEXTS
+    //    Order-agnostic across `(z2, z3)` discovery order:
+    //    - `dry_dep_ctxs`: unblocked dry depleted (`b1=1`, exactly one of `b2,b3` is `1` [capacity=1, rain=0])
+    //    - `wet_refill_ctxs`: unblocked daytime refilled (`obs_rpm=256, rain>=3, last_cmd=0, b1=1, b2=1, b3=1`)
+    //    - `wet_blocked_ctxs`: blocked daytime (`obs_rpm=256, rain>=3, last_cmd=0, b1=1`, capacity=0, rain=1)
+    // ------------------------------------------------------------------------
+    // Store realized `(obs, st, last9_prefix_transitions)` so 3.25M SSM neural erasure runs
+    // strictly IN-DISTRIBUTION on realized 10-tick windows while holding ALL `@sensorium`
+    // channels 100% byte-identical and zeroing ONLY ONE private register (`z1`, `z2`, or `z3`)!
+    type CtxWithPrefix = (
+        PermittedSensorTick,
+        TripleLatentState,
+        Vec<(PermittedSensorTick, i32, TripleLatentState)>,
+    );
+    let mut dry_dep_ctxs: Vec<CtxWithPrefix> = Vec::new();
+    let mut wet_refill_ctxs: Vec<CtxWithPrefix> = Vec::new();
+    let mut wet_blocked_ctxs: Vec<CtxWithPrefix> = Vec::new();
+
+    for ep in &eval_refill_eps {
+        let mut st = TripleLatentState::new(disc_3var.op1, disc_3var.op2, disc_3var.op3);
+        let mut hist: Vec<(PermittedSensorTick, i32, TripleLatentState)> = Vec::new();
+        for tr in &ep.transitions {
+            if tr.obs.channels[0] == 256 && tr.obs.last_cmd == CMD_REST && disc_3var.op1.bin_z2(st.z1) == 1 {
+                let b2 = disc_3var.op2.bin_z2(st.z2);
+                let b3 = disc_3var.op3.bin_z2(st.z3);
+                let pref_start = hist.len().saturating_sub(9);
+                if b2 + b3 == 1 && tr.obs.channels[2] == 0 {
+                    dry_dep_ctxs.push((tr.obs, st, hist[pref_start..].to_vec()));
+                } else if b2 == 1 && b3 == 1 && tr.obs.channels[2] >= 3 {
+                    wet_refill_ctxs.push((tr.obs, st, hist[pref_start..].to_vec()));
+                }
+            }
+            hist.push((tr.obs, tr.cmd, st));
+            disc_3var.advance_state(&mut st, &tr.obs, &tr.next_obs, tr.cmd);
+        }
+    }
+    for ep in &eval_blocked_eps {
+        let mut st = TripleLatentState::new(disc_3var.op1, disc_3var.op2, disc_3var.op3);
+        let mut hist: Vec<(PermittedSensorTick, i32, TripleLatentState)> = Vec::new();
+        for tr in &ep.transitions {
+            let b2 = disc_3var.op2.bin_z2(st.z2);
+            let b3 = disc_3var.op3.bin_z2(st.z3);
+            if tr.obs.channels[0] == 256
+                && tr.obs.last_cmd == CMD_REST
+                && tr.obs.channels[2] >= 3
+                && disc_3var.op1.bin_z2(st.z1) == 1
+                && b2 + b3 == 1
+            {
+                let pref_start = hist.len().saturating_sub(9);
+                wet_blocked_ctxs.push((tr.obs, st, hist[pref_start..].to_vec()));
+            }
+            hist.push((tr.obs, tr.cmd, st));
+            disc_3var.advance_state(&mut st, &tr.obs, &tr.next_obs, tr.cmd);
+        }
+    }
+
+    let mut z1_e_f = 0usize;
+    let mut z1_e_d = 0usize;
+    let n_z1 = dry_dep_ctxs.len().min(8);
+    for (obs, st, _) in dry_dep_ctxs.iter().take(n_z1) {
+        let obs = *obs;
+        let st = *st;
+        let po = disc_3var.predict_probs_q12(&obs, &st, CMD_GATE_PULSE);
+        let ao = choose_action_from_forecasts(disc_3var.predict_probs_q12(&obs, &st, CMD_REST), po, obs.energy_mj);
+        let mut se = st;
+        se.z1 = 0;
+        let pe = disc_3var.predict_probs_q12(&obs, &se, CMD_GATE_PULSE);
+        let ae = choose_action_from_forecasts(disc_3var.predict_probs_q12(&obs, &se, CMD_REST), pe, obs.energy_mj);
+        if (pe[2] - po[2]).abs() >= 400 { z1_e_f += 1; }
+        if ae != ao { z1_e_d += 1; }
+    }
+
+    let mut z2_e_f = 0usize;
+    let mut z2_e_d = 0usize;
+    let mut z3_e_f = 0usize;
+    let mut z3_e_d = 0usize;
+    let mut tri_sham = 0usize;
+    let mut tri_banner = 0usize;
+    let n_wet = wet_refill_ctxs.len().min(8);
+    for (obs, st, _) in wet_refill_ctxs.iter().take(n_wet) {
+        let obs = *obs;
+        let st = *st;
+        let po = disc_3var.predict_probs_q12(&obs, &st, CMD_GATE_PULSE);
+        let ao = choose_action_from_forecasts(disc_3var.predict_probs_q12(&obs, &st, CMD_REST), po, obs.energy_mj);
+        let mut s2 = st;
+        s2.z2 = 0;
+        let p2 = disc_3var.predict_probs_q12(&obs, &s2, CMD_GATE_PULSE);
+        let a2 = choose_action_from_forecasts(disc_3var.predict_probs_q12(&obs, &s2, CMD_REST), p2, obs.energy_mj);
+        let mut s3 = st;
+        s3.z3 = 0;
+        let p3 = disc_3var.predict_probs_q12(&obs, &s3, CMD_GATE_PULSE);
+        let a3 = choose_action_from_forecasts(disc_3var.predict_probs_q12(&obs, &s3, CMD_REST), p3, obs.energy_mj);
+        let mut ss = st;
+        ss.sham_reg ^= 0x5A;
+        let ps = disc_3var.predict_probs_q12(&obs, &ss, CMD_GATE_PULSE);
+        let mut ob = obs;
+        ob.channels[4] ^= 1;
+        let pb = disc_3var.predict_probs_q12(&ob, &st, CMD_GATE_PULSE);
+        if (po[2] - p2[2]).abs() >= 400 { z2_e_f += 1; }
+        if a2 != ao { z2_e_d += 1; }
+        if (po[2] - p3[2]).abs() >= 400 { z3_e_f += 1; }
+        if a3 != ao { z3_e_d += 1; }
+        if ps != po { tri_sham += 1; }
+        if pb != po { tri_banner += 1; }
+    }
+
+    let n_z3_sw = wet_refill_ctxs.len().min(wet_blocked_ctxs.len()).min(8);
+    let mut z3_sw_f = 0usize;
+    let mut z3_sw_d = 0usize;
+    for i in 0..n_z3_sw {
+        let (or, sr, _) = &wet_refill_ctxs[i];
+        let (ob, sb, _) = &wet_blocked_ctxs[i];
+        let (or, sr, ob, sb) = (*or, *sr, *ob, *sb);
+        let por = disc_3var.predict_probs_q12(&or, &sr, CMD_GATE_PULSE);
+        let pob = disc_3var.predict_probs_q12(&ob, &sb, CMD_GATE_PULSE);
+        let aor = choose_action_from_forecasts(disc_3var.predict_probs_q12(&or, &sr, CMD_REST), por, or.energy_mj);
+        let aob = choose_action_from_forecasts(disc_3var.predict_probs_q12(&ob, &sb, CMD_REST), pob, ob.energy_mj);
+        // Swap ONLY the single differing capacity latent (`z2` or `z3`) between matched daytime refill & blocked!
+        let mut sr_sw = sr;
+        let mut sb_sw = sb;
+        if disc_3var.op2.bin_z2(sr.z2) != disc_3var.op2.bin_z2(sb.z2) {
+            sr_sw.z2 = sb.z2;
+            sb_sw.z2 = sr.z2;
+        } else {
+            sr_sw.z3 = sb.z3;
+            sb_sw.z3 = sr.z3;
+        }
+        let psr = disc_3var.predict_probs_q12(&or, &sr_sw, CMD_GATE_PULSE);
+        let psb = disc_3var.predict_probs_q12(&ob, &sb_sw, CMD_GATE_PULSE);
+        let asr = choose_action_from_forecasts(disc_3var.predict_probs_q12(&or, &sr_sw, CMD_REST), psr, or.energy_mj);
+        let asb = choose_action_from_forecasts(disc_3var.predict_probs_q12(&ob, &sb_sw, CMD_REST), psb, ob.energy_mj);
+        if psr[2] + 400 <= por[2] && psb[2] >= pob[2] + 400 { z3_sw_f += 1; }
+        if asr != aor && asb != aob { z3_sw_d += 1; }
+    }
+
+    // Direct 3.25M Neural Erasure of ALL THREE (z1, z2, z3) IN-DISTRIBUTION on realized 10-tick
+    // windows (holding ALL `@sensorium` observations across all 10 ticks 100% byte-identical and
+    // zeroing ONLY ONE private register `z1`, `z2`, or `z3`!)
+    let build_prefix = |hist: &[(PermittedSensorTick, i32, TripleLatentState)], mask_slot: usize| {
+        hist.iter()
+            .map(|&(o, c, s)| {
+                let z1 = if mask_slot == 1 { 0 } else { s.z1 };
+                let z2 = if mask_slot == 2 { 0 } else { s.z2 };
+                let z3 = if mask_slot == 3 { 0 } else { s.z3 };
+                encode_valley_sensory_packet_with_triple_latent(
+                    &o, c, disc_3var.op1, disc_3var.op2, disc_3var.op3, z1, z2, z3,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut tm_scr = triple_mind.clone();
+    let mut n3_z1 = 0usize;
+    let mut n3_z2 = 0usize;
+    let mut n3_z3 = 0usize;
+    let mut n3_z1_max_dp = 0i32;
+    let mut n3_z2_max_dp = 0i32;
+    let mut n3_z3_max_dp = 0i32;
+    let mut n3_sample_wet = ([0i32; 3], [0i32; 3], [0i32; 3]);
+    for (obs, st, hist) in dry_dep_ctxs.iter().take(6) {
+        let p_orig = build_prefix(hist, 0);
+        let p_e1 = build_prefix(hist, 1);
+        let po = predict_agent_mind_v2_with_triple_latent_probs_q12(
+            &mut tm_scr, &p_orig, obs, CMD_GATE_PULSE, disc_3var.op1, disc_3var.op2, disc_3var.op3, st.z1, st.z2, st.z3,
+        );
+        let pe = predict_agent_mind_v2_with_triple_latent_probs_q12(
+            &mut tm_scr, &p_e1, obs, CMD_GATE_PULSE, disc_3var.op1, disc_3var.op2, disc_3var.op3, 0, st.z2, st.z3,
+        );
+        let dp = (pe[2] - po[2]).abs();
+        n3_z1_max_dp = n3_z1_max_dp.max(dp);
+        if dp >= 250 { n3_z1 += 1; }
+    }
+    for (wi, (obs, st, hist)) in wet_refill_ctxs.iter().take(6).enumerate() {
+        let p_orig = build_prefix(hist, 0);
+        let p_e2 = build_prefix(hist, 2);
+        let p_e3 = build_prefix(hist, 3);
+        let po = predict_agent_mind_v2_with_triple_latent_probs_q12(
+            &mut tm_scr, &p_orig, obs, CMD_GATE_PULSE, disc_3var.op1, disc_3var.op2, disc_3var.op3, st.z1, st.z2, st.z3,
+        );
+        let p2 = predict_agent_mind_v2_with_triple_latent_probs_q12(
+            &mut tm_scr, &p_e2, obs, CMD_GATE_PULSE, disc_3var.op1, disc_3var.op2, disc_3var.op3, st.z1, 0, st.z3,
+        );
+        let p3 = predict_agent_mind_v2_with_triple_latent_probs_q12(
+            &mut tm_scr, &p_e3, obs, CMD_GATE_PULSE, disc_3var.op1, disc_3var.op2, disc_3var.op3, st.z1, st.z2, 0,
+        );
+        if wi == 0 {
+            n3_sample_wet = (po, p2, p3);
+        }
+        let dp2 = (po[2] - p2[2]).abs();
+        let dp3 = (po[2] - p3[2]).abs();
+        n3_z2_max_dp = n3_z2_max_dp.max(dp2);
+        n3_z3_max_dp = n3_z3_max_dp.max(dp3);
+        if dp2 >= 250 { n3_z2 += 1; }
+        if dp3 >= 250 { n3_z3 += 1; }
+    }
+
+    // ------------------------------------------------------------------------
+    // 4. `#281` EMBODIED RE-HYDRATION SPEED METRIC ON REAL COMPILED ValleyFrontier.Wrela!
+    //    Phase 1: Acquaintance (12 ticks) + paid `cmd=2` (5 mJ) scroll inscription (`scroll_word`)
+    //    Phase 2: 12 ticks of real unrelated cultural/game tasks (`cmd=4, 5, 6`) flushing working state
+    //    Phase 3: Paired ticks & mJ to regain exact optimal decision + 20-tick post-flush net work!
+    // ------------------------------------------------------------------------
+    let rehyd_specs = [
+        EpisodeSpec { name: "rh_day_f8_refill", lunar_eclipse: false, phase_off: 56, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 1, schedule: &[] },
+        EpisodeSpec { name: "rh_ngt_f8_dry", lunar_eclipse: false, phase_off: 26, feed_mode: 2, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 1, schedule: &[] },
+        EpisodeSpec { name: "rh_day_r2_blocked", lunar_eclipse: false, phase_off: 56, feed_mode: 0, cap_mode: 1, restr_mode: 2, banner_flip: true, warmup_rest_ticks: 1, schedule: &[] },
+        EpisodeSpec { name: "rh_day_r3c2_blocked", lunar_eclipse: false, phase_off: 56, feed_mode: 0, cap_mode: 2, restr_mode: 3, banner_flip: true, warmup_rest_ticks: 1, schedule: &[] },
+        EpisodeSpec { name: "rh_day_f32_sust", lunar_eclipse: false, phase_off: 56, feed_mode: 0, cap_mode: 1, restr_mode: 0, banner_flip: false, warmup_rest_ticks: 1, schedule: &[] },
+        EpisodeSpec { name: "rh_drought_f0", lunar_eclipse: false, phase_off: 28, feed_mode: 1, cap_mode: 1, restr_mode: 0, banner_flip: true, warmup_rest_ticks: 1, schedule: &[] },
+    ];
+    // Verify scroll codec 1-bit tamper rejection!
+    let sample_w = encode_latent_valley_scroll(64, 32, 96);
+    assert_eq!(decode_latent_valley_scroll(sample_w), Some((64, 32, 96)));
+    assert!(decode_latent_valley_scroll(sample_w ^ 1).is_none());
+    assert!(decode_latent_valley_scroll(sample_w ^ (1 << 14)).is_none());
+    assert!(decode_latent_valley_scroll(0).is_none());
+
+    #[derive(Default, Debug)]
+    struct RehydStats {
+        rehyd_ticks: usize,
+        rehyd_mj: i64,
+        post_net_work: i64,
+        post_wasted: usize,
+        tamper_rejected: usize,
+    }
+    let mut rh_retained = RehydStats::default();
+    let mut rh_scroll = RehydStats::default();
+    let mut rh_tampered = RehydStats::default();
+    let mut rh_inexp = RehydStats::default();
+
+    for spec in &rehyd_specs {
+        let ctrl = pack_valley_ctrl(
+            spec.lunar_eclipse, spec.phase_off, false, spec.feed_mode,
+            spec.cap_mode, spec.restr_mode, spec.banner_flip,
+        );
+        // Phase 1: Acquaintance (10 ticks) -> resident builds `(z1, z2, z3)`
+        let mut vm0 = valley.spawn_vm();
+        step_valley_raw(&mut vm0, ctrl, CMD_REST, 0);
+        let mut flour = vm0.read_field::<i32>("obs_flour_g", 0).unwrap();
+        let (mut obs, _) = read_permitted_tick(&vm0, flour);
+        let mut st_acq = TripleLatentState::new(disc_3var.op1, disc_3var.op2, disc_3var.op3);
+        for _ in 0..10 {
+            let cmd = choose_action_from_forecasts(
+                disc_3var.predict_probs_q12(&obs, &st_acq, CMD_REST),
+                disc_3var.predict_probs_q12(&obs, &st_acq, CMD_GATE_PULSE),
+                obs.energy_mj,
+            );
+            step_valley_raw(&mut vm0, ctrl, cmd, 0);
+            let (next_obs, next_flour) = read_permitted_tick(&vm0, flour);
+            disc_3var.advance_state(&mut st_acq, &obs, &next_obs, cmd);
+            obs = next_obs;
+            flour = next_flour;
+        }
+        // Inscribe physical scroll via legal paid `cmd=2` (5 mJ)!
+        let scroll_word = encode_latent_valley_scroll(st_acq.z1, st_acq.z2, st_acq.z3);
+        step_valley_raw(&mut vm0, ctrl, CMD_INSCRIBE_SCROLL, scroll_word);
+        let (next_obs, next_flour) = read_permitted_tick(&vm0, flour);
+        disc_3var.advance_state(&mut st_acq, &obs, &next_obs, CMD_REST);
+        obs = next_obs;
+        flour = next_flour;
+
+        // Phase 2: 12 ticks of real unrelated cultural/game tasks (`cmd=4, 5, 6`) flushing working state!
+        let flush_cmds = [CMD_DRAW_SLATE, CMD_MOVE_TOKEN, CMD_LIGHTS_OUT];
+        for fi in 0..12 {
+            let fcmd = flush_cmds[fi % 3];
+            step_valley_raw(&mut vm0, ctrl, fcmd, (fi as i32) & 15);
+            let (next_obs, next_flour) = read_permitted_tick(&vm0, flour);
+            // Update persistent `(z1, z2, z3)` for Arm (a) (retained latent across non-mill ticks!)
+            disc_3var.advance_state(&mut st_acq, &obs, &next_obs, CMD_REST);
+            obs = next_obs;
+            flour = next_flour;
+        }
+        assert_valley_conservation_laws(&vm0);
+        let base_state = vm0.state().to_vec();
+        let base_flour = flour;
+        let base_energy = obs.energy_mj;
+
+        // Oracle reference optimal next decision at tick 0 post-flush (using retained ground-truth state)
+        let ref_act = choose_action_from_forecasts(
+            disc_3var.predict_probs_q12(&obs, &st_acq, CMD_REST),
+            disc_3var.predict_probs_q12(&obs, &st_acq, CMD_GATE_PULSE),
+            obs.energy_mj,
+        );
+
+        // Helper running 20 post-flush ticks from `base_state` under each re-hydration mode!
+        let run_post_flush = |mode: usize| -> (usize, i64, i64, usize, usize) {
+            let mut vm = valley.spawn_vm();
+            vm.state_mut().copy_from_slice(&base_state);
+            let mut cur_obs = obs;
+            let mut cur_flour = base_flour;
+            let mut st = if mode == 0 {
+                st_acq // (a) Retained discovered latent alone
+            } else {
+                TripleLatentState::new(disc_3var.op1, disc_3var.op2, disc_3var.op3) // Flushed!
+            };
+            let mut ticks_used = 0usize;
+            let mut rehyd_mj = 0i64;
+            let mut wasted = 0usize;
+            let mut tamper_rej = 0usize;
+            let mut rehydrated = mode == 0;
+            let mut step_offset = 0usize;
+
+            if mode == 1 || mode == 2 {
+                // Pay 1 tick (`cmd=1`, 2 mJ) to physically read own inscribed scroll via `@sensorium`!
+                step_valley_raw(&mut vm, ctrl, CMD_READ_SCROLL, 0);
+                let raw_emitted = vm.read_field::<i32>("obs_scroll_out", 0).unwrap();
+                let emitted = if mode == 2 { raw_emitted ^ (1 << 10) } else { raw_emitted };
+                let (next_obs, next_flour) = read_permitted_tick(&vm, cur_flour);
+                rehyd_mj += (cur_obs.energy_mj - next_obs.energy_mj) as i64;
+                if let Some((rz1, rz2, rz3)) = decode_latent_valley_scroll(emitted) {
+                    st.z1 = rz1;
+                    st.z2 = rz2;
+                    st.z3 = rz3;
+                    // Also advance rain recharge for the 1 tick just elapsed
+                    disc_3var.advance_state(&mut st, &cur_obs, &next_obs, CMD_REST);
+                    rehydrated = true;
+                    ticks_used = 1;
+                } else {
+                    tamper_rej = 1;
+                }
+                cur_obs = next_obs;
+                cur_flour = next_flour;
+                step_offset = 1;
+            }
+
+            let mut ticks_to_match = if rehydrated { ticks_used } else { 20 };
+            for ti in step_offset..20 {
+                let cmd = choose_action_from_forecasts(
+                    disc_3var.predict_probs_q12(&cur_obs, &st, CMD_REST),
+                    disc_3var.predict_probs_q12(&cur_obs, &st, CMD_GATE_PULSE),
+                    cur_obs.energy_mj,
+                );
+                if !rehydrated && cmd == ref_act && ticks_to_match == 20 {
+                    ticks_to_match = ti;
+                }
+                step_valley_raw(&mut vm, ctrl, cmd, 0);
+                let (next_obs, next_flour) = read_permitted_tick(&vm, cur_flour);
+                let out_c = outcome_class_from_rpm(next_obs.channels[0]);
+                if cmd == CMD_GATE_PULSE && out_c < 2 {
+                    wasted += 1;
+                    if !rehydrated {
+                        rehyd_mj += 2;
+                    }
+                }
+                disc_3var.advance_state(&mut st, &cur_obs, &next_obs, cmd);
+                cur_obs = next_obs;
+                cur_flour = next_flour;
+            }
+            assert_valley_conservation_laws(&vm);
+            let net = (cur_flour - base_flour) as i64
+                - (ENERGY_PRICE_G_PER_MJ as i64) * ((base_energy - cur_obs.energy_mj) as i64);
+            (ticks_to_match, rehyd_mj, net, wasted, tamper_rej)
+        };
+
+        let r0 = run_post_flush(0);
+        let r1 = run_post_flush(1);
+        let r2 = run_post_flush(2);
+        let r3 = run_post_flush(3);
+        rh_retained.rehyd_ticks += r0.0; rh_retained.rehyd_mj += r0.1; rh_retained.post_net_work += r0.2; rh_retained.post_wasted += r0.3;
+        rh_scroll.rehyd_ticks += r1.0; rh_scroll.rehyd_mj += r1.1; rh_scroll.post_net_work += r1.2; rh_scroll.post_wasted += r1.3;
+        rh_tampered.rehyd_ticks += r2.0; rh_tampered.rehyd_mj += r2.1; rh_tampered.post_net_work += r2.2; rh_tampered.post_wasted += r2.3; rh_tampered.tamper_rejected += r2.4;
+        rh_inexp.rehyd_ticks += r3.0; rh_inexp.rehyd_mj += r3.1; rh_inexp.post_net_work += r3.2; rh_inexp.post_wasted += r3.3;
+    }
+
+    // ------------------------------------------------------------------------
+    // 5. HONEST REPORT OF ALL M7 PART 2 OUTCOMES
+    // ------------------------------------------------------------------------
+    let r3 = &disc_3var.report;
+    println!("\n================================================================================");
+    println!("=== M7 PART 2 (`#351`): 3-VAR MDL BLOCKAGE VS REFILL + 3.25M NEURAL + #281   ===");
+    println!("================================================================================");
+    println!(
+        "Stage-2 Baseline : op1={:?} | op2={:?} | stage2_val={:.2}b + pen={:.2}b",
+        disc_2var.op1, disc_2var.op2,
+        r3.stage2_val_bits_q12 as f64 / 4096.0,
+        r3.stage2.stage2_mdl_penalty_q12 as f64 / 4096.0,
+    );
+    println!(
+        "Stage-3 Discovery ({} cands): retained_z3={} | op1={:?} | op2={:?} | op3={:?} | stage3_val={:.2}b + total_pen={:.2}b -> stage3_MDL_gain={:+.2}b (total_3var_MDL_gain={:+.2}b)",
+        r3.stage3_candidates_evaluated,
+        r3.retained_z3,
+        disc_3var.op1,
+        disc_3var.op2,
+        r3.selected_op3,
+        r3.stage3_val_bits_q12 as f64 / 4096.0,
+        r3.stage3_total_mdl_penalty_q12 as f64 / 4096.0,
+        r3.stage3_net_mdl_gain_bits_q12 as f64 / 4096.0,
+        r3.total_3var_mdl_gain_bits_q12 as f64 / 4096.0,
+    );
+    println!("3.25M AgentMindV2 sleep_losses_q12: raw={raw_losses:?} | with_3var={triple_losses:?}");
+
+    println!("\n--- SPLIT J: Unseen Reversible Refill (4 eps) vs Irreversible Daytime Blockage (4 eps) ---");
+    let mut sj_refill = Vec::new();
+    let mut sj_blocked = Vec::new();
+    for &(name, arm) in &arms {
+        let sr = eval_prospective_episodes(arm, &eval_refill_eps);
+        let sb = eval_prospective_episodes(arm, &eval_blocked_eps);
+        println!(
+            "  {name:34}: refill={:5.1}%/{:.3}b | day_blocked={:5.1}%/{:.3}b (pulse={:5.1}%/{:.3}b)",
+            sr.acc_pct(), sr.mean_nll_bits(), sb.acc_pct(), sb.mean_nll_bits(), sb.pulse_acc_pct(), sb.pulse_nll_bits()
+        );
+        sj_refill.push(sr);
+        sj_blocked.push(sb);
+    }
+
+    println!("\n--- SPLIT K: Closed-Loop T=48 Split H (6w) & Extended Refill+Blocked Suite (8w) ---");
+    let mut sk_h = Vec::new();
+    let mut sk_8 = Vec::new();
+    for &(name, arm) in &arms {
+        let ch = eval_closed_loop(&valley, arm, &cl_split_h_specs, 48);
+        let c8 = eval_closed_loop(&valley, arm, &cl_mixed8_specs, 48);
+        println!(
+            "  {name:34}: SplitH_6w={:+5} (w={:3}) | Mixed_8w={:+5} (w={:3}) per_ep8={:?}",
+            ch.total_net_work, ch.wasted_pulses, c8.total_net_work, c8.wasted_pulses, c8.per_ep_net_work
+        );
+        sk_h.push(ch);
+        sk_8.push(c8);
+    }
+
+    println!("\n--- SPLIT L: Triple-Variable (z1, z2, z3) Causal Erasure/Swap & 3.25M Neural Erasure ---");
+    println!(
+        "  z1 Erasure (dry, n={}): forecast={}/{} dec={}/{} | z2 Erasure (wet, n={}): forecast={}/{} dec={}/{} | z3 Erasure (wet, n={}): forecast={}/{} dec={}/{} | sham={} banner={}",
+        n_z1, z1_e_f, n_z1, z1_e_d, n_z1,
+        n_wet, z2_e_f, n_wet, z2_e_d, n_wet,
+        n_wet, z3_e_f, n_wet, z3_e_d, n_wet,
+        tri_sham, tri_banner
+    );
+    println!(
+        "  Capacity Causal Swap (matched daytime refill vs blocked, identical obs & deficit=1, rain=1, n={}): both_forecasts={}/{} | both_decisions={}/{}",
+        n_z3_sw, z3_sw_f, n_z3_sw, z3_sw_d, n_z3_sw
+    );
+    println!(
+        "  3.25M AgentMindV2+3Var Direct Neural Erasure (n=6): z1={}/6 (max_dp={}) | z2={}/6 (max_dp={}) | z3={}/6 (max_dp={}) | wet0 orig={:?} z2_0={:?} z3_0={:?}",
+        n3_z1, n3_z1_max_dp, n3_z2, n3_z2_max_dp, n3_z3, n3_z3_max_dp,
+        n3_sample_wet.0, n3_sample_wet.1, n3_sample_wet.2,
+    );
+
+    println!("\n--- SPLIT M (`#281`): Embodied Re-Hydration Speed After 12-Tick Unrelated Task Flush (6 unseen worlds x 20 ticks) ---");
+    println!(
+        "  (a) Retained (z1,z2,z3) Alone     : sum_rehyd_ticks={:2} | rehyd_mJ={:2} | post_net={:+5} | post_wasted={:2}",
+        rh_retained.rehyd_ticks, rh_retained.rehyd_mj, rh_retained.post_net_work, rh_retained.post_wasted
+    );
+    println!(
+        "  (b) Flushed + Own Physical Scroll : sum_rehyd_ticks={:2} | rehyd_mJ={:2} | post_net={:+5} | post_wasted={:2}",
+        rh_scroll.rehyd_ticks, rh_scroll.rehyd_mj, rh_scroll.post_net_work, rh_scroll.post_wasted
+    );
+    println!(
+        "  (c) Flushed + Tampered Scroll     : sum_rehyd_ticks={:2} | rehyd_mJ={:2} | post_net={:+5} | post_wasted={:2} | tamper_rej={}/6",
+        rh_tampered.rehyd_ticks, rh_tampered.rehyd_mj, rh_tampered.post_net_work, rh_tampered.post_wasted, rh_tampered.tamper_rejected
+    );
+    println!(
+        "  (d) Inexperienced / Flushed Ctrl  : sum_rehyd_ticks={:2} | rehyd_mJ={:2} | post_net={:+5} | post_wasted={:2}",
+        rh_inexp.rehyd_ticks, rh_inexp.rehyd_mj, rh_inexp.post_net_work, rh_inexp.post_wasted
+    );
+
+    // ------------------------------------------------------------------------
+    // 6. FALSIFIABLE SCIENTIFIC ASSERTIONS
+    // ------------------------------------------------------------------------
+    assert!(
+        r3.retained_z3 && r3.stage3_net_mdl_gain_bits_q12 > 0,
+        "Stage-3 MDL gate failed to retain z3: gain={}",
+        r3.stage3_net_mdl_gain_bits_q12
+    );
+    // 3-Var MUST strictly beat 2-Var on daytime blocked-weir NLL while preserving refill NLL!
+    assert!(
+        sj_blocked[5].mean_nll_bits() < sj_blocked[4].mean_nll_bits(),
+        "3-Var must beat 2-Var on daytime blocked-weir NLL: {:.3} vs {:.3}",
+        sj_blocked[5].mean_nll_bits(), sj_blocked[4].mean_nll_bits()
+    );
+    assert!(
+        sj_refill[5].mean_nll_bits() < sj_refill[3].mean_nll_bits(),
+        "3-Var must beat FixedHistory on refill NLL: {:.3} vs {:.3}",
+        sj_refill[5].mean_nll_bits(), sj_refill[3].mean_nll_bits()
+    );
+    // On Closed-Loop Mixed 8-world suite (Refill + Daytime Blocked), 3-Var MUST beat BOTH 2-Var AND CooldownTimer(16)!
+    assert!(
+        sk_8[5].total_net_work > sk_8[4].total_net_work
+            && sk_8[5].total_net_work > sk_8[1].total_net_work,
+        "3-Var Mixed_8w net ({}) must beat 2-Var ({}) and CooldownTimer(16) ({})!",
+        sk_8[5].total_net_work, sk_8[4].total_net_work, sk_8[1].total_net_work
+    );
+    // Closing the 3-Var neural loop: AgentMindV2+3Var beats raw AgentMindV2 on refill, blocked, AND Mixed_8w closed-loop!
+    assert!(
+        sj_refill[7].mean_nll_bits() < sj_refill[6].mean_nll_bits()
+            && sj_blocked[7].mean_nll_bits() < sj_blocked[6].mean_nll_bits()
+            && sk_8[7].total_net_work > sk_8[6].total_net_work,
+        "AgentMindV2+3Var must strictly beat Raw AgentMindV2 across refill, blocked, and Mixed_8w closed-loop!"
+    );
+    // Triple causal erasure & z3 swap (0 sham, 0 banner)!
+    assert!(n_z1 >= 4 && z1_e_f == n_z1);
+    assert!(n_wet >= 4 && z2_e_f == n_wet && z3_e_f == n_wet && tri_sham == 0 && tri_banner == 0);
+    assert!(n_z3_sw >= 4 && z3_sw_f == n_z3_sw && z3_sw_d == n_z3_sw);
+    assert!(n3_z1 > 0 && n3_z2 > 0 && n3_z3 > 0);
+    // #281 Re-Hydration speed: retained beats inexperienced on net work & zero waste; own valid
+    // physical scroll achieves 0 wasted probes (vs inexperienced & tampered), beats tampered on
+    // net work, and 1-bit tamper fails closed 6/6!
+    assert_eq!(rh_tampered.tamper_rejected, 6);
+    assert!(
+        rh_retained.post_net_work > rh_inexp.post_net_work
+            && rh_retained.post_wasted == 0
+            && rh_scroll.post_wasted < rh_inexp.post_wasted
+            && rh_scroll.post_net_work > rh_tampered.post_net_work,
+        "#281 Scroll re-hydration check failed: retained=({}, w={}) scroll=({}, w={}) tampered=({}, w={}) inexp=({}, w={})",
+        rh_retained.post_net_work, rh_retained.post_wasted,
+        rh_scroll.post_net_work, rh_scroll.post_wasted,
+        rh_tampered.post_net_work, rh_tampered.post_wasted,
+        rh_inexp.post_net_work, rh_inexp.post_wasted,
     );
 }
