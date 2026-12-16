@@ -5,4 +5,5 @@
 *.DS_Store
 __pycache__/
 .wrela-checkpoints/
+.wrela-renders/
 *.wmind
