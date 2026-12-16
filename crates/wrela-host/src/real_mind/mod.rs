@@ -14,6 +14,7 @@
 //!   `SensoryPacket` -> `ActuatorPacket`, paying physical energy (`mJ`) per forward/update step.
 
 pub mod backbone;
+pub mod causal_discovery;
 pub mod dialogue_adapter;
 pub mod episodic_memory;
 pub mod eprop_bptt;
@@ -54,17 +55,28 @@ pub use grounding_world::{
     NUM_ACTIONS, NUM_COLORS, NUM_SHAPES, TOK_BOS, TOK_EOS,
 };
 pub use neural_mill::{
-    adapt_site_wiring_via_online_eprop, encode_neural_mill_packet,
-    encode_neural_old_answer_scroll, encode_neural_procedure_scroll, neural_compute_probe_evoi_q8,
-    neural_perceive_obs, neural_predict_next_obs_entropy_q12, neural_predict_slot_probs_q12,
+    adapt_site_wiring_via_online_eprop, encode_neural_invert_scroll, encode_neural_mill_packet,
+    encode_neural_old_answer_scroll, encode_neural_procedure_scroll,
+    encode_neural_shuffled_procedure_scroll, neural_compute_probe_evoi_q8, neural_perceive_obs,
+    neural_predict_next_obs_entropy_q12, neural_predict_slot_probs_q12,
     neural_realized_prediction_loss_q12, neural_visit1_site_acquaintance,
-    quantize_obs_sensory_tokens, run_neural_fresh_successor, run_neural_mill_episode,
+    quantize_obs_sensory_tokens, run_neural_fresh_successor,
+    run_neural_fresh_successor_with_options, run_neural_mill_episode,
     subset_softmax_and_entropy_q12, train_neural_mill_mind, NeuralMillEpisodeReport,
     NeuralMillPerception, NeuralMillPolicy, NeuralMillTrainingReport, NeuralSuccessorReport,
     BOS_CLASSIFY_STATE, BOS_PREDICT_ACTION_SLOT, BOS_PREDICT_NEXT_OBS, BOS_PREDICT_PROBE_MI,
     NEURAL_MILL_CLASSIFICATION, TOK_HEALTH_LOW_FLOW, TOK_HEALTH_OUT_OF_RANGE, TOK_HEALTH_RESTORED,
     TOK_HYD_REGIME_HIGH, TOK_HYD_REGIME_LOW, TOK_HYD_UNINFORMATIVE, TOK_MI_INVASIVE_ACTUATION,
     TOK_MI_NONINVASIVE, TOK_MI_ZERO, TOK_SLOT_0, TOK_SLOT_1,
+};
+pub use causal_discovery::{
+    choose_action_from_forecasts, encode_valley_sensory_packet, entropy_bits_q12,
+    expected_net_work_q12, nll_bits_q12, outcome_class_from_rpm,
+    predict_existing_agent_mind_v2_probs_q12, train_existing_agent_mind_v2_on_valley,
+    CausalInterventionReport, DiscoveredLatentState, DiscoverySearchReport, FixedHistoryPredictor,
+    FixedHistoryState, LatentDiscoveryModel, LatentOp, PermittedSensorTick, ReactivePredictor,
+    SensorEpisode, SensorTransition, BOS_VALLEY_FORECAST, CMD_GATE_PULSE, CMD_REST,
+    ENERGY_PRICE_G_PER_MJ, OUTCOME_CLASSES, SENSOR_CHANNELS, VALLEY_OUTCOME_TOKENS,
 };
 pub use spatial_reasoning::{
     compositional_demo_packets, eval_compositional_spatial_episode, sample_compositional_puzzle,
