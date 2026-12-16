@@ -4,6 +4,7 @@ pub mod inspect;
 pub mod mind_gpu_bridge;
 pub mod runner;
 pub mod spatial_runtime;
+pub mod wrela_dialogue_world;
 
 pub use runner::{
     build_minimal_sized_wasm, compile_auto, compile_both_auto, compile_both_with_worker,
