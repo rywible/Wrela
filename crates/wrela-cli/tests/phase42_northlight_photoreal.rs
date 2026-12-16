@@ -50,9 +50,9 @@ fn primary_repo_assets_dir() -> Option<PathBuf> {
     None
 }
 
-/// Discover optional external read-only binary assets (`northlight_v8b.wbvh2` + `northlight_v8.wpbr1`
-/// preferred, falling back gracefully to `northlight_v8.{wbvh2,wpbr1}` then `northlight_v7.{wbvh2,wpbr1}`)
-/// outside git. Checks `WRELA_NORTHLIGHT_ASSETS_DIR`, worktree `.wrela-assets/`, and primary repo `.wrela-assets/`.
+/// Discover optional external read-only binary assets (`northlight_v9.wbvh2` + `northlight_v8.wpbr1`
+/// preferred, falling back gracefully to `v8b -> v8 -> v7`) outside git.
+/// Checks `WRELA_NORTHLIGHT_ASSETS_DIR`, worktree `.wrela-assets/`, and primary repo `.wrela-assets/`.
 fn load_ext_assets() -> Option<(&'static str, Vec<u8>, Vec<u8>)> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(dir) = std::env::var("WRELA_NORTHLIGHT_ASSETS_DIR") {
@@ -63,6 +63,7 @@ fn load_ext_assets() -> Option<(&'static str, Vec<u8>, Vec<u8>)> {
         candidates.push(primary);
     }
     for (tag, bvh_name, tex_name) in [
+        ("v9-WBVH2+WPBR1", "northlight_v9.wbvh2", "northlight_v8.wpbr1"),
         ("v8b-WBVH2+WPBR1", "northlight_v8b.wbvh2", "northlight_v8.wpbr1"),
         ("v8-WBVH2+WPBR1", "northlight_v8.wbvh2", "northlight_v8.wpbr1"),
         ("v7-WBVH2+WPBR1", "northlight_v7.wbvh2", "northlight_v7.wpbr1"),
