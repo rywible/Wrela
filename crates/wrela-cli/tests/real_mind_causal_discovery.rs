@@ -2308,9 +2308,9 @@ fn valley_frontier_m7_priority1_cooldown_baseline_and_decisive_twins() {
     println!("    -> z2 Swap (3.25M Neural)   : p10_sw(p={:?}, act={}) | p16_sw(p={:?}, act={})", p_ml_10_sw, a_ml_10_sw, p_ml_16_sw, a_ml_16_sw);
 
     // ------------------------------------------------------------------------
-    // 3. FRESH PHASE/SPACING FAMILIES + VARYING RAIN TIMING AT FIXED TOTAL RAIN!
+    // 3. FRESH PHASE/SPACING FAMILIES + NEAR-MATCHED RAIN-TIMING CHECK (19 vs 20)
     // ------------------------------------------------------------------------
-    println!("\n=== M7 PRIORITY #1: FRESH PHASE/SPACING FAMILIES & RAIN-TIMING INVARIANCE ===");
+    println!("\n=== M7 PRIORITY #1: FRESH PHASE/SPACING FAMILIES & NEAR-MATCHED RAIN-TIMING CHECK ===");
     let family_cases: [(&str, i32, i32, usize, usize); 4] = [
         ("fam_p8_vs_p18_r14", 8, 18, 10, 14),
         ("fam_p9_vs_p17_r15", 9, 17, 10, 15),
@@ -2363,9 +2363,9 @@ fn valley_frontier_m7_priority1_cooldown_baseline_and_decisive_twins() {
         );
     }
 
-    // Varying rain timing at FIXED/MATCHED total rain:
+    // Varying rain timing at near-matched total rain (`19 vs 20`, NOT exact fixed-total):
     // Early-rain-then-night (`phase_off=10`, rain falls early in ticks 11..16 then 10 dry ticks, rain=19) vs
-    // Late-rain-after-night (`phase_off=38`, dry at start of rest then rain falls at end of rest, rain~19)!
+    // Late-rain-after-night (`phase_off=38`, dry at start of rest then rain falls at end of rest, rain=20)!
     let t_early_rain = run_twin_prefix(10, 10, 16);
     let t_late_rain = run_twin_prefix(38, 10, 16);
     let a_2v_early = choose_action_from_forecasts(
