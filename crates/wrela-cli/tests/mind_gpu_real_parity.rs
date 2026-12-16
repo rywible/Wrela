@@ -4,15 +4,14 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Instant;
 
 use wrela_cli::mind_gpu_bridge::{
     benchmark_real_mind_moe_gpu, cpu_layer_moe_top2_ref,
-    default_real_mind_study_room_with_resident, verify_layer_i8_eprop_roundtrip, ExpertProjection,
-    GpuCoprocessorDialogueResident, LiveRealMindBackend, RealMindGpuResident,
+    default_real_mind_study_room_with_resident, verify_layer_i8_eprop_roundtrip,
+    DirectGpuDialogueResident, ExpertProjection, LiveRealMindBackend, RealMindGpuResident,
     GPU_DIALOGUE_EXECUTION_MODE,
 };
 use wrela_gpu::mind_gpu::{EpropUpdateConfig, MindGpuEngine, MoeTopKRoute};
@@ -21,7 +20,9 @@ use wrela_host::dialogue_channel::{
     AcousticArrival, DialogueResident, Dir3Q14, PerceivedPointing, PhonemeToken,
     PhysicalSensoryTurn, ReceivedAcousticToken, SpeakerPose, Vec3Mm, DEFAULT_TOKEN_INTENSITY_MJ,
 };
-use wrela_host::real_mind::backbone::{DetRng, MindConfig, PureIntBackbone, SENSORY_FLAT_DIM};
+use wrela_host::real_mind::backbone::{
+    DetRng, MindConfig, MoeLayerDispatcher, PureIntBackbone, SENSORY_FLAT_DIM,
+};
 use wrela_host::real_mind::eprop_bptt::{online_eprop_utterance_step, EPropEligibility};
 use wrela_host::real_mind::RealMindDialogueResident;
 use wrela_web::dialogue_server::{
@@ -555,17 +556,25 @@ fn wrela_dialogue_cli_check_cpu_vs_gpu_zero_lsb_parity() {
     assert_eq!(gpu_json["check_summary"]["human_energy_drift_mj"], 0);
     assert_eq!(gpu_json["check_summary"]["resident_energy_drift_mj"], 0);
 
-    // Positive controls on GPU telemetry: honest execution_mode, real hardware adapter, dispatches,
-    // sleep batches, expert syncs, zero-float shader audit, and zero-LSB verification!
+    // Positive controls on GPU telemetry: honest direct execution_mode, CPU MoE skipped,
+    // real hardware adapter, awake + sleep GPU dispatches, live on_expert_updated VRAM syncs,
+    // zero-float shader audit, and startup 0-LSB hardware certification!
     let tel = &gpu_json["gpu_telemetry"];
     assert_eq!(tel["execution_mode"], GPU_DIALOGUE_EXECUTION_MODE);
+    assert_eq!(
+        tel["execution_mode"],
+        "direct_native_gpu_moe_dispatch_zero_cpu_duplicate"
+    );
+    assert_eq!(tel["cpu_moe_skipped"], true);
     assert_eq!(tel["zero_float_certified"], true);
     assert_eq!(tel["zero_lsb_verified"], true);
     assert!(tel["e8_gpu_bytes"].as_u64().unwrap_or(0) > 0);
     assert!(tel["gpu_forward_dispatches"].as_u64().unwrap_or(0) > 0);
-    assert!(tel["gpu_sleep_batches"].as_u64().unwrap_or(0) >= 2);
+    assert!(tel["gpu_sleep_dispatches"].as_u64().unwrap_or(0) > 0);
+    assert!(tel["gpu_sleep_cycles"].as_u64().unwrap_or(0) >= 1);
+    assert!(tel["gpu_sleep_ticks_dispatched"].as_u64().unwrap_or(0) > 0);
     assert!(tel["gpu_synced_experts"].as_u64().unwrap_or(0) > 0);
-    assert!(tel["zero_lsb_verified_layers"].as_u64().unwrap_or(0) > 0);
+    assert_eq!(tel["zero_lsb_verified_layers"].as_u64().unwrap_or(0), 3);
 
     // Negative control: unknown CLI flag fails closed with exit code 2.
     let bad = Command::new(bin)
@@ -577,10 +586,11 @@ fn wrela_dialogue_cli_check_cpu_vs_gpu_zero_lsb_parity() {
     let cpu_warm_avg_ms = 0.5 * (cpu_ms_1 + cpu_ms_2);
     let gpu_warm_avg_ms = 0.5 * (gpu_ms_1 + gpu_ms_2);
     eprintln!(
-        "[cli dialogue --check (warm interleaved)] adapter={} ({}) mode={} cpu_warm={:.2}ms ({:.2}/{:.2}) gpu_warm={:.2}ms ({:.2}/{:.2}) ratio_gpu_over_cpu={:.2}x dispatches={} sleep_batches={} synced_experts={} e8_gpu_bytes={} zero_lsb=true",
+        "[cli dialogue --check (warm interleaved)] adapter={} ({}) mode={} cpu_moe_skipped={} cpu_warm={:.2}ms ({:.2}/{:.2}) gpu_warm={:.2}ms ({:.2}/{:.2}) ratio_gpu_over_cpu={:.2}x fwd_dispatches={} sleep_dispatches={} sleep_ticks={} synced_experts={} e8_gpu_bytes={} zero_lsb=true",
         tel["adapter_name"].as_str().unwrap_or("?"),
         tel["adapter_backend"].as_str().unwrap_or("?"),
         tel["execution_mode"].as_str().unwrap_or("?"),
+        tel["cpu_moe_skipped"],
         cpu_warm_avg_ms,
         cpu_ms_1,
         cpu_ms_2,
@@ -589,7 +599,8 @@ fn wrela_dialogue_cli_check_cpu_vs_gpu_zero_lsb_parity() {
         gpu_ms_2,
         gpu_warm_avg_ms / cpu_warm_avg_ms.max(0.001),
         tel["gpu_forward_dispatches"],
-        tel["gpu_sleep_batches"],
+        tel["gpu_sleep_dispatches"],
+        tel["gpu_sleep_ticks_dispatched"],
         tel["gpu_synced_experts"],
         tel["e8_gpu_bytes"],
     );
@@ -606,12 +617,13 @@ fn live_http_dialogue_talk_and_sleep_cpu_vs_gpu_zero_lsb_parity_and_timings() {
 
     let cpu_resident = RealMindDialogueResident::new(1, seed);
     let gpu_resident =
-        GpuCoprocessorDialogueResident::new(1, seed, Arc::clone(&engine)).expect("GPU resident");
+        DirectGpuDialogueResident::new(1, seed, Arc::clone(&engine)).expect("GPU resident");
     let gpu_tel_handle = gpu_resident.telemetry_handle();
     assert_eq!(
         gpu_tel_handle.lock().unwrap().execution_mode,
         GPU_DIALOGUE_EXECUTION_MODE
     );
+    assert!(gpu_tel_handle.lock().unwrap().cpu_moe_skipped);
 
     let cpu_server = DialogueSessionServer::start(
         "127.0.0.1:0",
@@ -695,11 +707,13 @@ fn live_http_dialogue_talk_and_sleep_cpu_vs_gpu_zero_lsb_parity_and_timings() {
     }
 
     let tel_before_sleep = gpu_tel_handle.lock().unwrap().clone();
-    assert!(tel_before_sleep.gpu_forward_dispatches >= 27); // 9 turns * 3 layers
+    // 9 awake teach turns * (2 teach ticks + 2 decode ticks) * 3 layers = 108 direct GPU dispatches!
+    assert_eq!(tel_before_sleep.gpu_forward_dispatches, 108);
     assert!(tel_before_sleep.gpu_synced_experts > 0);
-    assert_eq!(tel_before_sleep.gpu_sleep_batches, 0);
+    assert_eq!(tel_before_sleep.gpu_sleep_dispatches, 0);
+    assert_eq!(tel_before_sleep.gpu_sleep_cycles, 0);
 
-    // 5. Live POST /api/sleep (3 epochs across 9 replay episodes = 18 replay ticks batched on GPU).
+    // 5. Live POST /api/sleep (3 epochs across 9 replay episodes -> direct GPU Sleep BPTT!).
     let sleep_req = r#"{"ticks":3}"#;
     let tc = Instant::now();
     let (st_c, body_c) = http_json(cpu_addr, "POST", "/api/sleep", Some(sleep_req));
@@ -721,16 +735,21 @@ fn live_http_dialogue_talk_and_sleep_cpu_vs_gpu_zero_lsb_parity_and_timings() {
 
     let tel_after_sleep = gpu_tel_handle.lock().unwrap().clone();
     assert_eq!(
-        tel_after_sleep.gpu_sleep_batches, 2,
-        "sleep must run pre-sleep + post-sleep batched GPU verification passes"
+        tel_after_sleep.gpu_sleep_cycles, 1,
+        "1 /api/sleep call must record exactly 1 direct GPU sleep cycle"
+    );
+    // 3 epochs * 9 episodes * 2 ticks = 54 sleep ticks * 3 layers = 162 direct GPU sleep dispatches!
+    assert_eq!(
+        tel_after_sleep.gpu_sleep_ticks_dispatched, 54,
+        "3 epochs * 9 episodes * 2 ticks = 54 sleep ticks dispatched directly on GPU"
     );
     assert_eq!(
-        tel_after_sleep.gpu_sleep_ticks_dispatched, 36,
-        "9 episodes * 2 ticks * 2 (pre + post) = 36 sleep ticks dispatched on GPU"
+        tel_after_sleep.gpu_sleep_dispatches, 162,
+        "54 sleep ticks * 3 layers = 162 direct GPU sleep MoE dispatches"
     );
     assert!(
-        tel_after_sleep.gpu_synced_experts >= tel_before_sleep.gpu_synced_experts,
-        "post-sleep sync must keep GPU slabs coherent"
+        tel_after_sleep.gpu_synced_experts > tel_before_sleep.gpu_synced_experts,
+        "Sleep BPTT must live-sync updated experts via on_expert_updated"
     );
 
     // 6. 3 held-out silent pointing /api/talk eval queries (zero weight updates!).
@@ -755,7 +774,7 @@ fn live_http_dialogue_talk_and_sleep_cpu_vs_gpu_zero_lsb_parity_and_timings() {
     }
 
     // Negative control on eval: silent pointing queries must NOT sync any weights (`gpu_synced_experts`
-    // unchanged) while still dispatching live GPU forward verification passes (`gpu_forward_dispatches` +9)!
+    // unchanged) while executing live direct GPU forward passes (`gpu_forward_dispatches` +18)!
     let tel_final = gpu_tel_handle.lock().unwrap().clone();
     assert_eq!(
         tel_final.gpu_synced_experts, tel_after_sleep.gpu_synced_experts,
@@ -763,9 +782,10 @@ fn live_http_dialogue_talk_and_sleep_cpu_vs_gpu_zero_lsb_parity_and_timings() {
     );
     assert_eq!(
         tel_final.gpu_forward_dispatches,
-        tel_after_sleep.gpu_forward_dispatches + 9,
-        "3 silent eval queries x 3 layers = +9 live GPU forward dispatches"
+        tel_after_sleep.gpu_forward_dispatches + 18,
+        "3 silent eval queries x 2 ticks x 3 layers = +18 direct GPU forward dispatches"
     );
+    assert!(tel_final.cpu_moe_skipped);
     assert!(tel_final.zero_float_certified);
     assert!(tel_final.zero_lsb_verified);
 
@@ -782,29 +802,29 @@ fn live_http_dialogue_talk_and_sleep_cpu_vs_gpu_zero_lsb_parity_and_timings() {
     gpu_server.shutdown();
 
     eprintln!(
-        "[live HTTP dialogue CPU vs GPU coprocessor on {} ({})] mode={} 9x/api/talk: cpu={:.2}ms ({:.2}ms/turn) gpu={:.2}ms ({:.2}ms/turn) | /api/sleep(3 epochs, 18 replay ticks): cpu={:.2}ms gpu={:.2}ms | gpu_fwd_compute={:.2}ms gpu_fwd_e2e={:.2}ms gpu_sleep_compute={:.2}ms gpu_sleep_e2e={:.2}ms | dispatches={} synced_experts={} zero_lsb=true",
+        "[live HTTP dialogue CPU vs DIRECT GPU on {} ({})] mode={} cpu_moe_skipped={} 9x/api/talk: cpu={:.2}ms ({:.2}ms/turn) gpu={:.2}ms ({:.2}ms/turn) | /api/sleep(3 epochs, 54 ticks): cpu={:.2}ms gpu={:.2}ms | gpu_fwd_e2e={:.2}ms gpu_sleep_e2e={:.2}ms | fwd_dispatches={} sleep_dispatches={} synced_experts={} zero_lsb=true",
         tel_final.adapter_name,
         tel_final.adapter_backend,
         tel_final.execution_mode,
+        tel_final.cpu_moe_skipped,
         cpu_talk_us as f64 / 1000.0,
         cpu_talk_us as f64 / 9000.0,
         gpu_talk_us as f64 / 1000.0,
         gpu_talk_us as f64 / 9000.0,
         cpu_sleep_us as f64 / 1000.0,
         gpu_sleep_us as f64 / 1000.0,
-        tel_final.gpu_forward_compute_us as f64 / 1000.0,
         tel_final.gpu_forward_e2e_us as f64 / 1000.0,
-        tel_final.gpu_sleep_compute_us as f64 / 1000.0,
         tel_final.gpu_sleep_e2e_us as f64 / 1000.0,
         tel_final.gpu_forward_dispatches,
+        tel_final.gpu_sleep_dispatches,
         tel_final.gpu_synced_experts,
     );
 }
 
 #[test]
-fn gpu_dialogue_resident_fail_closed_on_1lsb_unsynced_slab_mismatch() {
+fn direct_gpu_moe_dispatcher_zero_lsb_and_1lsb_vram_tamper_proves_zero_cpu_duplicate() {
     let Ok(ctx) = GpuContext::acquire() else {
-        eprintln!("[mind_gpu_real_parity] skipping fail-closed 1-LSB negative control (no adapter)");
+        eprintln!("[mind_gpu_real_parity] skipping direct GPU tamper control (no adapter)");
         return;
     };
     let engine = Arc::new(MindGpuEngine::new(ctx).expect("MindGpuEngine init"));
@@ -847,12 +867,144 @@ fn gpu_dialogue_resident_fail_closed_on_1lsb_unsynced_slab_mismatch() {
     ]);
     let silent_eval_turn = make_turn(Vec::new());
 
-    // 1. Negative control: tamper `b_down[0]` by an EXACT 1-LSB (`+1`) on all layer-0 experts
-    //    WITHOUT syncing GPU slabs, then invoke `observe_and_respond(&silent_eval_turn)`.
-    //    Must fail closed (panic) AND flip `telemetry.zero_lsb_verified == false`!
+    // ------------------------------------------------------------------------
+    // 1. Direct `MoeLayerDispatcher` on `RealMindGpuResident` (including `dispatch_moe_batch`)
+    //    vs CPU default: exact 0-LSB parity on `latent_h`, `state_hash()`, awake E-Prop, & sleep!
+    // ------------------------------------------------------------------------
+    let seed = 0xBAD5_EED1u64;
+    let mut cpu_ref = RealMindDialogueResident::new(1, seed);
+    let mut gpu_direct =
+        DirectGpuDialogueResident::new(1, seed, Arc::clone(&engine)).expect("direct GPU resident");
+    assert!(gpu_direct.inner().has_moe_dispatcher());
+
+    let cpu_r1 = cpu_ref.observe_and_respond(&teach_turn);
+    let gpu_r1 = gpu_direct.observe_and_respond(&teach_turn);
+    assert_eq!(gpu_r1, cpu_r1, "direct GPU teach response must match CPU 0-LSB");
+    assert_eq!(
+        gpu_direct.inner().mind.backbone.state_hash(),
+        cpu_ref.mind.backbone.state_hash(),
+        "direct GPU backbone state_hash must match CPU 0-LSB after awake E-Prop"
+    );
+
+    let cpu_slp = cpu_ref.sleep_consolidate(2);
+    let gpu_slp = gpu_direct.sleep_consolidate(2);
+    assert_eq!(gpu_slp, cpu_slp, "direct GPU sleep report must match CPU 0-LSB");
+    assert_eq!(
+        gpu_direct.inner().mind.backbone.state_hash(),
+        cpu_ref.mind.backbone.state_hash(),
+        "direct GPU backbone state_hash must match CPU 0-LSB after Sleep BPTT"
+    );
+
+    // Exhaustive all-layer all-expert VRAM coherence audit after live awake + sleep!
+    assert_eq!(
+        gpu_direct
+            .verify_vram_coherence_against_cpu()
+            .expect("live VRAM must stay 0-LSB coherent with CPU after E-Prop + Sleep BPTT"),
+        3
+    );
+
+    // Verify `MoeLayerDispatcher::dispatch_moe_batch` directly on `RealMindGpuResident`.
+    {
+        let mut batch_disp = RealMindGpuResident::from_backbone_shared(
+            Arc::clone(&engine),
+            9,
+            &cpu_ref.mind.backbone,
+            8,
+        )
+        .expect("shared GPU dispatcher");
+        let cfg = cpu_ref.mind.backbone.cfg;
+        let x_norms: Vec<Vec<i32>> = (0..4)
+            .map(|i| make_i32_vec(cfg.d_model, 2048, 0x7700 + i))
+            .collect();
+        let top_e = [[0, 3], [2, 5], [7, 11], [14, 15]];
+        let top_w = [[20000, 12768], [18000, 14768], [24000, 8768], [16384, 16384]];
+        let gpu_batch = batch_disp.dispatch_moe_batch(0, &x_norms, &top_e, &top_w);
+        for t in 0..4 {
+            let cpu_ref_out =
+                cpu_layer_moe_top2_ref(&cpu_ref.mind.backbone.layers[0], &x_norms[t], top_e[t], top_w[t]);
+            assert_eq!(
+                gpu_batch[t], cpu_ref_out.moe_delta,
+                "MoeLayerDispatcher::dispatch_moe_batch tick {t} must match CPU 0-LSB"
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 2. DECISIVE NEGATIVE CONTROL — 1-LSB Hardware GPU VRAM Tamper (CPU weights UNTOUCHED!):
+    //    Tamper `b_down[0] += 1` ONLY inside GPU VRAM (`e8_down.biases_buf`), leaving CPU
+    //    `backbone.layers[0].experts` 100% identical to `cpu_bb`. If CPU MoE were still running
+    //    (shadow mode), `latent_h` and `state_hash()` would be unchanged! Because direct GPU
+    //    dispatch skips the CPU MoE loop completely, `latent_h` and `state_hash()` MUST diverge!
+    // ------------------------------------------------------------------------
+    let cfg = MindConfig::default_verified(0xDEAD_15B1);
+    let mut cpu_bb = PureIntBackbone::new(cfg);
+    let mut gpu_bb = PureIntBackbone::new(cfg);
+    assert_eq!(cpu_bb.state_hash(), gpu_bb.state_hash());
+
+    let mut clean_gpu = RealMindGpuResident::from_backbone_shared(
+        Arc::clone(&engine),
+        21,
+        &gpu_bb,
+        4,
+    )
+    .expect("clean GPU dispatcher");
+    let mut tampered_gpu = RealMindGpuResident::from_backbone_shared(
+        Arc::clone(&engine),
+        22,
+        &gpu_bb,
+        4,
+    )
+    .expect("tampered GPU dispatcher");
+
+    // Mutate ONLY GPU VRAM on `tampered_gpu` by EXACT 1 LSB (`b_down[0] += 1`) across layer 0;
+    // `gpu_bb` CPU weights stay 100% IDENTICAL to `cpu_bb`!
+    for ex_idx in 0..gpu_bb.layers[0].num_experts {
+        let mut ex_copy = gpu_bb.layers[0].experts[ex_idx].clone();
+        ex_copy.b_down[0] = ex_copy.b_down[0].saturating_add(1);
+        tampered_gpu
+            .sync_e8_expert_direct(&engine, 0, ex_idx, &ex_copy)
+            .expect("write 1-LSB tampered bias into GPU VRAM");
+    }
+
+    let (flat, toks) = make_sensory(0xC0DE_15B1);
+    let mut gpu_bb_clean = gpu_bb.clone();
+    let tr_cpu = cpu_bb.forward_tick_with_memory(flat, &toks, |_| (vec![0i32; cfg.d_model], 0));
+    let tr_gpu_clean = gpu_bb_clean.forward_tick_with_memory_and_dispatcher(
+        flat,
+        &toks,
+        |_| (vec![0i32; cfg.d_model], 0),
+        Some(&mut clean_gpu),
+    );
+    let tr_gpu_tampered = gpu_bb.forward_tick_with_memory_and_dispatcher(
+        flat,
+        &toks,
+        |_| (vec![0i32; cfg.d_model], 0),
+        Some(&mut tampered_gpu),
+    );
+
+    assert_eq!(
+        tr_gpu_clean.latent_h, tr_cpu.latent_h,
+        "untampered direct GPU dispatch must match CPU 0-LSB"
+    );
+    assert_eq!(gpu_bb_clean.state_hash(), cpu_bb.state_hash());
+    assert_ne!(
+        tr_gpu_tampered.latent_h, tr_cpu.latent_h,
+        "1-LSB tamper strictly inside GPU VRAM MUST alter live latent_h (proving zero duplicate CPU MoE!)"
+    );
+    assert_ne!(
+        gpu_bb.state_hash(),
+        cpu_bb.state_hash(),
+        "1-LSB GPU VRAM tamper MUST alter live recurrent state_hash()"
+    );
+
+    // ------------------------------------------------------------------------
+    // 3. Fail-Closed VRAM Coherence Audit + `on_expert_updated` Restore Positive Control:
+    //    Mutate CPU `backbone.layers[0].experts` by exact 1-LSB (`b_down[0] += 1`) WITHOUT
+    //    calling `on_expert_updated` -> `verify_vram_coherence_against_cpu()` MUST fail closed
+    //    and flip `zero_lsb_verified == false`; calling `sync_expert_to_vram` restores 0-LSB!
+    // ------------------------------------------------------------------------
     let mut bad_resident =
-        GpuCoprocessorDialogueResident::new(1, 0xBAD5_EED1, Arc::clone(&engine))
-            .expect("GPU resident");
+        DirectGpuDialogueResident::new(1, seed, Arc::clone(&engine)).expect("GPU resident");
     let bad_tel = bad_resident.telemetry_handle();
     let _ = bad_resident.observe_and_respond(&teach_turn);
     assert!(bad_tel.lock().unwrap().zero_lsb_verified);
@@ -860,38 +1012,39 @@ fn gpu_dialogue_resident_fail_closed_on_1lsb_unsynced_slab_mismatch() {
     for ex in &mut bad_resident.inner_mut().mind.backbone.layers[0].experts {
         ex.b_down[0] = ex.b_down[0].saturating_add(1);
     }
-
-    let panic_res = catch_unwind(AssertUnwindSafe(|| {
-        let _ = bad_resident.observe_and_respond(&silent_eval_turn);
-    }));
+    let audit_err = bad_resident.verify_vram_coherence_against_cpu();
     assert!(
-        panic_res.is_err(),
-        "GpuCoprocessorDialogueResident MUST fail closed on an unsynced 1-LSB slab mismatch"
+        audit_err.is_err(),
+        "verify_vram_coherence_against_cpu MUST fail closed on 1-LSB unsynced slab mismatch"
     );
     assert!(
         !bad_tel.lock().unwrap().zero_lsb_verified,
         "telemetry.zero_lsb_verified MUST flip to false upon 1-LSB mismatch"
     );
 
-    // 2. Matched positive control: apply the EXACT same 1-LSB mutation on a twin resident,
-    //    sync modified experts into isolated GPU VRAM, and confirm `observe_and_respond` passes
-    //    with `zero_lsb_verified == true`!
-    let mut good_resident =
-        GpuCoprocessorDialogueResident::new(1, 0xBAD5_EED1, Arc::clone(&engine))
-            .expect("GPU twin resident");
-    let good_tel = good_resident.telemetry_handle();
-    let _ = good_resident.observe_and_respond(&teach_turn);
-    for ex in &mut good_resident.inner_mut().mind.backbone.layers[0].experts {
-        ex.b_down[0] = ex.b_down[0].saturating_add(1);
+    // Matched positive control: stream all 16 mutated layer-0 experts via `on_expert_updated`
+    // (`sync_expert_to_vram`) and confirm 0-LSB coherence + eval pass!
+    let synced_before = bad_tel.lock().unwrap().gpu_synced_experts;
+    let num_ex = bad_resident.inner().mind.backbone.layers[0].num_experts;
+    for ex_idx in 0..num_ex {
+        bad_resident
+            .sync_expert_to_vram(0, ex_idx)
+            .expect("sync 1-LSB mutated expert via on_expert_updated");
     }
-    let synced = good_resident
-        .sync_modified_experts()
-        .expect("sync 1-LSB mutated experts");
-    assert_eq!(synced, 16, "all 16 mutated layer-0 experts must sync to GPU VRAM");
-
-    let _ = good_resident.observe_and_respond(&silent_eval_turn);
+    assert_eq!(
+        bad_tel.lock().unwrap().gpu_synced_experts,
+        synced_before + num_ex as u64,
+        "all 16 mutated layer-0 experts must sync via on_expert_updated"
+    );
+    assert_eq!(
+        bad_resident
+            .verify_vram_coherence_against_cpu()
+            .expect("synced resident must pass 0-LSB coherence audit"),
+        3
+    );
+    let _ = bad_resident.observe_and_respond(&silent_eval_turn);
     assert!(
-        good_tel.lock().unwrap().zero_lsb_verified,
-        "synced twin resident must pass 0-LSB verification"
+        bad_tel.lock().unwrap().zero_lsb_verified,
+        "synced resident must keep zero_lsb_verified == true"
     );
 }

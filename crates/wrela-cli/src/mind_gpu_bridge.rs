@@ -16,6 +16,7 @@
 //!   on Agent A.
 
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use wrela_gpu::mind_gpu::{
@@ -30,10 +31,10 @@ use wrela_host::dialogue_channel::{
     SpeakerPose, UtteranceSequence, Vec3Mm, WorldObject, DEFAULT_TOKEN_INTENSITY_MJ,
 };
 use wrela_host::real_mind::backbone::{
-    clamp_i16, E8Expert, MindAccounting, MindConfig, PureIntBackbone, SsmMoeLayer, MAX_UTT_LEN,
-    SENSORY_FLAT_DIM, SENSORY_GRID_DIM, SENSORY_POINT_DIM, SENSORY_PROPRIO_DIM, SENSORY_RAY_DIM,
+    E8Expert, MindAccounting, MindConfig, MoeLayerDispatcher, MoeTop2Result, PureIntBackbone,
+    SsmMoeLayer,
 };
-use wrela_host::real_mind::{RealMindDialogueResident, SensoryPacket};
+use wrela_host::real_mind::RealMindDialogueResident;
 use wrela_web::dialogue_server::{
     AcousticArrivalDto, ApiError, DialogueSessionBackend, EnergyLedgerDto, ListenerPointingLosDto,
     LookRequest, LookResponse, MoveRequest, MoveResponse, OpaqueWallDto, PointRequest,
@@ -97,11 +98,20 @@ pub struct RealMindBridgeBenchReport {
 }
 
 /// Private GPU-resident MoE slab collection bound to ONE `PureIntBackbone` resident.
+///
+/// Implements `wrela_host::real_mind::MoeLayerDispatcher` directly so `PureIntBackbone`,
+/// `BlanketEnforcedResident`, and `RealMindDialogueResident` execute Top-2 Sparse `2*E8` MoE
+/// matvecs natively on Apple M4 Metal / Vulkan with ZERO duplicate CPU MoE execution and live
+/// `on_expert_updated` VRAM synchronization.
 pub struct RealMindGpuResident {
     agent_id: u32,
     layers: Vec<LayerGpuSlabs>,
     total_learned_params: usize,
     moe_weight_params: usize,
+    max_batch_ticks: usize,
+    engine: Option<Arc<MindGpuEngine>>,
+    telemetry: Option<Arc<Mutex<GpuDialogueTelemetry>>>,
+    in_sleep: Option<Arc<AtomicBool>>,
 }
 
 impl RealMindGpuResident {
@@ -109,6 +119,28 @@ impl RealMindGpuResident {
     /// isolated per-agent GPU slabs (`E8BlockSlab` + `AgentWeightSlab`).
     pub fn from_backbone(
         engine: &MindGpuEngine,
+        agent_id: u32,
+        backbone: &PureIntBackbone,
+        max_batch_ticks: usize,
+    ) -> Result<Self, GpuError> {
+        Self::build_from_backbone(engine, None, agent_id, backbone, max_batch_ticks)
+    }
+
+    /// Pack ALL `L` layers' `E8Expert` matrices into isolated per-agent GPU slabs while retaining
+    /// an `Arc<MindGpuEngine>` handle so this `RealMindGpuResident` can be attached directly via
+    /// `set_moe_dispatcher(Some(Box::new(resident)))`.
+    pub fn from_backbone_shared(
+        engine: Arc<MindGpuEngine>,
+        agent_id: u32,
+        backbone: &PureIntBackbone,
+        max_batch_ticks: usize,
+    ) -> Result<Self, GpuError> {
+        Self::build_from_backbone(&engine, Some(Arc::clone(&engine)), agent_id, backbone, max_batch_ticks)
+    }
+
+    fn build_from_backbone(
+        engine: &MindGpuEngine,
+        shared_engine: Option<Arc<MindGpuEngine>>,
         agent_id: u32,
         backbone: &PureIntBackbone,
         max_batch_ticks: usize,
@@ -165,7 +197,22 @@ impl RealMindGpuResident {
             layers,
             total_learned_params: acct.total_learned_params,
             moe_weight_params: acct.moe_expert_weight_params,
+            max_batch_ticks,
+            engine: shared_engine,
+            telemetry: None,
+            in_sleep: None,
         })
+    }
+
+    /// Attach live dialogue telemetry and sleep-phase tracking to this GPU dispatcher.
+    pub fn with_telemetry(
+        mut self,
+        telemetry: Arc<Mutex<GpuDialogueTelemetry>>,
+        in_sleep: Arc<AtomicBool>,
+    ) -> Self {
+        self.telemetry = Some(telemetry);
+        self.in_sleep = Some(in_sleep);
+        self
     }
 
     pub fn agent_id(&self) -> u32 {
@@ -199,9 +246,9 @@ impl RealMindGpuResident {
             .sum()
     }
 
-    /// Execute the Top-2 `2*E8` MoE sub-block of `layer_idx` on GPU (1 `w_up` dispatch
-    /// with ReLU + 1 `w_down` dispatch + exact Q15 Top-2 combine), guaranteed 0-LSB
-    /// bit-identical to `SsmMoeLayer::forward`.
+    /// Execute the Top-2 `2*E8` MoE sub-block of `layer_idx` on GPU in ONE single fused
+    /// command buffer (`w_up` ReLU -> GPU copy -> `w_down` + dual staging readback) + exact
+    /// Q15 Top-2 combine, guaranteed 0-LSB bit-identical to `SsmMoeLayer::forward`.
     pub fn forward_layer_moe_top2_gpu(
         &self,
         engine: &MindGpuEngine,
@@ -210,6 +257,26 @@ impl RealMindGpuResident {
         top_experts: [usize; 2],
         top_weights_q15: [i32; 2],
     ) -> Result<GpuMoeLayerOutput, GpuError> {
+        let (out, _e2e_us) = self.forward_layer_moe_top2_gpu_timed(
+            engine,
+            layer_idx,
+            x_norm_q12,
+            top_experts,
+            top_weights_q15,
+        )?;
+        Ok(out)
+    }
+
+    /// Timed single-submit fused variant of `forward_layer_moe_top2_gpu` returning
+    /// `(GpuMoeLayerOutput, e2e_us)`.
+    pub fn forward_layer_moe_top2_gpu_timed(
+        &self,
+        engine: &MindGpuEngine,
+        layer_idx: usize,
+        x_norm_q12: &[i32],
+        top_experts: [usize; 2],
+        top_weights_q15: [i32; 2],
+    ) -> Result<(GpuMoeLayerOutput, u64), GpuError> {
         let layer = self
             .layers
             .get(layer_idx)
@@ -226,9 +293,12 @@ impl RealMindGpuResident {
         up_in.extend_from_slice(x_norm_q12);
         up_in.extend_from_slice(x_norm_q12);
 
-        let hidden_flat = engine.e8_matvec_q12_batch(&layer.e8_up, &experts_u32, &up_in, true)?;
-        let out_flat =
-            engine.e8_matvec_q12_batch(&layer.e8_down, &experts_u32, &hidden_flat, false)?;
+        let (hidden_flat, out_flat, e2e_us) = engine.e8_moe_pair_with_hidden_timed(
+            &layer.e8_up,
+            &layer.e8_down,
+            &experts_u32,
+            &up_in,
+        )?;
 
         let h0 = hidden_flat[..layer.d_expert].to_vec();
         let h1 = hidden_flat[layer.d_expert..].to_vec();
@@ -242,11 +312,14 @@ impl RealMindGpuResident {
             moe_delta[i] = ((w1 * (o0[i] as i64) + w2 * (o1[i] as i64)) >> 15) as i32;
         }
 
-        Ok(GpuMoeLayerOutput {
-            expert_hidden: [h0, h1],
-            expert_out: [o0, o1],
-            moe_delta,
-        })
+        Ok((
+            GpuMoeLayerOutput {
+                expert_hidden: [h0, h1],
+                expert_out: [o0, o1],
+                moe_delta,
+            },
+            e2e_us,
+        ))
     }
 
     /// Execute a batched sleep/replay Top-2 `2*E8` MoE forward across `batch_ticks`
@@ -300,23 +373,15 @@ impl RealMindGpuResident {
         Ok((deltas, c_us, e_us))
     }
 
-    /// Sync one updated `E8Expert` from `backbone` (e.g. after live CPU `online_eprop` or
-    /// `sleep_bptt`) straight into this agent's isolated GPU slabs.
-    pub fn sync_expert_from_backbone(
+    /// Sync one updated `E8Expert` directly into this agent's isolated GPU slabs
+    /// (`e8_up`, `e8_down`, `i8_up`, `i8_down`) without requiring a full `&PureIntBackbone`.
+    pub fn sync_e8_expert_direct(
         &mut self,
         engine: &MindGpuEngine,
-        backbone: &PureIntBackbone,
         layer_idx: usize,
         expert_id: usize,
+        ex: &E8Expert,
     ) -> Result<(), GpuError> {
-        let b_layer = backbone
-            .layers
-            .get(layer_idx)
-            .ok_or_else(|| GpuError::InvalidLayout("layer_idx out of range".into()))?;
-        let ex = b_layer
-            .experts
-            .get(expert_id)
-            .ok_or_else(|| GpuError::InvalidLayout("expert_id out of range".into()))?;
         let g_layer = self
             .layers
             .get_mut(layer_idx)
@@ -341,6 +406,26 @@ impl RealMindGpuResident {
         engine.update_expert(&mut g_layer.i8_up, expert_id, &ex.w_up.q, &up_b_i32)?;
         engine.update_expert(&mut g_layer.i8_down, expert_id, &ex.w_down.q, &dn_b_i32)?;
         Ok(())
+    }
+
+    /// Sync one updated `E8Expert` from `backbone` (e.g. after live CPU `online_eprop` or
+    /// `sleep_bptt`) straight into this agent's isolated GPU slabs.
+    pub fn sync_expert_from_backbone(
+        &mut self,
+        engine: &MindGpuEngine,
+        backbone: &PureIntBackbone,
+        layer_idx: usize,
+        expert_id: usize,
+    ) -> Result<(), GpuError> {
+        let b_layer = backbone
+            .layers
+            .get(layer_idx)
+            .ok_or_else(|| GpuError::InvalidLayout("layer_idx out of range".into()))?;
+        let ex = b_layer
+            .experts
+            .get(expert_id)
+            .ok_or_else(|| GpuError::InvalidLayout("expert_id out of range".into()))?;
+        self.sync_e8_expert_direct(engine, layer_idx, expert_id, ex)
     }
 
     /// Execute an in-place GPU E-Prop outer-product `i8` weight update directly on
@@ -384,6 +469,123 @@ impl RealMindGpuResident {
             ExpertProjection::Down => &g_layer.i8_down,
         };
         engine.moe_topk_matvec(slab, input_x, route)
+    }
+}
+
+impl MoeLayerDispatcher for RealMindGpuResident {
+    fn dispatch_moe_top2(
+        &mut self,
+        layer_idx: usize,
+        x_norm_q12: &[i32],
+        top_experts: [usize; 2],
+        top_weights_q15: [i32; 2],
+    ) -> MoeTop2Result {
+        let engine = self.engine.as_ref().expect(
+            "RealMindGpuResident requires Arc<MindGpuEngine> (use from_backbone_shared) for MoeLayerDispatcher",
+        );
+        let (out, e2e_us) = self
+            .forward_layer_moe_top2_gpu_timed(
+                engine,
+                layer_idx,
+                x_norm_q12,
+                top_experts,
+                top_weights_q15,
+            )
+            .expect("RealMindGpuResident::dispatch_moe_top2 GPU execution failed");
+
+        if let Some(ref tel_arc) = self.telemetry {
+            let sleeping = self
+                .in_sleep
+                .as_ref()
+                .map(|f| f.load(Ordering::Acquire))
+                .unwrap_or(false);
+            let mut tel = tel_arc.lock().expect("gpu dialogue telemetry lock");
+            if sleeping {
+                tel.gpu_sleep_dispatches = tel.gpu_sleep_dispatches.saturating_add(1);
+                tel.gpu_sleep_e2e_us = tel.gpu_sleep_e2e_us.saturating_add(e2e_us);
+                if layer_idx == 0 {
+                    tel.gpu_sleep_ticks_dispatched =
+                        tel.gpu_sleep_ticks_dispatched.saturating_add(1);
+                }
+            } else {
+                tel.gpu_forward_dispatches = tel.gpu_forward_dispatches.saturating_add(1);
+                tel.gpu_forward_e2e_us = tel.gpu_forward_e2e_us.saturating_add(e2e_us);
+            }
+        }
+
+        MoeTop2Result {
+            expert_hidden: out.expert_hidden,
+            expert_out: out.expert_out,
+        }
+    }
+
+    fn dispatch_moe_batch(
+        &mut self,
+        layer_idx: usize,
+        x_norms_q12: &[Vec<i32>],
+        top_experts: &[[usize; 2]],
+        top_weights_q15: &[[i32; 2]],
+    ) -> Vec<Vec<i32>> {
+        let total = x_norms_q12.len();
+        if total == 0 {
+            return Vec::new();
+        }
+        let engine = Arc::clone(self.engine.as_ref().expect(
+            "RealMindGpuResident requires Arc<MindGpuEngine> (use from_backbone_shared) for MoeLayerDispatcher",
+        ));
+        let mut all_deltas = Vec::with_capacity(total);
+        let mut offset = 0usize;
+        let mut chunks = 0u64;
+        let mut e2e_total = 0u64;
+        while offset < total {
+            let end = (offset + self.max_batch_ticks).min(total);
+            let (deltas, _c_us, e_us) = self
+                .forward_layer_moe_batch_gpu(
+                    &engine,
+                    layer_idx,
+                    &x_norms_q12[offset..end],
+                    &top_experts[offset..end],
+                    &top_weights_q15[offset..end],
+                )
+                .expect("RealMindGpuResident::dispatch_moe_batch GPU execution failed");
+            all_deltas.extend(deltas);
+            chunks += 1;
+            e2e_total = e2e_total.saturating_add(e_us);
+            offset = end;
+        }
+        if let Some(ref tel_arc) = self.telemetry {
+            let sleeping = self
+                .in_sleep
+                .as_ref()
+                .map(|f| f.load(Ordering::Acquire))
+                .unwrap_or(false);
+            let mut tel = tel_arc.lock().expect("gpu dialogue telemetry lock");
+            if sleeping {
+                tel.gpu_sleep_dispatches = tel.gpu_sleep_dispatches.saturating_add(chunks);
+                tel.gpu_sleep_e2e_us = tel.gpu_sleep_e2e_us.saturating_add(e2e_total);
+                if layer_idx == 0 {
+                    tel.gpu_sleep_ticks_dispatched = tel
+                        .gpu_sleep_ticks_dispatched
+                        .saturating_add(total as u64);
+                }
+            } else {
+                tel.gpu_forward_dispatches = tel.gpu_forward_dispatches.saturating_add(chunks);
+                tel.gpu_forward_e2e_us = tel.gpu_forward_e2e_us.saturating_add(e2e_total);
+            }
+        }
+        all_deltas
+    }
+
+    fn on_expert_updated(&mut self, layer_idx: usize, expert_id: usize, expert: &E8Expert) {
+        let engine = Arc::clone(self.engine.as_ref().expect(
+            "RealMindGpuResident requires Arc<MindGpuEngine> (use from_backbone_shared) for MoeLayerDispatcher",
+        ));
+        self.sync_e8_expert_direct(&engine, layer_idx, expert_id, expert)
+            .expect("RealMindGpuResident::on_expert_updated VRAM sync failed");
+        if let Some(ref tel_arc) = self.telemetry {
+            let mut tel = tel_arc.lock().expect("gpu dialogue telemetry lock");
+            tel.gpu_synced_experts = tel.gpu_synced_experts.saturating_add(1);
+        }
     }
 }
 
@@ -665,7 +867,7 @@ fn median_u64(vals: &[u64]) -> u64 {
 }
 
 // ============================================================================
-// Live Shadow-Verified GPU MoE Co-Processor Dialogue Resident (`wrela dialogue --gpu`)
+// Live Direct Native GPU MoE Dialogue Resident (`wrela dialogue --gpu`)
 // ============================================================================
 
 /// Default maximum ticks packed into a single GPU sleep-replay `2*E8` MoE batch dispatch.
@@ -673,64 +875,88 @@ pub const DEFAULT_GPU_DIALOGUE_MAX_BATCH_TICKS: usize = 256;
 
 /// Explicit execution mode identifier reported by `wrela dialogue --gpu`.
 ///
-/// `RealMindDialogueResident` (`wrela-host::real_mind`) executes authoritative CPU turns;
-/// `GpuCoprocessorDialogueResident` mirrors updated `2*E8` experts into isolated per-agent
-/// GPU VRAM (`E8BlockSlab` + `AgentWeightSlab`) and executes shadow-verified hardware GPU
-/// MoE forward/sleep-replay batches with strict fail-closed 0-LSB checking (pending a direct
-/// MoE dispatch hook inside `wrela-host::real_mind::backbone`).
+/// `DirectGpuDialogueResident` attaches `RealMindGpuResident` directly onto
+/// `RealMindDialogueResident` via `set_moe_dispatcher`, so every awake forward tick, Online
+/// E-Prop pass, silent eval decode, and Sleep Integer-Muon/ParAD BPTT replay executes Top-2
+/// Sparse `2*E8` MoE matvecs natively on Apple M4 Metal / Vulkan and skips the CPU `2*E8`
+/// expert loop completely, with live `on_expert_updated` VRAM synchronization.
 pub const GPU_DIALOGUE_EXECUTION_MODE: &str =
-    "shadow_verified_gpu_moe_coprocessor_pending_backbone_hook";
+    "direct_native_gpu_moe_dispatch_zero_cpu_duplicate";
 
 /// Observable hardware execution & 0-LSB parity telemetry for a live
-/// `GpuCoprocessorDialogueResident` running behind `DialogueSessionServer`.
+/// `DirectGpuDialogueResident` running behind `DialogueSessionServer`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GpuDialogueTelemetry {
     pub execution_mode: String,
+    pub cpu_moe_skipped: bool,
     pub adapter_name: String,
     pub adapter_backend: String,
     pub zero_float_certified: bool,
     pub e8_gpu_bytes: u64,
     pub gpu_forward_dispatches: u64,
-    pub gpu_sleep_batches: u64,
+    pub gpu_sleep_dispatches: u64,
+    pub gpu_sleep_cycles: u64,
     pub gpu_sleep_ticks_dispatched: u64,
     pub gpu_synced_experts: u64,
-    pub gpu_forward_compute_us: u64,
     pub gpu_forward_e2e_us: u64,
-    pub gpu_sleep_compute_us: u64,
     pub gpu_sleep_e2e_us: u64,
     pub zero_lsb_verified_layers: u64,
     pub zero_lsb_verified: bool,
 }
 
-/// Live `DialogueResident` pairing the genuine 3.25M+ pure-integer `RealMindDialogueResident`
-/// with a dedicated per-agent hardware GPU `RealMindGpuResident` (`wrela_gpu::mind_gpu`) in
-/// **shadow-verified GPU MoE co-processor mode** (pending a direct MoE dispatch hook inside
-/// `wrela-host::real_mind::backbone`).
-///
-/// Guarantees:
-/// - `RealMindDialogueResident` executes authoritative CPU turns; every awake turn and every
-///   `/api/sleep` replay also dispatches the resident's active Top-2 `2*E8`-quantized MoE
-///   layers onto isolated per-agent GPU slabs (`E8BlockSlab`) and enforces strict fail-closed
-///   **0-LSB bit-exact parity** (flipping `zero_lsb_verified = false` and panicking on any
-///   1-LSB divergence).
-/// - Every expert modified by awake Online E-Prop or Sleep Integer-Muon/ParAD BPTT is
-///   detected via quantized weight/scale/bias hashing and synchronized back to isolated
-///   per-agent GPU VRAM.
-/// - Because GPU verification runs in shadow alongside CPU `RealMindDialogueResident`, single-turn
-///   latency is higher than CPU-only; batched hardware MoE speedup (`1.5×–6.0×` at `batch=64..256`)
-///   is measured independently on `RealMindGpuResident::forward_layer_moe_batch_gpu`.
-/// - Zero edits to `RealMindDialogueResident`, zero privileged world leaks, zero floats in GPU math.
-pub struct GpuCoprocessorDialogueResident {
-    inner: RealMindDialogueResident,
-    engine: Arc<MindGpuEngine>,
-    gpu_resident: RealMindGpuResident,
-    expert_hashes: Vec<Vec<u64>>,
-    telemetry: Arc<Mutex<GpuDialogueTelemetry>>,
-    max_batch_ticks: usize,
+/// RAII guard guaranteeing `in_sleep` resets to `false` even if a sleep call unwinds.
+struct SleepPhaseGuard<'a>(&'a AtomicBool);
+
+impl Drop for SleepPhaseGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
-impl GpuCoprocessorDialogueResident {
-    /// Construct a fresh 3.25M-param (`DEFAULT_VERIFIED`) GPU-backed dialogue resident.
+/// Deterministic non-trivial Q12 probe vector of length `d_model` for startup / coherence
+/// 0-LSB verification between isolated GPU VRAM slabs and `PureIntBackbone` CPU weights.
+fn deterministic_probe_x_norm(layer_idx: usize, pair_idx: usize, d_model: usize) -> Vec<i32> {
+    let mut state = 0x9E37_79B9_7F4A_7C15u64
+        ^ ((layer_idx as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+        ^ ((pair_idx as u64).wrapping_mul(0x94D0_49BB_1331_11EB));
+    (0..d_model)
+        .map(|_| {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            let raw = (state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 48) as i32;
+            (raw % 4097) - 2048
+        })
+        .collect()
+}
+
+/// Live `DialogueResident` running the genuine 3.25M+ pure-integer `RealMindDialogueResident`
+/// with `RealMindGpuResident` attached DIRECTLY as its `MoeLayerDispatcher` (`set_moe_dispatcher`).
+///
+/// Guarantees:
+/// - **Zero duplicate CPU MoE execution**: `SsmMoeLayer::forward_with_dispatcher` skips the CPU
+///   `for slot in 0..2 { w_up; relu; w_down; }` loop completely and dispatches directly onto
+///   isolated per-agent GPU VRAM (`E8BlockSlab` via single-submit `e8_moe_pair_with_hidden_timed`).
+/// - **Live VRAM coherence via `on_expert_updated`**: every expert mutated by awake Online E-Prop
+///   or Sleep Integer-Muon/ParAD BPTT is immediately streamed to isolated per-agent GPU VRAM
+///   without CPU weight hashing or shadow replay passes.
+/// - **Fail-closed startup 0-LSB hardware certification**: before serving a single turn, all `L`
+///   layers are verified 0-LSB bit-exact against `cpu_layer_moe_top2_ref` on hardware GPU.
+/// - Zero edits to `RealMindDialogueResident`, zero privileged world leaks, zero floats in GPU math.
+pub struct DirectGpuDialogueResident {
+    inner: RealMindDialogueResident,
+    telemetry: Arc<Mutex<GpuDialogueTelemetry>>,
+    in_sleep: Arc<AtomicBool>,
+}
+
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<RealMindGpuResident>();
+    assert_send_sync::<DirectGpuDialogueResident>();
+};
+
+impl DirectGpuDialogueResident {
+    /// Construct a fresh 3.25M-param (`DEFAULT_VERIFIED`) direct native GPU dialogue resident.
     pub fn new(
         resident_id: u32,
         seed: u64,
@@ -739,7 +965,7 @@ impl GpuCoprocessorDialogueResident {
         Self::with_config(resident_id, MindConfig::default_verified(seed), engine)
     }
 
-    /// Construct a GPU-backed dialogue resident with an explicit `MindConfig`.
+    /// Construct a direct native GPU dialogue resident with an explicit `MindConfig`.
     pub fn with_config(
         resident_id: u32,
         cfg: MindConfig,
@@ -753,39 +979,67 @@ impl GpuCoprocessorDialogueResident {
                 "MindGpuEngine zero-float shader audit failed".into(),
             ));
         }
-        let inner = RealMindDialogueResident::with_config(resident_id, cfg);
+        let mut inner = RealMindDialogueResident::with_config(resident_id, cfg);
         let max_batch_ticks = DEFAULT_GPU_DIALOGUE_MAX_BATCH_TICKS;
-        let gpu_resident = RealMindGpuResident::from_backbone(
-            &engine,
+        let gpu_resident = RealMindGpuResident::from_backbone_shared(
+            Arc::clone(&engine),
             resident_id,
             &inner.mind.backbone,
             max_batch_ticks,
         )?;
-        let expert_hashes = hash_all_experts(&inner.mind.backbone);
+
+        // Fail-closed startup 0-LSB hardware certification across ALL `L` layers before serving.
+        let num_layers = inner.mind.backbone.layers.len();
+        for l in 0..num_layers {
+            let b_layer = &inner.mind.backbone.layers[l];
+            let probe = deterministic_probe_x_norm(l, 0, b_layer.d_model);
+            let e0 = l % b_layer.num_experts;
+            let e1 = (l + 3) % b_layer.num_experts;
+            let top_experts = [e0, e1];
+            let top_weights_q15 = [20480, 12288];
+            let gpu_out = gpu_resident.forward_layer_moe_top2_gpu(
+                &engine,
+                l,
+                &probe,
+                top_experts,
+                top_weights_q15,
+            )?;
+            let cpu_out = cpu_layer_moe_top2_ref(b_layer, &probe, top_experts, top_weights_q15);
+            if gpu_out != cpu_out {
+                return Err(GpuError::InvalidLayout(format!(
+                    "startup 0-LSB hardware self-check failed on layer {l}"
+                )));
+            }
+        }
+
+        let in_sleep = Arc::new(AtomicBool::new(false));
         let telemetry = Arc::new(Mutex::new(GpuDialogueTelemetry {
             execution_mode: GPU_DIALOGUE_EXECUTION_MODE.to_string(),
+            cpu_moe_skipped: true,
             adapter_name: engine.context().info.name.clone(),
             adapter_backend: engine.context().info.backend.clone(),
             zero_float_certified: zero_float,
             e8_gpu_bytes: gpu_resident.total_e8_gpu_bytes(),
             gpu_forward_dispatches: 0,
-            gpu_sleep_batches: 0,
+            gpu_sleep_dispatches: 0,
+            gpu_sleep_cycles: 0,
             gpu_sleep_ticks_dispatched: 0,
             gpu_synced_experts: 0,
-            gpu_forward_compute_us: 0,
             gpu_forward_e2e_us: 0,
-            gpu_sleep_compute_us: 0,
             gpu_sleep_e2e_us: 0,
-            zero_lsb_verified_layers: 0,
+            zero_lsb_verified_layers: num_layers as u64,
             zero_lsb_verified: true,
         }));
+
+        let gpu_resident =
+            gpu_resident.with_telemetry(Arc::clone(&telemetry), Arc::clone(&in_sleep));
+        inner.set_moe_dispatcher(Some(Box::new(gpu_resident)));
+        debug_assert!(inner.has_moe_dispatcher());
+
         Ok(Self {
             inner,
-            engine,
-            gpu_resident,
-            expert_hashes,
             telemetry,
-            max_batch_ticks,
+            in_sleep,
         })
     }
 
@@ -812,374 +1066,114 @@ impl GpuCoprocessorDialogueResident {
         &mut self.inner
     }
 
-    /// Detect every `E8Expert` modified in `inner.mind.backbone` since the last sync and
-    /// upload ONLY modified experts to isolated per-agent GPU slabs (`E8BlockSlab` + `AgentWeightSlab`).
-    pub fn sync_modified_experts(&mut self) -> Result<u64, GpuError> {
-        let mut synced = 0u64;
-        let num_layers = self.inner.mind.backbone.layers.len();
-        for layer_idx in 0..num_layers {
-            let num_experts = self.inner.mind.backbone.layers[layer_idx].experts.len();
-            for expert_id in 0..num_experts {
-                let h = hash_e8_expert(&self.inner.mind.backbone.layers[layer_idx].experts[expert_id]);
-                if h != self.expert_hashes[layer_idx][expert_id] {
-                    self.gpu_resident.sync_expert_from_backbone(
-                        &self.engine,
-                        &self.inner.mind.backbone,
-                        layer_idx,
-                        expert_id,
-                    )?;
-                    self.expert_hashes[layer_idx][expert_id] = h;
-                    synced += 1;
-                }
-            }
-        }
-        if synced > 0 {
-            let mut tel = self.telemetry.lock().expect("gpu dialogue telemetry lock");
-            tel.gpu_synced_experts = tel.gpu_synced_experts.saturating_add(synced);
-        }
-        Ok(synced)
+    /// Manually trigger `on_expert_updated` on the attached GPU dispatcher for `(layer_idx, expert_id)`
+    /// (e.g., after an out-of-band CPU backbone weight edit in tests).
+    pub fn sync_expert_to_vram(
+        &mut self,
+        layer_idx: usize,
+        expert_id: usize,
+    ) -> Result<(), GpuError> {
+        let mut disp = self.inner.take_moe_dispatcher().ok_or_else(|| {
+            GpuError::InvalidLayout("DirectGpuDialogueResident missing MoeLayerDispatcher".into())
+        })?;
+        let res = (|| {
+            let b_layer = self
+                .inner
+                .mind
+                .backbone
+                .layers
+                .get(layer_idx)
+                .ok_or_else(|| GpuError::InvalidLayout("layer_idx out of range".into()))?;
+            let ex = b_layer
+                .experts
+                .get(expert_id)
+                .ok_or_else(|| GpuError::InvalidLayout("expert_id out of range".into()))?;
+            disp.on_expert_updated(layer_idx, expert_id, ex);
+            Ok(())
+        })();
+        self.inner.set_moe_dispatcher(Some(disp));
+        res
     }
 
-    /// Dispatch one or more episodes' sensory ticks across ALL `SsmMoeLayer`s on Apple M4 Metal
-    /// in batched `forward_layer_moe_batch_gpu` passes without mutating any recurrent or memory
-    /// state on `self.inner.mind`, enforcing 0-LSB bit-exact parity against live CPU weights.
-    fn dispatch_gpu_episodes(
-        &mut self,
-        episodes: &[Vec<([i32; SENSORY_FLAT_DIM], Vec<u16>)>],
-        is_sleep: bool,
-    ) -> Result<(), GpuError> {
-        let total_ticks: usize = episodes.iter().map(|ep| ep.len()).sum();
-        if total_ticks == 0 {
-            return Ok(());
-        }
+    /// Exhaustive fail-closed coherence audit comparing EVERY expert across ALL `L` layers in
+    /// attached GPU VRAM against `inner.mind.backbone` CPU weights on deterministic Q12 probes.
+    ///
+    /// Flips `telemetry.zero_lsb_verified = false` and returns `Err` on ANY 1-LSB divergence,
+    /// without inflating live turn dispatch counters.
+    pub fn verify_vram_coherence_against_cpu(&mut self) -> Result<u64, GpuError> {
+        let mut disp = self.inner.take_moe_dispatcher().ok_or_else(|| {
+            GpuError::InvalidLayout("DirectGpuDialogueResident missing MoeLayerDispatcher".into())
+        })?;
+        let (saved_fwd, saved_fwd_us) = {
+            let tel = self.telemetry.lock().expect("gpu dialogue telemetry lock");
+            (tel.gpu_forward_dispatches, tel.gpu_forward_e2e_us)
+        };
 
         let num_layers = self.inner.mind.backbone.layers.len();
-        let d_model = self.inner.mind.backbone.cfg.d_model;
-
-        // Snapshot all mutable recurrent fields on `backbone` so collection is 100% side-effect-free.
-        let saved_prev_sensory = self.inner.mind.backbone.prev_sensory;
-        let saved_has_prev = self.inner.mind.backbone.has_prev_sensory;
-        let saved_evid = self.inner.mind.backbone.spatial_evid_accum.clone();
-        let saved_h_states: Vec<Vec<i32>> = self
-            .inner
-            .mind
-            .backbone
-            .layers
-            .iter()
-            .map(|l| l.h_state.clone())
-            .collect();
-        let saved_dispatch: Vec<Vec<u64>> = self
-            .inner
-            .mind
-            .backbone
-            .layers
-            .iter()
-            .map(|l| l.expert_dispatch_counts.clone())
-            .collect();
-
-        let mut x_all: Vec<Vec<Vec<i32>>> =
-            (0..num_layers).map(|_| Vec::with_capacity(total_ticks)).collect();
-        let mut e_all: Vec<Vec<[usize; 2]>> =
-            (0..num_layers).map(|_| Vec::with_capacity(total_ticks)).collect();
-        let mut w_all: Vec<Vec<[i32; 2]>> =
-            (0..num_layers).map(|_| Vec::with_capacity(total_ticks)).collect();
-        let mut cpu_deltas_all: Vec<Vec<Vec<i32>>> =
-            (0..num_layers).map(|_| Vec::with_capacity(total_ticks)).collect();
-
-        for ep in episodes {
-            self.inner.mind.backbone.reset_recurrent_state();
-            for (flat_sensory, acoustic_tokens) in ep {
-                // `self.layers` execute strictly BEFORE `retrieve_fn` in `forward_tick_with_memory`,
-                // so a zero memory closure leaves `self.inner.mind.memory` untouched while yielding
-                // the exact per-layer `x_norm`, `top_experts`, `top_weights_q15`, and `expert_out`.
-                let tr = self.inner.mind.backbone.forward_tick_with_memory(
-                    *flat_sensory,
-                    acoustic_tokens,
-                    |_| (vec![0i32; d_model], 0),
-                );
-                for (l, cache) in tr.layer_caches.into_iter().enumerate() {
-                    let w1 = cache.top_weights_q15[0] as i64;
-                    let w2 = cache.top_weights_q15[1] as i64;
-                    let mut delta = vec![0i32; d_model];
-                    for i in 0..d_model {
-                        delta[i] = ((w1 * (cache.expert_out[0][i] as i64)
-                            + w2 * (cache.expert_out[1][i] as i64))
-                            >> 15) as i32;
-                    }
-                    x_all[l].push(cache.x_norm);
-                    e_all[l].push(cache.top_experts);
-                    w_all[l].push(cache.top_weights_q15);
-                    cpu_deltas_all[l].push(delta);
+        let mut mismatch: Option<(usize, usize, usize)> = None;
+        'outer: for l in 0..num_layers {
+            let b_layer = &self.inner.mind.backbone.layers[l];
+            let n_ex = b_layer.num_experts;
+            let mut pair_idx = 0usize;
+            while pair_idx < n_ex {
+                let e0 = pair_idx;
+                let e1 = (pair_idx + 1) % n_ex;
+                let probe = deterministic_probe_x_norm(l, pair_idx, b_layer.d_model);
+                let top_experts = [e0, e1];
+                let top_weights_q15 = [20480, 12288];
+                let gpu_res = disp.dispatch_moe_top2(l, &probe, top_experts, top_weights_q15);
+                let cpu_res = cpu_layer_moe_top2_ref(b_layer, &probe, top_experts, top_weights_q15);
+                if gpu_res.expert_hidden != cpu_res.expert_hidden
+                    || gpu_res.expert_out != cpu_res.expert_out
+                {
+                    mismatch = Some((l, e0, e1));
+                    break 'outer;
                 }
+                pair_idx += 2;
             }
         }
 
-        // Restore exact pre-pass backbone state (0-byte mutation guarantee).
-        self.inner.mind.backbone.prev_sensory = saved_prev_sensory;
-        self.inner.mind.backbone.has_prev_sensory = saved_has_prev;
-        self.inner.mind.backbone.spatial_evid_accum = saved_evid;
-        for (l, layer) in self.inner.mind.backbone.layers.iter_mut().enumerate() {
-            layer.h_state = saved_h_states[l].clone();
-            layer.expert_dispatch_counts = saved_dispatch[l].clone();
-        }
-
-        // Dispatch in chunks up to `self.max_batch_ticks` across all layers on Apple M4 Metal.
-        let mut dispatches_added = 0u64;
-        let mut verified_layers_added = 0u64;
-        let mut compute_us_added = 0u64;
-        let mut e2e_us_added = 0u64;
-
-        let mut offset = 0usize;
-        while offset < total_ticks {
-            let end = (offset + self.max_batch_ticks).min(total_ticks);
-            for l in 0..num_layers {
-                let (gpu_deltas, c_us, e_us) = self.gpu_resident.forward_layer_moe_batch_gpu(
-                    &self.engine,
-                    l,
-                    &x_all[l][offset..end],
-                    &e_all[l][offset..end],
-                    &w_all[l][offset..end],
-                )?;
-                if gpu_deltas != cpu_deltas_all[l][offset..end] {
-                    let mut tel = self.telemetry.lock().expect("gpu dialogue telemetry lock");
-                    tel.zero_lsb_verified = false;
-                    return Err(GpuError::InvalidLayout(format!(
-                        "0-LSB parity mismatch on live dialogue layer {l} (sleep={is_sleep})"
-                    )));
-                }
-                dispatches_added += 1;
-                verified_layers_added += 1;
-                compute_us_added = compute_us_added.saturating_add(c_us);
-                e2e_us_added = e2e_us_added.saturating_add(e_us);
-            }
-            offset = end;
-        }
+        self.inner.set_moe_dispatcher(Some(disp));
 
         let mut tel = self.telemetry.lock().expect("gpu dialogue telemetry lock");
-        tel.gpu_forward_dispatches = tel.gpu_forward_dispatches.saturating_add(dispatches_added);
-        tel.zero_lsb_verified_layers = tel
-            .zero_lsb_verified_layers
-            .saturating_add(verified_layers_added);
-        if is_sleep {
-            tel.gpu_sleep_batches = tel.gpu_sleep_batches.saturating_add(1);
-            tel.gpu_sleep_ticks_dispatched = tel
-                .gpu_sleep_ticks_dispatched
-                .saturating_add(total_ticks as u64);
-            tel.gpu_sleep_compute_us = tel.gpu_sleep_compute_us.saturating_add(compute_us_added);
-            tel.gpu_sleep_e2e_us = tel.gpu_sleep_e2e_us.saturating_add(e2e_us_added);
-        } else {
-            tel.gpu_forward_compute_us =
-                tel.gpu_forward_compute_us.saturating_add(compute_us_added);
-            tel.gpu_forward_e2e_us = tel.gpu_forward_e2e_us.saturating_add(e2e_us_added);
+        tel.gpu_forward_dispatches = saved_fwd;
+        tel.gpu_forward_e2e_us = saved_fwd_us;
+        if let Some((l, e0, e1)) = mismatch {
+            tel.zero_lsb_verified = false;
+            return Err(GpuError::InvalidLayout(format!(
+                "0-LSB VRAM coherence mismatch on layer {l} experts [{e0}, {e1}]"
+            )));
         }
-        Ok(())
+        tel.zero_lsb_verified = true;
+        tel.zero_lsb_verified_layers = num_layers as u64;
+        Ok(num_layers as u64)
     }
 }
 
-impl DialogueResident for GpuCoprocessorDialogueResident {
+impl DialogueResident for DirectGpuDialogueResident {
     fn resident_id(&self) -> u32 {
         self.inner.resident_id()
     }
 
     fn observe_and_respond(&mut self, sensory_turn: &PhysicalSensoryTurn) -> ResidentResponse {
-        let heard = &sensory_turn.acoustic_arrival.received_tokens;
-        let pointing = sensory_turn.perceived_pointing.as_ref();
-        let teaching_before = self.inner.teaching_turns();
-
-        let response = self.inner.observe_and_respond(sensory_turn);
-
-        if heard.is_empty() && pointing.is_none() {
-            return response;
-        }
-
-        if self.inner.teaching_turns() > teaching_before {
-            if let Err(e) = self.sync_modified_experts() {
-                panic!("GpuCoprocessorDialogueResident awake expert sync failed: {e}");
-            }
-            if let Some(ep) = self.inner.mind.memory.replay_episodes.last() {
-                let ticks: Vec<([i32; SENSORY_FLAT_DIM], Vec<u16>)> = ep
-                    .ticks
-                    .iter()
-                    .map(|t| (t.flat_sensory, t.acoustic_tokens.clone()))
-                    .collect();
-                if let Err(e) = self.dispatch_gpu_episodes(&[ticks], false) {
-                    panic!("GpuCoprocessorDialogueResident awake GPU forward failed: {e}");
-                }
-            }
-        } else {
-            // Silent pointing eval turn (zero weight updates): verify live GPU forward parity.
-            let ticks = encode_physical_turn_ticks(sensory_turn);
-            if let Err(e) = self.dispatch_gpu_episodes(&[ticks], false) {
-                panic!("GpuCoprocessorDialogueResident eval GPU forward failed: {e}");
-            }
-        }
-
-        response
+        // Direct zero-duplicate-CPU execution: `RealMindGpuResident` is installed via
+        // `set_moe_dispatcher`, so every awake forward tick, Online E-Prop update, and silent
+        // eval decode runs Top-2 `2*E8` MoE natively on GPU with live `on_expert_updated` sync!
+        self.inner.observe_and_respond(sensory_turn)
     }
 
     fn sleep_consolidate(&mut self, ticks: u32) -> SleepConsolidationReport {
-        // Collect live replay buffer episodes (up to 288 matching `RealMindDialogueResident`).
-        let replay_episodes: Vec<Vec<([i32; SENSORY_FLAT_DIM], Vec<u16>)>> = self
-            .inner
-            .mind
-            .memory
-            .replay_episodes
-            .iter()
-            .rev()
-            .take(288)
-            .map(|ep| {
-                ep.ticks
-                    .iter()
-                    .map(|t| (t.flat_sensory, t.acoustic_tokens.clone()))
-                    .collect()
-            })
-            .collect();
-
-        if !replay_episodes.is_empty() {
-            // Pre-sleep batched GPU sleep-replay `2*E8` Top-2 MoE forward + 0-LSB check.
-            if let Err(e) = self.dispatch_gpu_episodes(&replay_episodes, true) {
-                panic!("GpuCoprocessorDialogueResident pre-sleep GPU batch failed: {e}");
-            }
-        }
-
+        self.in_sleep.store(true, Ordering::Release);
+        let _guard = SleepPhaseGuard(&self.in_sleep);
         let report = self.inner.sleep_consolidate(ticks);
-
-        // Sync every sleep-consolidated `E8Expert` back to isolated per-agent GPU VRAM.
-        if let Err(e) = self.sync_modified_experts() {
-            panic!("GpuCoprocessorDialogueResident post-sleep expert sync failed: {e}");
-        }
-
-        if !replay_episodes.is_empty() {
-            // Post-sleep batched GPU verification pass proving synced GPU slabs match CPU 0-LSB!
-            if let Err(e) = self.dispatch_gpu_episodes(&replay_episodes, true) {
-                panic!("GpuCoprocessorDialogueResident post-sleep GPU batch failed: {e}");
-            }
-        }
-
+        let mut tel = self.telemetry.lock().expect("gpu dialogue telemetry lock");
+        tel.gpu_sleep_cycles = tel.gpu_sleep_cycles.saturating_add(1);
         report
     }
 
     fn observable_telemetry(&self) -> ResidentObservableTelemetry {
         self.inner.observable_telemetry()
     }
-}
-
-fn hash_e8_expert(ex: &E8Expert) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let mix_u8 = |h: &mut u64, b: u8| {
-        *h ^= b as u64;
-        *h = h.wrapping_mul(0x0100_0000_01b3);
-    };
-    let mix_u16 = |h: &mut u64, v: u16| {
-        for b in v.to_le_bytes() {
-            mix_u8(h, b);
-        }
-    };
-    for &q in &ex.w_up.q {
-        mix_u8(&mut h, q as u8);
-    }
-    for &s in &ex.w_up.scales {
-        mix_u16(&mut h, s);
-    }
-    for &b in &ex.b_up {
-        mix_u16(&mut h, b as u16);
-    }
-    for &q in &ex.w_down.q {
-        mix_u8(&mut h, q as u8);
-    }
-    for &s in &ex.w_down.scales {
-        mix_u16(&mut h, s);
-    }
-    for &b in &ex.b_down {
-        mix_u16(&mut h, b as u16);
-    }
-    h
-}
-
-fn hash_all_experts(backbone: &PureIntBackbone) -> Vec<Vec<u64>> {
-    backbone
-        .layers
-        .iter()
-        .map(|l| l.experts.iter().map(hash_e8_expert).collect())
-        .collect()
-}
-
-/// Pure-integer `PhysicalSensoryTurn -> 2 x (flat_sensory, acoustic_tokens)` encoder matching
-/// `RealMindDialogueResident::encode_sensory_turn` strictly from blanket-permitted channels.
-fn encode_physical_turn_ticks(
-    turn: &PhysicalSensoryTurn,
-) -> Vec<([i32; SENSORY_FLAT_DIM], Vec<u16>)> {
-    let mut ray_features = [0i16; SENSORY_RAY_DIM];
-    let mut pointing_coords = [0i16; SENSORY_POINT_DIM];
-
-    if let Some(ref p) = turn.perceived_pointing {
-        for band in 0..8 {
-            let centered = (p.target_signature[band] as i32 - 512) * 4;
-            let base_val = clamp_i16(centered.clamp(-3600, 3600));
-            for sub in 0..4 {
-                ray_features[band * 4 + sub] = base_val;
-            }
-        }
-        pointing_coords[0] = clamp_i16((p.target_relative_mm.x / 32).clamp(-512, 512));
-        pointing_coords[1] = clamp_i16((p.target_relative_mm.y / 32).clamp(-512, 512));
-        pointing_coords[2] = clamp_i16((p.target_relative_mm.z / 32).clamp(-512, 512));
-        pointing_coords[3] = clamp_i16(((p.speaker_to_target_mm / 32) as i32).clamp(-512, 512));
-    } else if !turn.visible_objects.is_empty() {
-        let n = turn.visible_objects.len() as i32;
-        for band in 0..8 {
-            let mut acc = 0i32;
-            for obj in &turn.visible_objects {
-                acc += obj.signature[band] as i32 - 512;
-            }
-            let avg = clamp_i16(((acc / n) * 2).clamp(-2400, 2400));
-            for sub in 0..4 {
-                ray_features[band * 4 + sub] = avg;
-            }
-        }
-    } else {
-        for v in &mut ray_features {
-            *v = -1200;
-        }
-    }
-
-    let mut proprio0 = [0i16; SENSORY_PROPRIO_DIM];
-    proprio0[0] = -256;
-    proprio0[1] = if turn.perceived_pointing.is_some() {
-        256
-    } else {
-        -256
-    };
-    proprio0[2] = if turn.acoustic_arrival.received_tokens.is_empty() {
-        -256
-    } else {
-        256
-    };
-    proprio0[3] = clamp_i16((turn.self_pose.position_mm.x / 8).clamp(-2048, 2048));
-    proprio0[4] = clamp_i16((turn.self_pose.position_mm.y / 8).clamp(-2048, 2048));
-    proprio0[5] = clamp_i16((turn.self_pose.position_mm.z / 8).clamp(-2048, 2048));
-
-    let mut proprio1 = proprio0;
-    proprio1[0] = 256;
-
-    let pkt0 = SensoryPacket {
-        ray_features,
-        pointing_coords,
-        acoustic_tokens: [0u16; MAX_UTT_LEN],
-        acoustic_len: 0,
-        proprioception: proprio0,
-        grid_patch: [0i16; SENSORY_GRID_DIM],
-        grid_len: 0,
-    };
-    let pkt1 = SensoryPacket {
-        ray_features,
-        pointing_coords,
-        acoustic_tokens: [0u16; MAX_UTT_LEN],
-        acoustic_len: 0,
-        proprioception: proprio1,
-        grid_patch: [0i16; SENSORY_GRID_DIM],
-        grid_len: 0,
-    };
-    vec![(pkt0.flatten_q12(), Vec::new()), (pkt1.flatten_q12(), Vec::new())]
 }
 
 // ============================================================================
@@ -1553,8 +1547,8 @@ impl<R: DialogueResident> DialogueSessionBackend for LiveRealMindBackend<R> {
 }
 
 /// Build the canonical 3-artifact `wrela dialogue` study room with an arbitrary
-/// `DialogueResident` (used identically by CPU `RealMindDialogueResident` and hardware GPU
-/// `GpuCoprocessorDialogueResident` so live parity checks share the exact same world geometry).
+/// `DialogueResident` (used identically by CPU `RealMindDialogueResident` and direct native GPU
+/// `DirectGpuDialogueResident` so live parity checks share the exact same world geometry).
 pub fn default_real_mind_study_room_with_resident<R: DialogueResident>(
     resident: R,
 ) -> DialogueWorld<R> {

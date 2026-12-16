@@ -1798,6 +1798,181 @@ impl MindGpuEngine {
         Ok((out, compute_us, e2e_us))
     }
 
+    /// Execute a chained `w_up (ReLU) -> GPU-local buffer copy -> w_down` Top-K `2*E8`
+    /// expert pair in ONE single GPU command submission and ONE single `device.poll(Wait)`,
+    /// reading back BOTH `hidden_flat` (post-ReLU `w_up` activations required by Online E-Prop
+    /// and Sleep BPTT caches) and `out_down_flat` (`w_down` outputs).
+    pub fn e8_moe_pair_with_hidden_timed(
+        &self,
+        up_slab: &E8BlockSlab,
+        down_slab: &E8BlockSlab,
+        batch_experts: &[u32],
+        inputs_q12: &[i32],
+    ) -> Result<(Vec<i32>, Vec<i32>, u64), GpuError> {
+        let batch_size = batch_experts.len();
+        if batch_size == 0 || batch_size > up_slab.max_batch || batch_size > down_slab.max_batch {
+            return Err(GpuError::InvalidLayout(format!(
+                "batch_size {batch_size} exceeds slab max_batch ({}, {})",
+                up_slab.max_batch, down_slab.max_batch
+            )));
+        }
+        if up_slab.spec.out_dim != down_slab.spec.in_dim
+            || up_slab.spec.num_experts != down_slab.spec.num_experts
+        {
+            return Err(GpuError::InvalidLayout(
+                "mismatched up_slab/down_slab dimensions or expert counts".into(),
+            ));
+        }
+        if inputs_q12.len() != batch_size * up_slab.spec.in_dim {
+            return Err(GpuError::InvalidLayout("inputs_q12 length mismatch".into()));
+        }
+        for &e in batch_experts {
+            if (e as usize) >= up_slab.spec.num_experts {
+                return Err(GpuError::InvalidLayout(format!(
+                    "E8 expert {e} out of bounds for slab with {} experts",
+                    up_slab.spec.num_experts
+                )));
+            }
+        }
+
+        let x_bytes = i32_slice_to_le_bytes(inputs_q12);
+        let e_bytes = u32_slice_to_le_bytes(batch_experts);
+        let up_cfg = [
+            up_slab.spec.out_dim as u32,
+            up_slab.spec.in_dim as u32,
+            (up_slab.spec.in_dim / 8) as u32,
+            up_slab.spec.num_experts as u32,
+            batch_size as u32,
+            1u32, // apply_relu = true
+            0,
+            0,
+        ];
+        let down_cfg = [
+            down_slab.spec.out_dim as u32,
+            down_slab.spec.in_dim as u32,
+            (down_slab.spec.in_dim / 8) as u32,
+            down_slab.spec.num_experts as u32,
+            batch_size as u32,
+            0u32, // apply_relu = false
+            0,
+            0,
+        ];
+
+        let t0 = Instant::now();
+        self.ctx.queue.write_buffer(&up_slab.input_buf, 0, &x_bytes);
+        self.ctx
+            .queue
+            .write_buffer(&up_slab.batch_experts_buf, 0, &e_bytes);
+        self.ctx
+            .queue
+            .write_buffer(&up_slab.cfg_buf, 0, &u32_slice_to_le_bytes(&up_cfg));
+        self.ctx
+            .queue
+            .write_buffer(&down_slab.batch_experts_buf, 0, &e_bytes);
+        self.ctx
+            .queue
+            .write_buffer(&down_slab.cfg_buf, 0, &u32_slice_to_le_bytes(&down_cfg));
+
+        let wg_up_x = up_slab.spec.out_dim.div_ceil(64) as u32;
+        let wg_dn_x = down_slab.spec.out_dim.div_ceil(64) as u32;
+        let wg_y = batch_size as u32;
+        let hidden_bytes = (batch_size * up_slab.spec.out_dim) as u64 * 4;
+        let out_bytes = (batch_size * down_slab.spec.out_dim) as u64 * 4;
+
+        let mut enc = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("wrela-mind-e8-pair-hidden-enc"),
+            });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("wrela-mind-e8-up-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.e8_pipeline);
+            pass.set_bind_group(0, &up_slab.bind_group, &[]);
+            pass.dispatch_workgroups(wg_up_x, wg_y, 1);
+        }
+        enc.copy_buffer_to_buffer(
+            &up_slab.output_buf,
+            0,
+            &down_slab.input_buf,
+            0,
+            hidden_bytes,
+        );
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("wrela-mind-e8-down-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.e8_pipeline);
+            pass.set_bind_group(0, &down_slab.bind_group, &[]);
+            pass.dispatch_workgroups(wg_dn_x, wg_y, 1);
+        }
+        enc.copy_buffer_to_buffer(
+            &up_slab.output_buf,
+            0,
+            &up_slab.staging_buf,
+            0,
+            hidden_bytes,
+        );
+        enc.copy_buffer_to_buffer(
+            &down_slab.output_buf,
+            0,
+            &down_slab.staging_buf,
+            0,
+            out_bytes,
+        );
+        self.ctx.queue.submit(Some(enc.finish()));
+
+        let up_slice = up_slab.staging_buf.slice(0..hidden_bytes);
+        let down_slice = down_slab.staging_buf.slice(0..out_bytes);
+        let (tx_up, rx_up) = std::sync::mpsc::channel();
+        let (tx_dn, rx_dn) = std::sync::mpsc::channel();
+        up_slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx_up.send(res);
+        });
+        down_slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx_dn.send(res);
+        });
+        self.ctx.device.poll(wgpu::Maintain::Wait);
+
+        let up_res = rx_up.recv();
+        let dn_res = rx_dn.recv();
+        let hidden_raw = match up_res {
+            Ok(Ok(())) => {
+                let data = up_slice.get_mapped_range().to_vec();
+                up_slab.staging_buf.unmap();
+                Ok(data)
+            }
+            Ok(Err(e)) => Err(GpuError::BufferMap(format!("{e:?}"))),
+            Err(e) => Err(GpuError::BufferMap(format!("{e}"))),
+        };
+        let out_raw = match dn_res {
+            Ok(Ok(())) => {
+                let data = down_slice.get_mapped_range().to_vec();
+                down_slab.staging_buf.unmap();
+                Ok(data)
+            }
+            Ok(Err(e)) => Err(GpuError::BufferMap(format!("{e:?}"))),
+            Err(e) => Err(GpuError::BufferMap(format!("{e}"))),
+        };
+        let hidden_raw = hidden_raw?;
+        let out_raw = out_raw?;
+        let e2e_us = t0.elapsed().as_micros() as u64;
+
+        let mut hidden = Vec::with_capacity(batch_size * up_slab.spec.out_dim);
+        for chunk in hidden_raw.chunks_exact(4) {
+            hidden.push(i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+        let mut out = Vec::with_capacity(batch_size * down_slab.spec.out_dim);
+        for chunk in out_raw.chunks_exact(4) {
+            out.push(i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+        Ok((hidden, out, e2e_us))
+    }
+
     /// Create an isolated per-agent GPU weight slab from row-major `i8` experts
     /// (`[num_experts, out_dim, in_dim]`) and `i32` biases (`[num_experts, out_dim]`).
     pub fn create_agent_slab(
