@@ -452,17 +452,18 @@ fn clamp_i16(v: i64, lo: i16, hi: i16) -> i16 {
 
 /// Output of a single pure-integer tile step (deterministic, zero-float, zero global access).
 #[derive(Clone, Debug)]
-struct SingleTileStepOut {
-    rain_added: i64,
-    emitted_packets: Vec<CrossTilePacket>,
-    stop: Option<MandatoryStopKind>,
-    sensor_ran: bool,
+pub(crate) struct SingleTileStepOut {
+    pub(crate) rain_added: i64,
+    pub(crate) emitted_packets: Vec<CrossTilePacket>,
+    pub(crate) stop: Option<MandatoryStopKind>,
+    pub(crate) sensor_ran: bool,
 }
 
 /// Pure-integer single-tile `producer -> SensoryPacket48 -> learner -> actuator -> FirstStop`
-/// transition function. Shared identically by serial reference and fused SRAM windows.
+/// transition function. Shared identically by serial reference, lockstep fused windows, and
+/// asynchronous causal-horizon stepping.
 #[inline]
-fn step_single_tile(
+pub(crate) fn step_single_tile(
     tile: &mut TileState,
     learner: &mut LearnerState,
     tick: u64,
@@ -1501,7 +1502,7 @@ fn window_contains_sensor_tick(start_tick: u64, len: usize, sensor_cadence: u64)
     rem == 0 || (c - rem) < (len as u64)
 }
 
-fn record_packet_bytes(pkt: &CrossTilePacket, out: &mut Vec<u8>) {
+pub(crate) fn record_packet_bytes(pkt: &CrossTilePacket, out: &mut Vec<u8>) {
     out.push(0xA1);
     out.extend_from_slice(&pkt.deliver_tick.to_le_bytes());
     out.extend_from_slice(&pkt.from_tile.to_le_bytes());
@@ -1511,7 +1512,7 @@ fn record_packet_bytes(pkt: &CrossTilePacket, out: &mut Vec<u8>) {
     out.extend_from_slice(&pkt.signal_value.to_le_bytes());
 }
 
-fn record_stop_bytes(ev: &FirstStopEvent, out: &mut Vec<u8>) {
+pub(crate) fn record_stop_bytes(ev: &FirstStopEvent, out: &mut Vec<u8>) {
     out.push(0xE5);
     out.extend_from_slice(&ev.tick.to_le_bytes());
     out.extend_from_slice(&ev.tile_id.to_le_bytes());

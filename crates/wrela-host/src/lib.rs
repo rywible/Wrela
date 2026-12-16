@@ -22,6 +22,7 @@ pub use wrela_abi::{CartridgeManifest, Field, ProbeEvaluator, Vec3Fix16};
 mod cartridge;
 pub use cartridge::ModuleCache;
 pub mod archipelago;
+pub mod async_horizon;
 pub mod bitslice_exec;
 pub mod dialogue_channel;
 pub mod fused_window;
