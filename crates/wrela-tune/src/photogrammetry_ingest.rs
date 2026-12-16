@@ -1808,18 +1808,18 @@ pub fn generate_cc0_cobble_cluster_mesh(seed: u32, subdivisions: u32) -> TriMesh
 
     // 9 tightly interlocking water-worn Pacific Northwest river cobbles & mossy bank stones:
     // (center_xyz, semi_axes_xyz, yaw_rad, pitch_rad, base_rgb, base_rough, is_primary)
-    // Nestled into a cohesive 3D cobble mound (natural ~1.0 : 0.68 : 0.92 aspect) so rays see
-    // interlocking stone silhouettes, shaded crevices, wet lower rims, and zero grid periodicity.
+    // Nestled into a cohesive 3D mossy cobble mound (natural ~1.0 : 0.72 : 0.94 aspect) with
+    // realistic damp satin river-stone roughness and subtle mineral variation (zero grid seams).
     let stones: [([f64; 3], [f64; 3], f64, f64, [f64; 3], f64, bool); 9] = [
-        ([-0.22, -0.06, 0.10], [0.54, 0.38, 0.48], 0.38, 0.14, [82.0, 86.0, 88.0], 172.0, true),
-        ([0.28, -0.08, -0.08], [0.50, 0.35, 0.44], -0.74, -0.16, [104.0, 100.0, 94.0], 188.0, true),
-        ([0.02, 0.18, -0.10], [0.46, 0.36, 0.42], 1.12, 0.20, [76.0, 84.0, 80.0], 164.0, true),
-        ([-0.42, -0.18, -0.22], [0.34, 0.26, 0.32], 0.91, -0.12, [96.0, 90.0, 82.0], 198.0, false),
-        ([0.42, -0.20, 0.22], [0.32, 0.25, 0.30], -1.28, 0.16, [88.0, 94.0, 100.0], 152.0, false),
-        ([-0.10, -0.22, 0.40], [0.32, 0.24, 0.28], 0.54, -0.18, [112.0, 108.0, 102.0], 184.0, false),
-        ([0.18, -0.20, -0.38], [0.30, 0.23, 0.28], -0.42, 0.16, [72.0, 76.0, 78.0], 144.0, false),
-        ([-0.36, 0.08, 0.28], [0.26, 0.22, 0.24], 1.66, -0.14, [92.0, 96.0, 88.0], 180.0, false),
-        ([0.32, 0.10, 0.22], [0.25, 0.20, 0.24], -1.84, 0.22, [102.0, 98.0, 90.0], 168.0, false),
+        ([-0.18, -0.04, 0.08], [0.58, 0.44, 0.52], 0.38, 0.14, [82.0, 86.0, 86.0], 188.0, true),
+        ([0.24, -0.06, -0.06], [0.54, 0.40, 0.48], -0.74, -0.16, [98.0, 96.0, 90.0], 198.0, true),
+        ([0.02, 0.18, -0.08], [0.50, 0.40, 0.46], 1.12, 0.20, [78.0, 86.0, 80.0], 184.0, true),
+        ([-0.38, -0.14, -0.18], [0.38, 0.30, 0.35], 0.91, -0.12, [92.0, 88.0, 82.0], 204.0, false),
+        ([0.38, -0.16, 0.18], [0.36, 0.29, 0.34], -1.28, 0.16, [86.0, 92.0, 96.0], 178.0, false),
+        ([-0.08, -0.18, 0.36], [0.36, 0.28, 0.32], 0.54, -0.18, [104.0, 100.0, 94.0], 194.0, false),
+        ([0.16, -0.16, -0.34], [0.34, 0.27, 0.32], -0.42, 0.16, [74.0, 78.0, 80.0], 176.0, false),
+        ([-0.32, 0.08, 0.24], [0.30, 0.26, 0.28], 1.66, -0.14, [90.0, 94.0, 86.0], 190.0, false),
+        ([0.28, 0.10, 0.20], [0.29, 0.24, 0.28], -1.84, 0.22, [96.0, 94.0, 88.0], 186.0, false),
     ];
 
     let (hi_verts, hi_tris) = build_unit_sphere(subdivisions.min(2));
@@ -1869,22 +1869,22 @@ pub fn generate_cc0_cobble_cluster_mesh(seed: u32, subdivisions: u32) -> TriMesh
             let v = (0.5 - d[1].clamp(-1.0, 1.0).asin() / std::f64::consts::PI).clamp(0.0, 1.0);
             uvs.push([u, v]);
 
-            // Subtle quartz speckle + upper damp olive moss + darkened wet waterline rim.
-            let speckle = (d[0] * 11.3 + d[1] * 9.7 - d[2] * 13.1 + ph).sin() * 14.0;
-            let moss = ((d[1] - 0.32) * 1.9 + w2 * 3.5).clamp(0.0, 0.85)
-                * if si % 3 == 0 { 0.85 } else { 0.40 };
-            let wetness = ((-wp[1] - 0.06) * 2.4).clamp(0.0, 1.0);
-            let wet_dark = 1.0 - 0.34 * wetness;
-            let red = ((base_rgb[0] + speckle) * (1.0 - 0.42 * moss) + 46.0 * moss) * wet_dark;
-            let green = ((base_rgb[1] + speckle) * (1.0 - 0.30 * moss) + 74.0 * moss) * wet_dark;
-            let blue = ((base_rgb[2] + speckle) * (1.0 - 0.48 * moss) + 34.0 * moss) * wet_dark;
+            // Subtle river-stone mineral grain + upper damp olive moss + satin wet lower rim.
+            let speckle = (d[0] * 11.3 + d[1] * 9.7 - d[2] * 13.1 + ph).sin() * 8.0;
+            let moss = ((d[1] - 0.30) * 1.8 + w2 * 3.0).clamp(0.0, 0.80)
+                * if si % 3 == 0 { 0.80 } else { 0.40 };
+            let wetness = ((-wp[1] - 0.06) * 2.2).clamp(0.0, 1.0);
+            let wet_dark = 1.0 - 0.26 * wetness;
+            let red = ((base_rgb[0] + speckle) * (1.0 - 0.38 * moss) + 48.0 * moss) * wet_dark;
+            let green = ((base_rgb[1] + speckle) * (1.0 - 0.26 * moss) + 76.0 * moss) * wet_dark;
+            let blue = ((base_rgb[2] + speckle) * (1.0 - 0.44 * moss) + 36.0 * moss) * wet_dark;
             colors.push([
-                red.clamp(22.0, 215.0) as u8,
-                green.clamp(24.0, 220.0) as u8,
-                blue.clamp(22.0, 210.0) as u8,
+                red.clamp(24.0, 210.0) as u8,
+                green.clamp(26.0, 215.0) as u8,
+                blue.clamp(24.0, 205.0) as u8,
             ]);
-            // Wet lower cobble surfaces glisten (roughness ~80..120); dry mossy tops stay matte.
-            let rough = (base_rough - 92.0 * wetness + 24.0 * moss).clamp(72.0, 245.0) as u8;
+            // Damp satin lower rims (~142..165) and matte dry mossy crowns (~200..240).
+            let rough = (base_rough - 44.0 * wetness + 24.0 * moss).clamp(138.0, 244.0) as u8;
             roughness.push(rough);
         }
         for &[a, b, c] in st {
