@@ -38,7 +38,7 @@ module Botany {
     clamp(sky_light - occluders_above * 48 - external_shade, 0, 256)
   }
 
-  // Photosynthetic sugar gain (conserved: binds 1 water unit per 2 sugar units).
+  // Photosynthetic sugar gain (conserved: binds 1 water + 1 carbon per 1 sugar unit).
   step photo_water_use(light: i32, water: i32, leaf_area: i32) -> i32 {
     let potential = (light * clamp(leaf_area, 1, 8)) >> 7;
     clamp(potential, 0, clamp(water - 1, 0, 4))
