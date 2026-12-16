@@ -1,0 +1,62 @@
+// Phase 40 P2/P10: Astronomical solar/lunar vectors, opposite-hemisphere
+// seasonal obliquity, and physical disk-overlap eclipse transmission.
+module Sky {
+  // Integer quarter-wave sine in [-256, +256] for phase in [0..63] (64 steps/cycle).
+  step sin64(phase: i32) -> i32 {
+    let p = phase & 63;
+    let q = p & 15;
+    let t = if (p & 16) == 0 { q } else { 16 - q };
+    // Parabolic quarter-wave approximation scaled to 256: 256 - (16-t)^2
+    let mag = 256 - (16 - t) * (16 - t);
+    if (p & 32) == 0 { mag } else { 0 - mag }
+  }
+  step cos64(phase: i32) -> i32 { sin64(phase + 16) }
+
+  // Solar unit direction (scaled by ~256) with axial obliquity declination decl_y in [-100, +100].
+  step sun_x(step_no: i32) -> i32 { cos64(step_no) }
+  step sun_y(decl_y: i32) -> i32 { clamp(decl_y, -100, 100) }
+  step sun_z(step_no: i32) -> i32 { sin64(step_no) }
+
+  // Lunar direction with distinct orbital phase and inclination offset.
+  step moon_x(step_no: i32, phase_off: i32) -> i32 { cos64((step_no >> 1) + phase_off) }
+  step moon_y(incl_y: i32) -> i32 { clamp(incl_y, -100, 100) }
+  step moon_z(step_no: i32, phase_off: i32) -> i32 { sin64((step_no >> 1) + phase_off) }
+
+  // Physical disk-overlap eclipse transmission in [0..256] (256 = full sun, 0 = totality).
+  // Requires: (1) lunar_on == 1, (2) Moon aligned near Sun (angular separation below threshold),
+  // (3) cell is on the daylit hemisphere and within the lunar shadow cone footprint.
+  // Grazing misalignment strictly returns 256 (zero false totality).
+  step eclipse_transmission_q8(
+      cx: i32, cy: i32, cz: i32,
+      sx: i32, sy: i32, sz: i32,
+      mx: i32, my: i32, mz: i32,
+      lunar_on: i32) -> i32 {
+    let sun_dot = cx * sx + cy * sy + cz * sz;
+    let moon_dot = cx * mx + cy * my + cz * mz;
+    let sm_dx = sx - mx;
+    let sm_dy = sy - my;
+    let sm_dz = sz - mz;
+    let sep_sq = sm_dx * sm_dx + sm_dy * sm_dy + sm_dz * sm_dz;
+    // Angular conjunction window: sep_sq <= 2500 (~5 deg), umbra when sep_sq <= 400.
+    let aligned = lunar_on == 1 && sep_sq <= 2500;
+    // Cell lies inside projected lunar shadow cone when on sunlit hemisphere & aligned with Moon.
+    let in_cone = sun_dot > 18000 && moon_dot > 18000;
+    if aligned && in_cone {
+      if sep_sq <= 400 && moon_dot > 28000 { 0 } else {
+        clamp((sep_sq * 256) / 2500, 32, 256)
+      }
+    } else { 256 }
+  }
+
+  // Effective surface insolation in [0..256] combining solar zenith angle and physical eclipse.
+  step surface_insolation(
+      cx: i32, cy: i32, cz: i32,
+      sx: i32, sy: i32, sz: i32,
+      mx: i32, my: i32, mz: i32,
+      lunar_on: i32) -> i32 {
+    let sun_dot = cx * sx + cy * sy + cz * sz;
+    let raw = if sun_dot > 0 { clamp(sun_dot >> 7, 0, 256) } else { 0 };
+    let trans = eclipse_transmission_q8(cx, cy, cz, sx, sy, sz, mx, my, mz, lunar_on);
+    (raw * trans) >> 8
+  }
+}

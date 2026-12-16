@@ -500,6 +500,9 @@ mod botany;
 #[path = "phase40_regions/crust.rs"]
 mod crust;
 
+#[path = "phase40_regions/globe.rs"]
+mod globe;
+
 #[path = "phase40_regions/matter.rs"]
 mod matter;
 
