@@ -1467,4 +1467,213 @@ module CinemaFilm {
     let fro = sro + (((216 - sro) * joint_m) >> 8);
     fr | (fg << 8) | (fb << 16) | (fro << 24)
   }
+
+  // Exact pure-integer ray-sphere helper on locally shifted ray origin (|O-C| <= 1200 Q8m, ZERO overflow!).
+  // Returns fiber8 [hit_t (-1 miss), nx_q12, ny_q12, nz_q12, 0, 0, 0, 0].
+  step ray_sphere_local_q12(ox: i32, oy: i32, oz: i32,
+                            dx: i32, dy: i32, dz: i32,
+                            cx: i32, cy: i32, cz: i32, r: i32) -> fiber8<i32> {
+    let lx = ox - cx;
+    let ly = oy - cy;
+    let lz = oz - cz;
+    if abs(lx) > 2048 || abs(ly) > 2048 || abs(lz) > 2048 {
+      pack8_i32(-1, 0, 4096, 0, 0, 0, 0, 0)
+    } else {
+      let b = (lx * dx + ly * dy + lz * dz) >> 12;
+      let c = lx * lx + ly * ly + lz * lz - r * r;
+      if b > 0 && c > 0 {
+        pack8_i32(-1, 0, 4096, 0, 0, 0, 0, 0)
+      } else {
+        let disc = b * b - c;
+        if disc < 0 {
+          pack8_i32(-1, 0, 4096, 0, 0, 0, 0, 0)
+        } else {
+          let t = 0 - b - isqrt(disc);
+          if t < 1 {
+            pack8_i32(-1, 0, 4096, 0, 0, 0, 0, 0)
+          } else {
+            let hx = lx + ((t * dx) >> 12);
+            let hy = ly + ((t * dy) >> 12);
+            let hz = lz + ((t * dz) >> 12);
+            let nlen = max(1, norm_len_q12(hx, hy, hz));
+            pack8_i32(t, (hx << 12) / nlen, (hy << 12) / nlen, (hz << 12) / nlen, 0, 0, 0, 0)
+          }
+        }
+      }
+    }
+  }
+
+  // Compact pure-integer ray-capsule intersection on world ray (dx,dy,dz unit Q12) against segment A..B with radius r (Q8m).
+  // Uses exact closest-point projection + single quadratic solve (tiny AST, zero overflow even at 25 m distance!).
+  // Returns fiber8 [hit_t (-1 miss), nx_q12, ny_q12, nz_q12, axial_q8 (0..256), 0, 0, 0].
+  step ray_capsule_q12(ox: i32, oy: i32, oz: i32,
+                       dx: i32, dy: i32, dz: i32,
+                       ax: i32, ay: i32, az: i32,
+                       bx: i32, by: i32, bz: i32, r: i32) -> fiber8<i32> {
+    let mx = (ax + bx) >> 1;
+    let my = (ay + by) >> 1;
+    let mz = (az + bz) >> 1;
+    let bax = bx - ax;
+    let bay = by - ay;
+    let baz = bz - az;
+    let ba_len = max(1, norm_len_q12(bax, bay, baz));
+    let bound_r = (ba_len >> 1) + r + 12;
+    let t_mid = ((mx - ox) * dx + (my - oy) * dy + (mz - oz) * dz) >> 12;
+    if t_mid < 0 - bound_r {
+      pack8_i32(-1, 0, 4096, 0, 0, 0, 0, 0)
+    } else {
+      let t_shift = max(0, t_mid - bound_r - 12);
+      let sx = ox + ((dx * t_shift) >> 12);
+      let sy = oy + ((dy * t_shift) >> 12);
+      let sz = oz + ((dz * t_shift) >> 12);
+      let ux = (bax << 12) / ba_len;
+      let uy = (bay << 12) / ba_len;
+      let uz = (baz << 12) / ba_len;
+      let oax = sx - ax;
+      let oay = sy - ay;
+      let oaz = sz - az;
+      let du = (dx * ux + dy * uy + dz * uz) >> 12;
+      let oau = (oax * ux + oay * uy + oaz * uz) >> 12;
+      let pdx = dx - ((du * ux) >> 12);
+      let pdy = dy - ((du * uy) >> 12);
+      let pdz = dz - ((du * uz) >> 12);
+      let poax = oax - ((oau * ux) >> 12);
+      let poay = oay - ((oau * uy) >> 12);
+      let poaz = oaz - ((oau * uz) >> 12);
+      let a_q12 = (pdx * pdx + pdy * pdy + pdz * pdz) >> 12;
+      let b_q8 = (poax * pdx + poay * pdy + poaz * pdz) >> 12;
+      let c_q16 = poax * poax + poay * poay + poaz * poaz - r * r;
+      let disc = b_q8 * b_q8 - (((a_q12 >> 4) * c_q16) >> 8);
+      if a_q12 > 16 && disc >= 0 {
+        let t_c = ((0 - b_q8 - isqrt(disc)) << 12) / a_q12;
+        let h_raw = oau + ((t_c * du) >> 12);
+        if t_c >= 1 && h_raw >= 0 && h_raw <= ba_len {
+          let nx_r = oax + ((t_c * dx) >> 12) - ((h_raw * ux) >> 12);
+          let ny_r = oay + ((t_c * dy) >> 12) - ((h_raw * uy) >> 12);
+          let nz_r = oaz + ((t_c * dz) >> 12) - ((h_raw * uz) >> 12);
+          let nlen = max(1, norm_len_q12(nx_r, ny_r, nz_r));
+          pack8_i32(t_c + t_shift, (nx_r << 12) / nlen, (ny_r << 12) / nlen, (nz_r << 12) / nlen, clamp((h_raw * 256) / ba_len, 0, 256), 0, 0, 0)
+        } else {
+          // Single nearest-endcap sphere test (A if h_raw < 0, B if h_raw > ba_len!) -> 3x smaller AST!
+          let cx = if h_raw < 0 { ax } else { bx };
+          let cy = if h_raw < 0 { ay } else { by };
+          let cz = if h_raw < 0 { az } else { bz };
+          let sp = ray_sphere_local_q12(sx, sy, sz, dx, dy, dz, cx, cy, cz, r);
+          let st = lane8_i32(sp, 0);
+          if st < 0 { sp } else { pack8_i32(st + t_shift, lane8_i32(sp, 1), lane8_i32(sp, 2), lane8_i32(sp, 3), if h_raw < 0 { 0 } else { 256 }, 0, 0, 0) }
+        }
+      } else {
+        let cx = if oau < (ba_len >> 1) { ax } else { bx };
+        let cy = if oau < (ba_len >> 1) { ay } else { by };
+        let cz = if oau < (ba_len >> 1) { az } else { bz };
+        let sp = ray_sphere_local_q12(sx, sy, sz, dx, dy, dz, cx, cy, cz, r);
+        let st = lane8_i32(sp, 0);
+        if st < 0 { sp } else { pack8_i32(st + t_shift, lane8_i32(sp, 1), lane8_i32(sp, 2), lane8_i32(sp, 3), if oau < (ba_len >> 1) { 0 } else { 256 }, 0, 0, 0) }
+      }
+    }
+  }
+
+  // Physical 2200K blackbody charcoal kiln / bloomery firelight NEE (Q12 linear HDR24 irradiance).
+  // Smoothly turns on above 700K with true inverse-square attenuation and natural warm ember chromaticity.
+  // Returns fiber8 [ir_r, ir_g, ir_b, lx_q12, ly_q12, lz_q12, dist_q8, 0].
+  step kiln_fire_nee_q12(hx: i32, hy: i32, hz: i32,
+                         nx: i32, ny: i32, nz: i32,
+                         kx: i32, ky: i32, kz: i32,
+                         temp_k: i32, tick: i32) -> fiber8<i32> {
+    if temp_k <= 700 {
+      pack8_i32(0, 0, 0, 0, 4096, 0, 8192, 0)
+    } else {
+      let vx = kx - hx;
+      let vy = (ky + 68) - hy;
+      let vz = (kz - 56) - hz;
+      if abs(vx) > 2200 || abs(vy) > 1400 || abs(vz) > 2200 {
+        pack8_i32(0, 0, 0, 0, 4096, 0, 8192, 0)
+      } else {
+        let d = max(24, norm_len_q12(vx, vy, vz));
+        if d > 2200 {
+          pack8_i32(0, 0, 0, 0, 4096, 0, d, 0)
+        } else {
+          let lx = (vx << 12) / d;
+          let ly = (vy << 12) / d;
+          let lz = (vz << 12) / d;
+          let ndl = max(0, (nx * lx + ny * ly + nz * lz) >> 12);
+          if ndl <= 8 {
+            pack8_i32(0, 0, 0, lx, ly, lz, d, 0)
+          } else {
+            let heat_q8 = clamp(((temp_k - 700) * 256) / 700, 0, 320);
+            let flick = 240 + ((sin_q12((tick * 917) & 65535) * 16) >> 12);
+            let d_s = d >> 4;
+            let falloff = clamp(2200 - d, 0, 512);
+            let att = (((heat_q8 * flick) >> 8) * falloff) / max(120, d_s * d_s + 96);
+            let ir = mul_hdr_q12(att * 28, ndl);
+            // Authentic 2200K incandescent charcoal/wood fire spectral ratio (R:G:B = 256:96:22)
+            pack8_i32(ir, (ir * 96) >> 8, (ir * 22) >> 8, lx, ly, lz, d, 0)
+          }
+        }
+      }
+    }
+  }
+
+  // Lightweight 3-tap volumetric rising woodsmoke plume above an active charcoal kiln flue (temp_k > 700).
+  // Returns fiber8 [out_r, out_g, out_b, alpha_q8 (0 = missed smoke cone), 0, 0, 0, 0].
+  step kiln_smoke_blend_q12(ox: i32, oy: i32, oz: i32,
+                            dx: i32, dy: i32, dz: i32,
+                            hit_t: i32,
+                            kx: i32, ky: i32, kz: i32,
+                            temp_k: i32, tick: i32,
+                            cr: i32, cg: i32, cb: i32) -> fiber8<i32> {
+    if temp_k <= 700 {
+      pack8_i32(cr, cg, cb, 0, 0, 0, 0, 0)
+    } else {
+      // Closest approach of ray to smoke column centerline near mid-height (ky + 460)
+      let cy = ky + 460;
+      let t_m = ((kx - ox) * dx + (cy - oy) * dy + (kz - oz) * dz) >> 12;
+      if t_m < 128 || (hit_t >= 0 && t_m > hit_t + 180) {
+        pack8_i32(cr, cg, cb, 0, 0, 0, 0, 0)
+      } else {
+        let px = ox + ((dx * t_m) >> 12);
+        let py = oy + ((dy * t_m) >> 12);
+        let pz = oz + ((dz * t_m) >> 12);
+        let h_rel = py - (ky + 180);
+        if h_rel < 0 || h_rel > 980 {
+          pack8_i32(cr, cg, cb, 0, 0, 0, 0, 0)
+        } else {
+          // Gentle valley breeze drift (+X, +Z) and curling turbulence as plume rises
+          let drift_x = kx + ((h_rel * 5) >> 4) + ((sin_q12(((h_rel * 48) + tick * 211) & 65535) * (20 + (h_rel >> 4))) >> 12);
+          let drift_z = kz + (h_rel >> 4) + ((cos_q12(((h_rel * 39) - tick * 173) & 65535) * (16 + (h_rel >> 4))) >> 12);
+          let rad = 46 + ((h_rel * 5) >> 4);
+          let rdx = px - drift_x;
+          let rdz = pz - drift_z;
+          let r2 = rdx * rdx + rdz * rdz;
+          let rad2 = rad * rad;
+          if r2 >= rad2 {
+            pack8_i32(cr, cg, cb, 0, 0, 0, 0, 0)
+          } else {
+            let radial = clamp(((rad2 - r2) * 256) / max(1, rad2), 0, 256);
+            let h_fade = min(clamp(h_rel << 2, 0, 256), clamp((980 - h_rel) >> 1, 0, 256));
+            let n0 = fbm2_q8((px >> 1) + tick * 3, (py >> 1) - tick * 7);
+            let n1 = fbm2_q8((pz >> 1) - tick * 2, (py >> 1) + 311 - tick * 5);
+            let wisp = clamp((((n0 + n1) >> 1) - 86) * 2, 0, 256);
+            let heat_q8 = clamp(((temp_k - 700) * 256) / 700, 0, 256);
+            let alpha = clamp((((((radial * h_fade) >> 8) * wisp) >> 8) * heat_q8) >> 9, 0, 156);
+            if alpha <= 2 {
+              pack8_i32(cr, cg, cb, 0, 0, 0, 0, 0)
+            } else {
+              // Sunlit pale blue-grey woodsmoke with warm 2200K fire under-glow near chimney throat!
+              let under_glow = clamp((240 - h_rel) * 2, 0, 256);
+              let sr = 1680 + ((under_glow * 2400) >> 8);
+              let sg = 1820 + ((under_glow * 960) >> 8);
+              let sb = 2040 + ((under_glow * 220) >> 8);
+              let inv = 256 - alpha;
+              pack8_i32(
+                ((cr * inv) >> 8) + ((sr * alpha) >> 8),
+                ((cg * inv) >> 8) + ((sg * alpha) >> 8),
+                ((cb * inv) >> 8) + ((sb * alpha) >> 8),
+                alpha, 0, 0, 0, 0)
+            }
+          }
+        }
+      }
+    }
+  }
 }
