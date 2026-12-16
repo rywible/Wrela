@@ -402,10 +402,12 @@ fn run_village_self_check(
     gpu_handles: Vec<(u32, String, Arc<Mutex<GpuDialogueTelemetry>>)>,
 ) -> ExitCode {
     let addr = server.local_addr();
-    let tmp_ckpt_dir = checkpoint_dir.unwrap_or_else(|| {
-        std::env::temp_dir().join(format!("wrela_village_check_{}", std::process::id()))
-    });
-    let cleanup_tmp = tmp_ckpt_dir.starts_with(std::env::temp_dir());
+    let _source_checkpoint_dir = checkpoint_dir;
+    // Always isolate step-8 `--check` checkpoint save/load roundtrips in a PID-scoped temp dir
+    // so `--check --checkpoint-dir <DIR>` is strictly 100% read-only on user checkpoints!
+    let tmp_ckpt_dir =
+        std::env::temp_dir().join(format!("wrela_village_check_{}", std::process::id()));
+    let cleanup_tmp = true;
 
     let check_res: Result<serde_json::Value, String> = (|| {
         // 1. GET /api/state & GET /api/village — 3 distinct residents, zero private weight leaks.
