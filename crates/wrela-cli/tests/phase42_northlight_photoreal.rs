@@ -19,7 +19,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
-use wrela_cli::inspect::run_multipass_wasm;
+use wrela_cli::inspect::run_multipass_wasm_ext;
 use wrela_gpu::{validate_wgsl_zero_float, GpuContext, MultiPassScanout};
 use wrela_host::{fnv1a_64, WrelaHost, WrelaInstance};
 use wrela_tune::{
@@ -33,6 +33,27 @@ fn root() -> PathBuf {
 
 fn oracle_path() -> PathBuf {
     root().join("spec/.lake/build/bin/wrela-oracle")
+}
+
+/// Discover optional external read-only v7 binary assets (`northlight_v7.{wbvh2,wpbr1}`)
+/// outside git (checks `WRELA_NORTHLIGHT_ASSETS_DIR`, worktree `.wrela-assets/`, and primary repo `.wrela-assets/`).
+fn load_v7_ext_assets() -> Option<(Vec<u8>, Vec<u8>)> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(dir) = std::env::var("WRELA_NORTHLIGHT_ASSETS_DIR") {
+        candidates.push(PathBuf::from(dir));
+    }
+    candidates.push(root().join(".wrela-assets"));
+    candidates.push(PathBuf::from("/Users/ryanwible/projects/wrela-next-next/.wrela-assets"));
+    for dir in candidates {
+        let bvh_p = dir.join("northlight_v7.wbvh2");
+        let tex_p = dir.join("northlight_v7.wpbr1");
+        if bvh_p.is_file() && tex_p.is_file() {
+            let bvh = fs::read(&bvh_p).expect("read northlight_v7.wbvh2");
+            let tex = fs::read(&tex_p).expect("read northlight_v7.wpbr1");
+            return Some((bvh, tex));
+        }
+    }
+    None
 }
 
 fn spawn_worker() -> OracleWorker {
@@ -146,10 +167,19 @@ fn diff_rgb(a: &[u8], b: &[u8]) -> (usize, u64) {
 fn northlight_pt_slice_1080p_zero_lsb_metal_and_wasm_parity() {
     let mut worker = spawn_worker();
     let (linked, vm) = build_mature_northlight_pt_state(&mut worker);
-    let state = vm.state().to_vec();
+    let mut state = vm.state().to_vec();
+    let ext_assets = load_v7_ext_assets();
+    let has_ext = ext_assets.is_some();
+    let (off_ext, _, _) = column_span(&vm, "use_ext_assets");
+    state[off_ext..off_ext + 4].copy_from_slice(&(if has_ext { 1i32 } else { 0i32 }).to_le_bytes());
     let state_hash_before = fnv1a_64(&state);
+    let ext_bvh_ref = ext_assets.as_ref().map(|(b, _)| b.as_slice());
+    let ext_tex_ref = ext_assets.as_ref().map(|(_, t)| t.as_slice());
+    let bvh_hash_before = ext_bvh_ref.map(fnv1a_64);
+    let tex_hash_before = ext_tex_ref.map(fnv1a_64);
+    let mode_tag = if has_ext { "v7-WBVH2+WPBR1" } else { "v6-inline-fallback" };
 
-    // Exact 1:1 m9d hero poses for side-by-side visual comparison!
+    // Exact 1:1 hero poses for direct visual comparison across m9d -> v6 -> v7!
     let hero_poses: [(&str, [i32; 3], [i32; 4]); 3] = [
         ("desk", [0, 305, -140], [126, 0, 0, 1016]),
         ("terrace", [449, 395, 1460], [115, -80, 9, 1014]),
@@ -175,6 +205,8 @@ fn northlight_pt_slice_1080p_zero_lsb_metal_and_wasm_parity() {
     validate_wgsl_zero_float(wgsl_src).expect("WGSL must contain zero floats");
     assert_eq!(wgsl_rep.metadata["multiPass"], true);
     assert_eq!(wgsl_rep.metadata["denoisePasses"], 4);
+    assert_eq!(wgsl_rep.metadata["usesExtBvh"], true);
+    assert_eq!(wgsl_rep.metadata["usesExtTex"], true);
 
     let t_wasm = Instant::now();
     let wasm_rep = request_multipass_linked(
@@ -192,8 +224,14 @@ fn northlight_pt_slice_1080p_zero_lsb_metal_and_wasm_parity() {
     let ctx = GpuContext::acquire().expect("acquire physical GPU");
     assert_physical_gpu_adapter(&ctx, "northlight_pt_slice_1080p");
     let t_pipe = Instant::now();
-    let mut mp = MultiPassScanout::new(ctx.clone(), &wgsl_rep.artifact, &wgsl_rep.metadata)
-        .expect("MultiPassScanout::new 1080p");
+    let mut mp = MultiPassScanout::new_with_ext(
+        ctx.clone(),
+        &wgsl_rep.artifact,
+        &wgsl_rep.metadata,
+        ext_bvh_ref,
+        ext_tex_ref,
+    )
+    .expect("MultiPassScanout::new_with_ext 1080p");
     mp.set_snapshot(&state).expect("set_snapshot");
     let gpu_setup_ms = t_pipe.elapsed().as_secs_f64() * 1000.0;
 
@@ -229,10 +267,15 @@ fn northlight_pt_slice_1080p_zero_lsb_metal_and_wasm_parity() {
         assert_eq!(magenta, 0, "{name}: found {magenta} magenta error pixels!");
 
         let gpu_hash = fnv1a_64(&rgb_gpu);
-        // Full 1920x1080 Wasmtime 0-LSB verification on waterline (and all 3 poses!)
         let t_wexec = Instant::now();
-        let (rgb_wasm, _wrep) =
-            run_multipass_wasm(&wasm_rep, &state, Some((eye, rotor))).expect("run_multipass_wasm");
+        let (rgb_wasm, _wrep) = run_multipass_wasm_ext(
+            &wasm_rep,
+            &state,
+            ext_bvh_ref,
+            ext_tex_ref,
+            Some((eye, rotor)),
+        )
+        .expect("run_multipass_wasm_ext");
         let wasm_exec_s = t_wexec.elapsed().as_secs_f64();
         let (diff_px, diff_sum) = diff_rgb(&rgb_gpu, &rgb_wasm);
         assert_eq!(
@@ -241,7 +284,7 @@ fn northlight_pt_slice_1080p_zero_lsb_metal_and_wasm_parity() {
         );
 
         println!(
-            "[NorthlightPT 1920x1080 {name}] adapter={} ({}) hash=0x{gpu_hash:016x} deltaLsb=0 magenta=0 | wgsl={wgsl_compile_ms:.1}ms wasm={wasm_compile_ms:.1}ms setup={gpu_setup_ms:.1}ms gpuCold={cold_ms:.2}ms gpuWarmP50={p50_ms:.2}ms wasmExec={wasm_exec_s:.2}s",
+            "[NorthlightPT {mode_tag} 1920x1080 {name}] adapter={} ({}) hash=0x{gpu_hash:016x} deltaLsb=0 magenta=0 | wgsl={wgsl_compile_ms:.1}ms wasm={wasm_compile_ms:.1}ms setup={gpu_setup_ms:.1}ms gpuCold={cold_ms:.2}ms gpuWarmP50={p50_ms:.2}ms wasmExec={wasm_exec_s:.2}s",
             ctx.info.name,
             ctx.info.backend
         );
@@ -256,13 +299,20 @@ fn northlight_pt_slice_1080p_zero_lsb_metal_and_wasm_parity() {
         state_hash_before,
         "read-only observation must never mutate world state"
     );
+    assert_eq!(ext_bvh_ref.map(fnv1a_64), bvh_hash_before, "ext_bvh must remain read-only");
+    assert_eq!(ext_tex_ref.map(fnv1a_64), tex_hash_before, "ext_tex must remain read-only");
 }
 
 #[test]
 fn northlight_pt_slice_causal_controls_and_ablation() {
     let mut worker = spawn_worker();
     let (linked, vm) = build_mature_northlight_pt_state(&mut worker);
-    let base_state = vm.state().to_vec();
+    let mut base_state = vm.state().to_vec();
+    let ext_assets = load_v7_ext_assets();
+    let has_ext = ext_assets.is_some();
+    let (off_ext, _, _) = column_span(&vm, "use_ext_assets");
+    base_state[off_ext..off_ext + 4]
+        .copy_from_slice(&(if has_ext { 1i32 } else { 0i32 }).to_le_bytes());
 
     let (w, h) = (192usize, 108usize);
     let init_pose = "\n449\n145\n3109\n90\n-60\n5\n1018";
@@ -288,16 +338,29 @@ fn northlight_pt_slice_causal_controls_and_ablation() {
     );
     let ctx = GpuContext::acquire().expect("acquire physical GPU");
     assert_physical_gpu_adapter(&ctx, "northlight_pt_slice_controls");
-    let mut mp = MultiPassScanout::new(ctx, &wgsl_rep.artifact, &wgsl_rep.metadata)
-        .expect("MultiPassScanout::new");
 
-    let mut render_both = |st: &[u8], eye: [i32; 3], rotor: [i32; 4], label: &str| -> Vec<u8> {
+    let mut render_both = |st: &[u8],
+                           bvh: Option<&[u8]>,
+                           tex: Option<&[u8]>,
+                           eye: [i32; 3],
+                           rotor: [i32; 4],
+                           label: &str|
+     -> Vec<u8> {
+        let mut mp = MultiPassScanout::new_with_ext(
+            ctx.clone(),
+            &wgsl_rep.artifact,
+            &wgsl_rep.metadata,
+            bvh,
+            tex,
+        )
+        .expect("MultiPassScanout::new_with_ext");
         mp.set_snapshot(st).expect("set_snapshot");
         mp.set_eye(eye, rotor).expect("set_eye");
         mp.render(None).expect("render");
         let gpu = mp.read_rgb().expect("read_rgb");
         wasm_rep.metadata["filmStateHash"] = serde_json::json!(fnv1a_64(st));
-        let (wasm, _) = run_multipass_wasm(&wasm_rep, st, Some((eye, rotor))).expect("wasm");
+        let (wasm, _) = run_multipass_wasm_ext(&wasm_rep, st, bvh, tex, Some((eye, rotor)))
+            .expect("wasm_ext");
         assert_eq!(gpu, wasm, "{label}: Metal vs Wasmtime 0-LSB mismatch");
         gpu
     };
@@ -307,44 +370,102 @@ fn northlight_pt_slice_causal_controls_and_ablation() {
     let desk_eye = [0, 305, -140];
     let desk_rot = [126, 0, 0, 1016];
 
-    let wl_base = render_both(&base_state, wl_eye, wl_rot, "waterline_base");
-    let desk_base = render_both(&base_state, desk_eye, desk_rot, "desk_base");
+    let base_bvh = ext_assets.as_ref().map(|(b, _)| b.as_slice());
+    let base_tex = ext_assets.as_ref().map(|(_, t)| t.as_slice());
 
-    // 1. Layer 1 Causal Control: Corrupt MicroRiverbankPatch WBVH1 magic -> fail-closed & large visual change!
-    let mut st_no_micro = base_state.clone();
-    let (off_m, _, _) = column_span(&vm, "Micro__bvh_words");
-    st_no_micro[off_m..off_m + 4].copy_from_slice(&(0xDEAD_BEEFu32 as i32).to_le_bytes());
-    let wl_no_micro = render_both(&st_no_micro, wl_eye, wl_rot, "waterline_no_micro_bvh");
-    let (micro_px, micro_sum) = diff_rgb(&wl_base, &wl_no_micro);
-    println!("[Control 1: MicroRiverbankPatch WBVH1 ablation] changed_px={micro_px}/{} sum_abs={micro_sum}", w * h);
-    assert!(micro_px >= 800, "MicroRiverbankPatch WBVH1 must visibly drive waterline (< 30 m)!");
+    let wl_base = render_both(&base_state, base_bvh, base_tex, wl_eye, wl_rot, "waterline_base");
+    let desk_base = render_both(&base_state, base_bvh, base_tex, desk_eye, desk_rot, "desk_base");
 
-    // 2. Layer 1 Causal Control: Corrupt MicroStudyTerrace WBVH1 magic -> desk & lamp visibly change!
-    let mut st_no_study = base_state.clone();
-    let (off_s, _, _) = column_span(&vm, "Study__bvh_words");
-    st_no_study[off_s..off_s + 4].copy_from_slice(&(0xDEAD_BEEFu32 as i32).to_le_bytes());
-    let desk_no_study = render_both(&st_no_study, desk_eye, desk_rot, "desk_no_study_bvh");
-    let (study_px, study_sum) = diff_rgb(&desk_base, &desk_no_study);
-    println!("[Control 2: MicroStudyTerrace WBVH1 ablation] changed_px={study_px}/{} sum_abs={study_sum}", w * h);
-    assert!(study_px >= 1200, "MicroStudyTerrace WBVH1 must visibly drive study desk & lamp!");
+    if let Some((ref wbvh2, ref wpbr1)) = ext_assets {
+        // 1. Layer 1 Causal Control: Corrupt WBVH2 magic -> fail-closed & massive valley forest ablation!
+        let mut bad_bvh = wbvh2.clone();
+        bad_bvh[0..4].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        let wl_no_bvh = render_both(
+            &base_state,
+            Some(&bad_bvh),
+            Some(wpbr1),
+            wl_eye,
+            wl_rot,
+            "waterline_no_wbvh2",
+        );
+        let (valley_px, valley_sum) = diff_rgb(&wl_base, &wl_no_bvh);
+        println!(
+            "[Control 1: WBVH2 Valley bank0 ablation] changed_px={valley_px}/{} sum_abs={valley_sum}",
+            w * h
+        );
+        assert!(valley_px >= 2000, "WBVH2 dense valley forest must visibly drive waterline!");
 
-    // 3. Layer 2 Causal Control: Warm study lamp power 256 -> 0 visibly changes desk illumination!
+        // 2. Layer 1 Causal Control: Disable bank1_root (-1) in WBVH2 header -> removes Study props cleanly!
+        let mut no_study_bvh = wbvh2.clone();
+        no_study_bvh[44..48].copy_from_slice(&(-1i32).to_le_bytes());
+        let desk_no_study = render_both(
+            &base_state,
+            Some(&no_study_bvh),
+            Some(wpbr1),
+            desk_eye,
+            desk_rot,
+            "desk_no_wbvh2_bank1",
+        );
+        let (study_px, study_sum) = diff_rgb(&desk_base, &desk_no_study);
+        println!(
+            "[Control 2: WBVH2 Study bank1 ablation] changed_px={study_px}/{} sum_abs={study_sum}",
+            w * h
+        );
+        assert!(study_px >= 2000, "WBVH2 Study bank1 must visibly drive study desk, globe & lamp!");
+
+        // 3. WPBR1 512x512 Causal Control: Corrupt WPBR1 magic -> fail-closed & large surface albedo/normal change!
+        let mut bad_tex = wpbr1.clone();
+        bad_tex[0..4].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        let desk_no_tex = render_both(
+            &base_state,
+            Some(wbvh2),
+            Some(&bad_tex),
+            desk_eye,
+            desk_rot,
+            "desk_no_wpbr1",
+        );
+        let (tex_px, tex_sum) = diff_rgb(&desk_base, &desk_no_tex);
+        println!(
+            "[Control 3: WPBR1 512x512 PBR ablation] changed_px={tex_px}/{} sum_abs={tex_sum}",
+            w * h
+        );
+        assert!(tex_px >= 2000, "WPBR1 512x512 PBR atlas must visibly drive study & valley shading!");
+    } else {
+        // Inline WBVH1 fallback controls (when optional .wrela-assets/ is absent)
+        let mut st_no_micro = base_state.clone();
+        let (off_m, _, _) = column_span(&vm, "Micro__bvh_words");
+        st_no_micro[off_m..off_m + 4].copy_from_slice(&(0xDEAD_BEEFu32 as i32).to_le_bytes());
+        let wl_no_micro = render_both(&st_no_micro, None, None, wl_eye, wl_rot, "waterline_no_micro_bvh");
+        let (micro_px, micro_sum) = diff_rgb(&wl_base, &wl_no_micro);
+        println!("[Control 1: MicroRiverbankPatch WBVH1 ablation] changed_px={micro_px}/{} sum_abs={micro_sum}", w * h);
+        assert!(micro_px >= 800, "MicroRiverbankPatch WBVH1 must visibly drive waterline (< 30 m)!");
+
+        let mut st_no_study = base_state.clone();
+        let (off_s, _, _) = column_span(&vm, "Study__bvh_words");
+        st_no_study[off_s..off_s + 4].copy_from_slice(&(0xDEAD_BEEFu32 as i32).to_le_bytes());
+        let desk_no_study = render_both(&st_no_study, None, None, desk_eye, desk_rot, "desk_no_study_bvh");
+        let (study_px, study_sum) = diff_rgb(&desk_base, &desk_no_study);
+        println!("[Control 2: MicroStudyTerrace WBVH1 ablation] changed_px={study_px}/{} sum_abs={study_sum}", w * h);
+        assert!(study_px >= 1200, "MicroStudyTerrace WBVH1 must visibly drive study desk & lamp!");
+    }
+
+    // 4. Layer 2 Causal Control: Warm study lamp power 256 -> 0 visibly changes desk illumination!
     let mut st_lamp_off = base_state.clone();
     let (off_l, _, _) = column_span(&vm, "lamp_power");
     st_lamp_off[off_l..off_l + 4].copy_from_slice(&0i32.to_le_bytes());
-    let desk_lamp_off = render_both(&st_lamp_off, desk_eye, desk_rot, "desk_lamp_off");
+    let desk_lamp_off = render_both(&st_lamp_off, base_bvh, base_tex, desk_eye, desk_rot, "desk_lamp_off");
     let (lamp_px, lamp_sum) = diff_rgb(&desk_base, &desk_lamp_off);
-    println!("[Control 3: Warm study lamp NEE 256->0] changed_px={lamp_px}/{} sum_abs={lamp_sum}", w * h);
+    println!("[Control 4: Warm study lamp NEE 256->0] changed_px={lamp_px}/{} sum_abs={lamp_sum}", w * h);
     assert!(lamp_px >= 1200, "toggling study lamp must visibly alter desk illumination!");
 
-    // 4. Layer 3 Causal Control: Zero flow_speed & wind (stagnant glassy pond vs active ripples/caustics)!
+    // 5. Layer 3 Causal Control: Zero flow_speed & wind (stagnant glassy pond vs active ripples/caustics)!
     let mut st_calm = base_state.clone();
     for col_name in ["Valley__flow_speed", "Valley__wind_x", "Valley__wind_z"] {
         let (off, card, eb) = column_span(&vm, col_name);
         st_calm[off..off + card * eb].fill(0);
     }
-    let wl_calm = render_both(&st_calm, wl_eye, wl_rot, "waterline_stagnant_calm");
+    let wl_calm = render_both(&st_calm, base_bvh, base_tex, wl_eye, wl_rot, "waterline_stagnant_calm");
     let (water_px, water_sum) = diff_rgb(&wl_base, &wl_calm);
-    println!("[Control 4: Layer 3 water (flow,wind)->0 calm mirror] changed_px={water_px}/{} sum_abs={water_sum}", w * h);
+    println!("[Control 5: Layer 3 water (flow,wind)->0 calm mirror] changed_px={water_px}/{} sum_abs={water_sum}", w * h);
     assert!(water_px >= 800, "zeroing watershed flow & wind must visibly alter emergent water optics!");
 }
