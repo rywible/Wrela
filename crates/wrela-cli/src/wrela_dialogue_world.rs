@@ -46,9 +46,9 @@ use wrela_host::real_mind::backbone::{
     SENSORY_POINT_DIM, SENSORY_PROPRIO_DIM, SENSORY_RAY_DIM,
 };
 use wrela_host::real_mind::{
-    encode_ostensive_sensory_flat, ingest_sensorium_event, query_embodied_byte_reply,
-    run_circadian_sleep_day, DialogueTurnMode, EmbodiedSensoriumEvent, RealMindDialogueResident,
-    SensoryPacket, Wmind02PackMode,
+    encode_ostensive_sensory_flat, encode_wmind04_bytes, ingest_sensorium_event,
+    query_embodied_byte_reply, run_circadian_sleep_day, save_wmind04_to_path, DialogueTurnMode,
+    EmbodiedSensoriumEvent, RealMindDialogueResident, SensoryPacket, Wmind02PackMode,
 };
 use wrela_host::{CartridgeManifest, WrelaHost, WrelaInstance};
 use wrela_tune::oracle::{Operation, OracleWorker};
@@ -1333,8 +1333,14 @@ impl VillageMindResident {
         self.inner.save_wmind03_bytes(&self.name, mode)
     }
 
+    /// Encode Wave 3 Track 2b `WMIND04` bytes (`ByteLatentBackbone` v2 + all 4 `BennaFusiCascade4`
+    /// synapse tiers + `EmbodiedLifeJournal` + `WMIND02`).
+    pub fn encode_checkpoint_wmind04(&self, mode: Wmind02PackMode) -> Vec<u8> {
+        encode_wmind04_bytes(&self.inner, &self.name, mode)
+    }
+
     /// Decode via canonical single-source-of-truth `RealMindDialogueResident::load_wmind_bytes`
-    /// (transparently supports `WMIND01`, `WMIND02`, and `WMIND03`!).
+    /// (transparently supports `WMIND01`, `WMIND02`, `WMIND03`, and `WMIND04`!).
     pub fn decode_checkpoint(bytes: &[u8]) -> Result<Self, String> {
         let (inner, name) = RealMindDialogueResident::load_wmind_bytes(bytes)?;
         let resident_id = inner.resident_id();
@@ -1353,9 +1359,9 @@ impl VillageMindResident {
         })
     }
 
-    /// Load a resident directly from a `WMIND01`, `WMIND02`, or `WMIND03` checkpoint file without
-    /// first allocating a throwaway backbone — essential for mixed-scale (`500m`/`2b` + `22m`/`3m`)
-    /// village checkpoint directories on 16 GB Apple M4 laptops!
+    /// Load a resident directly from a `WMIND01`, `WMIND02`, `WMIND03`, or `WMIND04` checkpoint file
+    /// without first allocating a throwaway backbone — essential for mixed-scale
+    /// (`500m`/`2b` + `22m`/`3m`) village checkpoint directories on 16 GB Apple M4 laptops!
     pub fn from_checkpoint_file(
         expected_resident_id: u32,
         fallback_name: &str,
@@ -1422,9 +1428,26 @@ impl VillageMindResident {
         Ok(written_bytes)
     }
 
+    /// Atomically persist canonical `WMIND04` (`ByteLatentBackbone` v2 + all 4 `BennaFusiCascade4`
+    /// tiers + `EmbodiedLifeJournal`) to `path`.
+    pub fn save_to_file_wmind04(
+        &mut self,
+        path: &Path,
+        mode: Wmind02PackMode,
+    ) -> Result<usize, String> {
+        save_wmind04_to_path(&self.inner, path, &self.name, mode)?;
+        let written_bytes = fs::metadata(path)
+            .map(|m| m.len() as usize)
+            .unwrap_or(0);
+        self.last_checkpoint_path = Some(path.to_path_buf());
+        self.last_checkpoint_bytes = written_bytes;
+        Ok(written_bytes)
+    }
+
     /// Atomically persist checkpoint bytes to `path` (temp file + rename).
     /// - Residents with an active `ByteLatentBackbone` (`has_byte_latent == true`) auto-route
-    ///   to `WMIND03` (`PackedE8Shell1Bit` when combined params `>= 100M`, else `ExactE8I8`).
+    ///   to `WMIND04` (`PackedE8Shell1Bit` when combined params `>= 100M`, else `ExactE8I8`),
+    ///   preserving all 4 `BennaFusiCascade4` tiers while keeping transparent `WMIND01..04` load!
     /// - Large non-byte-latent residents (`total_learned_params >= 100M`) auto-route to compact
     ///   `1.0 bit/weight` `WMIND02` (`PackedE8Shell1Bit`), keeping `WMIND01` for `3m`/`4m`/`22m`.
     pub fn save_to_file(&mut self, path: &Path) -> Result<usize, String> {
@@ -1438,7 +1461,7 @@ impl VillageMindResident {
             } else {
                 Wmind02PackMode::ExactE8I8
             };
-            return self.save_to_file_wmind03(path, mode);
+            return self.save_to_file_wmind04(path, mode);
         }
         if should_use_compact_wmind02(self.accounting().total_learned_params) {
             return self.save_to_file_wmind02(path, Wmind02PackMode::PackedE8Shell1Bit);
@@ -1462,7 +1485,7 @@ impl VillageMindResident {
         Ok(encoded.len())
     }
 
-    /// Load a canonical `WMIND01`/`WMIND02`/`WMIND03` checkpoint via `RealMindDialogueResident::load_wmind_file`,
+    /// Load a canonical `WMIND01`/`WMIND02`/`WMIND03`/`WMIND04` checkpoint via `RealMindDialogueResident::load_wmind_file`,
     /// failing closed on any corruption, format mismatch, or mismatched `resident_id`, and
     /// re-uploading + 0-LSB certifying isolated GPU VRAM slabs if GPU is attached!
     pub fn load_from_file(&mut self, path: &Path) -> Result<usize, String> {
