@@ -382,6 +382,7 @@ pub struct MillWorld {
 
     // --- Embodied Resident Physical State & Conserved Energy Ledger ---
     pos_mm: Vec2Mm,
+    initial_energy_mj: i32,
     energy_mj: i32,
     heat_mj: i32,
     acoustic_mj: i32,
@@ -395,6 +396,18 @@ impl MillWorld {
         hidden_cause: HiddenHydraulicCause,
         upstream_info_enabled: bool,
     ) -> Self {
+        Self::with_initial_energy(layout, hidden_cause, upstream_info_enabled, INITIAL_ENERGY_MJ)
+    }
+
+    /// Constructs a physical Mill world with an explicit non-negative initial energy budget (mJ)
+    /// while preserving exact water & energy conservation.
+    pub fn with_initial_energy(
+        layout: MillLayout,
+        hidden_cause: HiddenHydraulicCause,
+        upstream_info_enabled: bool,
+        initial_energy_mj: i32,
+    ) -> Self {
+        assert!(initial_energy_mj >= 0, "initial_energy_mj must be non-negative");
         let headpond_init: i64 = match hidden_cause {
             HiddenHydraulicCause::RestrictedInletGate => i64::from(HEADPOND_HIGH_CAP),
             HiddenHydraulicCause::LowUpstreamSupply => i64::from(HEADPOND_LOW_INIT),
@@ -426,11 +439,24 @@ impl MillWorld {
             flour_milled_g: 0,
             scroll_bytes: [0u8; MILL_SCROLL_BYTES],
             pos_mm: start_pos,
-            energy_mj: INITIAL_ENERGY_MJ,
+            initial_energy_mj,
+            energy_mj: initial_energy_mj,
             heat_mj: 0,
             acoustic_mj: 0,
             distractor_rng,
         }
+    }
+
+    pub fn initial_energy_mj(&self) -> i32 {
+        self.initial_energy_mj
+    }
+
+    pub fn pos_mm(&self) -> Vec2Mm {
+        self.pos_mm
+    }
+
+    pub fn energy_mj(&self) -> i32 {
+        self.energy_mj
     }
 
     pub fn layout(&self) -> &MillLayout {
@@ -805,7 +831,7 @@ impl MillWorld {
             water_total_quanta: water_total,
             water_drift_quanta: water_total - TOTAL_WATER_QUANTA,
             energy_total_mj: energy_total,
-            energy_drift_mj: energy_total - INITIAL_ENERGY_MJ,
+            energy_drift_mj: energy_total - self.initial_energy_mj,
             cause_resolved: self.last_gate_flow >= RESTORED_FLOW_QUANTA,
             actuator_toggled: self.actuator_toggled,
         }
@@ -854,6 +880,7 @@ impl MillWorld {
         buf.extend_from_slice(&self.scroll_bytes);
         buf.extend_from_slice(&self.pos_mm.x.to_le_bytes());
         buf.extend_from_slice(&self.pos_mm.z.to_le_bytes());
+        buf.extend_from_slice(&self.initial_energy_mj.to_le_bytes());
         buf.extend_from_slice(&self.energy_mj.to_le_bytes());
         buf.extend_from_slice(&self.heat_mj.to_le_bytes());
         buf.extend_from_slice(&self.acoustic_mj.to_le_bytes());
@@ -960,6 +987,7 @@ impl MillWorld {
             x: read_i32(&mut cur)?,
             z: read_i32(&mut cur)?,
         };
+        let initial_energy_mj = read_i32(&mut cur)?;
         let energy_mj = read_i32(&mut cur)?;
         let heat_mj = read_i32(&mut cur)?;
         let acoustic_mj = read_i32(&mut cur)?;
@@ -995,6 +1023,7 @@ impl MillWorld {
             flour_milled_g,
             scroll_bytes,
             pos_mm,
+            initial_energy_mj,
             energy_mj,
             heat_mj,
             acoustic_mj,
@@ -1011,7 +1040,8 @@ impl MillWorld {
         ]
         .iter()
         .all(|&v| v >= 0);
-        let nonneg_energy_and_mass = world.energy_mj >= 0
+        let nonneg_energy_and_mass = world.initial_energy_mj >= 0
+            && world.energy_mj >= 0
             && world.heat_mj >= 0
             && world.acoustic_mj >= 0
             && world.grain_hopper_g >= 0
@@ -1092,4 +1122,450 @@ pub fn walk_to_station(world: &mut MillWorld, target: StationId, max_steps: usiz
         }
     }
     trace
+}
+
+// ============================================================================
+// Unifying SeparatingWitness, Calibrated Uncertainty & 257-Class Trickle Control
+// ============================================================================
+//
+// Strict permission boundary:
+//   - Actor-permitted types: `MillAction`, `PermittedObservation`, `ActorEpistemicDecision`.
+//   - Host/evaluator-only types: `ExperimentFamily`, `DecisionConsequence`,
+//     `SeparatingWitness`, `HostCacheKeyPolicy`, `TrickleSeparatingWitness`.
+//   Host-only witness types NEVER enter `PermittedObservation` or any actor input.
+
+/// Permitted future experiment family under which two histories are judged equivalent or separated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExperimentFamily {
+    /// Only pre-probe non-upstream observations (MillRace / Actuators / Distractor / Shelf).
+    PreProbeOnly,
+    /// Widened family permitting upstream headpond inspection and reversible actuator repairs.
+    UpstreamProbeAndRepair,
+    /// Shuttered upstream control family (upstream gauge/sound masked; same travel cost & actuators).
+    ShutteredUpstreamControl,
+}
+
+/// Actor-permitted epistemic decision: either act physically or report calibrated uncertainty
+/// when no legal separating probe fits within the available physical budget.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActorEpistemicDecision {
+    Act(MillAction),
+    CalibratedUncertainty {
+        remaining_energy_mj: i32,
+        min_probe_cost_mj: i32,
+        upstream_info_available: bool,
+    },
+}
+
+/// Downstream material consequence proving that merging `h_a` and `h_b` flips optimal repair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecisionConsequence {
+    pub best_slot_a: u8,
+    pub best_slot_b: u8,
+    pub flow_a_under_slot_a: i32,
+    pub flow_b_under_slot_a: i32,
+    pub flow_a_under_slot_b: i32,
+    pub flow_b_under_slot_b: i32,
+}
+
+/// Host/evaluator-only separating witness (NEVER exposed to actors!).
+/// Certifies why merging histories `h_a` and `h_b` under `merged_key` is unsound for `family`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeparatingWitness {
+    pub family: ExperimentFamily,
+    pub merged_key: u64,
+    pub h_a_digest: u64,
+    pub h_b_digest: u64,
+    pub shortest_separating_actions: Vec<MillAction>,
+    pub first_obs_divergence_step: usize,
+    pub first_obs_a_digest: u64,
+    pub first_obs_b_digest: u64,
+    pub decision_consequence: DecisionConsequence,
+}
+
+/// Exact physical energy cost (mJ) to walk from `start_pos` until crossing into
+/// `UpstreamHeadpond` line-of-sight (`z > ridge_z_mm && manhattan <= 1500`).
+pub fn min_upstream_probe_cost_mj(layout: &MillLayout, start_pos: Vec2Mm) -> i32 {
+    let hp = layout.stations[StationId::UpstreamHeadpond as usize];
+    let mut pos = start_pos;
+    let mut total_mj = 0i32;
+    for _ in 0..32 {
+        if pos.z > layout.ridge_z_mm && pos.manhattan(hp) <= 1_500 {
+            break;
+        }
+        let dx = hp.x - pos.x;
+        let dz = hp.z - pos.z;
+        let max_step = 2_000i32;
+        let step_x = dx.clamp(-max_step, max_step);
+        let rem = max_step - step_x.abs();
+        let step_z = dz.clamp(-rem, rem);
+        let dist = step_x.abs() + step_z.abs();
+        total_mj += 1 + (dist / 500);
+        pos.x += step_x;
+        pos.z += step_z;
+    }
+    total_mj
+}
+
+/// Canonical digest of a permitted observation history (candidate pre-probe cache key).
+pub fn observation_history_key(history: &[PermittedObservation]) -> u64 {
+    let mut buf = Vec::with_capacity(history.len() * 160);
+    for obs in history {
+        buf.extend_from_slice(&obs.to_bytes());
+    }
+    fnv1a64(&buf)
+}
+
+/// Evaluates downstream material decision consequences on cloned worlds for slots 0 and 1.
+fn evaluate_decision_consequence(a: &MillWorld, b: &MillWorld) -> DecisionConsequence {
+    let run_repair = |base: &MillWorld, slot: u8| -> i32 {
+        let mut w = MillWorld::new(base.layout().clone(), base.hidden_cause(), true);
+        let st = if slot == 0 {
+            StationId::ActuatorSlot0
+        } else {
+            StationId::ActuatorSlot1
+        };
+        let _ = walk_to_station(&mut w, st, 12);
+        let _ = w.step(&MillAction::ToggleActuator(slot));
+        for _ in 0..4 {
+            let _ = w.step(&MillAction::Rest);
+        }
+        w.material_outcome().downstream_flow_quanta
+    };
+    let best_slot_a = a.layout().matching_slot_for(a.hidden_cause());
+    let best_slot_b = b.layout().matching_slot_for(b.hidden_cause());
+    DecisionConsequence {
+        best_slot_a,
+        best_slot_b,
+        flow_a_under_slot_a: run_repair(a, best_slot_a),
+        flow_b_under_slot_a: run_repair(b, best_slot_a),
+        flow_a_under_slot_b: run_repair(a, best_slot_b),
+        flow_b_under_slot_b: run_repair(b, best_slot_b),
+    }
+}
+
+/// Host/evaluator-only witness finder: searches for the shortest legal action sequence under
+/// `family` (strictly respecting each world's current `energy_mj` and `upstream_info_enabled`)
+/// that produces a diverging `PermittedObservation` between `world_a` and `world_b`.
+pub fn find_separating_witness(
+    world_a: &MillWorld,
+    world_b: &MillWorld,
+    family: ExperimentFamily,
+    merged_key: u64,
+) -> Option<SeparatingWitness> {
+    let h_a_digest = fnv1a64(&world_a.to_checkpoint_bytes());
+    let h_b_digest = fnv1a64(&world_b.to_checkpoint_bytes());
+
+    let mut wa = world_a.clone();
+    let mut wb = world_b.clone();
+    let mut actions = Vec::new();
+
+    match family {
+        ExperimentFamily::PreProbeOnly => {
+            let probe_plan = [
+                MillAction::Rest,
+                MillAction::InspectLocal,
+                MillAction::StepToward(StationId::ActuatorSlot0),
+                MillAction::InspectLocal,
+                MillAction::StepToward(StationId::DistractorChime),
+                MillAction::InspectLocal,
+            ];
+            for (idx, act) in probe_plan.iter().enumerate() {
+                let oa = wa.step(act);
+                let ob = wb.step(act);
+                actions.push(act.clone());
+                let ba = oa.to_bytes();
+                let bb = ob.to_bytes();
+                if ba != bb {
+                    return Some(SeparatingWitness {
+                        family,
+                        merged_key,
+                        h_a_digest,
+                        h_b_digest,
+                        shortest_separating_actions: actions,
+                        first_obs_divergence_step: idx + 1,
+                        first_obs_a_digest: fnv1a64(&ba),
+                        first_obs_b_digest: fnv1a64(&bb),
+                        decision_consequence: evaluate_decision_consequence(world_a, world_b),
+                    });
+                }
+            }
+            None
+        }
+        ExperimentFamily::UpstreamProbeAndRepair | ExperimentFamily::ShutteredUpstreamControl => {
+            // Walk physically toward UpstreamHeadpond and inspect locally; stop at the VERY FIRST
+            // tick whose permitted observation bytes diverge within the worlds' actual mJ budget.
+            for step_idx in 0..24 {
+                let act = if wa.has_upstream_los() && wb.has_upstream_los() {
+                    MillAction::InspectLocal
+                } else {
+                    MillAction::StepToward(StationId::UpstreamHeadpond)
+                };
+                let oa = wa.step(&act);
+                let ob = wb.step(&act);
+                actions.push(act);
+                let ba = oa.to_bytes();
+                let bb = ob.to_bytes();
+                if ba != bb {
+                    return Some(SeparatingWitness {
+                        family,
+                        merged_key,
+                        h_a_digest,
+                        h_b_digest,
+                        shortest_separating_actions: actions,
+                        first_obs_divergence_step: step_idx + 1,
+                        first_obs_a_digest: fnv1a64(&ba),
+                        first_obs_b_digest: fnv1a64(&bb),
+                        decision_consequence: evaluate_decision_consequence(world_a, world_b),
+                    });
+                }
+                if !oa.action_executed && !ob.action_executed {
+                    break;
+                }
+                if wa.has_upstream_los() && matches!(actions.last(), Some(MillAction::InspectLocal)) {
+                    break;
+                }
+            }
+            None
+        }
+    }
+}
+
+/// Host cache-key validator (Use 1a): admits `merged_key` ONLY when no separating witness
+/// exists under the target `ExperimentFamily`; rejects unsafe merged keys with an explicit witness.
+pub struct HostCacheKeyPolicy;
+
+impl HostCacheKeyPolicy {
+    pub fn validate_cache_key(
+        world_a: &MillWorld,
+        world_b: &MillWorld,
+        family: ExperimentFamily,
+        merged_key: u64,
+    ) -> Result<(), SeparatingWitness> {
+        match find_separating_witness(world_a, world_b, family, merged_key) {
+            None => Ok(()),
+            Some(witness) => Err(witness),
+        }
+    }
+}
+
+/// Calibrated actor decision contract (Use 1b): using ONLY permitted budget & reachability
+/// (never reading hidden cause!), decides whether to physically walk toward the upstream probe
+/// or emit explicit `CalibratedUncertainty` when no legal separating probe fits within budget
+/// (or when upstream probing is shuttered/uninformative).
+pub fn calibrated_actor_probe_decision(
+    layout: &MillLayout,
+    current_pos: Vec2Mm,
+    remaining_energy_mj: i32,
+    upstream_info_available: bool,
+) -> ActorEpistemicDecision {
+    let min_cost = min_upstream_probe_cost_mj(layout, current_pos);
+    if !upstream_info_available || remaining_energy_mj < min_cost {
+        ActorEpistemicDecision::CalibratedUncertainty {
+            remaining_energy_mj,
+            min_probe_cost_mj: min_cost,
+            upstream_info_available,
+        }
+    } else {
+        ActorEpistemicDecision::Act(MillAction::StepToward(StationId::UpstreamHeadpond))
+    }
+}
+
+/// Artifact / `WaveScroll` sufficiency audit (Use 1c): checks whether two physical `WaveScroll`
+/// records left on `WaveScrollShelf` separate fresh cold-started successors (zero inherited mind!)
+/// via legal `ReadScroll`. If the scroll collapsed/erased the distinction (`obs_a == obs_b`),
+/// rejects the artifact with the live `SeparatingWitness` proving downstream consequences still differ.
+pub fn audit_scroll_sufficiency(
+    pair_seed: u64,
+    scroll_for_gate_cause: [u8; MILL_SCROLL_BYTES],
+    scroll_for_supply_cause: [u8; MILL_SCROLL_BYTES],
+) -> Result<(u64, u64), SeparatingWitness> {
+    let pair = MatchedAmbiguityPair::from_seed(pair_seed);
+    let mut succ_a = pair.gate_restricted.clone();
+    let mut succ_b = pair.supply_low.clone();
+
+    // Place physical scroll records on WaveScrollShelf, then reset to fresh cold-started successors!
+    let _ = walk_to_station(&mut succ_a, StationId::WaveScrollShelf, 12);
+    assert!(succ_a.step(&MillAction::InscribeScroll(scroll_for_gate_cause)).action_executed);
+    let _ = walk_to_station(&mut succ_b, StationId::WaveScrollShelf, 12);
+    assert!(succ_b.step(&MillAction::InscribeScroll(scroll_for_supply_cause)).action_executed);
+
+    // Fresh cold-started successors start at MillRace, walk to WaveScrollShelf, and call ReadScroll.
+    let mut fresh_a = MillWorld::new(pair.gate_restricted.layout().clone(), HiddenHydraulicCause::RestrictedInletGate, true);
+    let mut fresh_b = MillWorld::new(pair.supply_low.layout().clone(), HiddenHydraulicCause::LowUpstreamSupply, true);
+    fresh_a.scroll_bytes = succ_a.scroll_bytes;
+    fresh_b.scroll_bytes = succ_b.scroll_bytes;
+
+    let _ = walk_to_station(&mut fresh_a, StationId::WaveScrollShelf, 12);
+    let _ = walk_to_station(&mut fresh_b, StationId::WaveScrollShelf, 12);
+    let rd_a = fresh_a.step(&MillAction::ReadScroll);
+    let rd_b = fresh_b.step(&MillAction::ReadScroll);
+    assert!(rd_a.scroll_valid && rd_b.scroll_valid);
+
+    let ba = rd_a.to_bytes();
+    let bb = rd_b.to_bytes();
+    let key_a = fnv1a64(&ba);
+    let key_b = fnv1a64(&bb);
+    if ba != bb {
+        Ok((key_a, key_b))
+    } else {
+        // Collapsed/erased scroll merged both histories under `key_a`: produce live separating witness!
+        let witness = find_separating_witness(
+            &fresh_a,
+            &fresh_b,
+            ExperimentFamily::UpstreamProbeAndRepair,
+            key_a,
+        )
+        .expect("informative pair must produce separating witness for collapsed scroll");
+        Err(witness)
+    }
+}
+
+/// 257-Class Variable-Gate Trickle Invalidation Control (matching `phase40_regions.rs:397`).
+pub const TRICKLE_DENOM: u16 = 257;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrickleGateFamily {
+    /// Gate stays open across all 257 ticks (`1..=257`).
+    FixedOpen257,
+    /// Widened intervention family permitting gate closure on any single chosen tick `t in 1..=256`.
+    VariableCloseOneTick,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrickleRun {
+    pub initial_credit: u16,
+    pub close_tick: Option<u16>,
+    pub endpoint_delivered: u8,
+    pub first_delivery_tick: Option<u16>,
+    pub mass_conserved: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrickleSeparatingWitness {
+    pub family: TrickleGateFamily,
+    pub merged_key: u64,
+    pub credit_a: u16,
+    pub credit_b: u16,
+    pub close_tick: Option<u16>,
+    pub endpoint_a: u8,
+    pub endpoint_b: u8,
+    pub timing_a: Option<u16>,
+    pub timing_b: Option<u16>,
+}
+
+/// Simulates the exact 257-tick subquantum 1-unit trickle with initial fractional credit `c in 0..=256`.
+/// Credit `c` offers its 1 unit on tick `257 - c`. Closing the gate on that tick rejects the offer
+/// without debiting the source (conserving `mass_src + mass_dst == 1`).
+pub fn simulate_trickle_257(initial_credit: u16, close_tick: Option<u16>) -> TrickleRun {
+    assert!(initial_credit < TRICKLE_DENOM, "credit must be in 0..=256");
+    let mut mass_src: u8 = 1;
+    let mut mass_dst: u8 = 0;
+    let mut credit: u16 = initial_credit;
+    let mut first_delivery_tick = None;
+
+    for tick in 1..=TRICKLE_DENOM {
+        if mass_src == 1 {
+            credit += 1;
+            if credit == TRICKLE_DENOM {
+                credit = 0;
+                if close_tick != Some(tick) {
+                    mass_src = 0;
+                    mass_dst = 1;
+                    first_delivery_tick = Some(tick);
+                }
+            }
+        }
+        assert_eq!(mass_src + mass_dst, 1);
+    }
+
+    TrickleRun {
+        initial_credit,
+        close_tick,
+        endpoint_delivered: mass_dst,
+        first_delivery_tick,
+        mass_conserved: (mass_src + mass_dst) == 1,
+    }
+}
+
+/// Counts exact distinct endpoint-delivered (`delivered_at_257`) equivalence classes over `c in 0..=256`.
+/// Returns `1` under `FixedOpen257` and `257` under `VariableCloseOneTick`.
+pub fn trickle_endpoint_equivalence_classes(family: TrickleGateFamily) -> usize {
+    let mut signatures = std::collections::BTreeSet::new();
+    for c in 0..TRICKLE_DENOM {
+        let sig: Vec<u8> = match family {
+            TrickleGateFamily::FixedOpen257 => vec![simulate_trickle_257(c, None).endpoint_delivered],
+            TrickleGateFamily::VariableCloseOneTick => (1..TRICKLE_DENOM)
+                .map(|t_close| simulate_trickle_257(c, Some(t_close)).endpoint_delivered)
+                .collect(),
+        };
+        signatures.insert(sig);
+    }
+    signatures.len()
+}
+
+/// Counts exact distinct delivery-timing (`first_delivery_tick`) equivalence classes under `FixedOpen257`.
+pub fn trickle_timing_equivalence_classes() -> usize {
+    let mut timings = std::collections::BTreeSet::new();
+    for c in 0..TRICKLE_DENOM {
+        timings.insert(simulate_trickle_257(c, None).first_delivery_tick);
+    }
+    timings.len()
+}
+
+/// Validates a host cache key function `key_fn(c)` for endpoint-only answers under `family`.
+/// Any key that merges two credits separated under `family` is REJECTED with an explicit
+/// `TrickleSeparatingWitness` (proving fixed-gate keys cannot be reused under `VariableCloseOneTick`).
+pub fn validate_trickle_cache_key(
+    family: TrickleGateFamily,
+    key_fn: impl Fn(u16) -> u64,
+) -> Result<(), TrickleSeparatingWitness> {
+    let mut seen: std::collections::BTreeMap<u64, u16> = std::collections::BTreeMap::new();
+    for c_b in 0..TRICKLE_DENOM {
+        let k = key_fn(c_b);
+        if let Some(&c_a) = seen.get(&k) {
+            match family {
+                TrickleGateFamily::FixedOpen257 => {
+                    let ra = simulate_trickle_257(c_a, None);
+                    let rb = simulate_trickle_257(c_b, None);
+                    if ra.endpoint_delivered != rb.endpoint_delivered {
+                        return Err(TrickleSeparatingWitness {
+                            family,
+                            merged_key: k,
+                            credit_a: c_a,
+                            credit_b: c_b,
+                            close_tick: None,
+                            endpoint_a: ra.endpoint_delivered,
+                            endpoint_b: rb.endpoint_delivered,
+                            timing_a: ra.first_delivery_tick,
+                            timing_b: rb.first_delivery_tick,
+                        });
+                    }
+                }
+                TrickleGateFamily::VariableCloseOneTick => {
+                    // Since c_a < c_b <= 256, credit c_b offers on tick `257 - c_b` in `1..=256`.
+                    // Closing the gate on that exact tick blocks c_b (endpoint=0) while c_a still delivers (1)!
+                    let t_close = TRICKLE_DENOM - c_b;
+                    let ra = simulate_trickle_257(c_a, Some(t_close));
+                    let rb = simulate_trickle_257(c_b, Some(t_close));
+                    if ra.endpoint_delivered != rb.endpoint_delivered {
+                        return Err(TrickleSeparatingWitness {
+                            family,
+                            merged_key: k,
+                            credit_a: c_a,
+                            credit_b: c_b,
+                            close_tick: Some(t_close),
+                            endpoint_a: ra.endpoint_delivered,
+                            endpoint_b: rb.endpoint_delivered,
+                            timing_a: ra.first_delivery_tick,
+                            timing_b: rb.first_delivery_tick,
+                        });
+                    }
+                }
+            }
+        } else {
+            seen.insert(k, c_b);
+        }
+    }
+    Ok(())
 }
