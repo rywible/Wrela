@@ -9,14 +9,16 @@
 
 use std::path::PathBuf;
 use wrela_cli::spatial_runtime::{
-    measure_wrela_page_hashlife_dedup, run_live_wrela_parareal, verify_live_wasm_parir_parity,
-    CompiledWrelaWorld, LiveWrelaArchipelago, LiveWrelaPararealSystem, LiveWrelaSpatialSession,
-    SpatialRuntimeError, WrelaCanonicalState, WrelaCoarsePredictor, WrelaDetectorState,
-    WrelaFirstStopRule, WrelaTickInput,
+    measure_wrela_page_hashlife_dedup, run_live_wrela_lightcone,
+    run_live_wrela_lightcone_violation_control, run_live_wrela_parareal,
+    verify_live_wasm_parir_parity, CompiledWrelaWorld, LiveWrelaArchipelago,
+    LiveWrelaPararealSystem, LiveWrelaSpatialSession, SpatialRuntimeError, WrelaCanonicalState,
+    WrelaCoarsePredictor, WrelaDetectorState, WrelaFirstStopRule, WrelaTickInput,
 };
 use wrela_host::archipelago::ArchipelagoError;
 use wrela_host::fnv1a_64;
 use wrela_host::hashlife_dag::DEFAULT_DAG_MAX_BYTES;
+use wrela_host::lightcone_sched::{Box3D, BubbleScheduleConfig, LightConeError};
 use wrela_host::parareal_sched::{run_serial, run_serial_windowed, HistoryCursor, PararealConfig};
 use wrela_host::spatial_os::SpatialOsError;
 use wrela_host::time_schedule::Tick64;
@@ -1188,16 +1190,29 @@ fn phase44_wrela_spatial_cli_check_and_negative_controls() {
     assert_eq!(r["parareal"]["bit_exact"], true);
     assert_eq!(r["parareal"]["runtime_jit_compiles"], 0);
     assert!(r["parareal"]["forced_hash_collisions_caught"].as_u64().unwrap() > 0);
+    assert_eq!(r["chunk_pager"]["sleep_roundtrip_verified"], true);
+    assert_eq!(r["chunk_pager"]["tamper_rejected"], true);
+    assert!(r["chunk_pager"]["fragment_mass"].as_u64().unwrap() > 0);
+    assert!(r["chunk_pager"]["cold_slab_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(r["gutenberg_pack"]["e4_intersecting_windows"], 0);
+    assert_eq!(r["gutenberg_pack"]["ram_bounded"], true);
+    assert_eq!(r["gutenberg_pack"]["open_read_verified"], true);
+    assert_eq!(r["gutenberg_pack"]["zone15_isolated"], true);
+    assert_eq!(r["gutenberg_pack"]["catalog_roundtrip_verified"], true);
+    assert_eq!(r["gutenberg_pack"]["tamper_rejected"], true);
     assert_eq!(r["experiment_ledger"]["roundtrip_verified"], true);
     assert_eq!(r["experiment_ledger"]["tamper_rejected"], true);
 
     println!(
-        "[PHASE44-CLI-SPATIAL] world={} final_hash={} cow_x100={} parareal_warm={}x parareal_cold={}x ledger_commit={} bytes={}",
+        "[PHASE44-CLI-SPATIAL] world={} final_hash={} cow_x100={} parareal_warm={}x crust_mineral={} slab_B={} lib_glyph={} ram_B={} ledger_commit={} bytes={}",
         r["world"],
         r["spatial_os"]["final_state_hash"],
         r["archipelago_cow"]["compression_ratio_x100"],
         json1["timing_telemetry"]["warm_speedup"],
-        json1["timing_telemetry"]["cold_speedup"],
+        r["chunk_pager"]["mined_mineral"],
+        r["chunk_pager"]["cold_slab_bytes"],
+        r["gutenberg_pack"]["volume0_glyph_word"],
+        r["gutenberg_pack"]["resident_ram_bytes"],
         r["experiment_ledger"]["manifest_commitment_hash"],
         r["experiment_ledger"]["checkpoint_bytes"]
     );
@@ -1235,5 +1250,191 @@ fn phase44_wrela_spatial_cli_check_and_negative_controls() {
     assert!(
         !bad_corrupt.status.success(),
         "corrupted .Wrela source must fail closed with non-zero exit"
+    );
+}
+
+
+#[test]
+fn phase44_lightcone_scheduler_live_wrela_watershed_parity_and_violation_controls() {
+    let mut worker = spawn_oracle_worker();
+    let ws_path = repo_root().join("cartridges/bench_v2/phase40_watershed.Wrela");
+    let ws = CompiledWrelaWorld::compile_from_file(&mut worker, &ws_path)
+        .expect("compile phase40_watershed.Wrela");
+
+    // 4 disjoint 8x8 interior bubbles on real 64x64 `phase40_watershed.Wrela`.
+    // Each active `@deep` firing runs 8 `locality: 1` passes -> exact causal radius r = 8.
+    // With horizon_ticks = 64 (1 active `@deep` firing at tick 0 -> K = 1), required halo margin
+    // is R + K * r = 8 -> each bubble halo is 24x24 = 576 cells strictly inside [1..63), while
+    // 3,520 / 4,096 (85.9%) of the grid OUTSIDE each bubble's halo is adversarially scrambled!
+    let interiors = [
+        Box3D {
+            x0: 9,
+            x1: 17,
+            y0: 9,
+            y1: 17,
+            z0: 0,
+            z1: 1,
+        },
+        Box3D {
+            x0: 39,
+            x1: 47,
+            y0: 9,
+            y1: 17,
+            z0: 0,
+            z1: 1,
+        },
+        Box3D {
+            x0: 9,
+            x1: 17,
+            y0: 39,
+            y1: 47,
+            z0: 0,
+            z1: 1,
+        },
+        Box3D {
+            x0: 39,
+            x1: 47,
+            y0: 39,
+            y1: 47,
+            z0: 0,
+            z1: 1,
+        },
+    ];
+
+    let cfg = BubbleScheduleConfig {
+        horizon_k: 1,
+        initial_read_radius: 0,
+        sram_budget_bytes: 16_384,
+        num_threads: 4,
+        explicit_halo_margin: None,
+    };
+
+    let rep = run_live_wrela_lightcone(
+        &ws,
+        64,
+        64,
+        &interiors,
+        64,
+        8,
+        cfg.clone(),
+        1_000_000_000,
+    )
+    .expect("certified LightConeBubbleScheduler execution on phase40_watershed.Wrela must succeed");
+
+    assert!(rep.columns_verified >= 64, "expected all grid2d(64,64) columns discovered");
+    assert_eq!(rep.bubbles_executed, 4);
+    assert_eq!(rep.certified_halo_margin, 8);
+    assert_eq!(rep.total_interior_cells, 256);
+    assert_eq!(rep.per_column_sram_bytes, 24 * 24 * 4 * 2);
+    assert!(rep.per_column_sram_bytes <= 16_384);
+    assert_eq!(rep.scrambled_outside_halo_cells_per_bubble, vec![3520, 3520, 3520, 3520]);
+    assert!(
+        rep.interior_bit_exact_vs_serial,
+        "certified LightCone interiors MUST match full-grid serial Wasmtime 100% bit-exact despite 85.9% outside-halo adversarial scrambling!"
+    );
+    assert!(
+        rep.complement_invariant_vs_base,
+        "LightCone complement outside Union(interiors) MUST remain 100% invariant!"
+    );
+
+    // Fail-closed scheduler negative control 1: undersized causal-cone halo rejected!
+    let mut cfg_under = cfg.clone();
+    cfg_under.explicit_halo_margin = Some(4);
+    let err_under = run_live_wrela_lightcone(&ws, 64, 64, &interiors, 64, 8, cfg_under, 1_000_000_000)
+        .expect_err("undersized halo margin 4 < 8 must fail closed");
+    assert!(matches!(
+        err_under,
+        SpatialRuntimeError::LightCone(LightConeError::UndersizedHalo {
+            provided_margin: 4,
+            required_margin: 8,
+            ..
+        })
+    ));
+
+    // Fail-closed scheduler negative control 2: overlapping bubble interiors rejected!
+    let overlap_interiors = [
+        interiors[0],
+        Box3D {
+            x0: 15,
+            x1: 23,
+            y0: 9,
+            y1: 17,
+            z0: 0,
+            z1: 1,
+        },
+    ];
+    let err_overlap = run_live_wrela_lightcone(
+        &ws,
+        64,
+        64,
+        &overlap_interiors,
+        64,
+        8,
+        cfg.clone(),
+        1_000_000_000,
+    )
+    .expect_err("overlapping bubble interiors must fail closed");
+    assert!(matches!(
+        err_overlap,
+        SpatialRuntimeError::LightCone(LightConeError::OverlappingBubbleInteriors { a: 0, b: 1 })
+    ));
+
+    // Fail-closed scheduler negative control 3: out-of-bounds interior rejected!
+    let oob_interiors = [Box3D {
+        x0: 60,
+        x1: 65,
+        y0: 9,
+        y1: 17,
+        z0: 0,
+        z1: 1,
+    }];
+    let err_oob =
+        run_live_wrela_lightcone(&ws, 64, 64, &oob_interiors, 64, 8, cfg.clone(), 1_000_000_000)
+            .expect_err("out-of-bounds bubble interior must fail closed");
+    assert!(matches!(
+        err_oob,
+        SpatialRuntimeError::LightCone(LightConeError::OutOfBounds { bubble: 0 })
+    ));
+
+    // Fail-closed scheduler negative control 4: R3 SRAM budget exceeded rejected!
+    let mut cfg_small_sram = cfg;
+    cfg_small_sram.sram_budget_bytes = 2_048;
+    let err_sram =
+        run_live_wrela_lightcone(&ws, 64, 64, &interiors, 64, 8, cfg_small_sram, 1_000_000_000)
+            .expect_err("bubble exceeding R3 SRAM budget must fail closed");
+    assert!(matches!(
+        err_sram,
+        SpatialRuntimeError::LightCone(LightConeError::SramBudgetExceeded { .. })
+    ));
+
+    // Live physical causal-cone violation negative control on real compiled `phase40_watershed.Wrela`:
+    // Bypassing the halo (scrambling cells immediately adjacent to `interiors[0]`) MUST visibly
+    // corrupt words inside `interiors[0]` after stepping real Wasmtime — proving non-vacuity!
+    let corrupted_words =
+        run_live_wrela_lightcone_violation_control(&ws, 64, 64, interiors[0], 64, 1_000_000_000)
+            .expect("live causal-cone violation control must execute");
+    assert!(
+        corrupted_words > 0,
+        "violating the causal cone on real phase40_watershed.Wrela MUST corrupt interior cells (non-vacuity check)!"
+    );
+
+    println!(
+        "[PHASE44-LIVE-LIGHTCONE] world={} grid={}x{} cols={} bubbles={} margin={} interior_words={} complement_words={} scrambled_outside_halo=3520/4096 | per_col_sram_B={} full_bubble_B={} | bit_exact={} complement_inv={} | violation_corrupted_words={} | serial_us={} bubbles_us={} digest={:#x}",
+        rep.world_name,
+        rep.nx,
+        rep.ny,
+        rep.columns_verified,
+        rep.bubbles_executed,
+        rep.certified_halo_margin,
+        rep.total_interior_words_verified,
+        rep.complement_words_preserved,
+        rep.per_column_sram_bytes,
+        rep.full_state_bubble_bytes,
+        rep.interior_bit_exact_vs_serial,
+        rep.complement_invariant_vs_base,
+        corrupted_words,
+        rep.serial_us,
+        rep.lightcone_bubbles_us,
+        rep.interior_digest
     );
 }
