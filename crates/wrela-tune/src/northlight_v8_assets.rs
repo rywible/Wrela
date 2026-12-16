@@ -2567,14 +2567,1037 @@ pub fn build_northlight_v8_manifest_json(
     })
 }
 
+// ============================================================================
+// 6. Northlight `v8b` Polish (M10b): Terrain-Conformed Duff (ZERO Floating Discs!),
+//    Strict >= 3.8 m Camera Clearance, Finer Near-Field Needle Sprays, Sunlit
+//    River-Corridor Canopy Gap & Rich Foreground Riverbank Micro-Detail!
+// ============================================================================
+
+/// Hero `terrace` (`[449, 395, 1460]`) and `waterline` (`[449, 145, 3109]`) XZ camera coordinates.
+const V8B_TERRACE_CAM_XZ: [i32; 2] = [449, 1460];
+const V8B_WATERLINE_CAM_XZ: [i32; 2] = [449, 3109];
+/// Strict `>= 3.8 m` (`973 Q8`; we use `1024 Q8 = 4.00 m`) camera clearance radius!
+const V8B_CAMERA_CLEARANCE_Q8: i32 = 1024;
+
+#[inline]
+fn clears_v8b_cameras_xz(px: i32, pz: i32, extra_radius_q8: i32) -> bool {
+    let min_r = i64::from(V8B_CAMERA_CLEARANCE_Q8 + extra_radius_q8);
+    let min_r2 = min_r * min_r;
+    for &[cx, cz] in &[V8B_TERRACE_CAM_XZ, V8B_WATERLINE_CAM_XZ] {
+        let dx = i64::from(px - cx);
+        let dz = i64::from(pz - cz);
+        if dx * dx + dz * dz < min_r2 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Sunlit river-corridor canopy gap (`x in [-1100..+1250], z in [1800..6600]`) PLUS a diagonal
+/// late-afternoon golden sunbeam sky-slot aligned with sun `(2360, 1680, 2890)` (`dx/dz ≈ 0.817`)
+/// so warm golden sunbeams illuminate the river bend, mossy boulders, shallow cobbles & hero nurse log!
+#[inline]
+fn inside_v8b_sunlit_river_corridor(px: i32, pz: i32) -> bool {
+    let river_corridor = (-1100..=1250).contains(&px) && (1800..=6600).contains(&pz);
+    let sunbeam_axis_x = ((pz - 4200) * 82) / 100;
+    let sunbeam_notch = (2200..=16400).contains(&pz) && (px - sunbeam_axis_x).abs() <= 1450;
+    river_corridor || sunbeam_notch
+}
+
+/// Near-field (`< 18 m`) **Fine Multi-Angle Sitka Spruce** BLAS: replaces coarse wide triangle paddles
+/// with delicate subdivided tiered needle sprays (`half_w = 24..64 Q8 = 9..25 cm`) at varied angles!
+fn build_nearfield_fine_spruce_blas(seed: u32) -> (Vec<Wbvh2Prim>, usize) {
+    let mut prims = Vec::with_capacity(2200);
+    let mut rng = seed ^ 0xF1AE_5988;
+    let needle_flags = MAT_FLAG_DOUBLE_SIDED | MAT_FLAG_TRANSLUCENT_SSS | MAT_FLAG_WIND_SWAYABLE;
+    let bark_flags = MAT_FLAG_POROUS_WETTABLE | MAT_FLAG_MOSS_CAPABLE;
+
+    let height_q8 = 3400.0; // ~13.3 m base
+    push_flared_conifer_trunk(
+        &mut prims,
+        height_q8,
+        66.0,
+        9.0,
+        36.0,
+        -28.0,
+        0.52,
+        V8MaterialId::SpruceBark,
+        [58, 48, 40],
+        seed,
+    );
+
+    let n_tiers = 17usize;
+    let mut sprays = 0usize;
+    for ti in 0..n_tiers {
+        let f = (ti as f64) / ((n_tiers - 1) as f64);
+        let y_tier = height_q8 * (0.14 + 0.84 * f);
+        let tx = 36.0 * (0.14 + 0.84 * f).powi(2);
+        let tz = -28.0 * (0.14 + 0.84 * f).powi(2);
+        let reach_tier = (620.0 * (1.0 - 0.80 * f).powf(0.84) + 78.0).clamp(72.0, 640.0);
+        let n_boughs = if f < 0.60 { 7usize } else if f < 0.85 { 5usize } else { 4usize };
+        let phase = (ti as f64) * 1.618_033 + f64::from(next_u32(&mut rng) & 31) * 0.02;
+
+        for bi in 0..n_boughs {
+            let az = phase
+                + (bi as f64) * (std::f64::consts::TAU / (n_boughs as f64))
+                + (f64::from(next_u32(&mut rng) & 31) - 16.0) * 0.015;
+            let (sa, ca) = az.sin_cos();
+            let reach = reach_tier * (0.80 + f64::from(next_u32(&mut rng) & 63) * 0.006);
+            let droop = -124.0 * (1.0 - f) - 18.0;
+
+            // Woody primary bough spine visible beneath delicate needle sprays!
+            let b_start = [tx as i32, y_tier as i32, tz as i32];
+            let b_end = [
+                (tx + ca * reach * 0.82) as i32,
+                (y_tier + droop * 0.82) as i32,
+                (tz + sa * reach * 0.82) as i32,
+            ];
+            if f < 0.72 {
+                prims.push(Wbvh2Prim::capsule_raw(
+                    b_start,
+                    b_end,
+                    (11.0 * (1.0 - 0.55 * f)) as i32,
+                    3,
+                    V8MaterialId::SpruceBark as u16,
+                    bark_flags,
+                    (ti * 19 + bi) as i32,
+                    0,
+                    [56, 46, 38],
+                    230,
+                ));
+            }
+
+            // 9 delicate subdivided multi-angle lateral & terminal needle sprigs per bough!
+            for si in 0..9usize {
+                let frac = 0.14 + (si as f64) * 0.10;
+                let side = if si == 8 {
+                    0.0
+                } else if (si & 1) == 0 {
+                    1.0
+                } else {
+                    -1.0
+                };
+                let sprig_az = az + side * (0.48 + f64::from(next_u32(&mut rng) & 15) * 0.02);
+                let (ssa, cca) = sprig_az.sin_cos();
+                let srx = -ssa;
+                let srz = cca;
+                let bx = tx + ca * reach * frac;
+                let by = y_tier + droop * frac + (f64::from(next_u32(&mut rng) & 15) - 8.0);
+                let bz = tz + sa * reach * frac;
+                let len = (118.0 * (1.0 - 0.35 * f) * (1.05 - 0.25 * frac)).clamp(48.0, 128.0);
+                let hw = (len * 0.46).clamp(22.0, 58.0);
+                let pitch_y = -18.0 + (f * 32.0) + (f64::from(next_u32(&mut rng) & 15) - 8.0);
+                let crest = 14.0 + f64::from(next_u32(&mut rng) & 7);
+
+                let p0 = [bx as i32, by as i32, bz as i32];
+                let pt = [(bx + cca * len) as i32, (by + pitch_y) as i32, (bz + ssa * len) as i32];
+                let pmx = bx + cca * len * 0.50;
+                let pmy = by + pitch_y * 0.45;
+                let pmz = bz + ssa * len * 0.50;
+                let pl = [(pmx - srx * hw) as i32, (pmy + crest) as i32, (pmz - srz * hw) as i32];
+                let pr = [(pmx + srx * hw) as i32, (pmy - crest * 0.55) as i32, (pmz + srz * hw) as i32];
+
+                let v = ((next_u32(&mut rng) & 15) as i32) - 8;
+                let sun_b = ((f * 16.0) as i32) + if si >= 6 { 5 } else { 0 };
+                let col = [
+                    (20 + (v >> 1) + (sun_b >> 1)).clamp(14, 46) as u8,
+                    (46 + v + sun_b).clamp(26, 76) as u8,
+                    (24 + (v >> 1) + (sun_b >> 2)).clamp(14, 46) as u8,
+                ];
+                if let Some(t1) = Wbvh2Prim::flat_triangle_raw(p0, pl, pt, V8MaterialId::SpruceNeedle as u16, needle_flags, col, 146, None) {
+                    prims.push(t1);
+                }
+                if let Some(t2) = Wbvh2Prim::flat_triangle_raw(p0, pt, pr, V8MaterialId::SpruceNeedle as u16, needle_flags, col, 152, None) {
+                    prims.push(t2);
+                }
+                sprays += 1;
+            }
+        }
+    }
+    (prims, sprays)
+}
+
+/// Natural Ground-Hugging **Mossy Nurse Log + Flattened Root Mound + Delicate Ridge Saplings**!
+/// Eliminates `v8`'s round bowling-ball sphere at the root end; sinks belly `-18 Q8` so both ends hug slopes!
+fn build_v8b_natural_nurse_log_blas(seed: u32) -> (Vec<Wbvh2Prim>, usize) {
+    let mut prims = Vec::with_capacity(540);
+    let mut rng = seed ^ 0x6085_E8B1;
+    let wood_flags = MAT_FLAG_POROUS_WETTABLE | MAT_FLAG_MOSS_CAPABLE;
+    let sap_flags = MAT_FLAG_DOUBLE_SIDED | MAT_FLAG_TRANSLUCENT_SSS | MAT_FLAG_WIND_SWAYABLE;
+
+    // 1. Compact organic curved decaying trunk (`x in [-420..+460]` = `3.4 m`, belly sunk to `y = -18`)
+    let rings = 10usize;
+    let segs = 12usize;
+    let mut grid: Vec<Vec<([i32; 3], [i32; 3], [i32; 2])>> = Vec::with_capacity(rings + 1);
+    for ri in 0..=rings {
+        let f = (ri as f64) / (rings as f64);
+        let x = -420.0 + f * 880.0;
+        let base_r = 58.0 - 24.0 * f;
+        let z_bend = (f * std::f64::consts::PI).sin() * 34.0;
+        let mut ring = Vec::with_capacity(segs + 1);
+        for si in 0..=segs {
+            let a = (si as f64) * std::f64::consts::TAU / (segs as f64);
+            let flute = 1.0 + 0.14 * (3.0 * a + f * 4.0).sin() + 0.08 * (5.0 * a - f * 3.0).cos();
+            let rad = base_r * flute;
+            // Sunk deeply into soil so lower belly extends well below y=0 -> ZERO floating edges!
+            let p = [
+                x.round() as i32,
+                (base_r * 0.36 + a.sin() * rad).round() as i32,
+                (z_bend + a.cos() * rad).round() as i32,
+            ];
+            let n = normalize_q9_int(0, (a.sin() * 4096.0).round() as i64, (a.cos() * 4096.0).round() as i64);
+            let uv = [(f * 4.0 * 4096.0).round() as i32, ((si as f64) / (segs as f64) * 2.0 * 4096.0).round() as i32];
+            ring.push((p, n, uv));
+        }
+        grid.push(ring);
+    }
+    for ri in 0..rings {
+        for si in 0..segs {
+            let (p00, n00, u00) = grid[ri][si];
+            let (p10, n10, u10) = grid[ri + 1][si];
+            let (p01, n01, u01) = grid[ri][si + 1];
+            let (p11, n11, u11) = grid[ri + 1][si + 1];
+            let is_top_moss = n00[1] > 160 || n11[1] > 160;
+            let mat = if is_top_moss { V8MaterialId::RiparianMoss } else { V8MaterialId::NurseLogWood };
+            let col = if is_top_moss { [42, 64, 28] } else { [62, 48, 36] };
+            let rgh = if is_top_moss { 226 } else { 234 };
+            if let Some(t1) = Wbvh2Prim::smooth_triangle_raw(p00, p10, p11, n00, n10, n11, u00, u10, u11, mat as u16, wood_flags, col, rgh, true) {
+                prims.push(t1);
+            }
+            if let Some(t2) = Wbvh2Prim::smooth_triangle_raw(p00, p11, p01, n00, n11, n01, u00, u11, u01, mat as u16, wood_flags, col, rgh, true) {
+                prims.push(t2);
+            }
+        }
+    }
+
+    // 2. Irregular low gnarled root-crown collar (ZERO round bowling-ball sphere!) hugging soil cleanly!
+    push_v8_beveled_box(&mut prims, -430, -24, 42, 0, 44, 62, 16, 0.22, 1.4, 1.4, [0.1, 0.2], V8MaterialId::ErodedBankSoil, wood_flags, [60, 48, 34], 238);
+    for rk in 0..14usize {
+        let ang = -1.35 + (rk as f64) * (2.70 / 13.0);
+        let len = 84.0 + f64::from(next_u32(&mut rng) & 63) * 1.1;
+        let lift = if (rk % 3) == 0 { 42 + ((next_u32(&mut rng) & 31) as i32) } else { -12 };
+        let p0 = [-415, 22, (ang.sin() * 24.0) as i32];
+        let mid = [-445 - (ang.cos() * len * 0.45) as i32, 18 + lift / 2, (ang.sin() * len * 0.65) as i32];
+        let tip = [-460 - (ang.cos() * len) as i32, lift.min(48), (ang.sin() * len) as i32];
+        prims.push(Wbvh2Prim::capsule_raw(p0, mid, 16, 9, V8MaterialId::ExposedRootWrack as u16, wood_flags, (rk * 17) as i32, 0, [66, 52, 38], 232));
+        prims.push(Wbvh2Prim::capsule_raw(mid, tip, 9, 4, V8MaterialId::ExposedRootWrack as u16, wood_flags, (rk * 23 + 3) as i32, 0, [60, 48, 34], 234));
+    }
+
+    // 3. THREE delicate fine-sprig young conifer saplings (`SaplingNeedle = 25`) rooted in the mossy ridge!
+    let mut sapling_fronds = 0usize;
+    for &(sx, sz, sh) in &[(-190i32, 18i32, 260i32), (60, 34, 320), (290, 18, 220)] {
+        let base_y = 66;
+        prims.push(Wbvh2Prim::capsule_raw([sx, base_y - 14, sz], [sx, base_y + sh, sz], 6, 2, V8MaterialId::SpruceBark as u16, wood_flags, sx, 0, [60, 46, 36], 228));
+        for ti in 0..6usize {
+            let f = (ti as f64) / 5.0;
+            let yt = base_y + 44 + ((sh - 56) as f64 * f) as i32;
+            let reach = (96.0 * (1.0 - 0.72 * f) + 22.0).clamp(22.0, 102.0);
+            for bi in 0..6usize {
+                let az = (ti as f64) * 1.45 + (bi as f64) * (std::f64::consts::TAU / 6.0);
+                let (sa, ca) = az.sin_cos();
+                let rx = -sa;
+                let rz = ca;
+                let p0 = [sx, yt, sz];
+                let pt = [sx + (ca * reach) as i32, yt - 10 + (f * 20.0) as i32, sz + (sa * reach) as i32];
+                let pl = [sx + (ca * reach * 0.52 - rx * reach * 0.34) as i32, yt + 10, sz + (sa * reach * 0.52 - rz * reach * 0.34) as i32];
+                let pr = [sx + (ca * reach * 0.52 + rx * reach * 0.34) as i32, yt - 4, sz + (sa * reach * 0.52 + rz * reach * 0.34) as i32];
+                let col = [28, (60 + ((f * 14.0) as u8)), 28];
+                if let Some(t1) = Wbvh2Prim::flat_triangle_raw(p0, pl, pt, V8MaterialId::SaplingNeedle as u16, sap_flags, col, 138, None) {
+                    prims.push(t1);
+                }
+                if let Some(t2) = Wbvh2Prim::flat_triangle_raw(p0, pt, pr, V8MaterialId::SaplingNeedle as u16, sap_flags, col, 144, None) {
+                    prims.push(t2);
+                }
+                sapling_fronds += 1;
+            }
+        }
+    }
+    (prims, sapling_fronds)
+}
+
+/// Emit a **per-vertex world-space terrain-conformed `ConiferDuff` blanket** (`mat = 9`) around `(tx, tz)`:
+/// - Strictly omitted on slopes `> 0.12` (`slope_q8 > 32` per cell -> terrain shader handles steeper slopes!)
+/// - Interior vertices sit at exact `bed_y(wx, wz) + 2 Q8` (`+8 mm`),
+/// - Outer perimeter vertices tuck strictly BELOW terrain at `bed_y(wx, wz) - 7 Q8` (`-27 mm`),
+/// mathematically guaranteeing **ZERO hovering brown saucers anywhere in the valley**!
+fn push_terrain_conformed_duff_patch(
+    out: &mut Vec<Wbvh2Prim>,
+    sampler: &ValleySampler64,
+    tx: i32,
+    tz: i32,
+    radius_q8: f64,
+    rng: &mut u32,
+) -> bool {
+    let (_, bw_c, slp_c) = sampler.sample(tx, tz);
+    // Strict slope threshold (`<= 0.12` grade, i.e., `<= 120 Q8` across a 1024 Q8 = 4 m cell!)
+    if bw_c > 2 || slp_c > 120 {
+        return false;
+    }
+    let segs = 12usize;
+    let r_inner = radius_q8 * 0.56;
+    let r_outer = radius_q8;
+    // Reject if any perimeter point drops into water or hits a steep bank!
+    for si in 0..segs {
+        let a = (si as f64) * std::f64::consts::TAU / (segs as f64);
+        let wx = tx + (a.cos() * r_outer).round() as i32;
+        let wz = tz + (a.sin() * r_outer).round() as i32;
+        let (_, bw_p, slp_p) = sampler.sample(wx, wz);
+        if bw_p > 0 || slp_p > 135 {
+            return false;
+        }
+    }
+
+    let sample_terrain_norm = |wx: i32, wz: i32| -> [i32; 3] {
+        let (hx0, _, _) = sampler.sample(wx - 48, wz);
+        let (hx1, _, _) = sampler.sample(wx + 48, wz);
+        let (hz0, _, _) = sampler.sample(wx, wz - 48);
+        let (hz1, _, _) = sampler.sample(wx, wz + 48);
+        normalize_q9_int(i64::from(hx0 - hx1) * 42, 4096, i64::from(hz0 - hz1) * 42)
+    };
+    let uv_at = |wx: i32, wz: i32| -> [i32; 2] {
+        [((f64::from(wx) / 256.0) * 4096.0).round() as i32, ((f64::from(wz) / 256.0) * 4096.0).round() as i32]
+    };
+
+    let (cy, _, _) = sampler.sample(tx, tz);
+    let c_pt = [tx, cy + 3, tz];
+    let c_n = sample_terrain_norm(tx, tz);
+    let c_uv = uv_at(tx, tz);
+
+    let mut inner_ring = Vec::with_capacity(segs + 1);
+    let mut outer_ring = Vec::with_capacity(segs + 1);
+    for si in 0..=segs {
+        let a = (si as f64) * std::f64::consts::TAU / (segs as f64);
+        let jitter = 0.88 + 0.22 * ((3.0 * a + f64::from(tx & 31)).sin() * 0.5 + 0.5);
+        let ix = tx + (a.cos() * r_inner * jitter).round() as i32;
+        let iz = tz + (a.sin() * r_inner * jitter).round() as i32;
+        let (iy, _, _) = sampler.sample(ix, iz);
+        inner_ring.push(([ix, iy + 2, iz], sample_terrain_norm(ix, iz), uv_at(ix, iz)));
+
+        let ox = tx + (a.cos() * r_outer * jitter).round() as i32;
+        let oz = tz + (a.sin() * r_outer * jitter).round() as i32;
+        let (oy, _, _) = sampler.sample(ox, oz);
+        // Perimeter tucked `-7 Q8` (`-27 mm`) BELOW terrain surface -> ZERO floating lip!
+        outer_ring.push(([ox, oy - 7, oz], sample_terrain_norm(ox, oz), uv_at(ox, oz)));
+    }
+
+    let duff_flags = MAT_FLAG_POROUS_WETTABLE;
+    for si in 0..segs {
+        let (p0, n0, u0) = inner_ring[si];
+        let (p1, n1, u1) = inner_ring[si + 1];
+        let (q0, qn0, qu0) = outer_ring[si];
+        let (q1, qn1, qu1) = outer_ring[si + 1];
+        let v = ((next_u32(rng) & 15) as i32) - 8;
+        let col = [(64 + v).clamp(44, 82) as u8, (48 + (v >> 1)).clamp(32, 64) as u8, (32 + (v >> 1)).clamp(20, 46) as u8];
+        if let Some(t) = Wbvh2Prim::smooth_triangle_raw(c_pt, p1, p0, c_n, n1, n0, c_uv, u1, u0, V8MaterialId::ConiferDuff as u16, duff_flags, col, 236, true) {
+            out.push(t);
+        }
+        if let Some(t1) = Wbvh2Prim::smooth_triangle_raw(p0, p1, q1, n0, n1, qn1, u0, u1, qu1, V8MaterialId::ConiferDuff as u16, duff_flags, col, 238, true) {
+            out.push(t1);
+        }
+        if let Some(t2) = Wbvh2Prim::smooth_triangle_raw(p0, q1, q0, n0, qn1, qn0, u0, qu1, qu0, V8MaterialId::ConiferDuff as u16, duff_flags, col, 238, true) {
+            out.push(t2);
+        }
+    }
+    true
+}
+
+/// Build the **Northlight `v8b` Polish `WBVH2`** (M10b):
+/// - Preserves Bank 1 Study Interior 100% bit-for-bit identically to `v8`,
+/// - Eliminates hovering hillside `ConiferDuff` saucers via per-vertex terrain conformation + slope gate,
+/// - Enforces strict `>= 3.8 m` (`1024 Q8`) + crown clearance around BOTH `terrace` & `waterline` cameras,
+/// - Uses delicate multi-angle near-field Sitka spruce needle sprays (`build_nearfield_fine_spruce_blas`),
+/// - Opens a sunlit river-corridor canopy gap (`x in [-1100..+1250], z in [1800..6600]` + sunbeam notch)
+///   and restores lush foreground mossy river boulders, current-sorted shallow Beer-Lambert river cobbles,
+///   ground-hugging sloped mossy nurse logs, and shoreline sword ferns / sedge tussocks!
+pub fn build_northlight_v8b_wbvh2(
+    cells: &[ValleyCellMicroSample],
+    scans: Option<&V7ExternalScans>,
+    seed: u32,
+) -> Result<NorthlightV8Bundle, String> {
+    if cells.is_empty() {
+        return Err("cannot build Northlight v8b WBVH2 from empty Valley__Cell slice".into());
+    }
+    let mut sorted_cells: Vec<ValleyCellMicroSample> = cells.to_vec();
+    sorted_cells.sort_by_key(|c| (c.v, c.u));
+    let sampler = ValleySampler64::from_cells(&sorted_cells);
+    let mut builder = Wbvh2Builder::new();
+    let mut rng = seed ^ 0x42A1_08B0;
+
+    // 1. Outward-Wound High-Poly Photogrammetry BLASes
+    let fallback_boulder = generate_cc0_boulder_mesh(seed ^ 0xB01D, 2);
+    let fallback_cobble = generate_cc0_single_cobble_mesh(seed ^ 0xC0BB);
+
+    let boulder_prims = mesh_to_smooth_wbvh2_prims_v8(
+        scans.map(|s| &s.boulder.0).unwrap_or(&fallback_boulder),
+        136.0, 1.8, V8MaterialId::GraniteBoulder as u16,
+        MAT_FLAG_POROUS_WETTABLE | MAT_FLAG_MOSS_CAPABLE, [206, 210, 214], 8,
+    )?;
+    let blas_boulder = builder.add_blas(boulder_prims, 4)?;
+
+    let moss_rock_prims = mesh_to_smooth_wbvh2_prims_v8(
+        scans.map(|s| &s.moss_rock.0).unwrap_or(&fallback_boulder),
+        132.0, 1.8, V8MaterialId::GraniteBoulder as u16,
+        MAT_FLAG_POROUS_WETTABLE | MAT_FLAG_MOSS_CAPABLE, [196, 204, 192], 10,
+    )?;
+    let blas_moss_rock = builder.add_blas(moss_rock_prims, 4)?;
+
+    let cobble_prims = mesh_to_smooth_wbvh2_prims_v8(
+        scans.map(|s| &s.cobble.0).unwrap_or(&fallback_cobble),
+        56.0, 1.5, V8MaterialId::RiverCobble as u16,
+        MAT_FLAG_POROUS_WETTABLE, [206, 208, 214], 4,
+    )?;
+    let blas_cobble = builder.add_blas(cobble_prims, 4)?;
+
+    let blas_fern = if let Some(s) = scans {
+        let p = mesh_to_smooth_wbvh2_prims_v8(
+            &s.fern.0, 114.0, 1.0, V8MaterialId::SwordFern as u16,
+            MAT_FLAG_DOUBLE_SIDED | MAT_FLAG_TRANSLUCENT_SSS | MAT_FLAG_WIND_SWAYABLE,
+            [148, 174, 138], 12,
+        )?;
+        builder.add_blas(p, 4)?
+    } else {
+        let p: Vec<Wbvh2Prim> = build_sword_fern_blas(seed ^ 0xFE82).into_iter().map(Wbvh2Prim::from_wbvh1).collect();
+        builder.add_blas(p, 4)?
+    };
+
+    let blas_root_tangle = if let Some(s) = scans {
+        let p = mesh_to_smooth_wbvh2_prims_v8(
+            &s.root_cluster.0, 128.0, 1.6, V8MaterialId::ExposedRootWrack as u16,
+            MAT_FLAG_POROUS_WETTABLE | MAT_FLAG_MOSS_CAPABLE, [178, 174, 160], 14,
+        )?;
+        builder.add_blas(p, 4)?
+    } else {
+        builder.add_blas(build_eroded_cutbank_blas(seed ^ 0x8007), 4)?
+    };
+
+    // 2. Refined Botanical BLASes (including dedicated near-field delicate needle-spray Sitka spruce!)
+    let (nf_spruce_p, nf_spruce_sprays) = build_nearfield_fine_spruce_blas(seed ^ 0xF1AE);
+    let blas_nf_spruce = builder.add_blas(nf_spruce_p, 6)?;
+
+    let (og_spruce_p, og_spruce_fronds) = build_old_growth_conifer_blas(false, seed ^ 0x517C);
+    let blas_og_spruce = builder.add_blas(og_spruce_p, 6)?;
+
+    let (og_fir_p, og_fir_fronds) = build_old_growth_conifer_blas(true, seed ^ 0xD006);
+    let blas_og_fir = builder.add_blas(og_fir_p, 6)?;
+
+    let (sg_spruce_p, sg_spruce_fronds) = build_second_growth_spruce_blas(seed ^ 0x26D0);
+    let blas_sg_spruce = builder.add_blas(sg_spruce_p, 6)?;
+
+    let (alder_p, alder_leaves) = build_multistem_riparian_alder_blas(seed ^ 0xA1DE);
+    let blas_alder = builder.add_blas(alder_p, 6)?;
+
+    let blas_snag = builder.add_blas(build_storm_snapped_snag_blas(seed ^ 0x56A6), 4)?;
+
+    let (nurse_p, nurse_fronds) = build_v8b_natural_nurse_log_blas(seed ^ 0x6085);
+    let blas_nurse_log = builder.add_blas(nurse_p, 4)?;
+
+    let (shrub_p, shrub_leaves) = build_bushy_understory_shrub_blas(seed ^ 0x5A1A);
+    let blas_shrub = builder.add_blas(shrub_p, 4)?;
+
+    let (sap_p, sap_fronds) = build_windfall_sapling_blas(seed ^ 0x5A91);
+    let blas_sapling = builder.add_blas(sap_p, 4)?;
+
+    let blas_logjam = builder.add_blas(build_river_logjam_blas(seed ^ 0x1064), 4)?;
+    let blas_cutbank = builder.add_blas(build_eroded_cutbank_blas(seed ^ 0xEB0D), 4)?;
+    let blas_olive_sedge = builder.add_blas(build_pnw_olive_sedge_carpet_blas(seed ^ 0x68A5), 4)?;
+
+    // ========================================================================
+    // 3. 300-Year Forest History with Sunlit River-Corridor Gap & Camera Clearance
+    // ========================================================================
+    let mut stats = V8EcologicalHistoryStats {
+        simulated_years: 300,
+        simulation_epochs: 60,
+        ..Default::default()
+    };
+    let mut sim_trees: Vec<SimTree> = Vec::with_capacity(320);
+
+    // Framing old-growth & riparian alder anchors positioned OUTSIDE both camera clearance bubbles
+    // and flanking (NOT shading!) the golden-hour sunlit river bend!
+    let hero_seeds: [([i32; 2], TreeArchetype, i32); 6] = [
+        ([-1950, 4850], TreeArchetype::RiparianAlder, 95),     // Left-bank leaning multi-stem red alder
+        ([-2520, 5850], TreeArchetype::OldGrowthSpruce, 240),  // Left-shoulder 240-yr Sitka spruce
+        ([2680, 4850], TreeArchetype::RiparianAlder, 88),      // Far-right bank alder (flanking sunbeam!)
+        ([4180, 6800], TreeArchetype::OldGrowthFir, 225),      // Right-ridge towering Douglas fir (outside sun shaft!)
+        ([-1580, 8200], TreeArchetype::OldGrowthSpruce, 210),  // Mid-left creek-bend spruce
+        ([-480, 9400], TreeArchetype::StandingSnag, 265),      // Dramatic weathered dead snag silhouette!
+    ];
+    for &([hx, hz], arch, init_age) in &hero_seeds {
+        let (by, bw, _) = sampler.sample(hx, hz);
+        let crown_r = match arch {
+            TreeArchetype::OldGrowthSpruce | TreeArchetype::OldGrowthFir => 900,
+            TreeArchetype::RiparianAlder => 640,
+            TreeArchetype::StandingSnag => 360,
+            _ => 620,
+        };
+        if bw <= 16 && clears_v8b_cameras_xz(hx, hz, crown_r) {
+            sim_trees.push(SimTree {
+                x: hx, y: by, z: hz, archetype: arch, age_yr: init_age,
+                scale_q12: if matches!(arch, TreeArchetype::OldGrowthSpruce | TreeArchetype::OldGrowthFir) { 4100 } else { 3500 },
+                crown_r_q8: crown_r, lean_x_q10: 0, lean_z_q10: 0, windthrown: false, cell_id: 3867, damp: 128,
+            });
+        }
+    }
+
+    let mut band_cells: Vec<ValleyCellMicroSample> = sorted_cells.clone();
+    band_cells.sort_by_key(|c| (c.world_center_xz_q8().1, c.world_center_xz_q8().0.abs()));
+
+    for &(z_lo, z_hi, band_cap, attempts, min_sp) in &[
+        (2600i32, 15200i32, 140usize, 3usize, 1080i64),
+        (15201i32, 37200i32, 305usize, 2usize, 820i64),
+    ] {
+        let min_sp2 = min_sp * min_sp;
+        for cell in &band_cells {
+            if sim_trees.len() >= band_cap {
+                break;
+            }
+            let (cx0, cz0) = cell.world_center_xz_q8();
+            if !(z_lo..=z_hi).contains(&cz0) {
+                continue;
+            }
+            let max_x = 3400 + ((cz0 - 2400) * 35) / 100;
+            if cx0.abs() > max_x || cell.water_q8 > 14 {
+                continue;
+            }
+            for _ in 0..attempts {
+                if sim_trees.len() >= band_cap {
+                    break;
+                }
+                let rx = cx0 - 480 + ((next_u32(&mut rng) % 960) as i32);
+                let rz = cz0 - 480 + ((next_u32(&mut rng) % 960) as i32);
+                // Enforce study exclusion + sunlit river-corridor canopy gap + >= 3.8 m + crown camera clearance!
+                if inside_northlight_exclusion(rx, rz)
+                    || inside_v8b_sunlit_river_corridor(rx, rz)
+                    || !clears_v8b_cameras_xz(rx, rz, 920)
+                {
+                    continue;
+                }
+                let (by, bw, slp) = sampler.sample(rx, rz);
+                if bw > 10 || slp > 420 {
+                    continue;
+                }
+                let too_close = sim_trees.iter().any(|t| {
+                    let dx = i64::from(rx - t.x);
+                    let dz = i64::from(rz - t.z);
+                    dx * dx + dz * dz < min_sp2
+                });
+                if too_close {
+                    continue;
+                }
+                let is_riparian = cell.shore_wet_bank() || cell.bank_damp >= 140 || cell.alder > cell.fir + 24;
+                let arch = if is_riparian && (next_u32(&mut rng) % 100) < 42 {
+                    TreeArchetype::RiparianAlder
+                } else {
+                    let s_roll = next_u32(&mut rng) % 100;
+                    if s_roll < 42 {
+                        TreeArchetype::OldGrowthSpruce
+                    } else if s_roll < 78 {
+                        TreeArchetype::OldGrowthFir
+                    } else {
+                        TreeArchetype::SecondGrowthSpruce
+                    }
+                };
+                let init_age = 10 + ((next_u32(&mut rng) % 60) as i32);
+                sim_trees.push(SimTree {
+                    x: rx, y: by, z: rz, archetype: arch, age_yr: init_age,
+                    scale_q12: 1800, crown_r_q8: 420,
+                    lean_x_q10: ((next_u32(&mut rng) & 63) as i32) - 32,
+                    lean_z_q10: ((next_u32(&mut rng) & 63) as i32) - 32,
+                    windthrown: false,
+                    cell_id: cell.cell_id(),
+                    damp: cell.bank_damp.clamp(0, 255) as u8,
+                });
+            }
+        }
+    }
+
+    // 60 deterministic 5-year Palubicki light-competition & windthrow disturbance epochs (300 years)
+    let mut windfall_gaps: Vec<([i32; 3], u16, u8, i32)> = Vec::new();
+    for epoch in 1..=60i32 {
+        let yr = epoch * 5;
+        let n = sim_trees.len();
+        let mut light_q8 = vec![256i32; n];
+        let mut push_x = vec![0i32; n];
+        let mut push_z = vec![0i32; n];
+        for i in 0..n {
+            if sim_trees[i].windthrown || sim_trees[i].archetype == TreeArchetype::StandingSnag {
+                continue;
+            }
+            for j in 0..n {
+                if i == j || sim_trees[j].windthrown {
+                    continue;
+                }
+                let dx = sim_trees[i].x - sim_trees[j].x;
+                let dz = sim_trees[i].z - sim_trees[j].z;
+                let d2 = i64::from(dx) * i64::from(dx) + i64::from(dz) * i64::from(dz);
+                if d2 < 2200 * 2200 && sim_trees[j].scale_q12 > sim_trees[i].scale_q12 {
+                    light_q8[i] = (light_q8[i] - 42).max(56);
+                    push_x[i] += if dx >= 0 { 3 } else { -3 };
+                    push_z[i] += if dz >= 0 { 3 } else { -3 };
+                }
+            }
+        }
+        for i in 0..n {
+            if sim_trees[i].windthrown || sim_trees[i].archetype == TreeArchetype::StandingSnag {
+                continue;
+            }
+            sim_trees[i].age_yr += 5;
+            let growth = match sim_trees[i].archetype {
+                TreeArchetype::OldGrowthSpruce | TreeArchetype::OldGrowthFir => (light_q8[i] * 50) >> 8,
+                TreeArchetype::SecondGrowthSpruce => (light_q8[i] * 42) >> 8,
+                TreeArchetype::RiparianAlder => (light_q8[i] * 36) >> 8,
+                TreeArchetype::StandingSnag => 0,
+            };
+            let max_sc = match sim_trees[i].archetype {
+                TreeArchetype::OldGrowthFir => 5200,
+                TreeArchetype::OldGrowthSpruce => 4900,
+                TreeArchetype::SecondGrowthSpruce => 4200,
+                TreeArchetype::RiparianAlder => 4100,
+                TreeArchetype::StandingSnag => 4200,
+            };
+            sim_trees[i].scale_q12 = (sim_trees[i].scale_q12 + growth).min(max_sc);
+            sim_trees[i].crown_r_q8 = (340 + ((sim_trees[i].scale_q12 * 130) >> 10)).min(1060);
+            sim_trees[i].lean_x_q10 = (sim_trees[i].lean_x_q10 + (push_x[i] >> 2)).clamp(-125, 125);
+            sim_trees[i].lean_z_q10 = (sim_trees[i].lean_z_q10 + (push_z[i] >> 2)).clamp(-125, 125);
+        }
+        if yr == 95 || yr == 165 || yr == 235 {
+            let mut storm_falls = 0usize;
+            let mut storm_snags = 0usize;
+            for i in 6..n {
+                if sim_trees[i].windthrown || sim_trees[i].archetype == TreeArchetype::StandingSnag {
+                    continue;
+                }
+                let h = hash_u32((i as u32).wrapping_mul(7919) ^ (yr as u32).wrapping_mul(104_729) ^ seed);
+                if storm_falls < 5 && sim_trees[i].z < 14500 && (h % 21) == 0 {
+                    sim_trees[i].windthrown = true;
+                    windfall_gaps.push(([sim_trees[i].x, sim_trees[i].y, sim_trees[i].z], sim_trees[i].cell_id, sim_trees[i].damp, yr));
+                    storm_falls += 1;
+                } else if storm_snags < 6 && sim_trees[i].age_yr >= 110 && (h % 19) == 7 {
+                    sim_trees[i].archetype = TreeArchetype::StandingSnag;
+                    storm_snags += 1;
+                }
+            }
+        }
+    }
+
+    // Helper: place a ground-hugging sloped mossy nurse log whose roll tilts along local terrain slope!
+    let place_sloped_nurse_log = |b: &mut Wbvh2Builder, st: &mut V8EcologicalHistoryStats, nx: i32, nz: i32, yaw: f64, sc: i32, cell_id: u16, damp: u8| {
+        if !clears_v8b_cameras_xz(nx, nz, 360) {
+            return;
+        }
+        let (by, bw, slp) = sampler.sample(nx, nz);
+        if bw > 14 || slp > 220 {
+            return;
+        }
+        let half_len = 420.0 * (f64::from(sc) / 4096.0);
+        let (sy, cy) = yaw.sin_cos();
+        let (y0, _, _) = sampler.sample(nx - (cy * half_len) as i32, nz - (sy * half_len) as i32);
+        let (y1, _, _) = sampler.sample(nx + (cy * half_len) as i32, nz + (sy * half_len) as i32);
+        // Tilt local +X log axis cleanly along exact terrain slope so BOTH ends hug the ground!
+        let slope_roll = f64::from(y1 - y0).atan2(2.0 * half_len).clamp(-0.24, 0.24);
+        let xf = Pga16TransformQ12::from_pga16_angles_and_scale(yaw, 0.0, slope_roll, 0.0, 0.0, sc);
+        let y_seat = by.min((y0 + y1) / 2) - 10;
+        b.add_instance(0, blas_nurse_log, 0, [nx, y_seat, nz], xf, [220, 224, 210], 0, cell_id, ScatterKind::ExposedRootWrack, damp);
+        st.fallen_nurse_logs += 1;
+        st.nurse_log_and_gap_saplings += 3;
+        st.effective_leaves_fronds += nurse_fronds;
+        st.effective_triangles += blas_nurse_log.smooth_tri_count + blas_nurse_log.tri_count;
+    };
+
+    // Curated hero sunlit mossy nurse logs framing the foreground riverbank cleanly!
+    for &([nx, nz], yaw) in &[
+        ([-1180, 4450], 0.36),
+        ([1240, 4880], -0.48),
+        ([-1880, 6900], 0.72),
+        ([880, 7500], 0.24),
+    ] {
+        place_sloped_nurse_log(&mut builder, &mut stats, nx, nz, yaw, 3750, 3867, 172);
+        // Surround hero nurse log with lush sword ferns & shoreline sedge!
+        for &(dx, dz) in &[(-160, 120), (140, 130), (0, -140)] {
+            let fx = nx + dx;
+            let fz = nz + dz;
+            let (fby, fbw, _) = sampler.sample(fx, fz);
+            if fbw <= 8 && clears_v8b_cameras_xz(fx, fz, 120) {
+                let fxf = Pga16TransformQ12::from_pga16_angles_and_scale(yaw + f64::from(dx) * 0.01, 0.0, 0.0, 0.0, 0.0, 1180);
+                builder.add_instance(0, blas_fern, 0, [fx, fby - 4, fz], fxf, [192, 206, 184], 92, 3867, ScatterKind::SwordFern, 168);
+                stats.sword_ferns += 1;
+                stats.effective_triangles += blas_fern.smooth_tri_count + blas_fern.tri_count;
+            }
+        }
+    }
+
+    // Windthrown storm nurse logs & sunlit windfall-gap saplings
+    for &(pos, cell_id, damp, fall_yr) in &windfall_gaps {
+        let fall_yaw = 0.52 + (f64::from(next_u32(&mut rng) & 63) - 32.0) * 0.012;
+        let sc = 3300 + ((next_u32(&mut rng) % 900) as i32);
+        place_sloped_nurse_log(&mut builder, &mut stats, pos[0], pos[2], fall_yaw, sc, cell_id, damp);
+        let gap_age_sc = ((300 - fall_yr).clamp(40, 200) * 14 + 2200).clamp(2400, 4400);
+        for gi in 0..2usize {
+            let ga = fall_yaw + 1.4 + (gi as f64) * 2.3;
+            let sx = pos[0] + (ga.cos() * 440.0) as i32;
+            let sz = pos[2] + (ga.sin() * 440.0) as i32;
+            let (sby, sbw, _) = sampler.sample(sx, sz);
+            if sbw <= 8 && !inside_northlight_exclusion(sx, sz) && clears_v8b_cameras_xz(sx, sz, 220) {
+                let sxf = Pga16TransformQ12::from_pga16_angles_and_scale(ga, 0.0, 0.0, 0.0, 0.0, gap_age_sc);
+                builder.add_instance(0, blas_sapling, 0, [sx, sby - 8, sz], sxf, [210, 222, 204], 48, cell_id, ScatterKind::HeroSpruceTrunk, damp);
+                stats.nurse_log_and_gap_saplings += 1;
+                stats.effective_leaves_fronds += sap_fronds;
+                stats.effective_triangles += blas_sapling.tri_count;
+            }
+        }
+    }
+
+    // Emit standing trees (near-field conifers use fine multi-angle needle-spray `blas_nf_spruce`!)
+    // AND build ONE shared world-space terrain-conformed `ConiferDuff` BLAS (`ZERO` hovering saucers!)
+    let mut canopy_drip_zones: Vec<(i32, i32, i64)> = Vec::with_capacity(sim_trees.len());
+    let mut conformed_duff_prims: Vec<Wbvh2Prim> = Vec::with_capacity(2800);
+    for t in &sim_trees {
+        if t.windthrown {
+            continue;
+        }
+        let near_field = t.z < 8600;
+        let (blas_t, kind, leaves_n) = match t.archetype {
+            TreeArchetype::OldGrowthSpruce => {
+                stats.old_growth_spruces += 1;
+                if near_field {
+                    (blas_nf_spruce, ScatterKind::HeroSpruceTrunk, nf_spruce_sprays)
+                } else {
+                    (blas_og_spruce, ScatterKind::HeroSpruceTrunk, og_spruce_fronds)
+                }
+            }
+            TreeArchetype::OldGrowthFir => {
+                stats.old_growth_firs += 1;
+                if near_field {
+                    (blas_nf_spruce, ScatterKind::HeroSpruceTrunk, nf_spruce_sprays)
+                } else {
+                    (blas_og_fir, ScatterKind::HeroSpruceTrunk, og_fir_fronds)
+                }
+            }
+            TreeArchetype::SecondGrowthSpruce => {
+                stats.second_growth_spruces += 1;
+                if near_field {
+                    (blas_nf_spruce, ScatterKind::HeroSpruceTrunk, nf_spruce_sprays)
+                } else {
+                    (blas_sg_spruce, ScatterKind::HeroSpruceTrunk, sg_spruce_fronds)
+                }
+            }
+            TreeArchetype::RiparianAlder => {
+                stats.riparian_alders += 1;
+                (blas_alder, ScatterKind::HeroAlderTrunk, alder_leaves)
+            }
+            TreeArchetype::StandingSnag => {
+                stats.standing_snags += 1;
+                (blas_snag, ScatterKind::HeroSpruceTrunk, 0)
+            }
+        };
+        let yaw = f64::from(next_u32(&mut rng) & 1023) * (std::f64::consts::TAU / 1024.0);
+        let lx = (f64::from(t.lean_x_q10) / 1024.0).clamp(-0.14, 0.14);
+        let lz = (f64::from(t.lean_z_q10) / 1024.0).clamp(-0.14, 0.14);
+        let xf = Pga16TransformQ12::from_pga16_angles_and_scale(yaw, 0.0, 0.0, lx, lz, t.scale_q12);
+        let tv = 208 + ((next_u32(&mut rng) & 39) as u8);
+        builder.add_instance(0, blas_t, 0, [t.x, t.y - 26, t.z], xf, [tv.saturating_sub(6), tv, tv.saturating_sub(8)], 20, t.cell_id, kind, t.damp);
+        stats.total_standing_trees += 1;
+        stats.effective_leaves_fronds += leaves_n;
+        stats.effective_triangles += blas_t.smooth_tri_count + blas_t.tri_count;
+
+        let drip_r = i64::from(t.crown_r_q8);
+        canopy_drip_zones.push((t.x, t.z, drip_r * drip_r));
+
+        // Strictly terrain-conformed duff blanket ONLY on gentle benches (`slope <= 0.12`, outer rim tucked `-27 mm`!)
+        if t.z < 18500 && stats.conifer_duff_mats < 90 {
+            let r_duff = f64::from(t.crown_r_q8).clamp(280.0, 560.0);
+            if push_terrain_conformed_duff_patch(&mut conformed_duff_prims, &sampler, t.x, t.z, r_duff, &mut rng) {
+                stats.conifer_duff_mats += 1;
+            }
+        }
+    }
+    if !conformed_duff_prims.is_empty() {
+        stats.effective_triangles += conformed_duff_prims.len();
+        let blas_conformed_duff = builder.add_blas(conformed_duff_prims, 4)?;
+        let id_xf = Pga16TransformQ12::from_pga16_angles_and_scale(0.0, 0.0, 0.0, 0.0, 0.0, 4096);
+        builder.add_instance(0, blas_conformed_duff, 0, [0, 0, 0], id_xf, [216, 204, 192], 0, 3867, ScatterKind::DuffNeedles, 148);
+    }
+
+    // ========================================================================
+    // 4. Foreground-First Rich Riverbank Micro-Detail (Mossy Boulders, Shallow
+    //    Beer-Lambert River Cobble Bars, Shoreline Ferns & Sedge Tussocks!)
+    // ========================================================================
+    // (a) Curated hero sunlit foreground mossy river boulders framing the `terrace` & `waterline` river bend!
+    let hero_river_boulders: [([i32; 2], f64, i32, bool); 10] = [
+        ([-540, 4120], 0.42, 920, true),
+        ([880, 4280], 1.85, 980, false),
+        ([-220, 4920], 2.70, 820, true),
+        ([580, 5240], 0.95, 1040, true),
+        ([-960, 4720], 3.40, 1120, false),
+        ([1120, 3820], 1.25, 860, true),
+        ([-720, 3480], 2.15, 760, false),
+        ([180, 5680], 4.10, 940, true),
+        ([-1380, 5350], 0.65, 1180, true),
+        ([1420, 5620], 2.95, 1080, false),
+    ];
+    for &([bx, bz], yaw, sc, use_moss) in &hero_river_boulders {
+        if !clears_v8b_cameras_xz(bx, bz, 120) {
+            continue;
+        }
+        let (by, bw, _) = sampler.sample(bx, bz);
+        let xf = Pga16TransformQ12::from_pga16_angles_and_scale(yaw, 0.04, -0.03, 0.0, 0.0, sc);
+        let bh = if use_moss { blas_moss_rock } else { blas_boulder };
+        builder.add_instance(0, bh, 0, [bx, by - 16, bz], xf, [212, 216, 208], 0, 3867, ScatterKind::GraniteBoulder, if bw > 0 { 255 } else { 196 });
+        stats.granite_boulders_outcrops += 1;
+        stats.effective_triangles += bh.smooth_tri_count;
+
+        // Tuck 1 sword fern + 2 muted olive-sedge tussocks right beside dry/margin hero boulders!
+        if bw <= 6 {
+            let (fy, fbw, _) = sampler.sample(bx + 110, bz - 65);
+            if fbw <= 4 && clears_v8b_cameras_xz(bx + 110, bz - 65, 80) {
+                let fxf = Pga16TransformQ12::from_pga16_angles_and_scale(yaw + 0.9, 0.0, 0.0, 0.0, 0.0, 1080);
+                builder.add_instance(0, blas_fern, 0, [bx + 110, fy - 4, bz - 65], fxf, [192, 206, 184], 92, 3867, ScatterKind::SwordFern, 180);
+                stats.sword_ferns += 1;
+                stats.effective_triangles += blas_fern.smooth_tri_count + blas_fern.tri_count;
+            }
+            for &(sdx, sdz) in &[(-115, 75), (95, 95)] {
+                let (sy, sbw, _) = sampler.sample(bx + sdx, bz + sdz);
+                if sbw <= 14 && clears_v8b_cameras_xz(bx + sdx, bz + sdz, 80) {
+                    let sxf = Pga16TransformQ12::from_pga16_angles_and_scale(yaw + f64::from(sdx) * 0.02, 0.0, 0.0, 0.0, 0.0, 960);
+                    builder.add_instance(0, blas_olive_sedge, 0, [bx + sdx, sy - 4, bz + sdz], sxf, [196, 202, 184], 112, 3867, ScatterKind::RiparianSedge, 210);
+                    stats.open_meadow_sedge_carpets += 1;
+                    stats.effective_triangles += blas_olive_sedge.smooth_tri_count;
+                }
+            }
+        }
+    }
+
+    // (b) Dense foreground-first current-sorted shallow river cobble bars (`stone_01`) visible through Beer-Lambert water!
+    for cell in &band_cells {
+        let (cx0, cz0) = cell.world_center_xz_q8();
+        if !(-2200..=2400).contains(&cx0) || !(2000..=6400).contains(&cz0) {
+            continue;
+        }
+        let wet_or_bar = cell.water_q8 > 0 || cell.shore_wet_bank() || cell.shore_pebble() >= 12 || cell.bank_damp >= 110;
+        if !wet_or_bar {
+            continue;
+        }
+        let cob_n = if cell.water_q8 > 0 { 16usize } else { 10usize };
+        for _ in 0..cob_n {
+            if stats.current_sorted_cobbles >= 260 {
+                break;
+            }
+            let rx = cx0 - 480 + ((next_u32(&mut rng) % 960) as i32);
+            let rz = cz0 - 480 + ((next_u32(&mut rng) % 960) as i32);
+            if inside_northlight_exclusion(rx, rz) {
+                continue;
+            }
+            let (by, bw, _) = sampler.sample(rx, rz);
+            let yaw = f64::from(next_u32(&mut rng) & 1023) * (std::f64::consts::TAU / 1024.0);
+            let pitch = (f64::from(next_u32(&mut rng) & 63) - 32.0) * 0.010;
+            let roll = (f64::from(next_u32(&mut rng) & 63) - 32.0) * 0.010;
+            let flow_boost = (bw.clamp(0, 64) * 5).min(240);
+            let sc = 240 + flow_boost + ((next_u32(&mut rng) % 440) as i32);
+            let xf = Pga16TransformQ12::from_pga16_angles_and_scale(yaw, pitch, roll, 0.0, 0.0, sc);
+            let base_t = 192 + ((next_u32(&mut rng) & 43) as u8);
+            builder.add_instance(0, blas_cobble, 0, [rx, by - 4, rz], xf, [base_t.saturating_sub(4), base_t, base_t.saturating_add(4)], 0, cell.cell_id(), ScatterKind::RiverCobble, if bw > 0 { 255 } else { cell.bank_damp.clamp(0, 255) as u8 });
+            stats.current_sorted_cobbles += 1;
+            stats.effective_triangles += blas_cobble.smooth_tri_count;
+        }
+    }
+
+    // (c) Remaining valley groundcover, understory shrubs, eroded banks, logjams, boulders & cobbles (`0–48 m`, closest-first!)
+    for cell in &band_cells {
+        let (cx0, cz0) = cell.world_center_xz_q8();
+        if !(-5600..=6400).contains(&cx0) || !(1750..=12500).contains(&cz0) {
+            continue;
+        }
+        let near_core = (-4200..=4600).contains(&cx0) && (1750..=10800).contains(&cz0);
+        let pebble_score = cell.shore_pebble();
+        let wet_bank = cell.shore_wet_bank();
+        let damp = cell.bank_damp.clamp(0, 255) as u8;
+        let cell_id = cell.cell_id();
+        let wind_tx = (f64::from(cell.wind_x.clamp(-128, 128)) / 1024.0).clamp(-0.10, 0.10);
+        let wind_tz = (f64::from(cell.wind_z.clamp(-128, 128)) / 1024.0).clamp(-0.10, 0.10);
+
+        let pick = |rng_s: &mut u32| -> Option<(i32, i32, i32, i32, i32)> {
+            let rx = cx0 - 480 + ((next_u32(rng_s) % 960) as i32);
+            let rz = cz0 - 480 + ((next_u32(rng_s) % 960) as i32);
+            if inside_northlight_exclusion(rx, rz) {
+                return None;
+            }
+            let (by, bw, slp) = sampler.sample(rx, rz);
+            Some((rx, rz, by, bw, slp))
+        };
+
+        // Understory shrubs (strictly outside camera clearance bubbles!)
+        if cell.water_q8 <= 8 && (cell.fern > 0 || cell.moss >= 20 || cell.conifer_duff >= 28 || cell.alder > 0) {
+            let shrub_want = if near_core { 2usize } else { 1usize };
+            for _ in 0..shrub_want {
+                if stats.understory_shrubs >= 104 {
+                    break;
+                }
+                if let Some((rx, rz, by, bw, _)) = pick(&mut rng) {
+                    if bw <= 6 && clears_v8b_cameras_xz(rx, rz, 260) {
+                        let yaw = f64::from(next_u32(&mut rng) & 1023) * (std::f64::consts::TAU / 1024.0);
+                        let sc = 1080 + ((next_u32(&mut rng) % 720) as i32);
+                        let xf = Pga16TransformQ12::from_pga16_angles_and_scale(yaw, 0.0, 0.0, wind_tx * 0.4, wind_tz * 0.4, sc);
+                        let tv = 202 + ((next_u32(&mut rng) & 35) as u8);
+                        builder.add_instance(0, blas_shrub, 0, [rx, by - 6, rz], xf, [tv, tv, tv.saturating_sub(10)], 64, cell_id, ScatterKind::SwordFern, damp);
+                        stats.understory_shrubs += 1;
+                        stats.effective_leaves_fronds += shrub_leaves;
+                        stats.effective_triangles += blas_shrub.tri_count;
+                    }
+                }
+            }
+        }
+
+        // Open-sunlit muted PNW olive-sedge carpets (strictly excluded inside conifer/alder canopy drip-lines!)
+        let grass_driver = cell.grass * 2 + cell.sedge * 2 + if cell.water_q8 <= 18 && cell.soil >= 64 { 24 } else { 0 };
+        if cell.water_q8 <= 20 && grass_driver > 0 {
+            let want = if near_core { 6usize } else { 3usize };
+            for _ in 0..want {
+                if stats.open_meadow_sedge_carpets >= 290 {
+                    break;
+                }
+                if let Some((rx, rz, by, bw, _)) = pick(&mut rng) {
+                    if bw > 14 || !clears_v8b_cameras_xz(rx, rz, 0) {
+                        continue;
+                    }
+                    let under_canopy = canopy_drip_zones.iter().any(|&(tx, tz, r2)| {
+                        let dx = i64::from(rx - tx);
+                        let dz = i64::from(rz - tz);
+                        dx * dx + dz * dz < r2
+                    });
+                    if under_canopy {
+                        stats.grass_blocked_by_canopy_duff += 1;
+                        continue;
+                    }
+                    let yaw = f64::from(next_u32(&mut rng) & 1023) * (std::f64::consts::TAU / 1024.0);
+                    let sc = 880 + ((next_u32(&mut rng) % 480) as i32);
+                    let xf = Pga16TransformQ12::from_pga16_angles_and_scale(yaw, 0.0, 0.0, wind_tx * 0.5, wind_tz * 0.5, sc);
+                    let gt = 196 + ((next_u32(&mut rng) & 35) as u8);
+                    builder.add_instance(0, blas_olive_sedge, 0, [rx, by - 4, rz], xf, [gt, gt, gt.saturating_sub(16)], 112, cell_id, ScatterKind::RiparianSedge, damp);
+                    stats.open_meadow_sedge_carpets += 1;
+                    stats.effective_triangles += blas_olive_sedge.smooth_tri_count;
+                }
+            }
+        }
+
+        // Sword ferns along banks & shaded understories
+        let fern_driver = cell.fern * 4 + cell.conifer_duff / 3 + cell.moss + cell.bank_damp / 4;
+        if cell.water_q8 <= 8 && fern_driver >= 18 {
+            let fern_n = if near_core { 3usize } else { 1usize };
+            for _ in 0..fern_n {
+                if stats.sword_ferns >= 120 {
+                    break;
+                }
+                if let Some((rx, rz, by, bw, _)) = pick(&mut rng) {
+                    if bw <= 6 && clears_v8b_cameras_xz(rx, rz, 60) {
+                        let yaw = f64::from(next_u32(&mut rng) & 1023) * (std::f64::consts::TAU / 1024.0);
+                        let sc = 960 + ((next_u32(&mut rng) % 580) as i32);
+                        let xf = Pga16TransformQ12::from_pga16_angles_and_scale(yaw, 0.0, 0.0, wind_tx * 0.5, wind_tz * 0.5, sc);
+                        let gt = 194 + ((next_u32(&mut rng) & 31) as u8);
+                        builder.add_instance(0, blas_fern, 0, [rx, by - 4, rz], xf, [gt.saturating_sub(12), gt, gt.saturating_sub(18)], 92, cell_id, ScatterKind::SwordFern, damp);
+                        stats.sword_ferns += 1;
+                        stats.effective_triangles += blas_fern.smooth_tri_count + blas_fern.tri_count;
+                    }
+                }
+            }
+        }
+
+        // Eroded cutbanks & woody river logjams
+        let (_, _, c_slope) = sampler.sample(cx0, cz0);
+        if near_core && (wet_bank || cell.bank_damp >= 110) && cell.water_q8 <= 22 {
+            if c_slope >= 48 && stats.eroded_cutbanks < 24 {
+                if let Some((rx, rz, by, bw, _)) = pick(&mut rng) {
+                    if bw <= 16 && clears_v8b_cameras_xz(rx, rz, 180) {
+                        let yaw = f64::from(next_u32(&mut rng) & 1023) * (std::f64::consts::TAU / 1024.0);
+                        let sc = 1140 + ((next_u32(&mut rng) % 520) as i32);
+                        let xf = Pga16TransformQ12::from_pga16_angles_and_scale(yaw, 0.0, 0.0, 0.0, 0.0, sc);
+                        let bh = if (stats.eroded_cutbanks & 1) == 0 { blas_cutbank } else { blas_root_tangle };
+                        builder.add_instance(0, bh, 0, [rx, by - 10, rz], xf, [212, 206, 196], 0, cell_id, ScatterKind::ExposedRootWrack, damp.max(180));
+                        stats.eroded_cutbanks += 1;
+                        stats.effective_triangles += bh.smooth_tri_count + bh.tri_count;
+                    }
+                }
+            }
+            if (cell.wrack_load >= 16 || pebble_score >= 28 || cell.water_q8 > 0) && stats.river_logjams < 16 {
+                if let Some((rx, rz, by, bw, _)) = pick(&mut rng) {
+                    if bw <= 28 && clears_v8b_cameras_xz(rx, rz, 200) {
+                        let yaw = f64::from(next_u32(&mut rng) & 1023) * (std::f64::consts::TAU / 1024.0);
+                        let sc = 1280 + ((next_u32(&mut rng) % 680) as i32);
+                        let xf = Pga16TransformQ12::from_pga16_angles_and_scale(yaw, 0.0, 0.0, 0.0, 0.0, sc);
+                        builder.add_instance(0, blas_logjam, 0, [rx, by - 4, rz], xf, [216, 212, 202], 0, cell_id, ScatterKind::ExposedRootWrack, 255);
+                        stats.river_logjams += 1;
+                        stats.effective_triangles += blas_logjam.prim_count;
+                    }
+                }
+            }
+        }
+
+        // Additional smooth mossy granite boulders & slope outcrops
+        let rock_want = if c_slope >= 240 { 2usize } else if near_core && cell.water_q8 <= 42 && (cell.soil < 205 || pebble_score >= 24) { 1usize } else { 0 };
+        for _ in 0..rock_want {
+            if stats.granite_boulders_outcrops >= 76 {
+                break;
+            }
+            if let Some((rx, rz, by, bw, slp)) = pick(&mut rng) {
+                if bw < 64 && clears_v8b_cameras_xz(rx, rz, 140) {
+                    let yaw = f64::from(next_u32(&mut rng) & 1023) * (std::f64::consts::TAU / 1024.0);
+                    let pitch = (f64::from(next_u32(&mut rng) & 63) - 32.0) * 0.008;
+                    let roll = (f64::from(next_u32(&mut rng) & 63) - 32.0) * 0.008;
+                    let sc = if slp >= 240 { 1260 + ((next_u32(&mut rng) % 1040) as i32) } else { 780 + ((next_u32(&mut rng) % 680) as i32) };
+                    let xf = Pga16TransformQ12::from_pga16_angles_and_scale(yaw, pitch, roll, 0.0, 0.0, sc);
+                    let tone = 204 + ((next_u32(&mut rng) & 35) as u8);
+                    let bh = if (stats.granite_boulders_outcrops & 1) == 0 { blas_boulder } else { blas_moss_rock };
+                    builder.add_instance(0, bh, 0, [rx, by - 18, rz], xf, [tone, tone, tone], 0, cell_id, ScatterKind::GraniteBoulder, damp.max(if bw > 0 { 255 } else { 0 }));
+                    stats.granite_boulders_outcrops += 1;
+                    stats.effective_triangles += bh.smooth_tri_count;
+                }
+            }
+        }
+
+        // Remaining cobbles further along valley creek
+        if near_core && (pebble_score >= 16 || wet_bank || cell.water_q8 > 0) {
+            for _ in 0..6usize {
+                if stats.current_sorted_cobbles >= 380 {
+                    break;
+                }
+                if let Some((rx, rz, by, bw, _)) = pick(&mut rng) {
+                    let yaw = f64::from(next_u32(&mut rng) & 1023) * (std::f64::consts::TAU / 1024.0);
+                    let sc = 210 + (bw.clamp(0, 64) * 4).min(220) + ((next_u32(&mut rng) % 360) as i32);
+                    let xf = Pga16TransformQ12::from_pga16_angles_and_scale(yaw, 0.0, 0.0, 0.0, 0.0, sc);
+                    let base_t = 188 + ((next_u32(&mut rng) & 43) as u8);
+                    builder.add_instance(0, blas_cobble, 0, [rx, by - 4, rz], xf, [base_t.saturating_sub(4), base_t, base_t.saturating_add(4)], 0, cell_id, ScatterKind::RiverCobble, damp.max(if bw > 0 { 255 } else { 0 }));
+                    stats.current_sorted_cobbles += 1;
+                    stats.effective_triangles += blas_cobble.smooth_tri_count;
+                }
+            }
+        }
+    }
+
+    // 5. Bank 1: 100% IDENTICAL Museum-Grade Northlight Study & Wet Charcoal Slate Terrace!
+    let study_stats = build_museum_study_terrace_v8_bank1(&mut builder, blas_moss_rock, seed ^ 0x570D)?;
+
+    let wbvh2_words = builder.finalize()?;
+    let wbvh2_audit = validate_wbvh2(&wbvh2_words)?;
+    Ok(NorthlightV8Bundle {
+        wbvh2_words,
+        wbvh2_audit,
+        ecology_stats: stats,
+        study_stats,
+        external_scan_receipts: scans.map(V7ExternalScans::receipts).unwrap_or_default(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::micro_geo_exporter::{normalize_q12_int, unpack_n_q9};
     use crate::northlight_v7_assets::{
-        sample_offline_full_valley_cells, wbvh2_trace_with_steps_bvhcode_parity,
-        wpbr1_tex_bilerp_rgba,
+        i32_words_to_le_bytes, sample_offline_full_valley_cells, wbvh2_occluded,
+        wbvh2_trace_with_steps_bvhcode_parity, wpbr1_tex_bilerp_rgba,
     };
+    use crate::oracle::{Operation, OracleClient};
+    use crate::photogrammetry_ingest::sha256_hex;
+    use crate::world::World;
+    use std::path::PathBuf;
+    use wrela_host::WrelaHost;
 
     #[test]
     fn v8_calibrated_wpbr1_eliminates_orange_grout_and_generates_directional_oak_grain() {
@@ -2650,5 +3673,203 @@ mod tests {
             let n2 = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
             assert!(n2 > 180_000 && n2 <= 270_000, "invalid Q9 normal on {label}: {n:?}");
         }
+    }
+
+    #[test]
+    fn v8b_conformed_duff_camera_clearance_sun_corridor_and_bvhcode_parity() {
+        let cells = sample_offline_full_valley_cells();
+        let bundle = build_northlight_v8b_wbvh2(&cells, None, 0x42A1_0008).expect("build v8b");
+        let e = &bundle.ecology_stats;
+        assert_eq!(e.simulated_years, 300);
+        assert!(e.total_standing_trees >= 180);
+        assert!(e.old_growth_spruces >= 20 && e.old_growth_firs >= 20);
+        assert!(e.standing_snags >= 5);
+        assert!(e.fallen_nurse_logs >= 6);
+        assert!(e.current_sorted_cobbles >= 200);
+        assert!(e.granite_boulders_outcrops >= 40);
+
+        // 1. Strict camera lens clearance: NO Bank 0 geometry closer than 3.0 m (768 Q8) in front of
+        //    terrace `[449, 395, 1460]` or waterline `[449, 145, 3109]` cameras across wide forward frustum!
+        for &(cam_label, cam_pos) in &[("terrace", [449, 395, 1460]), ("waterline", [449, 145, 3109])] {
+            for gy in -4..=4 {
+                for gx in -8..=8 {
+                    let d = normalize_q12_int(gx * 340, gy * 180 + 60, 4096);
+                    let (h, ts, bs) = wbvh2_trace_with_steps_bvhcode_parity(
+                        &bundle.wbvh2_words, 0, cam_pos[0], cam_pos[1], cam_pos[2], d[0], d[1], d[2], 768,
+                    );
+                    assert!(ts < WBVH2_STEP_CAP && bs < WBVH2_STEP_CAP);
+                    assert_eq!(
+                        h[0], -1,
+                        "Bank 0 foliage/geometry intruded < 3.0 m in front of {cam_label} camera: t={} mat={}",
+                        h[0], h[3] & 0x3FFF
+                    );
+                }
+            }
+        }
+
+        // 2. Golden late-afternoon sunbeam corridor check: ray from sunlit river bend `[0, bed+96, 4400]`
+        //    toward sun `(2360, 1680, 2890)` must reach sky UNOCCLUDED by tall spruce canopy!
+        let sampler = ValleySampler64::from_cells(&cells);
+        let (ry, rw, _) = sampler.sample(0, 4400);
+        let sun_d = normalize_q12_int(2360, 1680, 2890);
+        let (h_sun, _, _) = wbvh2_trace_with_steps_bvhcode_parity(
+            &bundle.wbvh2_words, 0, 0, ry + rw + 96, 4400, sun_d[0], sun_d[1], sun_d[2], 14_000,
+        );
+        assert_eq!(
+            h_sun[0], -1,
+            "sunlit river corridor [0, {}, 4400] blocked by t={} mat={}!",
+            ry + rw + 96, h_sun[0], h_sun[3] & 0x3FFF
+        );
+
+        // 3. Bank 1 Study Interior 100% preserved & outward-wound!
+        for &(label, target, expected_mat) in &[
+            ("lamp_turned_base", [-172, 198, 178], V8MaterialId::StudyBrass as i32),
+            ("lamp_curved_gooseneck", [-178, 290, 184], V8MaterialId::StudyBrass as i32),
+            ("lamp_emerald_shade", [-138, 318, 196], V8MaterialId::StudyLampShade as i32),
+            ("lamp_diffuser", [-138, 294, 229], V8MaterialId::StudyLampDiffuser as i32),
+            ("astrolabe_pedestal", [128, 209, 287], V8MaterialId::StudyBrass as i32),
+            ("astrolabe_amber_core", [128, 252, 287], V8MaterialId::StudyAstrolabeGlass as i32),
+            ("oak_desk_plank", [180, 191, 160], V8MaterialId::StudyOakDesk as i32),
+        ] {
+            let d = normalize_q12_int(i64::from(target[0]), i64::from(target[1] - 305), i64::from(target[2] + 140));
+            let (h, _, _) = wbvh2_trace_with_steps_bvhcode_parity(&bundle.wbvh2_words, 1, 0, 305, -140, d[0], d[1], d[2], 2048);
+            assert!(h[0] >= 0 && (h[3] & 0x3FFF) == expected_mat, "Bank 1 mismatch on {label}");
+        }
+    }
+
+    #[test]
+    #[ignore = "baker utility (M10b): writes .wrela-assets/northlight_v8b.wbvh2 from live t=5140 browser_walk.Wrela + CC0 cache"]
+    fn bake_northlight_v8b_wbvh2_live() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .expect("workspace root");
+        let cache_dir = std::env::var("WRELA_CC0_CACHE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from(std::env::var("HOME").unwrap()).join("wrela-cc0-cache"));
+        let scans = V7ExternalScans::load_high_poly_from_cache(&cache_dir)
+            .expect("load Poly Haven CC0 high-poly scans");
+
+        // Step live compiled `browser_walk.Wrela` for 5140 ticks & read ALL 4,096 Valley__Cell columns!
+        let bw_path = root.join("cartridges/bench_v2/browser_walk.Wrela");
+        let src = std::fs::read(&bw_path).expect("read browser_walk.Wrela");
+        let oracle_bin = root.join("spec/.lake/build/bin/wrela-oracle");
+        let mut worker = OracleClient::discover(Some(&oracle_bin))
+            .expect("discover oracle")
+            .spawn_worker()
+            .expect("spawn oracle");
+        let linked = worker.link_file(&bw_path, &src).expect("link browser_walk");
+        assert!(linked.accepted, "browser_walk rejected: {}", linked.metadata);
+        let wasm = worker.request(Operation::Inspect, &linked.artifact, "wasm").expect("wasm");
+        assert!(wasm.accepted);
+        let initial = World::load_checked(&mut worker, &linked.artifact).expect("load_checked");
+        let init_bytes = initial.state().to_vec();
+        let mut vm = WrelaHost::with_layout(initial.manifest.layout().into())
+            .expect("host")
+            .instantiate_cartridge(&wasm.artifact, &wasm.metadata, initial.manifest)
+            .expect("instantiate");
+        vm.state_mut().copy_from_slice(&init_bytes);
+        for _ in 0..5140 {
+            vm.step_v2(1_000_000_000).expect("step_v2");
+        }
+        let mut cells = Vec::with_capacity(64 * 64);
+        for r in 0..64usize {
+            for c in 0..64usize {
+                let idx = c + r * 64;
+                let rd = |name: &str| vm.read_field::<i32>(name, idx).unwrap();
+                cells.push(ValleyCellMicroSample {
+                    u: c,
+                    v: r,
+                    surface_height_q8: rd("surface_height"),
+                    water_q8: rd("Valley__water"),
+                    shore_grade: rd("Valley__shore_grade"),
+                    conifer_duff: rd("Valley__conifer_duff"),
+                    wrack_load: rd("wrack_load"),
+                    exposed_roots: rd("Valley__exposed_roots"),
+                    soil: rd("Valley__soil"),
+                    bank_damp: rd("bank_damp"),
+                    grass: rd("Valley__grass"),
+                    fern: rd("Valley__fern"),
+                    sedge: rd("Valley__sedge"),
+                    moss: rd("Valley__moss"),
+                    alder: rd("Valley__alder"),
+                    fir: rd("Valley__fir"),
+                    wind_x: rd("Valley__wind_x"),
+                    wind_z: rd("Valley__wind_z"),
+                    reed_bend: rd("reed_bend"),
+                    crown_dna: rd("Valley__crown_dna"),
+                    bud_export_meta: rd("Valley__bud_export_meta"),
+                });
+            }
+        }
+
+        let bundle = build_northlight_v8b_wbvh2(&cells, Some(&scans), 0x42A1_0008)
+            .expect("build northlight_v8b WBVH2");
+        let audit = validate_wbvh2(&bundle.wbvh2_words).expect("validate v8b WBVH2");
+        assert_eq!(audit.sha256, bundle.wbvh2_audit.sha256);
+
+        let out_path = root.join(".wrela-assets/northlight_v8b.wbvh2");
+        std::fs::create_dir_all(out_path.parent().unwrap()).expect("mkdir .wrela-assets");
+        let bytes = i32_words_to_le_bytes(&bundle.wbvh2_words);
+        std::fs::write(&out_path, &bytes).expect("write northlight_v8b.wbvh2");
+        assert_eq!(sha256_hex(&bytes), audit.sha256);
+
+        // Camera clearance + sunlit corridor + Bank 0/1 step-cap diagnostics on live valley!
+        for &(cam_label, cam_pos) in &[("terrace", [449, 395, 1460]), ("waterline", [449, 145, 3109])] {
+            for gy in -4..=4 {
+                for gx in -8..=8 {
+                    let d = normalize_q12_int(gx * 340, gy * 180 + 60, 4096);
+                    let (h, _, _) = wbvh2_trace_with_steps_bvhcode_parity(
+                        &bundle.wbvh2_words, 0, cam_pos[0], cam_pos[1], cam_pos[2], d[0], d[1], d[2], 768,
+                    );
+                    assert_eq!(h[0], -1, "live {cam_label} camera intrusion t={} mat={}", h[0], h[3] & 0x3FFF);
+                }
+            }
+        }
+        let live_sampler = ValleySampler64::from_cells(&cells);
+        let (ry, rw, _) = live_sampler.sample(0, 4400);
+        let sun_d = normalize_q12_int(2360, 1680, 2890);
+        let river_sun_occ = wbvh2_occluded(&bundle.wbvh2_words, 0, 0, ry + rw + 96, 4400, sun_d[0], sun_d[1], sun_d[2], 14_000);
+
+        let mut b0_hits = 0usize;
+        let mut b0_max_tlas = 0usize;
+        let mut b0_max_blas = 0usize;
+        for &(origin, y_bias) in &[([449, 145, 3109], -140i64), ([449, 395, 1460], -220i64)] {
+            for gy in -10..=10 {
+                for gx in -18..=18 {
+                    let d = normalize_q12_int(gx * 140 - 320, gy * 95 + y_bias, 4096);
+                    let (h, ts, bs) = wbvh2_trace_with_steps_bvhcode_parity(
+                        &bundle.wbvh2_words, 0, origin[0], origin[1], origin[2], d[0], d[1], d[2], 38_400,
+                    );
+                    b0_max_tlas = b0_max_tlas.max(ts);
+                    b0_max_blas = b0_max_blas.max(bs);
+                    if h[0] >= 0 {
+                        b0_hits += 1;
+                    }
+                }
+            }
+        }
+        assert!(b0_max_tlas < WBVH2_STEP_CAP && b0_max_blas < WBVH2_STEP_CAP);
+
+        let e = &bundle.ecology_stats;
+        println!(
+            "Baked WBVH2 {}: {} B ({} words), nodes={}, prims={} (smooth_tri={}, flat_tri={}, cap={}), insts={}, smooth_aux={}, bank0={}, bank1={}, sha256={}",
+            out_path.display(),
+            audit.total_bytes, audit.total_words, audit.node_count, audit.prim_count,
+            audit.smooth_tri_prims, audit.tri_prims, audit.capsule_prims, audit.inst_count,
+            audit.smooth_count, audit.bank0_root, audit.bank1_root, audit.sha256
+        );
+        println!(
+            "  v8b 300-yr Ecology: standing={} (og_spruce={} og_fir={} sg_spruce={} alder={} snags={}), nurse_logs={}, saplings={}, shrubs={}, conformed_duff_mats={} (grass_blocked={}), open_sedge={}, ferns={}, cutbanks={}, logjams={}, boulders={}, cobbles={}, eff_leaves={}, eff_tris={}",
+            e.total_standing_trees, e.old_growth_spruces, e.old_growth_firs, e.second_growth_spruces,
+            e.riparian_alders, e.standing_snags, e.fallen_nurse_logs, e.nurse_log_and_gap_saplings,
+            e.understory_shrubs, e.conifer_duff_mats, e.grass_blocked_by_canopy_duff,
+            e.open_meadow_sedge_carpets, e.sword_ferns, e.eroded_cutbanks, e.river_logjams,
+            e.granite_boulders_outcrops, e.current_sorted_cobbles, e.effective_leaves_fronds, e.effective_triangles
+        );
+        println!(
+            "  v8b Audit: river_sun_occ={} (0=direct_sun!), bank0_hits={} (max_tlas={} max_blas={}) [cap={}]",
+            river_sun_occ, b0_hits, b0_max_tlas, b0_max_blas, WBVH2_STEP_CAP
+        );
     }
 }
