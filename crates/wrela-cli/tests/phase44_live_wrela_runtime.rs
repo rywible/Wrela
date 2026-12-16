@@ -9,13 +9,15 @@
 
 use std::path::PathBuf;
 use wrela_cli::spatial_runtime::{
-    measure_wrela_page_hashlife_dedup, run_live_wrela_lightcone,
-    run_live_wrela_lightcone_violation_control, run_live_wrela_parareal,
+    measure_wrela_page_hashlife_dedup, run_live_wrela_bitslice_breach_control,
+    run_live_wrela_bitslice_column_scan, run_live_wrela_bitslice_consensus3,
+    run_live_wrela_lightcone, run_live_wrela_lightcone_violation_control, run_live_wrela_parareal,
     verify_live_wasm_parir_parity, CompiledWrelaWorld, LiveWrelaArchipelago,
     LiveWrelaPararealSystem, LiveWrelaSpatialSession, SpatialRuntimeError, WrelaCanonicalState,
     WrelaCoarsePredictor, WrelaDetectorState, WrelaFirstStopRule, WrelaTickInput,
 };
 use wrela_host::archipelago::ArchipelagoError;
+use wrela_host::bitslice_exec::{BitSliceError, TritPlane64};
 use wrela_host::fnv1a_64;
 use wrela_host::hashlife_dag::DEFAULT_DAG_MAX_BYTES;
 use wrela_host::lightcone_sched::{Box3D, BubbleScheduleConfig, LightConeError};
@@ -1200,6 +1202,9 @@ fn phase44_wrela_spatial_cli_check_and_negative_controls() {
     assert_eq!(r["gutenberg_pack"]["zone15_isolated"], true);
     assert_eq!(r["gutenberg_pack"]["catalog_roundtrip_verified"], true);
     assert_eq!(r["gutenberg_pack"]["tamper_rejected"], true);
+    assert_eq!(r["bitslice_exec"]["zero_lsb_exact"], true);
+    assert_eq!(r["bitslice_exec"]["breach_control_pinpointed"], true);
+    assert_eq!(r["bitslice_exec"]["corrupt_trit_rejected"], true);
     assert_eq!(r["experiment_ledger"]["roundtrip_verified"], true);
     assert_eq!(r["experiment_ledger"]["tamper_rejected"], true);
 
@@ -1436,5 +1441,115 @@ fn phase44_lightcone_scheduler_live_wrela_watershed_parity_and_violation_control
         rep.serial_us,
         rep.lightcone_bubbles_us,
         rep.interior_digest
+    );
+}
+
+
+#[test]
+fn phase44_bitslice64_live_wrela_watershed_columns_parity_breach_and_latency() {
+    let mut worker = spawn_oracle_worker();
+    let ws_path = repo_root().join("cartridges/bench_v2/phase40_watershed.Wrela");
+    let ws = CompiledWrelaWorld::compile_from_file(&mut worker, &ws_path)
+        .expect("compile phase40_watershed.Wrela");
+
+    // Step real compiled 64x64 `phase40_watershed.Wrela` for 128 ticks (2 full `@deep` firings)
+    // so `water`, `load`, `heat`, `drowned_snag`, and `stagnation_ticks` hold live evolved values.
+    let mut vm = ws.instantiate(&ws.init_state_bytes).unwrap();
+    for _ in 0..128 {
+        vm.step_v2(1_000_000_000).unwrap();
+    }
+    let evolved_state = vm.state().to_vec();
+
+    // 1. Exact 64-lane `BitSlice64<32>` + `TritPlane64` min/max/threshold & FirstStop scans
+    //    across all 5 compiled `grid2d(64,64)` columns (4,096 cells = 64 tiles each).
+    let targets = [
+        ("water", 1i32, 4i32),
+        ("load", 0i32, 2i32),
+        ("heat", 2000i32, 2450i32),
+        ("drowned_snag", 0i32, 1i32),
+        ("stagnation_ticks", 0i32, 1i32),
+    ];
+    for (col_name, lo_t, hi_t) in targets {
+        let rep = run_live_wrela_bitslice_column_scan(
+            &ws,
+            &evolved_state,
+            col_name,
+            lo_t,
+            hi_t,
+            64,
+        )
+        .unwrap_or_else(|e| panic!("bitslice scan on {col_name} failed: {e}"));
+
+        assert_eq!(rep.card, 4096);
+        assert_eq!(rep.num_tiles, 64);
+        assert_eq!(rep.bs_min, rep.scalar_min);
+        assert_eq!(rep.bs_max, rep.scalar_max);
+        assert!(
+            rep.exact_zero_lsb_parity,
+            "0-LSB parity mismatch between BitSlice64<32> and scalar on {col_name}"
+        );
+        assert!(rep.trit_plane_invariant_valid);
+
+        println!(
+            "[PHASE44-LIVE-BITSLICE64] col={} card={} tiles={} min={} max={} hi_trig={} lo_quiet={} first={:?} | tr_ns={} bs1_ns={} sc1_ns={} bs64_ns={} sc64_ns={} | cold_1q={:.2}x amort_64q={:.2}x warm_64q={:.2}x | zero_lsb={} digest={:#x}",
+            rep.column_name,
+            rep.card,
+            rep.num_tiles,
+            rep.bs_min,
+            rep.bs_max,
+            rep.high_trigger_count,
+            rep.low_quiescent_count,
+            rep.first_trigger_cell,
+            rep.transpose_ns,
+            rep.bitslice_single_query_ns,
+            rep.scalar_single_query_ns,
+            rep.bitslice_multi_query_ns,
+            rep.scalar_multi_query_ns,
+            rep.cold_single_speedup,
+            rep.amortized_multi_speedup,
+            rep.warm_resident_multi_speedup,
+            rep.exact_zero_lsb_parity,
+            rep.mask_digest
+        );
+    }
+
+    // 2. Multi-column 64-lane `TritPlane64::majority3` consensus alert across (water, load, heat):
+    let (maj_pos, maj_neg, maj_exact) = run_live_wrela_bitslice_consensus3(
+        &ws,
+        &evolved_state,
+        [("water", 1, 4), ("load", 0, 2), ("heat", 2000, 2450)],
+    )
+    .unwrap();
+    assert!(
+        maj_exact,
+        "TritPlane64::majority3 consensus across (water, load, heat) must match scalar 0-LSB!"
+    );
+
+    // 3. Sharp 1-cell threshold-breach negative controls (interior tile & final lane 4095):
+    let (water_breach_ok, water_breach_cell) =
+        run_live_wrela_bitslice_breach_control(&ws, &evolved_state, "water", 2027).unwrap();
+    assert!(
+        water_breach_ok && water_breach_cell == Some(2027),
+        "BitSlice64<32> must pinpoint exact single-cell breach at cell 2027 (tile 31, lane 43)"
+    );
+    let (stag_breach_ok, stag_breach_cell) =
+        run_live_wrela_bitslice_breach_control(&ws, &evolved_state, "stagnation_ticks", 4095)
+            .unwrap();
+    assert!(
+        stag_breach_ok && stag_breach_cell == Some(4095),
+        "BitSlice64<32> must pinpoint exact single-cell breach at final cell 4095 (tile 63, lane 63)"
+    );
+
+    // 4. Fail-closed `TritPlane64` invariant rejection negative control (`pos & neg != 0`):
+    assert!(matches!(
+        TritPlane64::from_raw(0x00FF, 0x0080),
+        Err(BitSliceError::CorruptedTritPlane {
+            overlap_mask: 0x0080
+        })
+    ));
+
+    println!(
+        "[PHASE44-LIVE-BITSLICE64-CTRL] consensus3(water,load,heat) pos={} neg={} exact={} | breach_water=2027(ok={}) breach_stag=4095(ok={}) | corrupt_trit_rejected=true",
+        maj_pos, maj_neg, maj_exact, water_breach_ok, stag_breach_ok
     );
 }
