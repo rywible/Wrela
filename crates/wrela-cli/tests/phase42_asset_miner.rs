@@ -1403,3 +1403,211 @@ world HoloMaterialsUnified {
     assert_eq!(vm.read_field::<i32>("cobble_prims", 0).unwrap(), 1440);
     assert!(vm.read_field::<i32>("max_sram", 0).unwrap() as usize <= MAX_HOLO_SRAM_BYTES);
 }
+
+#[test]
+fn phase42_m6_explicit_micro_geometry_wbvh1_and_valley_cell_scatter_falsification() {
+    use wrela_tune::micro_geo_exporter::{
+        build_riverbank_micro_patch, normalize_q12_int, pack_n_q9, sample_default_riverbank_cells,
+        unpack_n_q9, validate_wbvh1, wbvh1_occluded, wbvh1_trace, MicroMaterialId,
+        Pga16TransformQ12, RiverbankPatchConfig, SPECTRAL_STRIDE_WORDS, WBVH1_INST_WORDS,
+        WBVH1_MAGIC, WBVH1_NODE_WORDS, WBVH1_PRIM_WORDS, WBVH1_VERSION,
+    };
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let checked_path = root.join("cartridges/std/materials/micro_riverbank_patch.Wrela");
+    assert!(
+        checked_path.exists(),
+        "missing checked WBVH1 micro-geometry asset {}",
+        checked_path.display()
+    );
+
+    // 1. Compile and instantiate the checked `micro_riverbank_patch.Wrela` inside a real
+    //    compiled Wrela Wasm world via Lean `wrela-oracle` + `WrelaHost`!
+    let harness = r#"
+import "std/materials/micro_riverbank_patch.Wrela" as Micro;
+
+world MicroPatchVerify {
+  index Query = fin(1);
+  clock fast = @1x;
+  field bvh_ref[Query] : idx<Micro__BvhSlot> = 0 @world;
+  field spec_ref[Query] : idx<Micro__SpectralSlot> = 0 @world;
+  field hdr_magic[Query] : i32 = 0 @world;
+  field hdr_version[Query] : i32 = 0 @world;
+  field hdr_nodes[Query] : i32 = 0 @world;
+  field hdr_prims[Query] : i32 = 0 @world;
+  field hdr_insts[Query] : i32 = 0 @world;
+  field leaf_540nm[Query] : i32 = 0 @world;
+  field leaf_660nm[Query] : i32 = 0 @world;
+  field leaf_700nm[Query] : i32 = 0 @world;
+  field cobble_wet[Query] : i32 = 0 @world;
+  field eff_leaves[Query] : i32 = 0 @world;
+  field eff_tris[Query] : i32 = 0 @world;
+
+  dynamics audit @fast (locality: 0, rewind: none) {
+    for q: Query {
+      let bv = bvh_ref[q];
+      let sp = spec_ref[q];
+      store hdr_magic[q] = Micro__bvh_words[index_at(bv, 0)];
+      store hdr_version[q] = Micro__bvh_words[index_at(bv, 1)];
+      store hdr_nodes[q] = Micro__bvh_words[index_at(bv, 2)];
+      store hdr_prims[q] = Micro__bvh_words[index_at(bv, 3)];
+      store hdr_insts[q] = Micro__bvh_words[index_at(bv, 7)];
+      // Material 2 = AlderLeaf (stride 16): band3=540nm, band6=660nm, band7=700nm.
+      store leaf_540nm[q] = Micro__material_spectral[index_at(sp, 32 + 3)];
+      store leaf_660nm[q] = Micro__material_spectral[index_at(sp, 32 + 6)];
+      store leaf_700nm[q] = Micro__material_spectral[index_at(sp, 32 + 7)];
+      // Material 5 = RiverCobble (stride 16): word 9 = porous wet darkening Q8.
+      store cobble_wet[q] = Micro__material_spectral[index_at(sp, 80 + 9)];
+      store eff_leaves[q] = Micro__effective_leaves();
+      store eff_tris[q] = Micro__effective_triangles();
+    }
+  }
+}
+"#;
+
+    let mut worker = OracleClient::discover(Some(&root.join("spec/.lake/build/bin/wrela-oracle")))
+        .unwrap()
+        .spawn_worker()
+        .unwrap();
+    let anchor = root.join("cartridges/bench_v2/phase42_holo_forest.Wrela");
+    let linked = worker.link_file(&anchor, harness.as_bytes()).unwrap();
+    assert!(linked.accepted, "micro_riverbank_patch link failed: {}", linked.metadata);
+    let wasm = worker
+        .request(Operation::Inspect, &linked.artifact, "wasm")
+        .unwrap();
+    assert!(wasm.accepted, "micro_riverbank_patch wasm failed: {}", wasm.metadata);
+    let init = World::load_checked(&mut worker, &linked.artifact).unwrap();
+    let init_bytes = init.state().to_vec();
+    let mut vm = WrelaHost::with_layout(init.manifest.layout().into())
+        .unwrap()
+        .instantiate_cartridge(&wasm.artifact, &wasm.metadata, init.manifest)
+        .unwrap();
+    vm.state_mut().copy_from_slice(&init_bytes);
+    vm.step_v2(200_000_000).unwrap();
+
+    assert_eq!(vm.read_field::<i32>("hdr_magic", 0).unwrap(), WBVH1_MAGIC);
+    assert_eq!(vm.read_field::<i32>("hdr_version", 0).unwrap(), WBVH1_VERSION);
+    let n_nodes = vm.read_field::<i32>("hdr_nodes", 0).unwrap() as usize;
+    let n_prims = vm.read_field::<i32>("hdr_prims", 0).unwrap() as usize;
+    let n_insts = vm.read_field::<i32>("hdr_insts", 0).unwrap() as usize;
+    let eff_leaves = vm.read_field::<i32>("eff_leaves", 0).unwrap() as usize;
+    let eff_tris = vm.read_field::<i32>("eff_tris", 0).unwrap() as usize;
+    assert!(n_nodes > 500 && n_prims > 500 && n_insts > 300);
+    assert!(eff_leaves >= 10_000, "expected >= 10k crisp instanced 3D leaves/needles, got {eff_leaves}");
+    assert!(eff_tris >= 40_000, "expected >= 40k effective 3D triangles, got {eff_tris}");
+
+    // Verify physical 8-band chlorophyll reflectance & cobble wet-darkening directly from compiled Wasm!
+    let l540 = vm.read_field::<i32>("leaf_540nm", 0).unwrap();
+    let l660 = vm.read_field::<i32>("leaf_660nm", 0).unwrap();
+    let l700 = vm.read_field::<i32>("leaf_700nm", 0).unwrap();
+    assert!(
+        l540 > l660 * 3 && l700 > l660 * 3,
+        "physical chlorophyll 540nm green peak & 700nm red-edge must exceed 660nm absorption dip: {l540}, {l660}, {l700}"
+    );
+    assert!(vm.read_field::<i32>("cobble_wet", 0).unwrap() >= 150);
+
+    // Read the FULL packed WBVH1 word buffer straight out of compiled Wasm memory and audit it!
+    let total_words = 8 + n_nodes * WBVH1_NODE_WORDS + n_prims * WBVH1_PRIM_WORDS + n_insts * WBVH1_INST_WORDS;
+    let mut bvh_words = Vec::with_capacity(total_words);
+    for i in 0..total_words {
+        bvh_words.push(vm.read_field::<i32>("Micro__bvh_words", i).unwrap());
+    }
+    let audit = validate_wbvh1(&bvh_words).expect("compiled Wasm WBVH1 failed structural validation");
+    assert_eq!(audit.node_count, n_nodes);
+    assert_eq!(audit.prim_count, n_prims);
+    assert_eq!(audit.inst_count, n_insts);
+    assert!(audit.tri_prims >= 500 && audit.capsule_prims >= 80 && audit.brick_prims >= 10);
+    assert!(audit.total_words <= 80_000, "keep checked WBVH1 compact, got {}", audit.total_words);
+
+    // Verify ZERO instances intrude into the Northlight building deck or north ramp!
+    let inst_off = bvh_words[6] as usize;
+    for k in 0..n_insts {
+        let ib = inst_off + k * WBVH1_INST_WORDS;
+        let ox = bvh_words[ib + 2];
+        let oz = bvh_words[ib + 4];
+        assert!(
+            !(oz <= 1656 && ox.abs() <= 1020),
+            "instance {k} intrudes into Northlight deck at ({ox}, {oz})"
+        );
+        assert!(
+            !(oz <= 2548 && (ox - 450).abs() <= 248),
+            "instance {k} intrudes into Northlight north ramp at ({ox}, {oz})"
+        );
+    }
+
+    // Verify live ray tracing & shadow occlusion from all 3 Northlight hero cameras (`#372`).
+    let mut all_mats_hit = [false; MicroMaterialId::COUNT];
+    for &(name, cam) in &[
+        ("desk", [0, 305, -140]),
+        ("terrace", [449, 395, 1460]),
+        ("waterline", [449, 145, 3109]),
+    ] {
+        let mut cam_hits = 0usize;
+        for gy in -14..=14 {
+            for gx in -20..=20 {
+                let d = normalize_q12_int(gx * 120, gy * 95 - 380, 4096);
+                let h = wbvh1_trace(&bvh_words, cam[0], cam[1], cam[2], d[0], d[1], d[2], 7680);
+                if h[0] >= 0 {
+                    cam_hits += 1;
+                    let mat_id = (h[3] & 0x3FFF) as usize;
+                    if mat_id < all_mats_hit.len() {
+                        all_mats_hit[mat_id] = true;
+                    }
+                    let n = unpack_n_q9(h[4]);
+                    let n2 = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
+                    assert!(n2 > 180_000 && n2 <= 270_000, "invalid Q9 normal {n:?} from {name}");
+                    assert_eq!(
+                        wbvh1_occluded(&bvh_words, cam[0], cam[1], cam[2], d[0], d[1], d[2], h[0] + 2),
+                        1,
+                        "bvh_occluded must agree with bvh_trace hit at {name}"
+                    );
+                }
+            }
+        }
+        assert!(cam_hits >= 40, "expected rich micro-geometry visibility from {name}, got {cam_hits}");
+    }
+    let distinct_mats = all_mats_hit.iter().filter(|&&b| b).count();
+    assert!(
+        distinct_mats >= 6,
+        "expected >= 6 distinct botanical/photogrammetry materials visible from Northlight cameras, got {distinct_mats} ({all_mats_hit:?})"
+    );
+
+    // 2. Adversarial fail-closed controls on `validate_wbvh1`:
+    let mut bad_magic = bvh_words.clone();
+    bad_magic[0] = 0x1234_5678;
+    assert!(validate_wbvh1(&bad_magic).is_err(), "bad magic must fail closed");
+
+    let mut bad_aabb = bvh_words.clone();
+    bad_aabb[8] = bad_aabb[11] + 10; // min_x > max_x
+    assert!(validate_wbvh1(&bad_aabb).is_err(), "inverted AABB must fail closed");
+
+    let mut bad_cycle = bvh_words.clone();
+    bad_cycle[8 + 6] = 0; // miss_next == cur (infinite loop!)
+    assert!(validate_wbvh1(&bad_cycle).is_err(), "cyclic miss_next must fail closed");
+
+    let mut bad_trunc = bvh_words.clone();
+    bad_trunc.pop();
+    assert!(validate_wbvh1(&bad_trunc).is_err(), "truncated WBVH1 must fail closed");
+
+    // 3. Deterministic `Valley__Cell` column causality + `Pga16` wind-sway sensitivity!
+    let base_cells = sample_default_riverbank_cells();
+    let cfg = RiverbankPatchConfig::default();
+    let p_base = build_riverbank_micro_patch(&base_cells, &cfg).unwrap();
+    assert_eq!(p_base.palubicki_pipe_violations, 0);
+    assert_eq!(p_base.palubicki_water_residual, 0);
+    assert_eq!(p_base.palubicki_carbon_residual, 0);
+    assert_eq!(p_base.spectral_words.len(), MicroMaterialId::COUNT * SPECTRAL_STRIDE_WORDS);
+
+    // Verify Pga16 wind-sway motor actually tilts leaf clusters when Valley__wind_x/z changes!
+    let mut windy_cells = base_cells.clone();
+    for c in &mut windy_cells {
+        c.wind_x = -120;
+        c.wind_z = 110;
+    }
+    let p_windy = build_riverbank_micro_patch(&windy_cells, &cfg).unwrap();
+    assert_ne!(
+        p_base.audit.sha256, p_windy.audit.sha256,
+        "Pga16 wind motor must deterministically alter TLAS transforms under Valley__wind change"
+    );
+    let _ = (pack_n_q9(0, 511, 0), Pga16TransformQ12::from_pga16_angles_and_scale(0.0, 0.0, 0.0, 0.0, 0.0, 4096));
+}
