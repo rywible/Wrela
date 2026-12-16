@@ -1653,7 +1653,7 @@ fn village_wmind03_byte_latent_http_metal_0lsb_and_cold_reload_e2e() {
     use wrela_host::real_mind::backbone::MindConfig;
     use wrela_host::real_mind::{
         ingest_sensorium_event, run_circadian_sleep_day, ByteLatentConfig, EmbodiedSensoriumEvent,
-        Wmind02PackMode, WMIND03_MAGIC,
+        Wmind02PackMode, WMIND03_MAGIC, WMIND04_MAGIC,
     };
     use wrela_tune::oracle::OracleClient;
     use wrela_web::dialogue_server::{CheckpointResponse, VillageInfoDto};
@@ -1720,27 +1720,46 @@ fn village_wmind03_byte_latent_http_metal_0lsb_and_cold_reload_e2e() {
         seed_residents.push(r);
     }
 
-    // Verify automatic WMIND03 routing on `save_to_file` + compact 1-bit WMIND03 compression!
+    // Verify automatic WMIND04 routing on `save_to_file`, compact 1-bit WMIND04 compression,
+    // AND transparent backward-compatible WMIND03 load!
     assert!(should_use_compact_wmind02(100_000_000));
-    let compact_w3 = seed_residents[0].encode_checkpoint_wmind03(Wmind02PackMode::PackedE8Shell1Bit);
-    let exact_w3 = seed_residents[0].encode_checkpoint_wmind03(Wmind02PackMode::ExactE8I8);
-    assert_eq!(&compact_w3[0..8], WMIND03_MAGIC);
+    let compact_w4 = seed_residents[0].encode_checkpoint_wmind04(Wmind02PackMode::PackedE8Shell1Bit);
+    let exact_w4 = seed_residents[0].encode_checkpoint_wmind04(Wmind02PackMode::ExactE8I8);
+    assert_eq!(&compact_w4[0..8], WMIND04_MAGIC);
+    assert_eq!(&exact_w4[0..8], WMIND04_MAGIC);
     assert!(
-        compact_w3.len() * 2 < exact_w3.len(),
-        "WMIND03 1-bit ({}) must be >2x smaller than exact ({})",
-        compact_w3.len(),
-        exact_w3.len()
+        compact_w4.len() * 2 < exact_w4.len(),
+        "WMIND04 1-bit ({}) must be >2x smaller than exact ({})",
+        compact_w4.len(),
+        exact_w4.len()
     );
+
+    // Backward-compatibility check: explicitly written legacy WMIND03 still loads transparently!
+    let legacy_w3_path = tmp_dir.join("legacy_resident_0_wmind03.wmind");
+    let w3_len = seed_residents[0]
+        .save_to_file_wmind03(&legacy_w3_path, Wmind02PackMode::ExactE8I8)
+        .expect("save legacy WMIND03");
+    assert!(w3_len > 0);
+    assert_eq!(&std::fs::read(&legacy_w3_path).unwrap()[0..8], WMIND03_MAGIC);
+    let loaded_legacy_w3 =
+        VillageMindResident::from_checkpoint_file(0, &specs[0].name, &legacy_w3_path)
+            .expect("legacy WMIND03 checkpoint must load transparently");
+    assert!(loaded_legacy_w3.has_byte_latent());
+    assert_eq!(
+        loaded_legacy_w3.inner.mind.life_journal.episodes.len(),
+        seed_residents[0].inner.mind.life_journal.episodes.len()
+    );
+    let _ = std::fs::remove_file(&legacy_w3_path);
 
     let mut saved_paths = Vec::with_capacity(3);
     for (idx, r) in seed_residents.iter_mut().enumerate() {
         let p = tmp_dir.join(&specs[idx].checkpoint_filename);
-        let written = r.save_to_file(&p).expect("auto-route save_to_file -> WMIND03");
+        let written = r.save_to_file(&p).expect("auto-route save_to_file -> WMIND04");
         assert!(written > 0);
         assert_eq!(
             &std::fs::read(&p).unwrap()[0..8],
-            WMIND03_MAGIC,
-            "resident with active ByteLatentBackbone must auto-route save_to_file to WMIND03"
+            WMIND04_MAGIC,
+            "resident with active ByteLatentBackbone must auto-route save_to_file to WMIND04"
         );
         saved_paths.push(p);
     }
@@ -1827,7 +1846,7 @@ fn village_wmind03_byte_latent_http_metal_0lsb_and_cold_reload_e2e() {
         );
         let bl = &vg_before.checkpoints[idx].byte_latent;
         assert!(bl.has_byte_latent);
-        assert_eq!(bl.byte_params, 2_000_024);
+        assert_eq!(bl.byte_params, 2_213_656);
         if idx < 2 {
             assert!(bl.journal_episodes >= 4);
             assert_eq!(bl.library_citations, 1);
@@ -1930,19 +1949,28 @@ fn village_wmind03_byte_latent_http_metal_0lsb_and_cold_reload_e2e() {
     let sv: CheckpointResponse = serde_json::from_str(&raw_sv).unwrap();
     for spec in &specs {
         let p = save_dir.join(&spec.checkpoint_filename);
-        assert_eq!(&std::fs::read(&p).unwrap()[0..8], WMIND03_MAGIC);
+        assert_eq!(&std::fs::read(&p).unwrap()[0..8], WMIND04_MAGIC);
     }
     srv_cpu.shutdown();
     srv_gpu.shutdown();
 
-    // 7. Cold-start brand-new GPU server from `save_dir` and verify bit-exact continuation!
+    // 7. Cold-start brand-new GPU server from `save_dir` and verify bit-exact WMIND04 continuation
+    //    (including all 4 BennaFusiCascade4 synapse tiers)!
     let mut cold_res = Vec::with_capacity(3);
     for spec in &specs {
         let p = save_dir.join(&spec.checkpoint_filename);
         cold_res.push(
             VillageMindResident::from_checkpoint_file(spec.resident_id, &spec.name, &p)
-                .expect("cold reload WMIND03"),
+                .expect("cold reload WMIND04"),
         );
+    }
+    {
+        let bl_seed = seed_residents[0].inner.mind.byte_latent.as_ref().unwrap();
+        let bl_cold = cold_res[0].inner.mind.byte_latent.as_ref().unwrap();
+        assert_eq!(bl_cold.cas_byte_head.u0, bl_seed.cas_byte_head.u0);
+        assert_eq!(bl_cold.cas_byte_head.u1, bl_seed.cas_byte_head.u1);
+        assert_eq!(bl_cold.cas_byte_head.u2, bl_seed.cas_byte_head.u2);
+        assert_eq!(bl_cold.cas_byte_head.u3, bl_seed.cas_byte_head.u3);
     }
     if gpu_attached {
         if let Ok(ctx) = GpuContext::acquire() {
@@ -1950,7 +1978,7 @@ fn village_wmind03_byte_latent_http_metal_0lsb_and_cold_reload_e2e() {
                 let eng = Arc::new(engine);
                 for r in &mut cold_res {
                     r.attach_gpu_engine(Arc::clone(&eng))
-                        .expect("cold-reloaded WMIND03 GPU 0-LSB check");
+                        .expect("cold-reloaded WMIND04 GPU 0-LSB check");
                 }
             }
         }
@@ -2017,21 +2045,21 @@ fn village_wmind03_byte_latent_http_metal_0lsb_and_cold_reload_e2e() {
     );
     srv_cold.shutdown();
 
-    // 8. Negative control: 1-bit flip on WMIND03 file MUST fail closed on CRC32!
+    // 8. Negative control: 1-bit flip on WMIND04 file MUST fail closed on CRC32!
     let p0 = save_dir.join(&specs[0].checkpoint_filename);
     let mut tampered = std::fs::read(&p0).unwrap();
     let mid = tampered.len() / 2;
     tampered[mid] ^= 0x01;
     std::fs::write(&p0, &tampered).unwrap();
     let err = VillageMindResident::from_checkpoint_file(0, &specs[0].name, &p0)
-        .expect_err("1-bit tampered WMIND03 file must fail closed");
+        .expect_err("1-bit tampered WMIND04 file must fail closed");
     assert!(
         err.to_ascii_lowercase().contains("crc"),
-        "expected CRC32 failure on WMIND03 tamper, got: {err}"
+        "expected CRC32 failure on WMIND04 tamper, got: {err}"
     );
 
     eprintln!(
-        "[M15 WMIND03 E2E PASS] gpu_attached={gpu_attached} | hearth_reply={:?} | terrace_reply={:?} | alcove_occluded={:?} | gap={} drafts={}",
+        "[M18 WMIND04 E2E PASS] gpu_attached={gpu_attached} | hearth_reply={:?} | terrace_reply={:?} | alcove_occluded={:?} | gap={} drafts={}",
         tg.resident_outcomes[0].response_transcript,
         tg.resident_outcomes[1].response_transcript,
         tg.resident_outcomes[2].response_transcript,
