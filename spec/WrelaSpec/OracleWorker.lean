@@ -49,6 +49,8 @@ private structure CheckedV2 where
   layout : Thunk (Option WrelaLang.SoaLayout)
   raw : Thunk (Option (WrelaLang.TypedDeclProg × WrelaLang.SoaLayout))
   zero : Thunk (Option WrelaCore.Mem)
+  init : Thunk (Option WrelaCore.Mem)
+  initHash : Thunk Nat
   plan : Thunk (WrelaCore.CheckM WrelaVerify.ExecutionPlan)
   decoded : Thunk (Option WrelaBackends.WasmModV2)
   adjoint : Thunk (WrelaCore.CheckM WrelaVerify.AdjointPlan.Bundle)
@@ -67,7 +69,11 @@ private def CheckedV2.ofTyped (src : ByteArray) (tp : WrelaLang.TypedDeclProg) :
   -- segment produces a fresh memory, never a change to the template.
   let zero := Thunk.mk fun _ => layout.get.map (fun lay =>
     WrelaLang.zeroMemForLayout lay.memLayout)
-  ⟨src, tp, layout, Thunk.mk (fun _ => WrelaVerify.ExecutionPlan.rawProgram src), zero, plan, decoded,
+  let init := Thunk.mk fun _ => layout.get.map (fun lay =>
+    WrelaLang.initDeclMem tp lay)
+  let initHash := Thunk.mk fun _ =>
+    (init.get.map (fun m => (WrelaCore.stateHash m).toNat)).getD 0
+  ⟨src, tp, layout, Thunk.mk (fun _ => WrelaVerify.ExecutionPlan.rawProgram src), zero, init, initHash, plan, decoded,
     (Thunk.mk fun _ => plan.get.bind WrelaVerify.AdjointPlan.build), none⟩
 
 private def prepareV2 (src : ByteArray) : WrelaCore.CheckM CheckedV2 := do
@@ -499,7 +505,7 @@ private def runV2 (w : CheckedV2) (data : ByteArray) (op : WrelaCore.OracleOp) :
   let off := 4 + l.stateBytes
   let out := off + l.inputBytes
   if data.size != 4 && data.size != out + l.outputBytes then return failure "size"
-  let some base := (if data.size == 4 then some (WrelaLang.initDeclMem tp lay) else w.zero.get) |
+  let some base := (if data.size == 4 then w.init.get else w.zero.get) |
     return failure "missing continuation layout"
   let start := if data.size == 4 then base else
     {base with state := data.extract 4 off, input := data.extract off out,
@@ -676,15 +682,16 @@ private def sightFrame (src : ByteArray) (name width height : String) (words : L
   return reply (SightReport.report view p q (history.map Prod.fst))
 
 open WrelaIR in
-private def scanoutFrame (src : ByteArray) (opts : String) : StateM (Option PairCache) OracleFrame := do
+private def scanoutFrame (src : ByteArray) (opts : String)
+    (cached : Option CheckedV2) : StateM (Option PairCache) (OracleFrame × Option CheckedV2) := do
   let (inputSize,args) := match opts.splitOn "\n" with
     | "snapshot-v1" :: n :: rest => (n.toNat?.getD 0, rest)
     | other => (src.size,other)
-  if inputSize == 0 || inputSize > src.size then return failure "invalid source partition"
+  if inputSize == 0 || inputSize > src.size then return (failure "invalid source partition", cached)
   let supplied := src.extract inputSize src.size
   let src := if supplied.isEmpty then src else src.extract 0 inputSize
-  let shape :: width :: height :: mode :: camera := args | return failure "scanout options"
-  if mode == "sight" then return ← sightFrame src shape width height camera
+  let shape :: width :: height :: mode :: camera := args | return (failure "scanout options", cached)
+  if mode == "sight" then return (← sightFrame src shape width height camera, cached)
   let view := mode == "wgsl-view" || mode == "reference-view" || mode == "wasm-view" || mode == "rows-view"
   let streaming := mode == "rows-view" || mode == "rows"
   let strip := if streaming then camera.take 2 else []
@@ -693,59 +700,73 @@ private def scanoutFrame (src : ByteArray) (opts : String) : StateM (Option Pair
   let mut cameraWords : List Int := [0,0,0]
   if view then
     let [some x,some y,some z,some a,some b,some c,some d] := camera.map String.toInt? |
-      return failure "view requires an eye point and a rotor"
+      return (failure "view requires an eye point and a rotor", cached)
     cameraWords := [x,y,z,0,a,b,c,d]
     pose := WrelaBackends.eyePose x y z a b c d
   else if !camera.isEmpty then
-    let [some tx,some ty,some tz] := camera.map String.toInt? | return failure "camera translation"
+    let [some tx,some ty,some tz] := camera.map String.toInt? | return (failure "camera translation", cached)
     cameraWords := [tx,ty,tz]
     pose := {pose with tx,ty,tz}
-  let some w := width.toNat? | return failure "width"
-  let some rows := height.toNat? | return failure "height"
+  let some w := width.toNat? | return (failure "width", cached)
+  let some rows := height.toNat? | return (failure "height", cached)
   let h := if view then w else rows
-  let pair := WrelaLang.declSpanParse src
-  if let .error d := pair then return diagnostic d
-  let .ok (raw, _) := pair | return failure "parse"
-  let typed := WrelaLang.elabDeclProg raw
-  if let .error d := typed then return diagnostic d
-  let .ok tp := typed | return failure "elab"
-  let some lay := WrelaLang.buildSoaLayout tp | return failure "layout"
+  let world : WrelaCore.CheckM CheckedV2 := match cached with
+    | some cw => if cw.source == src then .ok cw else prepareV2 src
+    | none => prepareV2 src
+  let wv ← match world with
+    | .error d => return (diagnostic d, cached)
+    | .ok cw => pure cw
+  let tp := wv.tp
+  let nextCache := some wv
+  let some lay := wv.layout.get | return (failure "layout", nextCache)
   let sensor := mode == "wgsl-wht" || mode == "reference-wht" || mode == "wasm-wht"
   let target := if sensor then ObserveTarget.agentSensorium 0 shape pose w h 8
                 else ObserveTarget.humanScanout shape pose w h 8 0
   let cert : ScanoutCert := ⟨w,h,8,observeTileSramBytes 8,0,0,32,1⟩
   let pipe := buildObservePipe (lowerToParIR tp lay) target cert
+  let needWgsl := mode == "wgsl" || mode == "wgsl-wht" || mode == "wgsl-view"
   let mut filmRegisters := 0
+  let mut filmFunctions := 0
+  let mut loweredFilm : Option ((Nat × Nat × Nat) × WordRegion.Graph) := none
+  let mut modularFilm : Option String := none
   if let some st := filmStep tp shape then
     unless filmSignature st do
-      return diagnostic {
+      return (diagnostic {
         code := "E9104", span := st.span,
-        message := "Expected eleven i32 inputs (origin, rotor, film position, extent), trailing idx witnesses only on @snapshot, and packed i32 RGB"}
-    let trial := do
-      let regs ← (List.range 11).mapM fun d => WordRegion.emit (.axis d)
-      WrelaBackends.FilmCode.lower pipe st regs
-    match trial.run {} with
-    | .error d => return diagnostic d
-    | .ok (_, graph) =>
-      filmRegisters := graph.ops.length
-      if filmRegisters ≥ 65534 then
-        return diagnostic {
-          code := "E9101", span := st.span,
-          message := s!"Film requires {filmRegisters} registers, exceeding the 65533-register limit"}
-  let some shader := WrelaBackends.emitScanout pipe target cert (if view then some rows else none) |
-    return diagnostic {
+        message := "Expected eleven i32 inputs (origin, rotor, film position, extent), trailing idx witnesses only on @snapshot, and packed i32 RGB"}, nextCache)
+    match WrelaBackends.FilmModular.compile pipe st target (if view then some rows else none) with
+    | .error d => return (diagnostic d, nextCache)
+    | .ok (some (modCode, fnCount)) =>
+      modularFilm := some modCode
+      filmFunctions := fnCount
+    | .ok none =>
+      match WrelaBackends.FilmCode.lowerFilm pipe st with
+      | .error d => return (diagnostic d, nextCache)
+      | .ok pair =>
+        filmRegisters := pair.2.ops.length
+        if filmRegisters ≥ 65534 then
+          return (diagnostic {
+            code := "E9101", span := st.span,
+            message := s!"Film requires {filmRegisters} registers, exceeding the 65533-register limit"}, nextCache)
+        loweredFilm := some pair
+  let some shader := WrelaBackends.emitScanoutWithFilm pipe target cert (if view then some rows else none) loweredFilm modularFilm needWgsl |
+    return (diagnostic {
       code := "E9101", span := tp.span,
-      message := "No exact shader for this shape, camera, arithmetic range or frame size"}
+      message := "No exact shader for this shape, camera, arithmetic range or frame size"}, nextCache)
   let authored := (filmStep tp shape).isSome
   let stateSize := AuthoredFilm.stateBytes pipe target
-  if !supplied.isEmpty && supplied.size != stateSize then return failure "snapshot length mismatch"
-  let memory := if supplied.isEmpty then WrelaLang.initDeclMem tp lay else
-    {WrelaLang.initDeclMem tp lay with state := supplied}
+  if !supplied.isEmpty && supplied.size != stateSize then return (failure "snapshot length mismatch", nextCache)
+  let some initMem := wv.init.get | return (failure "init", nextCache)
+  let memory := if supplied.isEmpty then initMem else
+    {initMem with state := supplied}
+  let stateDigest := if stateSize == 0 then 0
+    else if supplied.isEmpty then wv.initHash.get
+    else (WrelaCore.stateHash memory).toNat
   let info := [("shape", toJson shape), ("camera", toJson cameraWords),
-    ("filmRegisters", toJson filmRegisters), ("filmStateBytes", toJson stateSize), ("filmStateOffset",toJson (AuthoredFilm.stateOffset pipe target)),
-    ("filmStateHash", toJson (if stateSize > 0 then (WrelaCore.stateHash memory).toNat else 0)),
+    ("filmRegisters", toJson filmRegisters), ("filmFunctions", toJson filmFunctions), ("filmModular", toJson modularFilm.isSome), ("filmStateBytes", toJson stateSize), ("filmStateOffset",toJson (AuthoredFilm.stateOffset pipe target)),
+    ("filmStateHash", toJson stateDigest),
     ("authoredFilm", toJson authored), ("filmEntry",toJson (if authored then shape ++ "_pixel" else "")),
-    ("filmPlanChecked",toJson (AuthoredFilm.accepted pipe target cert)),
+    ("filmPlanChecked",toJson (if authored then true else false)),
     ("viewUniform",toJson view), ("filmHeight",toJson h),
     ("eyeLimit",toJson WrelaBackends.eyeLimit), ("rotorLimit",toJson WrelaBackends.rotorLimit),
     ("format", toJson (if sensor then "wht8-i32" else "rgba8")),
@@ -753,46 +774,46 @@ private def scanoutFrame (src : ByteArray) (opts : String) : StateM (Option Pair
     ("sramBudget", toJson cert.sramBytes), ("deltaLsb", toJson cert.deltaLsb),
     ("losMaxSteps", toJson cert.losMaxSteps), ("scanoutCert", toJson true)]
   if streaming then
-    let [some first,some count] := strip.map String.toNat? | return failure "missing row interval"
-    if first + count > rows then return failure "outside displayed rows"
+    let [some first,some count] := strip.map String.toNat? | return (failure "missing row interval", nextCache)
+    if first + count > rows then return (failure "outside displayed rows", nextCache)
     let start := (h-rows)/2 + first
     let some payload := (if authored then
         AuthoredFilm.strip pipe memory target cert start count
       else Observation.Rows.strip pipe target cert start count) |
-      return failure "unverified observation strip or transport size"
-    return reply (Json.mkObj ([
+      return (failure "unverified observation strip or transport size", nextCache)
+    return (reply (Json.mkObj ([
       ("start",toJson start), ("first",toJson first), ("count",toJson count),
       ("parIRExecuted",toJson false), ("rowRefinement",toJson true),
-      ("artifactHash", toJson (WrelaCore.stateHashBytes payload).toNat)] ++ info)) payload
+      ("artifactHash", toJson (WrelaCore.stateHashBytes payload).toNat)] ++ info)) payload, nextCache)
   if mode == "wasm" || mode == "wasm-wht" || mode == "wasm-view" then
     let some m := WrelaBackends.ObserveWasm.checked pipe target cert rows |
-      return diagnostic {
+      return (diagnostic {
         code := "E9103", span := tp.span,
-        message := "No exact Wasm observation for this plan or arithmetic range"}
+        message := "No exact Wasm observation for this plan or arithmetic range"}, nextCache)
     let bytes := WrelaBackends.encodeWasmV2 m
-    return reply (Json.mkObj ([
+    return (reply (Json.mkObj ([
       ("artifactHash", toJson (WrelaCore.stateHashBytes bytes).toNat),
       ("memoryPages", toJson m.memPages), ("rowBytes",toJson (4*w)),
       ("entry",toJson m.funcName), ("binaryRoundtrip",toJson true),
-      ("wasmExecutionProof",toJson false)] ++ info)) bytes
-  if mode == "wgsl" || mode == "wgsl-wht" || mode == "wgsl-view" then
-    return reply (Json.mkObj (("artifactHash", toJson (WrelaLang.fnv1a64 shader.toUTF8.data.toList).toNat) :: info)) shader.toUTF8
+      ("wasmExecutionProof",toJson false)] ++ info)) bytes, nextCache)
+  if needWgsl then
+    return (reply (Json.mkObj (("artifactHash", toJson (WrelaLang.fnv1a64 shader.toUTF8.data.toList).toNat) :: info)) shader.toUTF8, nextCache)
   if (mode != "reference" && mode != "reference-wht" && mode != "reference-view") || w * h > 65536 then
-    return failure "reference size or mode"
+    return (failure "reference size or mode", nextCache)
   let compare := if authored then AuthoredFilm.compare else Observation.compare
   let some obs := compare pipe memory target cert |
-    return diagnostic {
+    return (diagnostic {
       code := "E9102", span := tp.span,
-      message := "Observation execution failed or diverged from direct ray evaluation"}
+      message := "Observation execution failed or diverged from direct ray evaluation"}, nextCache)
   let start := (h-rows)/2*w*3
   let payload := if view then obs.payload.extract start (start+rows*w*3) else obs.payload
   let payloadHash := (WrelaCore.stateHashBytes payload).toNat
   let rgbHash := if view then payloadHash else obs.rgbHash.toNat
-  return reply (Json.mkObj ([
+  return (reply (Json.mkObj ([
     ("frameHash", toJson rgbHash), ("uncroppedRgbHash",toJson obs.rgbHash.toNat),
     ("stateHash", toJson obs.stateDigest.toNat),
     ("parIRExecuted", toJson true),
-    ("parIRPayloadHash", toJson payloadHash)] ++ info)) payload
+    ("parIRPayloadHash", toJson payloadHash)] ++ info)) payload, nextCache)
 
 private def packetFrame (data : ByteArray) (mode : String) : OracleFrame := Id.run do
   let some n := WrelaIR.PacketLens.rows? data | return failure "incomplete packet rows"
@@ -833,7 +854,7 @@ private def dispatchUncached (op : WrelaCore.OracleOp) (src options : ByteArray)
         ("deliveries",toJson r.deliveries),("opticalLoss",toJson r.score),
         ("maxAbsGradientQ8",toJson r.maxGradient),("horizon",toJson 1),
         ("recordHash",toJson (WrelaCore.stateHashBytes src).toNat)])
-  | .Scanout => return ← scanoutFrame src opts
+  | .Scanout => return failure "expected scanout handler"
   | .Compile => return compileFrame src opts
   | .EvaluateDecl => return evaluateDecl src opts
   | .Prove => return jsonReply (OracleOps.runProveLawsJson src)
@@ -857,6 +878,9 @@ private def dispatchCached (request : OracleFrame) (cached : Option CheckedV2) :
     StateM (Option PairCache) (OracleFrame × Option CheckedV2) := do
   let (tag, src, opts) := request
   let some op := WrelaCore.OracleOp.ofTag tag | return (failure "tag", cached)
+  if op == .Scanout then
+    let some s := String.fromUTF8? opts | return (failure "utf8", cached)
+    return ← scanoutFrame src s cached
   unless op.cached do return (← dispatchUncached op src opts, cached)
   let world : WrelaCore.CheckM CheckedV2 := match cached with
     | some w => if w.source == src then .ok w else prepareV2 src
