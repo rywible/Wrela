@@ -1867,3 +1867,206 @@ world NorthlightM7Unified {
     assert_eq!(offline_st.terrace_boulders, 4);
     assert!(offline_st.external_scan_receipts.is_empty());
 }
+
+#[test]
+fn phase42_m9_northlight_v7_wbvh2_smooth_normals_and_wpbr1_atlas_verify() {
+    use wrela_tune::micro_geo_exporter::{normalize_q12_int, unpack_n_q9, WBVH1_PRIM_WORDS};
+    use wrela_tune::northlight_v7_assets::{
+        build_northlight_v7_wbvh2, build_offline_wpbr1_atlas, sample_offline_full_valley_cells,
+        validate_wbvh2, validate_wpbr1, wbvh2_occluded, wbvh2_trace_with_steps,
+        wpbr1_tex_bilerp_rgba, WBVH2_HEADER_WORDS, WBVH2_MAGIC, WBVH2_STEP_CAP, WBVH2_VERSION,
+        WPBR1_MAGIC, WPBR1_SLOT_NAMES, WPBR1_VERSION,
+    };
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let manifest_path = root.join("cartridges/std/materials/northlight_v7_assets.json");
+    let manifest_txt = std::fs::read_to_string(&manifest_path)
+        .unwrap_or_else(|e| panic!("missing checked M9 receipt {}: {e}", manifest_path.display()));
+    let manifest: serde_json::Value =
+        serde_json::from_str(&manifest_txt).expect("parse northlight_v7_assets.json");
+
+    // 1. Audit checked CC0-1.0 provenance receipt (`northlight_v7_assets.json`)!
+    assert_eq!(manifest["schema"], "wrela.northlight.v7.assets.v1");
+    assert_eq!(manifest["license"], "CC0-1.0");
+    assert_eq!(manifest["liveValleyTick"], 5140);
+
+    let wb = &manifest["wbvh2"];
+    assert_eq!(wb["magic"], "WBV2");
+    assert_eq!(wb["version"], WBVH2_VERSION);
+    assert_eq!(wb["stepCap"], WBVH2_STEP_CAP);
+    assert_eq!(wb["sha256"].as_str().unwrap().len(), 64);
+    assert!(wb["smoothTris"].as_u64().unwrap() >= 8_000);
+    assert!(wb["bank0Root"].as_i64().unwrap() >= 0);
+    assert!(wb["bank1Root"].as_i64().unwrap() >= 0);
+    assert!(wb["valleyStats"]["total_trees"].as_u64().unwrap() >= 150);
+    assert!(wb["valleyStats"]["grass_carpets"].as_u64().unwrap() >= 250);
+    assert_eq!(wb["studyStats"]["patio_slabs"], 18);
+    assert_eq!(wb["studyStats"]["desk_planks"], 8);
+    assert_eq!(wb["studyStats"]["terrace_boulders"], 4);
+    assert!(wb["studyStats"]["smooth_study_prims"].as_u64().unwrap() >= 1_500);
+
+    let ext_scans = manifest["externalScans"].as_array().unwrap();
+    assert_eq!(ext_scans.len(), 6);
+    for sc in ext_scans {
+        assert_eq!(sc["license"], "CC0-1.0");
+        assert!(sc["source_url"].as_str().unwrap().starts_with("https://polyhaven.com/a/"));
+        assert!(sc["source_triangles"].as_u64().unwrap() >= 1_000);
+        assert_eq!(sc["gltf_sha256"].as_str().unwrap().len(), 64);
+        assert_eq!(sc["bin_sha256"].as_str().unwrap().len(), 64);
+    }
+
+    let wp = &manifest["wpbr1"];
+    assert_eq!(wp["magic"], "WPB1");
+    assert_eq!(wp["version"], WPBR1_VERSION);
+    assert_eq!(wp["slotCount"], WPBR1_SLOT_NAMES.len());
+    assert_eq!(wp["tileSide"], 512);
+    assert_eq!(wp["planesPerSlot"], 2);
+    assert_eq!(wp["bytes"], 32 + 8 * 512 * 512 * 2 * 4);
+    assert_eq!(wp["sha256"].as_str().unwrap().len(), 64);
+    let pbr_surfs = wp["surfaces"].as_array().unwrap();
+    assert_eq!(pbr_surfs.len(), 8);
+    for (slot, s) in pbr_surfs.iter().enumerate() {
+        assert_eq!(s["slot"].as_u64().unwrap(), slot as u64);
+        assert_eq!(s["license"], "CC0-1.0");
+        assert!(s["sourceUrl"].as_str().unwrap().starts_with("https://polyhaven.com/a/"));
+        for k in ["diffuseSha256", "normalSha256", "roughSha256", "aoSha256", "dispSha256"] {
+            assert_eq!(s[k].as_str().unwrap().len(), 64, "missing 64-hex {k} on slot {slot}");
+        }
+    }
+
+    // 2. When exported binary `.wrela-assets/northlight_v7.{wbvh2,wpbr1}` exist on disk,
+    //    verify exact SHA-256 parity, full WBVH2/WPBR1 validation, and Bank 0 + Bank 1 ray traces!
+    let wbvh2_bin = root.join(".wrela-assets/northlight_v7.wbvh2");
+    let wpbr1_bin = root.join(".wrela-assets/northlight_v7.wpbr1");
+    if wbvh2_bin.exists() && wpbr1_bin.exists() {
+        let wb_bytes = std::fs::read(&wbvh2_bin).expect("read northlight_v7.wbvh2");
+        assert_eq!(sha256_hex(&wb_bytes), wb["sha256"].as_str().unwrap());
+        assert_eq!(wb_bytes.len() % 4, 0);
+        let wb_words: Vec<i32> = wb_bytes
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let wb_audit = validate_wbvh2(&wb_words).expect("on-disk northlight_v7.wbvh2 invalid");
+        assert_eq!(wb_audit.sha256, wb["sha256"].as_str().unwrap());
+        assert_eq!(wb_audit.smooth_tri_prims, wb_audit.smooth_count);
+
+        // Bank 0 (0-150 m dense forested valley) ray trace audit
+        let mut b0_hits = 0usize;
+        let mut b0_max_tlas = 0usize;
+        let mut b0_max_blas = 0usize;
+        for gy in -8..=8 {
+            for gx in -14..=14 {
+                let d = normalize_q12_int(gx * 160, gy * 110 - 160, 4096);
+                let (h, ts, bs) =
+                    wbvh2_trace_with_steps(&wb_words, 0, 0, 380, 1200, d[0], d[1], d[2], 38_400);
+                b0_max_tlas = b0_max_tlas.max(ts);
+                b0_max_blas = b0_max_blas.max(bs);
+                if h[0] >= 0 {
+                    b0_hits += 1;
+                    assert_eq!(
+                        wbvh2_occluded(&wb_words, 0, 0, 380, 1200, d[0], d[1], d[2], h[0] + 4),
+                        1
+                    );
+                }
+            }
+        }
+        assert!(b0_hits >= 120, "expected dense 0-150m valley hits on Bank 0, got {b0_hits}");
+        assert!(b0_max_tlas < WBVH2_STEP_CAP && b0_max_blas < WBVH2_STEP_CAP);
+
+        // Bank 1 (museum study & stone terrace) targeted prop probes + smooth-normal variation!
+        for &(label, target) in &[
+            ("astrolabe_amber_core", [128, 252, 287]),
+            ("astrolabe_ring_top", [128, 290, 287]),
+            ("lamp_diffuser", [-138, 296, 229]),
+            ("lamp_emerald_shade", [-138, 316, 195]),
+            ("paper_stack", [-162, 200, 292]),
+            ("leather_journal", [-164, 220, 286]),
+            ("open_folio", [-20, 198, 194]),
+            ("oak_desk_top", [180, 191, 160]),
+        ] {
+            let d = normalize_q12_int(
+                i64::from(target[0]),
+                i64::from(target[1] - 305),
+                i64::from(target[2] + 140),
+            );
+            let (h, ts, bs) =
+                wbvh2_trace_with_steps(&wb_words, 1, 0, 305, -140, d[0], d[1], d[2], 2048);
+            assert!(h[0] >= 0, "expected Bank 1 hit on {label}");
+            assert!(ts < WBVH2_STEP_CAP && bs < WBVH2_STEP_CAP);
+            let n = unpack_n_q9(h[4]);
+            let n2 = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
+            assert!(n2 > 180_000 && n2 <= 270_000, "bad Q9 normal {n:?} on {label}");
+        }
+
+        // Verify smooth barycentric normal variation across the frosted amber astrolabe core!
+        let d_a = normalize_q12_int(128, 252 - 305, 287 + 140);
+        let d_b = normalize_q12_int(134, 258 - 305, 287 + 140);
+        let (ha, _, _) =
+            wbvh2_trace_with_steps(&wb_words, 1, 0, 305, -140, d_a[0], d_a[1], d_a[2], 2048);
+        let (hb, _, _) =
+            wbvh2_trace_with_steps(&wb_words, 1, 0, 305, -140, d_b[0], d_b[1], d_b[2], 2048);
+        assert!(ha[0] >= 0 && hb[0] >= 0 && ha[4] != hb[4]);
+
+        // WPBR1 512x512 x 8 binary verification + distinct real Poly Haven bilerp samples!
+        let wp_bytes = std::fs::read(&wpbr1_bin).expect("read northlight_v7.wpbr1");
+        assert_eq!(sha256_hex(&wp_bytes), wp["sha256"].as_str().unwrap());
+        assert_eq!(wp_bytes.len() % 4, 0);
+        let wp_words: Vec<u32> = wp_bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let wp_audit = validate_wpbr1(&wp_words).expect("on-disk northlight_v7.wpbr1 invalid");
+        assert_eq!(wp_audit.slot_count, 8);
+        assert_eq!(wp_audit.tex_dim, 512);
+        let mut seen = std::collections::HashSet::new();
+        for slot in 0..8i32 {
+            let p0 = wpbr1_tex_bilerp_rgba(&wp_words, slot, 0, 1317, 2941);
+            let p1 = wpbr1_tex_bilerp_rgba(&wp_words, slot, 1, 1317, 2941);
+            assert!(p0 != 0 && p1 != 0);
+            assert!(seen.insert(p0), "duplicate WPBR1 slot {slot} albedo sample");
+        }
+    }
+
+    // 3. Deterministic offline CI fallback + fail-closed tamper controls (zero network/cache required)!
+    let offline_cells = sample_offline_full_valley_cells();
+    let offline_bundle =
+        build_northlight_v7_wbvh2(&offline_cells, None, 0x42A1_DE52).expect("offline v7 WBVH2");
+    assert!(offline_bundle.valley_stats.total_trees >= 150);
+    assert!(offline_bundle.valley_stats.grass_carpets >= 250);
+    assert!(offline_bundle.wbvh2_audit.smooth_tri_prims >= 3_000);
+    assert_eq!(offline_bundle.wbvh2_words[0], WBVH2_MAGIC);
+    assert_eq!(offline_bundle.wbvh2_words[1], WBVH2_VERSION);
+
+    // Tamper 1: bad WBVH2 magic
+    let mut bad_magic = offline_bundle.wbvh2_words.clone();
+    bad_magic[0] ^= 1;
+    assert!(validate_wbvh2(&bad_magic).is_err());
+
+    // Tamper 2: OOB smooth_idx on a PRIM_TRI_SMOOTH primitive
+    let mut bad_smooth = offline_bundle.wbvh2_words.clone();
+    let prim_off = bad_smooth[5] as usize;
+    let prim_cnt = bad_smooth[3] as usize;
+    let mut tampered = false;
+    for p in 0..prim_cnt {
+        let base = prim_off + p * WBVH1_PRIM_WORDS;
+        if (bad_smooth[base] & 3) == 3 {
+            bad_smooth[base + 10] = bad_smooth[9] + 7; // >= smooth_count
+            tampered = true;
+            break;
+        }
+    }
+    assert!(tampered, "expected at least one PRIM_TRI_SMOOTH primitive");
+    assert!(validate_wbvh2(&bad_smooth).is_err());
+
+    // Tamper 3: truncated WBVH2 buffer
+    assert!(validate_wbvh2(&offline_bundle.wbvh2_words[..WBVH2_HEADER_WORDS - 1]).is_err());
+
+    // Tamper 4: offline WPBR1 build + bad magic + truncated buffer
+    let (_s, wp_off, wp_off_audit) = build_offline_wpbr1_atlas(64).expect("offline WPBR1");
+    assert_eq!(wp_off[0], WPBR1_MAGIC);
+    assert_eq!(wp_off_audit.slot_count, 8);
+    let mut bad_wp = wp_off.clone();
+    bad_wp[0] ^= 0xFF;
+    assert!(validate_wpbr1(&bad_wp).is_err());
+    assert!(validate_wpbr1(&wp_off[..wp_off.len() - 1]).is_err());
+}
