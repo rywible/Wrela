@@ -11,6 +11,8 @@ import WrelaVerify.DynamicDeltaFlux
 import WrelaVerify.WordRegionHistory
 import WrelaVerify.ReadEffectCone
 import WrelaVerify.VersionedPolicy
+import WrelaVerify.SparseCircuitCert
+import WrelaVerify.ResourceEnvelope
 import WrelaLang.DeclModule
 import WrelaIR.FilmPlan
 
@@ -830,6 +832,92 @@ private def versionedPolicySmoke : IO Unit := do
     "v1 and v2 did not exhibit distinct live policy actions"
   IO.println "C3.5-C3.6 versioned policy certified on live WitnessWorld (v1->v2 upgrade, 7 pre-synthesis rejections, budget/draw/rollback conserved)."
 
+-- Phase 46 §8.3: Sparse circuit compaction vs full grid across all 4 physical channels,
+-- capacitive DC=0 negative control, RC minimum clock period & energy conservation,
+-- 1 kHz substep aliasing, and 3-inverter vs 4-inverter ring oscillator.
+open SparseCircuitCert in
+private def sparseCircuitSmoke : IO Unit := do
+  -- 1. 4-node grid: nodes 0, 1 coupled (DC + capacitive + thermal + optical); nodes 2, 3 truly inactive
+  let activeEdge : Coupling := ⟨2, 3, 1, 1⟩
+  let net : GridNet 4 := {
+    edge := fun i j =>
+      if (i.val == 0 && j.val == 1) || (i.val == 1 && j.val == 0) then activeEdge else ⟨0, 0, 0, 0⟩
+    localSource := fun i _ => if i.val == 0 then ⟨1, 0, 1, 1⟩ else ⟨0, 0, 0, 0⟩
+    fluxDelta := fun c a b =>
+      if c.isZero then ⟨0, 0, 0, 0⟩
+      else ⟨(b.field - a.field) * Int.ofNat c.dcConductance,
+            (b.field - a.field) * Int.ofNat c.capacitiveCoupling,
+            (b.thermal - a.thermal) * Int.ofNat c.thermalCoupling,
+            Int.ofNat c.opticalCoupling⟩
+    zero_coupling_no_flux := fun c _ _ hz => by simp [hz]
+  }
+  let s0 : Fin 4 → CellPhys := fun i =>
+    if i.val == 0 then ⟨12, 12, 5, 0⟩ else ⟨0, 0, 0, 0⟩
+  let activeNodes : List (Fin 4) := [⟨0, by decide⟩, ⟨1, by decide⟩]
+  let sparse5 := runSubsteps (sparseCircuitStep net activeNodes) 5 s0
+  let full5 := runSubsteps (fullGridStep net) 5 s0
+  for i in ([0, 1, 2, 3] : List (Fin 4)) do
+    demand (sparse5 i == full5 i) s!"sparse vs full grid mismatch at node {i.val}"
+  -- Negative control: DC=0 capacitive coupling elision must diverge (0 != 40)
+  let capNet : GridNet 2 := {
+    edge := fun i j => if i != j then ⟨0, 4, 0, 0⟩ else ⟨0, 0, 0, 0⟩
+    localSource := fun _ _ => ⟨0, 0, 0, 0⟩
+    fluxDelta := fun c a b =>
+      if c.isZero then ⟨0, 0, 0, 0⟩
+      else ⟨(b.field - a.field) * Int.ofNat c.capacitiveCoupling,
+            (b.field - a.field) * Int.ofNat c.capacitiveCoupling, 0, 0⟩
+    zero_coupling_no_flux := fun c _ _ hz => by simp [hz]
+  }
+  let cs0 : Fin 2 → CellPhys := fun i => if i.val == 0 then ⟨10, 10, 0, 0⟩ else ⟨0, 0, 0, 0⟩
+  demand ((sparseCircuitStep capNet [⟨0, by decide⟩] cs0 ⟨1, by decide⟩).charge == 0 &&
+          (fullGridStep capNet cs0 ⟨1, by decide⟩).charge == 40)
+    "capacitive DC=0 negative control failed"
+  -- 2. RC minimum clock period, energy conservation, threshold crossing & overshoot control
+  let rc0 : RCState := ⟨0, 0, 0, 0, 0⟩
+  let tooFast := rcStep 10 10 50 100 0 0 rc0
+  let validClk := rcStep 10 10 100 100 0 0 rc0
+  demand (tooFast.voltage == 50 && tooFast.voltage < 63 && validClk.voltage == 100)
+    "RC clock-too-fast negative control failed"
+  let s3 := runSubsteps (rcStep 2 5 2 100 1 4) 3 rc0
+  let s4 := runSubsteps (rcStep 2 5 2 100 1 4) 4 rc0
+  let ov := rcStep 2 5 25 100 1 4 rc0
+  demand (s3.voltage < 50 && 50 ≤ s4.voltage && s4.voltage ≤ 100 &&
+          s4.sourceDebit == s4.voltage * 5 + s4.jouleHeat + s4.opticalEmit && 100 < ov.voltage)
+    "RC conservation, crossing, or overshoot control failed"
+  -- 3. 1 kHz substep aliasing (50 rising edges vs 0 with identical boundary samples) & 3-ring vs 4-ring
+  demand (constZeroWave 0 == oneKhzWave 0 && constZeroWave 100 == oneKhzWave 100 &&
+          risingEdges constZeroWave 100 == 0 && risingEdges oneKhzWave 100 == 50)
+    "1 kHz substep aliasing control failed"
+  let ring3 : Fin 3 → Bool := fun i => i.val == 0
+  let ring4 : Fin 4 → Bool := fun i => i.val % 2 == 0
+  demand (invRingStep 3 (by decide) ring3 ⟨0, by decide⟩ != ring3 ⟨0, by decide⟩ ||
+          invRingStep 3 (by decide) ring3 ⟨1, by decide⟩ != ring3 ⟨1, by decide⟩ ||
+          invRingStep 3 (by decide) ring3 ⟨2, by decide⟩ != ring3 ⟨2, by decide⟩)
+    "odd 3-ring unexpectedly had fixed point"
+  for i in ([0, 1, 2, 3] : List (Fin 4)) do
+    demand (invRingStep 4 (by decide) ring4 i == ring4 i) "even 4-ring fixed point failed"
+  IO.println "Phase 46 §8.3 SparseCircuitCert certified (4-channel compaction, capacitive DC=0 & RC clock-too-fast controls, 1kHz aliasing, 3-ring vs 4-ring)."
+
+-- Phase 39.5 Step 7: R1-R9 resource envelope bounds, Blackwell first-obstruction detector,
+-- and feasible compacted AC8 witness.
+open ResourceEnvelope in
+private def resourceEnvelopeSmoke : IO Unit := do
+  let streaming2GiB : WorkloadEnvelope := ⟨13824, 71210450944, 2147483648, 1000000, 100, 100, 1500000⟩
+  let stallBound : WorkloadEnvelope := ⟨13824, 71210450944, 1024, 0, 3600000, 1000, 1500000⟩
+  let sramOver : WorkloadEnvelope := ⟨16440, 71210450944, 1024, 1000000, 100, 100, 1500000⟩
+  let seedOver : WorkloadEnvelope := ⟨13824, 71210450944, 1024, 1000000, 100, 100, 4000000⟩
+  let compactedAC8 : WorkloadEnvelope := ⟨13824, 71210450944, 1024, 1000000, 100, 100, 1500000⟩
+  demand (firstObstruction blackwell1Hour streaming2GiB == some .bandwidthOverflow &&
+          firstObstruction blackwell1Hour stallBound == some .stallFloorOverflow &&
+          firstObstruction blackwell1Min sramOver == some .sramOverflow &&
+          firstObstruction blackwell1Min seedOver == some .seedBundleOverflow &&
+          firstObstruction blackwell1Min compactedAC8 == none)
+    "R1-R9 firstObstruction detector mismatch"
+  demand (centuryTicks == 63072000000 && centuryTicks / 60 == 1051200000 &&
+          3 * 9 * 548 ≤ workgroupCap && workgroupCap < 3 * 10 * 548)
+    "R1-R9 horizon or SRAM sharp boundary mismatch"
+  IO.println "Phase 39.5 R1-R9 ResourceEnvelope certified (4 obstructions refuted on Blackwell 1h/1m profiles; compacted AC8 witness feasible)."
+
 def main (args : List String) : IO Unit := do
   if args.head? == some "--evidence" then
     demand (args.contains "transfer" || args.contains "influence") "empty witness request"
@@ -856,5 +944,7 @@ def main (args : List String) : IO Unit := do
   wordRegionsHistorySmoke
   readEffectConeSmoke
   versionedPolicySmoke
+  sparseCircuitSmoke
+  resourceEnvelopeSmoke
   transfer
   subfaces (args != ["quick"])
