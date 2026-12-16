@@ -32,12 +32,18 @@ fn connected_basin_eight_worksites_upstream_perturbation_and_s9_parity() {
     let mut base_sink_s = vec![0i32; 61];
     let mut base_sink_h = vec![0i32; 61];
     let mut base_site7 = Vec::new();
+    let mut sent_from_31_early = 0i32;
+    let mut sent_from_47_early = 0i32;
     let base_bytes = link(&mut w, &path, &base);
     let base_rep = verify_tiled(&mut w, &base_bytes, 60, &mut device, |tick, world| {
         if tick == 0 {
             return Ok(());
         }
         let t = tick as usize;
+        if tick < 20 {
+            sent_from_31_early += world.read_field::<i32>("send_w", 31)?;
+            sent_from_47_early += world.read_field::<i32>("send_w", 47)?;
+        }
         base_sink_w[t] = world.read_field::<i32>("water", 55)?;
         base_sink_s[t] = world.read_field::<i32>("susp_sed", 55)?;
         base_sink_h[t] = world.read_field::<i32>("heat_dissip", 55)?;
@@ -95,17 +101,27 @@ fn connected_basin_eight_worksites_upstream_perturbation_and_s9_parity() {
     assert_eq!(div_rep["hardwareExecuted"], true);
     assert_eq!(div_rep["verified"].as_array().unwrap().len(), 6);
 
+    // Both confluence feeders (Chain A reach 31 and Chain B reach 47) MUST actively deliver
+    // water into reach 48 before tick 20 (zero phase-lock starvation!).
+    assert!(
+        sent_from_31_early > 0 && sent_from_47_early > 0,
+        "both confluence feeders must deliver before t=20 (31={sent_from_31_early}, 47={sent_from_47_early})"
+    );
+
     // Causal light-cone & downstream consequence assertions:
-    // Reach 3 -> 55 spans 36 reaches + 4 regional seams (delay 2 each) = >= 40 ticks transit!
+    // Reach 3 -> 55 spans 36 reaches + 4 regional seams (delay 2 each) = >= 44 ticks transit!
     assert!(div_reservoir3 > 0, "diversion weir at reach 3 must retain water");
-    for t in 1..=20 {
-        assert_eq!(
-            div_sink_w[t], base_sink_w[t],
-            "sink 55 changed before causal arrival at tick {t}"
-        );
-        assert_eq!(div_sink_s[t], base_sink_s[t]);
-        assert_eq!(div_sink_h[t], base_sink_h[t]);
-    }
+    let first_diff = (1..=60)
+        .find(|&t| {
+            div_sink_w[t] != base_sink_w[t]
+                || div_sink_s[t] != base_sink_s[t]
+                || div_sink_h[t] != base_sink_h[t]
+        })
+        .expect("upstream diversion must reach sink 55 by tick 60");
+    assert!(
+        first_diff >= 36,
+        "sink 55 diverged too early at tick {first_diff} (expected >= 36 across 4 seams)"
+    );
     assert!(
         div_sink_w[60] < base_sink_w[60],
         "upstream diversion must reduce downstream coastal sink water by tick 60 ({} < {})",
@@ -191,16 +207,67 @@ fn connected_basin_eight_worksites_upstream_perturbation_and_s9_parity() {
     assert_eq!(s9_rep["hardwareExecuted"], true);
     assert_eq!(s9_skipped_total, 8 * 16);
 
-    // 3. S9 negative control: a stale dirty mask that omits marking newly-wetted
-    // downstream reach 1 active preserves conservation but diverges from the eager oracle!
+    // 3. Dynamic dry->wet S9 wake-up parity + stale-cone negative control:
+    // Start all non-headwater reaches completely dry (water=0, pore=0) and verify
+    // WORKING s9_incremental()==1 matches eager bit-for-bit across 16 ticks (crossing
+    // regional seams 7->8, 15->16, etc.) while skipping quiescent dry reaches!
     let dry_chan = eager_dry7
         .replace(
             "if !is_s7 || site7_wet() == 1 { if is_head { 128 } else { 16 } } else { 0 }",
             "if is_head && (!is_s7 || site7_wet() == 1) { 64 } else { 0 }",
         )
         .replace("let init_p = if !is_s7 || site7_wet() == 1 { 16 } else { 0 };", "let init_p = 0;");
-    let broken_s9 = dry_chan
-        .replace("step s9_incremental() -> i32 { 0 }", "step s9_incremental() -> i32 { 1 }")
+    let working_s9_dry = dry_chan.replace(
+        "step s9_incremental() -> i32 { 0 }",
+        "step s9_incremental() -> i32 { 1 }",
+    );
+    let mut dry_eager_trace = Vec::new();
+    let dry_eager_bytes = link(&mut w, &path, &dry_chan);
+    verify_tiled(&mut w, &dry_eager_bytes, 16, &mut device, |tick, world| {
+        if tick == 0 {
+            return Ok(());
+        }
+        let mut snap = Vec::new();
+        for f in physical_fields {
+            for i in 0..64 {
+                snap.push(world.read_field::<i32>(f, i)?);
+            }
+        }
+        dry_eager_trace.push(snap);
+        Ok(())
+    })
+    .unwrap();
+    let mut dynamic_wakes_skipped = 0i32;
+    let working_s9_bytes = link(&mut w, &path, &working_s9_dry);
+    let dyn_rep = verify_tiled(&mut w, &working_s9_bytes, 16, &mut device, |tick, world| {
+        if tick == 0 {
+            return Ok(());
+        }
+        let mut snap = Vec::new();
+        for f in physical_fields {
+            for i in 0..64 {
+                snap.push(world.read_field::<i32>(f, i)?);
+            }
+        }
+        assert_eq!(
+            snap,
+            dry_eager_trace[(tick - 1) as usize],
+            "working S9 dynamic dry->wet diverged from eager at tick {tick}"
+        );
+        if tick == 16 {
+            // Reach 3 starts dry (skips early ticks) then wakes dynamically as water arrives!
+            dynamic_wakes_skipped = world.read_field::<i32>("skipped_evals", 3)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(dyn_rep["lawViolation"], false);
+    assert!(
+        dynamic_wakes_skipped > 0 && dynamic_wakes_skipped < 16,
+        "reach 3 must skip while dry then wake dynamically (skipped={dynamic_wakes_skipped})"
+    );
+
+    let broken_s9 = working_s9_dry
         .replace(
             "let own_live = water[r] > 0 || flight_w[r] > 0 || pore[r] > 0;",
             "let own_live = (i != 1 && water[r] > 0) || flight_w[r] > 0 || pore[r] > 0;",
@@ -211,8 +278,7 @@ fn connected_basin_eight_worksites_upstream_perturbation_and_s9_parity() {
         );
     let mut ref_w4 = 0i32;
     let mut ref_w1 = 0i32;
-    let ref_bytes = link(&mut w, &path, &dry_chan);
-    verify_tiled(&mut w, &ref_bytes, 4, &mut device, |tick, world| {
+    verify_tiled(&mut w, &dry_eager_bytes, 4, &mut device, |tick, world| {
         if tick == 4 {
             ref_w1 = world.read_field::<i32>("water", 1)?;
             ref_w4 = world.read_field::<i32>("water", 4)?;
@@ -256,6 +322,12 @@ fn connected_basin_rejects_seam_loss_sediment_leak_energy_leak_and_replay() {
         "store kinetic_work[r] = kinetic_work[r] + Region__kinetic_share(w_step);",
         "store kinetic_work[r] = kinetic_work[r] + Region__kinetic_share(w_step) + 1;",
     );
+    // Non-tautology negative control: dropping gravitational drop work (w_step = 0)
+    // MUST trip true gravitational PE+KE+Heat conservation at tick 1!
+    let dropped_pe_work = base.replace(
+        "let w_step = direct_work + seam_work;",
+        "let w_step = 0;",
+    );
     let replay_ticket = base.replace(
         "let dup = Region__receipt(rel_w, ticket[r], next_paid, due[r], 1);",
         "let dup = Region__receipt(rel_w, ticket[r], paid[r], due[r], 1);",
@@ -265,6 +337,7 @@ fn connected_basin_rejects_seam_loss_sediment_leak_energy_leak_and_replay() {
         ("seam_water_loss", seam_water_loss, 12, vec!["basin_water_closed"]),
         ("seam_sed_loss", seam_sed_loss, 12, vec!["basin_sediment_closed"]),
         ("free_work", free_work, 2, vec!["basin_energy_closed"]),
+        ("dropped_pe_work", dropped_pe_work, 2, vec!["basin_energy_closed"]),
         (
             "replay_ticket",
             replay_ticket,
@@ -340,9 +413,15 @@ fn check_watershed_totals(state: &[u8], cols: &BTreeMap<String, usize>) -> (i64,
         let ice = read("ice", i);
         let bio = read("biomass", i);
         let h = read("heat", i);
+        let soil = read("soil", i);
+        let load = read("load", i);
+        assert!(
+            w >= 0 && p >= 0 && v >= 0 && ice >= 0 && bio >= 0 && h >= 0 && soil >= 0 && load >= 0,
+            "negative watershed inventory at cell {i}"
+        );
         total_water += w + p + v + ice + bio;
         total_energy += h + 16 * v - 4 * ice + 8 * bio;
-        total_soil += read("soil", i) + read("load", i);
+        total_soil += soil + load;
         if w > 0 {
             wet_cells += 1;
         }

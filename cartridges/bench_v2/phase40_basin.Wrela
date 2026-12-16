@@ -3,12 +3,11 @@ import "std/world_regions.Wrela" as Region;
 // Phase 40 sec 3.3.3 (W1-W6): Connected 8-Worksite Development Basin.
 // Keep the independent blind W6 basin strictly sealed; this is an engineered
 // development topology with 64 reaches across 8 simultaneous worksites:
-//   Worksites 0..3 (reaches 0..31): Chain A crossing regional seams at 7->8, 15->16, 23->24.
-//   Worksites 4..6 (reaches 32..55): Chain B crossing seams at 39->40, 47->48;
-//     confluence at reach 48 receives BOTH Chain A outlet (31) and Chain B (47)
-//     and drains to coastal sink reach 55.
-//   Worksite 7 (reaches 56..63): Disconnected parallel control tributary (zero causal
-//     link to Worksites 0..6; tests strict locality and S9 quiescent skipping).
+//   Worksites 0..3 (reaches 0..31): Chain A (elev 640..268) crossing seams 7->8, 15->16, 23->24.
+//   Worksites 4..6 (reaches 32..55): Chain B (32..47: elev 448..268) crossing seam 39->40;
+//     confluence at reach 48 (elev 256) receives BOTH Chain A (31, elev 268) and
+//     Chain B (47, elev 268) alternating by flight ticket and drains to coastal sink 55 (elev 172).
+//   Worksite 7 (reaches 56..63): Disconnected parallel control tributary (elev 640..556).
 world ConnectedBasin {
   index Reach = fin(64);
   clock fast = @1x;
@@ -21,18 +20,18 @@ world ConnectedBasin {
   field pore[Reach] : i32 = 0 @world;
   field credit[Reach] : i32 = 0 @world;
 
-  // W3/W5 cross-seam counted flight slots (once-only ticketed delivery).
+  // W3/W5 cross-seam counted flight slots (once-only ticketed delivery + sender elev).
   field flight_w[Reach] : i32 = 0 @world;
   field flight_s[Reach] : i32 = 0 @world;
+  field flight_elev[Reach] : i32 = 0 @world;
   field ticket[Reach] : i32 = 0 @world;
   field paid[Reach] : i32 = 0 @world;
   field due[Reach] : i32 = 0 @world;
   field replayed[Reach] : i32 = 0 @world;
 
-  // Conserved sediment (bed + suspended) and gravitational drop work ledger.
+  // Conserved sediment (bed + suspended) and gravitational potential/kinetic/heat ledger.
   field bed_sed[Reach] : i32 = 0 @world;
   field susp_sed[Reach] : i32 = 0 @world;
-  field drop_total[Reach] : i32 = 0 @world;
   field kinetic_work[Reach] : i32 = 0 @world;
   field heat_dissip[Reach] : i32 = 0 @world;
 
@@ -46,6 +45,7 @@ world ConnectedBasin {
 
   field initial_water[Reach] : i32 = 0 @world;
   field initial_sed[Reach] : i32 = 0 @world;
+  field initial_pe[Reach] : i32 = 0 @world;
 
   // Intervention parameters.
   step divert_site0() -> i32 { 0 }
@@ -65,15 +65,18 @@ world ConnectedBasin {
     if i == 0 || i == 32 || i == 56 { i } else { i - 1 }
   }
 
-  // Pass 1: Deterministic elevation profile, headwater stocks, and initial ledgers.
+  // Pass 1: Strictly monotonic elevation profile into confluence 48 and initial ledgers.
   dynamics setup @fast (locality: 0, rewind: none) {
     for r: Reach {
       let i = to_i32(r);
       let start = initialized[r] == 0;
-      let chain_pos = if i < 32 { i } else { if i < 56 { i - 32 } else { i - 56 } };
-      let elev = 640 - chain_pos * 12;
-      // Active channel baseflow (16) + headwater stocks (128) across all 8 worksites;
-      // Worksite 7 is completely dry when site7_wet==0 to test S9 quiescent skipping.
+      // Chain A (0..31): 640 - i*12 -> bed_elev[31] == 268.
+      // Chain B (32..47) + stem (48..55): 640 - (i-16)*12 -> bed_elev[47] == 268,
+      // bed_elev[48] == 256 (12-unit downhill drop from BOTH 31 and 47!), bed_elev[55] == 172.
+      // Worksite 7 (56..63): 640 - (i-56)*12 -> 640..556.
+      let elev = if i < 32 { 640 - i * 12 } else {
+        if i < 56 { 640 - (i - 16) * 12 } else { 640 - (i - 56) * 12 }
+      };
       let is_head = (i & 7) == 0;
       let is_s7 = i >= 56;
       let init_w = if !is_s7 || site7_wet() == 1 { if is_head { 128 } else { 16 } } else { 0 };
@@ -85,12 +88,12 @@ world ConnectedBasin {
       store bed_sed[r] = if start { init_bed } else { bed_sed[r] };
       store initial_water[r] = if start { init_w + init_p } else { initial_water[r] };
       store initial_sed[r] = if start { init_bed } else { initial_sed[r] };
+      store initial_pe[r] = if start { (init_w + init_p) * elev } else { initial_pe[r] };
       store initialized[r] = 1;
     }
   }
 
-  // Pass 2: S9 dependency-cone mask (determines which reaches have live water,
-  // flight, or an active upstream neighbor).
+  // Pass 2: S9 dependency-cone mask (active if own water/flight/pore > 0 OR upstream feeder > 0).
   dynamics cone_mark @fast (locality: 4, rewind: none) {
     for r: Reach {
       let i = to_i32(r);
@@ -119,11 +122,18 @@ world ConnectedBasin {
       let raw_due = if run_cell && !sink {
         Region__advect_due(avail, credit[r], 1, 1)
       } else { 0 };
-      // For seam sends, require destination flight slot to be free (or releasing this tick)
-      // and avoid colliding with confluence peer on reach 48 (even ticks: 31, odd ticks: 47).
+      // For seam sends, require destination flight slot free (or releasing this tick).
+      // At confluence 48, alternate strictly by `ticket[48] & 1` (with work-conserving
+      // fallback when the other feeder is dry) so neither Chain A nor Chain B phase-locks!
       let dst_free = flight_w[dst_idx] == 0 || due[dst_idx] == 1;
-      let conf_turn = if i == 31 { (elapsed[r] & 1) == 0 } else {
-        if i == 47 { (elapsed[r] & 1) == 1 } else { true }
+      let peer31_w = water[index_at(r, 31)];
+      let peer47_w = water[index_at(r, 47)];
+      let conf_turn = if i == 31 {
+        ((ticket[dst_idx] & 1) == 0) || peer47_w == 0
+      } else {
+        if i == 47 {
+          ((ticket[dst_idx] & 1) == 1) || peer31_w == 0
+        } else { true }
       };
       let room = if seam {
         if dst_free && conf_turn { clamp(4096 - water[dst_idx], 0, 256) } else { 0 }
@@ -143,7 +153,6 @@ world ConnectedBasin {
       } else { 0 };
       let spring = if run_cell && pore[r] > 32 && water[r] < 8 { 1 } else { 0 };
       let net_to_pore = if inf > 0 { inf } else { 0 - spring };
-      // Ensure accepted + diverted + max(0, net_to_pore) <= water[r].
       let safe_pore = if net_to_pore > 0 {
         clamp(net_to_pore, 0, clamp(water[r] - diverted - accepted, 0, 4))
       } else { net_to_pore };
@@ -156,7 +165,7 @@ world ConnectedBasin {
   }
 
   // Pass 4: Commit surface flow, W3/W5 cross-seam flight tickets & once-only receipts,
-  // sediment conservation, groundwater seepage, and gravitational work -> kinetic + heat.
+  // sediment conservation, groundwater seepage, and true gravitational energy conversion.
   dynamics commit_flow @fast (locality: 4, rewind: none) {
     for r: Reach {
       let i = to_i32(r);
@@ -170,10 +179,17 @@ world ConnectedBasin {
       let direct_s = if has_u && !u_seam { send_s[u_idx] } else { 0 };
 
       // Seam flight arrival into reach r's flight buffer (from u, or confluence 31 -> 48).
-      let seam_in_w = (if u_seam { send_w[u_idx] } else { 0 }) +
-                      (if i == 48 { send_w[index_at(r, 31)] } else { 0 });
+      let from_u_w = if u_seam { send_w[u_idx] } else { 0 };
+      let from_31_w = if i == 48 { send_w[index_at(r, 31)] } else { 0 };
+      let seam_in_w = from_u_w + from_31_w;
       let seam_in_s = (if u_seam { send_s[u_idx] } else { 0 }) +
                       (if i == 48 { send_s[index_at(r, 31)] } else { 0 });
+      // True sender elevation carried across seam in flight_elev[r] (no hardcoded +12).
+      let sender_elev = if from_31_w > 0 {
+        bed_elev[index_at(r, 31)]
+      } else {
+        if from_u_w > 0 { bed_elev[u_idx] } else { flight_elev[r] }
+      };
 
       // Release existing flight ticket strictly once when due[r] == 1.
       let rel_w = if flight_w[r] > 0 && due[r] == 1 {
@@ -181,11 +197,15 @@ world ConnectedBasin {
       } else { 0 };
       let rel_s = if rel_w > 0 { flight_s[r] } else { 0 };
       let next_paid = if rel_w > 0 { ticket[r] } else { paid[r] };
-      // Anti-replay check: attempting to reuse the consumed ticket must yield 0.
       let dup = Region__receipt(rel_w, ticket[r], next_paid, due[r], 1);
 
       let next_flight_w = flight_w[r] - rel_w + seam_in_w;
       let next_flight_s = flight_s[r] - rel_s + seam_in_s;
+      let next_flight_elev = if seam_in_w > 0 {
+        sender_elev
+      } else {
+        if next_flight_w > 0 { flight_elev[r] } else { 0 }
+      };
       let next_ticket = if seam_in_w > 0 { ticket[r] + 1 } else { ticket[r] };
       let next_due = if seam_in_w > 0 {
         seam_delay()
@@ -193,22 +213,20 @@ world ConnectedBasin {
         if flight_w[r] > rel_w && due[r] > 1 { due[r] - 1 } else { 0 }
       };
 
-      // Credit update (exact Courant fractional remainder when not blocked).
       let avail = water[r] - send_divert[r];
       let next_cred = if run_cell && !is_sink(i) && send_w[r] > 0 {
         Region__advect_credit(avail, credit[r], 1, 1)
       } else { credit[r] };
 
-      // Sediment split: take from susp_sed first, remainder from bed_sed.
       let from_susp = min(send_s[r], susp_sed[r]);
       let from_bed = send_s[r] - from_susp;
 
-      // Gravitational work for accepted water descending into this reach.
+      // Exact gravitational PE drop -> kinetic_work + heat_dissip using true elevations.
       let direct_work = if direct_w > 0 {
         Region__drop_work(direct_w, bed_elev[u_idx], bed_elev[r])
       } else { 0 };
       let seam_work = if rel_w > 0 {
-        Region__drop_work(rel_w, bed_elev[r] + 12, bed_elev[r])
+        Region__drop_work(rel_w, flight_elev[r], bed_elev[r])
       } else { 0 };
       let w_step = direct_work + seam_work;
 
@@ -218,13 +236,13 @@ world ConnectedBasin {
       store credit[r] = next_cred;
       store flight_w[r] = next_flight_w;
       store flight_s[r] = next_flight_s;
+      store flight_elev[r] = next_flight_elev;
       store ticket[r] = next_ticket;
       store paid[r] = next_paid;
       store due[r] = next_due;
       store replayed[r] = replayed[r] + dup;
       store bed_sed[r] = bed_sed[r] - from_bed;
       store susp_sed[r] = susp_sed[r] - from_susp + direct_s + rel_s;
-      store drop_total[r] = drop_total[r] + w_step;
       store kinetic_work[r] = kinetic_work[r] + Region__kinetic_share(w_step);
       store heat_dissip[r] = heat_dissip[r] + Region__dissipated_share(w_step);
       store elapsed[r] = elapsed[r] + 1;
@@ -241,9 +259,13 @@ world ConnectedBasin {
       bed_sed[r] + susp_sed[r] + flight_s[r] - initial_sed[r]) == 0;
   }
 
+  // Non-tautological gravitational total energy conservation:
+  // PE(water + reservoir + pore + flight) + KE + dissipated_heat == initial PE.
   law basin_energy_closed @fast {
     reduce(+, 0, for r: Reach =>
-      kinetic_work[r] + heat_dissip[r] - drop_total[r]) == 0;
+      (water[r] + reservoir[r] + pore[r]) * bed_elev[r] +
+      flight_w[r] * flight_elev[r] +
+      kinetic_work[r] + heat_dissip[r] - initial_pe[r]) == 0;
   }
 
   law once_only @fast {
