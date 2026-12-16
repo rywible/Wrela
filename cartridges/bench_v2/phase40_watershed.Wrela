@@ -117,6 +117,22 @@ module world Watershed {
   field sandE[Cell] : i32 = 0 @world;
   field sandS[Cell] : i32 = 0 @world;
   field sandW[Cell] : i32 = 0 @world;
+  // Committed water-quality optics, submerged-channel root anoxia, conifer duff,
+  // exposed roots, graded shoreline substrate, and unified Palubicki/Pipe-Model DNA (M9).
+  field flow_speed[Cell] : i32 = 0 @world;
+  field stagnation_ticks[Cell] : i32 = 0 @world;
+  field suspended_sediment[Cell] : i32 = 0 @world;
+  field dissolved_tannin[Cell] : i32 = 0 @world;
+  field surface_film[Cell] : i32 = 0 @world;
+  field inundation_ticks[Cell] : i32 = 0 @world;
+  field drowned_snag[Cell] : i32 = 0 @world;
+  field conifer_duff[Cell] : i32 = 0 @world;
+  field exposed_roots[Cell] : i32 = 0 @world;
+  field shore_grade[Cell] : i32 = 0 @world;
+  field photo_grad[Cell] : i32 = 0 @world;
+  field slope_grad[Cell] : i32 = 0 @world;
+  field crown_dna[Cell] : i32 = 0 @world;
+  field bud_export_meta[Cell] : i32 = 0 @world;
 
   // Epoch increments after an activation. A reader of the committed
   // chart sees precisely the sun that drove that water and growth pass.
@@ -403,15 +419,45 @@ module world Watershed {
       store heatS[c] = dS;
       store heatW[c] = dW;
       store heat_flux[c] = flux_sum;
+      let incoming_w = acceptN[c] + acceptE[c] + acceptS[c] + acceptW[c];
+      let spd = Hydro__flow_speed(current[c], incoming_w, flow[c]);
+      let next_stag = Hydro__next_stagnation(stagnation_ticks[c], water[c], spd);
+      let adj_fir = (if north { fir[n] } else { 0 }) + (if east { fir[e] } else { 0 }) +
+                    (if south { fir[south_i] } else { 0 }) + (if west { fir[w] } else { 0 });
+      let next_duff = Plants__next_conifer_duff(conifer_duff[c], fir[c], adj_fir, litter[c], spd, water[c]);
+      let next_tannin = Hydro__next_tannin(dissolved_tannin[c], water[c], spd, next_stag,
+                                           litter[c], next_duff, drowned_snag[c]);
+      let next_film = Hydro__next_surface_film(surface_film[c], water[c], spd, next_stag, next_tannin);
+      let next_inund = Plants__next_inundation(inundation_ticks[c], water[c], spd);
+      let s_grad = (if north { abs(rock[c] - rock[n]) } else { 0 }) +
+                   (if east { abs(rock[c] - rock[e]) } else { 0 }) +
+                   (if south { abs(rock[c] - rock[south_i]) } else { 0 }) +
+                   (if west { abs(rock[c] - rock[w]) } else { 0 });
+      store flow_speed[c] = spd;
+      store stagnation_ticks[c] = next_stag;
+      store suspended_sediment[c] = load[c];
+      store dissolved_tannin[c] = next_tannin;
+      store surface_film[c] = next_film;
+      store inundation_ticks[c] = next_inund;
+      store conifer_duff[c] = next_duff;
+      store slope_grad[c] = s_grad;
+      store shore_grade[c] = Hydro__pack_shore_grade(water[c], pore[c], spd, soil[c],
+                                                     s_grad, litter[c], next_duff);
       let shade_n = if north { leaf_area[n] } else { 0 };
+      let shade_e = if east { leaf_area[e] } else { 0 };
+      let shade_s = if south { leaf_area[south_i] } else { 0 };
       let shade_w = if west { leaf_area[w] } else { 0 };
-      let over = (leaf_area[c]*3 + shade_n + shade_w) >> 2;
+      let gx = clamp((shade_w - shade_e) >> 3, -16, 15);
+      let gz = clamp((shade_s - shade_n) >> 3, -16, 15);
+      store photo_grad[c] = (gx + 16) | ((gz + 16) << 8);
+      let c_shade = Plants__conifer_crown_shade(fir[c], adj_fir);
+      let over = clamp(((leaf_area[c]*3 + shade_n + shade_w) >> 2) + c_shade, 0, 238);
       let column = ((i&63)<<10)-28109;
       let row = 61952-((i>>6)<<10);
       let sunlight = clamp(256 - (vapour[c] >> 1) - (ice[c] >> 1), 0, 256);
       let sun = if covered(column,row) { 0 } else { (sunlight*Sun__strength(epoch[c]))>>8 };
       store solar[c] = sun;
-      store underlight[c] = (sun * (256-clamp(over,0,230))) >> 8;
+      store underlight[c] = (sun * (256-over)) >> 8;
     }
   }
 
@@ -428,8 +474,19 @@ module world Watershed {
       let ancestry = Geo__noise(x,z,seed()+27);
       let footing = x >= 26 && x <= 29 && z >= 59 && z <= 62;
       let turn = (epoch[c] + ancestry) & 31;
-      let chosen = Habitat__recruit(underlight[c],pore[c],water[c],soil[c],solar[c],ancestry,
+      let chosen_raw = Habitat__recruit(underlight[c],pore[c],water[c],soil[c],solar[c],ancestry,
         footing,turn,moss[c], grass[c], fern[c], sedge[c], shrub[c], alder[c], fir[c]);
+      let woody_ok = if chosen_raw == 7 {
+        Plants__can_germinate_woody(water[c], flow_speed[c], inundation_ticks[c], true)
+      } else {
+        if chosen_raw == 6 {
+          Plants__can_germinate_woody(water[c], flow_speed[c], inundation_ticks[c], false)
+        } else { true }
+      };
+      let grass_ok = if chosen_raw == 2 {
+        !Plants__grass_suppressed_by_duff(conifer_duff[c], underlight[c])
+      } else { true };
+      let chosen = if woody_ok && grass_ok { chosen_raw } else { 0 };
       // 27,000 intervals / mean solar day. Integrate the duration
       // of a deficit. A dark interval is not itself a lost plant.
       let light_memory=clamp(exposure_reserve[c]+underlight[c]-22,0,594000);
@@ -448,7 +505,15 @@ module world Watershed {
       let old=baseline>=1728000 && !acute;
       let oldest=Habitat__dieback(basal,pore[c],water[c],thermal[c],true,
         moss[c], grass[c], fern[c], sedge[c], shrub[c], alder[c], fir[c]);
-      let spent=if acute { threatened } else { if old { oldest } else { 0 } };
+      let drowned=Plants__anoxia_mortality(alder[c],fir[c],water[c],flow_speed[c],inundation_ticks[c]);
+      let duff_kill_grass=grass[c]>0 && (conifer_duff[c]>=64 || (conifer_duff[c]>=32 && underlight[c]<64));
+      let spent=if drowned>0 { drowned } else {
+        if acute { threatened } else {
+          if duff_kill_grass { 2 } else {
+            if old { oldest } else { 0 }
+          }
+        }
+      };
       store exposure_reserve[c]=light_memory;
       store senescence[c]=baseline-(if old { 1728000 } else { 0 });
       store damage[c]=insult-(if acute { 27000 } else { 0 });
@@ -467,7 +532,7 @@ module world Watershed {
       let fit=Family__growth_score(candidate,underlight[c],pore[c],thermal[c],water[c]);
       let growth=Plants__viable(solar[c],thermal[c],pore[c],soil[c],stock[c],nutrient[c],biomass[c],after,
         Family__demand(candidate));
-      let birth=if growth>0 && fit>0 && water[c]<=180 && oxygen[c]<120 { chosen } else { 0 };
+      let birth=if chosen>0 && growth>0 && fit>0 && water[c]<=180 && oxygen[c]<120 { chosen } else { 0 };
       let loss_a=pair_at(spent,moss_a[c],grass_a[c],fern_a[c],sedge_a[c],shrub_a[c],alder_a[c],fir_a[c]);
       let loss_b=pair_at(spent,moss_b[c],grass_b[c],fern_b[c],sedge_b[c],shrub_b[c],alder_b[c],fir_b[c]);
       let victim=Family__elder(loss_a,loss_b,underlight[c],pore[c],thermal[c],water[c]);
@@ -505,7 +570,9 @@ module world Watershed {
       store shrub[c] = shrub[c] + Habitat__change(5,birth,spent);
       store alder[c] = alder[c] + Habitat__change(6,birth,spent);
       store fir[c] = fir[c] + Habitat__change(7,birth,spent);
-      store litter[c] = litter[c] + (if spent > 0 { 1 } else { 0 }) - release;
+      let next_litter = litter[c] + (if spent > 0 { 1 } else { 0 }) - release;
+      store litter[c] = next_litter;
+      store drowned_snag[c] = clamp(drowned_snag[c] + (if drowned > 0 { 1 } else { 0 }), 0, next_litter);
     }
   }
 
@@ -538,7 +605,17 @@ module world Watershed {
       let scale=224+Family__stature(crown)*11-Family__roots(crown)*4;
       store tree_cm[c] = (height*scale)>>8;
       let foliage=(wood*(18+Family__lamina(crown)*2))>>3;
-      store leaf_area[c] = clamp(foliage + shrub[c]*2 + fern[c] + grass[c],0,224);
+      let next_leaf = clamp(foliage + shrub[c]*2 + fern[c] + grass[c],0,224);
+      store leaf_area[c] = next_leaf;
+      let px = (photo_grad[c] & 31) - 16;
+      let pz = ((photo_grad[c] >> 8) & 31) - 16;
+      let is_con = fir[c] > alder[c];
+      let next_pore = pore[c] - delta;
+      store exposed_roots[c] = Plants__exposed_root_index(wood, conifer_duff[c], eroded[c], slope_grad[c]);
+      store crown_dna[c] = Plants__pack_watershed_crown_dna(
+        wood, next_pore, underlight[c], inundation_ticks[c], px, pz, genotype[c], is_con);
+      store bud_export_meta[c] = Plants__pack_watershed_bud_meta(
+        wood, next_leaf, next_pore, inundation_ticks[c], drowned_snag[c]);
       store wind_x[c] = 625 * (x - (wind & 63));
       let wind_z0 = wind >> 6;
       store wind_z[c] = 625 * (z - wind_z0);
@@ -583,6 +660,20 @@ module world Watershed {
          pressure[c]<0 || pressure[c]>=1048576 || parcel[c]<0 || parcel[c]>=16777216 ||
          (current[c]&4095)>2048 || (current[c]>>12)>2048 || current[c]<0 ||
          bound[c] != biomass[c] || oxygen[c] < 0 || oxygen[c] > 120 { 1 } else { 0 }) == 0;
+  }
+
+  law ecology_hydro_bounds @deep {
+    reduce(+, 0, for c: Cell =>
+      if flow_speed[c] < 0 || flow_speed[c] > 2048 ||
+         stagnation_ticks[c] < 0 || stagnation_ticks[c] > 1024 ||
+         suspended_sediment[c] != load[c] ||
+         dissolved_tannin[c] < 0 || dissolved_tannin[c] > 255 ||
+         surface_film[c] < 0 || surface_film[c] > 255 ||
+         inundation_ticks[c] < 0 || inundation_ticks[c] > 1024 ||
+         drowned_snag[c] < 0 || drowned_snag[c] > litter[c] ||
+         conifer_duff[c] < 0 || conifer_duff[c] > 255 ||
+         exposed_roots[c] < 0 || exposed_roots[c] > 255 ||
+         (water[c] == 0 && (stagnation_ticks[c] != 0 || dissolved_tannin[c] != 0 || surface_film[c] != 0)) { 1 } else { 0 }) == 0;
   }
 
   probe total_rain @deep { reduce(+, 0, for c: Cell => rain[c]); }

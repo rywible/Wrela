@@ -162,4 +162,84 @@ module WorldRegions {
   step entrain_sediment(accepted_water: i32, bed_sediment: i32, transport_cap: i32) -> i32 {
     clamp(accepted_water >> 2, 0, min(bed_sediment, transport_cap))
   }
+
+  // Committed hydrodynamic water-quality & shoreline substrate helpers (M9):
+  // Pure integer, driven strictly by committed current/flux/load/litter/duff state.
+  step flow_speed(current_word: i32, inflow: i32, outflow: i32) -> i32 {
+    let vx = abs(x_motion(current_word));
+    let vz = abs(z_motion(current_word));
+    clamp(vx + vz + ((inflow + outflow) << 1), 0, 2048)
+  }
+
+  // Residence / stagnation counter (0..1024): builds on still standing water,
+  // clears rapidly on fast aerated riffles, and resets to 0 when dry.
+  step next_stagnation(cur: i32, water: i32, speed: i32) -> i32 {
+    if water <= 0 {
+      0
+    } else {
+      if speed <= 8 {
+        clamp(cur + 1, 0, 1024)
+      } else {
+        clamp(cur - clamp(speed >> 3, 1, 32), 0, 1024)
+      }
+    }
+  }
+
+  // Dissolved organic tannin (0..255): leaches from submerged litter, conifer duff,
+  // and drowned woody snags during stagnation; flushes away in fast riffles.
+  step next_tannin(cur: i32, water: i32, speed: i32, stagnation: i32,
+                   litter: i32, conifer_duff: i32, drowned_snag: i32) -> i32 {
+    if water <= 0 {
+      0
+    } else {
+      let org = litter * 4 + (conifer_duff >> 3) + drowned_snag * 8;
+      let leach = if stagnation > 0 && org > 0 {
+        clamp(1 + (org >> 2) + (stagnation >> 4), 1, 16)
+      } else { 0 };
+      let flush = if speed > 12 { clamp((speed - 12) >> 3, 1, 24) } else { 0 };
+      clamp(cur + leach - flush, 0, 255)
+    }
+  }
+
+  // Glassy organic surface film (0..255): accumulates on calm tannin-rich stagnant
+  // pools and breaks up immediately under riffle turbulence or dry-out.
+  step next_surface_film(cur: i32, water: i32, speed: i32, stagnation: i32,
+                         tannin: i32) -> i32 {
+    if water <= 0 {
+      0
+    } else {
+      if speed <= 6 && stagnation >= 4 && tannin >= 8 {
+        clamp(cur + clamp(1 + (tannin >> 4), 1, 8), 0, 255)
+      } else {
+        let break_rate = if speed > 6 { clamp((speed - 6) >> 1, 4, 48) } else { 2 };
+        clamp(cur - break_rate, 0, 255)
+      }
+    }
+  }
+
+  // Graded shoreline substrate word:
+  //   bits 0..7   = pebble_shore (high energy / eroded cobble bank)
+  //   bits 8..15  = mud_shore    (slow/stagnant deposited silt & saturated pore)
+  //   bits 16..23 = litter_shore (stranded organic litter + conifer duff margin)
+  //   bit  24     = wet_bank     (1 if shallow water or saturated pore margin)
+  step pack_shore_grade(water: i32, pore: i32, speed: i32, soil: i32,
+                        slope_grad: i32, litter: i32, conifer_duff: i32) -> i32 {
+    let wet_margin = water > 0 || pore >= 40;
+    let pebble = if wet_margin {
+      clamp((speed >> 1) + clamp(slope_grad >> 4, 0, 64) + clamp(192 - soil, 0, 128), 0, 255)
+    } else {
+      clamp(clamp(slope_grad >> 4, 0, 48) + clamp(160 - soil, 0, 96), 0, 255)
+    };
+    let mud = if wet_margin {
+      clamp(clamp(pore - 24, 0, 96) * 2 + clamp(48 - speed, 0, 48) + clamp(soil - 160, 0, 96), 0, 255)
+    } else { 0 };
+    let org = clamp(litter * 24 + (conifer_duff >> 1), 0, 255);
+    let flag = if wet_margin { 1 } else { 0 };
+    pebble | (mud << 8) | (org << 16) | (flag << 24)
+  }
+
+  step shore_pebble(word: i32) -> i32 { word & 255 }
+  step shore_mud(word: i32) -> i32 { (word >> 8) & 255 }
+  step shore_litter(word: i32) -> i32 { (word >> 16) & 255 }
+  step shore_wet_bank(word: i32) -> i32 { (word >> 24) & 1 }
 }
