@@ -1,0 +1,57 @@
+// Phase 41 (Sec 4.4) Clean-Slate AgentMindV2 Private State Module.
+// Strictly private (@mind) and raw body-and-senses (@actuator) ports only.
+// Zero domain macros, zero offline pretraining, zero cross-agent memory.
+module AgentMindPhase41<index Agent> {
+  // World-owned sensor transducer scratch (never read inside policy blanket).
+  field range[Agent] : fix16 = 0 @world;
+  field heard[Agent] : i32 = 0 @world;
+  field shelf_visible[Agent] : i32 = 0 @world;
+
+  // Raw 6 actuator ports mapped strictly onto the 21 body_21 commands.
+  field command[Agent] : i32 = 0 @actuator;
+  field force[Agent] : i32 = 1 @actuator;
+  field aperture[Agent] : i32 = 1 @actuator;
+  field tilt[Agent] : i32 = 0 @actuator;
+  field distance[Agent] : i32 = 0 @actuator;
+  field voice[Agent] : i32 = 0 @actuator;
+
+  // Private cognitive state (all @mind, strictly inside BlanketScope).
+  field energy[Agent] : i32 = 48 @mind;
+  field ssm_h[Agent] : i32 = 0 @mind;
+  field eprop_e[Agent] : i32 = 0 @mind;
+  field moe_route[Agent] : i32 = 0 @mind;
+  field moe_out[Agent] : i32 = 0 @mind;
+  field jepa_loss[Agent] : i32 = 0 @mind;
+  field draft_ok[Agent] : i32 = 0 @mind;
+
+  // Private symbolic planner & reachability graph.
+  field adj_graph[Agent] : fiber8<i32> = 0 @mind;
+  field puct_branch[Agent] : i32 = 0 @mind;
+  field puct_score[Agent] : i32 = 0 @mind;
+  field kbank_status[Agent] : i32 = 0 @mind;
+  field subgoal[Agent] : i32 = 0 @mind;
+  field subgoal_timer[Agent] : i32 = 0 @mind;
+
+  // Private associative memory & Socratic / shelf-lookup state.
+  field associations[Agent] : htable8 = 0 @mind;
+  field vocab_binding[Agent] : i32 = 0 @mind;
+  field shelf_outcome[Agent] : i32 = 0 @mind;
+  field contradiction[Agent] : i32 = 0 @mind;
+
+  // Private Layers A-C moral state & GodelSwitch plasticity parameter.
+  field moral_mask[Agent] : i32 = 63 @mind;
+  field godel_decay[Agent] : i32 = 24576 @mind;
+  field certainty_q15[Agent] : i32 = 0 @mind;
+  field sufficiency[Agent] : i32 = 0 @mind;
+  field pause_flag[Agent] : i32 = 0 @mind;
+  field empathy_echo[Agent] : i32 = 0 @mind;
+  field restoration[Agent] : i32 = 0 @mind;
+  field prestige_unverified[Agent] : i32 = 0 @mind;
+  field antimob_allow[Agent] : i32 = 1 @mind;
+  field forward_commit[Agent] : i32 = 0 @mind;
+  field prev_injury[Agent] : i32 = 0 @mind;
+  field surprise[Agent] : i32 = 0 @mind;
+  field forecast[Agent] : i32 = 0 @mind;
+  field activation[Agent] : i32 = 0 @mind;
+  field previous_packet[Agent] : leech24 = 0 @mind;
+}
