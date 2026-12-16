@@ -508,3 +508,6 @@ mod matter;
 
 #[path = "phase40_regions/subfaces.rs"]
 mod subfaces;
+
+#[path = "phase40_regions/ecology_hydro.rs"]
+mod ecology_hydro;
