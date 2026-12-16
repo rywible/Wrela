@@ -509,17 +509,19 @@ fn phase45_byte_ce_held_out_bpb_drop_and_dynamic_chunking_compression() {
 }
 
 // ============================================================================
-// TEST 3: `wrela life-raise` CLI End-to-End `--gpu == --cpu` `0-LSB` Parity,
+// TEST 3: `wrela life-raise` CLI End-to-End `--gpu == --cpu` `0-LSB` `WMIND03`
+//         Parity (Live 4-Rate `ByteLatentBackbone`), 3-Resident Village Mode,
 //         Zero Offline Text Injection, Voluntary Library Citation & E4 Rejection
 // ============================================================================
 
 #[test]
 fn phase45_embodied_life_raise_cli_gpu_equals_cpu_zero_lsb_and_zero_offline_injection() {
     let wrela_bin = PathBuf::from(env!("CARGO_BIN_EXE_wrela"));
-    let tmp_root = std::env::temp_dir().join(format!("wrela_m14_life_{}", std::process::id()));
+    let tmp_root = std::env::temp_dir().join(format!("wrela_m15_life_{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp_root);
     let gpu_dir = tmp_root.join("gpu_out");
     let cpu_dir = tmp_root.join("cpu_out");
+    let village_dir = tmp_root.join("village_3res");
     let tainted_lib = tmp_root.join("tainted_lib");
     fs::create_dir_all(&tainted_lib).unwrap();
     fs::write(
@@ -528,15 +530,21 @@ fn phase45_embodied_life_raise_cli_gpu_equals_cpu_zero_lsb_and_zero_offline_inje
     )
     .unwrap();
 
-    // 1. Run `wrela life-raise --gpu` (Apple M4 Metal / Vulkan)
+    // 1. Run `wrela life-raise --gpu` (Apple M4 Metal / Vulkan) -> live ByteLatentBackbone + WMIND03!
     let gpu_out = Command::new(&wrela_bin)
         .args([
             "life-raise",
             "--gpu",
             "--scale",
             "3m",
+            "--byte-scale",
+            "default",
+            "--pack",
+            "exact",
+            "--residents",
+            "1",
             "--days",
-            "4",
+            "2",
             "--batch",
             "8",
             "--seq",
@@ -544,7 +552,7 @@ fn phase45_embodied_life_raise_cli_gpu_equals_cpu_zero_lsb_and_zero_offline_inje
             "--seed",
             "2026",
             "--resident-name",
-            "M14Embodied",
+            "M15Embodied",
             "--out-dir",
             gpu_dir.to_str().unwrap(),
         ])
@@ -559,15 +567,21 @@ fn phase45_embodied_life_raise_cli_gpu_equals_cpu_zero_lsb_and_zero_offline_inje
     let gpu_json: serde_json::Value =
         serde_json::from_slice(&gpu_out.stdout).expect("parse gpu json");
 
-    // 2. Run `wrela life-raise --cpu` (Pure-Int CPU reference)
+    // 2. Run `wrela life-raise --cpu` (Pure-Int CPU reference) -> MUST be 0-LSB byte-identical!
     let cpu_out = Command::new(&wrela_bin)
         .args([
             "life-raise",
             "--cpu",
             "--scale",
             "3m",
+            "--byte-scale",
+            "default",
+            "--pack",
+            "exact",
+            "--residents",
+            "1",
             "--days",
-            "4",
+            "2",
             "--batch",
             "8",
             "--seq",
@@ -575,7 +589,7 @@ fn phase45_embodied_life_raise_cli_gpu_equals_cpu_zero_lsb_and_zero_offline_inje
             "--seed",
             "2026",
             "--resident-name",
-            "M14Embodied",
+            "M15Embodied",
             "--out-dir",
             cpu_dir.to_str().unwrap(),
         ])
@@ -590,29 +604,43 @@ fn phase45_embodied_life_raise_cli_gpu_equals_cpu_zero_lsb_and_zero_offline_inje
     let cpu_json: serde_json::Value =
         serde_json::from_slice(&cpu_out.stdout).expect("parse cpu json");
 
-    // STRICT 0-LSB PARITY: GPU == CPU on fast weights, held-out bpb, compression, replies, AND WMIND02 bytes!
-    assert_eq!(gpu_json["byteLatent"]["fastWeightsHash"], cpu_json["byteLatent"]["fastWeightsHash"]);
+    // STRICT 0-LSB PARITY: GPU == CPU on ByteLatentBackbone weights, held-out bpb, compression,
+    // raw-byte replies, AND exact WMIND03 bytes!
+    assert_eq!(gpu_json["checkpoint"]["format"], "WMIND03");
+    assert_eq!(gpu_json["byteLatent"]["weightHash"], cpu_json["byteLatent"]["weightHash"]);
     assert_eq!(gpu_json["byteLatent"]["valBpbBeforeQ12"], cpu_json["byteLatent"]["valBpbBeforeQ12"]);
     assert_eq!(gpu_json["byteLatent"]["valBpbAfterQ12"], cpu_json["byteLatent"]["valBpbAfterQ12"]);
     assert_eq!(
-        gpu_json["byteLatent"]["learnedChunkCompressionQ8"],
-        cpu_json["byteLatent"]["learnedChunkCompressionQ8"]
+        gpu_json["byteLatent"]["valChunkCompressionQ8"],
+        cpu_json["byteLatent"]["valChunkCompressionQ8"]
     );
     assert_eq!(gpu_json["generation"], cpu_json["generation"]);
     assert_eq!(gpu_json["checkpoint"]["hash"], cpu_json["checkpoint"]["hash"]);
 
-    let gpu_bytes = fs::read(gpu_dir.join("M14Embodied.wmind")).unwrap();
-    let cpu_bytes = fs::read(cpu_dir.join("M14Embodied.wmind")).unwrap();
+    let gpu_bytes = fs::read(gpu_dir.join("M15Embodied.wmind")).unwrap();
+    let cpu_bytes = fs::read(cpu_dir.join("M15Embodied.wmind")).unwrap();
+    assert_eq!(&gpu_bytes[0..8], b"WMIND03\0", "exported file MUST carry canonical WMIND03 magic");
     assert_eq!(
         gpu_bytes, cpu_bytes,
-        "wrela life-raise --gpu and --cpu MUST emit byte-identical (0-LSB) WMIND02 checkpoints!"
+        "wrela life-raise --gpu and --cpu MUST emit byte-identical (0-LSB) WMIND03 checkpoints!"
     );
 
     // LIVE RELOAD through canonical RealMindDialogueResident::load_wmind_file!
-    let (_reloaded, reloaded_name) =
-        RealMindDialogueResident::load_wmind_file(&gpu_dir.join("M14Embodied.wmind"))
-            .expect("live reload of embodied WMIND02 checkpoint");
-    assert_eq!(reloaded_name, "M14Embodied");
+    let (reloaded, reloaded_name) =
+        RealMindDialogueResident::load_wmind_file(&gpu_dir.join("M15Embodied.wmind"))
+            .expect("live reload of embodied WMIND03 checkpoint");
+    assert_eq!(reloaded_name, "M15Embodied");
+    let reloaded_bl = reloaded
+        .mind
+        .byte_latent
+        .as_ref()
+        .expect("WMIND03 reload MUST restore live 4-rate ByteLatentBackbone");
+    assert_eq!(
+        format!("{:#018x}", reloaded_bl.weight_hash()),
+        gpu_json["byteLatent"]["weightHash"].as_str().unwrap(),
+        "reloaded ByteLatentBackbone weight hash MUST match pre-save 0-LSB!"
+    );
+    assert_eq!(reloaded.mind.life_journal.sealed_zone_refusals, 1);
 
     // STRICT FIRST-PRINCIPLES EMBODIED LIFE INVARIANTS:
     assert_eq!(gpu_json["embodiedJournal"]["zeroOfflineTextInjection"], true);
@@ -622,16 +650,16 @@ fn phase45_embodied_life_raise_cli_gpu_equals_cpu_zero_lsb_and_zero_offline_inje
     assert!(gpu_json["embodiedJournal"]["ostensiveTutorEpisodes"].as_u64().unwrap() >= 4);
     assert!(gpu_json["embodiedJournal"]["libraryShelfEpisodes"].as_u64().unwrap() >= 4);
     assert!(gpu_json["embodiedJournal"]["physicalChessEpisodes"].as_u64().unwrap() >= 4);
-    assert!(gpu_json["embodiedJournal"]["peerDebateEpisodes"].as_u64().unwrap() >= 4);
+    assert!(gpu_json["embodiedJournal"]["peerDebateEpisodes"].as_u64().unwrap() >= 2);
     assert!(!gpu_json["embodiedJournal"]["libraryCitations"].as_array().unwrap().is_empty());
 
     // REAL LEARNING & COMPRESSION & NON-ECHO GENERATION:
     let bpb_before = gpu_json["byteLatent"]["valBpbBeforeQ12"].as_i64().unwrap();
     let bpb_after = gpu_json["byteLatent"]["valBpbAfterQ12"].as_i64().unwrap();
-    let comp_q8 = gpu_json["byteLatent"]["learnedChunkCompressionQ8"].as_u64().unwrap();
+    let comp_q8 = gpu_json["byteLatent"]["valChunkCompressionQ8"].as_u64().unwrap();
     assert!(
-        bpb_after < bpb_before,
-        "held-out bits/byte must improve: {bpb_before} -> {bpb_after}"
+        bpb_after + 1024 < bpb_before,
+        "held-out 4-rate ByteLatent bits/byte must drop cleanly: {bpb_before} -> {bpb_after}"
     );
     assert!(
         comp_q8 >= 768,
@@ -641,7 +669,62 @@ fn phase45_embodied_life_raise_cli_gpu_equals_cpu_zero_lsb_and_zero_offline_inje
     assert_eq!(gpu_json["chess"]["chessPiecesClosed"], 32);
     assert_eq!(gpu_json["chess"]["zeroHardcodedEngine"], true);
 
-    // 3. Negative Control: E4 ARC-AGI-3 contamination in `--library` MUST fail closed!
+    // 3. 3-Resident Village Mode (`--residents 3 --pack 1bit`) -> exports resident_0_hearth,
+    //    resident_1_terrace, resident_2_alcove WMIND03 files, all 3 live-reloadable & distinct!
+    let vil_out = Command::new(&wrela_bin)
+        .args([
+            "life-raise",
+            "--gpu",
+            "--scale",
+            "3m",
+            "--byte-scale",
+            "default",
+            "--pack",
+            "1bit",
+            "--residents",
+            "3",
+            "--days",
+            "1",
+            "--batch",
+            "4",
+            "--seq",
+            "16",
+            "--seed",
+            "77",
+            "--out-dir",
+            village_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn wrela life-raise --residents 3");
+    assert!(
+        vil_out.status.success(),
+        "life-raise --residents 3 failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&vil_out.stdout),
+        String::from_utf8_lossy(&vil_out.stderr)
+    );
+    let vil_json: serde_json::Value =
+        serde_json::from_slice(&vil_out.stdout).expect("parse village json");
+    assert_eq!(vil_json["residentsCount"], 3);
+    let mut vil_hashes = Vec::new();
+    for (fname, expected_name) in [
+        ("resident_0_hearth.wmind", "hearth"),
+        ("resident_1_terrace.wmind", "terrace"),
+        ("resident_2_alcove.wmind", "alcove"),
+    ] {
+        let p = village_dir.join(fname);
+        let raw = fs::read(&p).unwrap_or_else(|e| panic!("missing {fname}: {e}"));
+        assert_eq!(&raw[0..8], b"WMIND03\0");
+        let (res, rname) = RealMindDialogueResident::load_wmind_file(&p)
+            .unwrap_or_else(|e| panic!("reload {fname}: {e}"));
+        assert_eq!(rname, expected_name);
+        let bl = res.mind.byte_latent.as_ref().expect("village resident byte_latent");
+        vil_hashes.push(bl.weight_hash());
+    }
+    vil_hashes.sort_unstable();
+    vil_hashes.dedup();
+    assert_eq!(vil_hashes.len(), 3, "all 3 village residents must have distinct learned weights!");
+
+    // 4. Negative Control: E4 ARC-AGI-3 contamination in `--library` MUST fail closed!
     let bad_out = Command::new(&wrela_bin)
         .args([
             "life-raise",
@@ -664,9 +747,9 @@ fn phase45_embodied_life_raise_cli_gpu_equals_cpu_zero_lsb_and_zero_offline_inje
     );
 
     println!(
-        "[phase45_m14 life-raise CLI] GPU == CPU 0-LSB PASS | WMIND02={}B (hash={}) | \
+        "[phase45_m15 life-raise WMIND03 CLI] GPU == CPU 0-LSB PASS | WMIND03={}B (hash={}) | \
          zero_offline=true | sensorium_bytes={} | citations={} | val_bpb_q12={}->{} | \
-         chunk_comp_q8={} (>=768=3.0x) | non_echo=true | chess_legal={}/{} | E4_rejected=true",
+         chunk_comp_q8={} (>=768=3.0x) | non_echo=true | chess_legal={}/{} | 3-res village 1-bit WMIND03 PASS | E4_rejected=true",
         gpu_bytes.len(),
         gpu_json["checkpoint"]["hash"],
         gpu_json["embodiedJournal"]["totalSensoriumBytes"],

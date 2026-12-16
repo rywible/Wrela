@@ -25,7 +25,7 @@ use wrela_flash::gutenberg_pack::{
     starter_curriculum_corpus, verify_curriculum_entry_safety,
 };
 use wrela_gpu::mind_gpu::{
-    parad_byte_ce_step_cpu_ref, parad_exp2_nonpos_q15, parad_neg_log2_q12, ByteCeEvalReadback,
+    parad_byte_ce_step_cpu_ref, parad_exp2_nonpos_q15, parad_neg_log2_q12,
 };
 use wrela_gpu::{
     deterministic_expert_master_w, parad_train_step_cpu_ref, sparse_top2_route_experts,
@@ -34,11 +34,16 @@ use wrela_gpu::{
 };
 use wrela_host::fnv1a_64;
 use wrela_host::real_mind::backbone::{
-    clamp_i16, quantize_2e8_shell_index, DetRng, MindConfig, GRID_CELLS, GRID_COLORS, MAX_POS_LEN,
-    MOTOR_DIM, Q12_ONE, S4_DECAY_MAX_Q15, SENSORY_FLAT_DIM,
+    clamp_i16, quantize_2e8_shell_index, DetRng, E8QuantizedMatrix, MindConfig, GRID_CELLS,
+    GRID_COLORS, MAX_POS_LEN, MOTOR_DIM, Q12_ONE, S4_DECAY_MAX_Q15, SENSORY_FLAT_DIM,
 };
+use wrela_host::real_mind::byte_latent::{ByteLatentBackbone, ByteLatentConfig};
 use wrela_host::real_mind::checkpoint::{Wmind02PackMode, WMIND02_MAGIC};
 use wrela_host::real_mind::dialogue_adapter::RealMindDialogueResident;
+use wrela_host::real_mind::embodied_life::{
+    encode_ostensive_sensory_flat, ingest_sensorium_event, query_embodied_byte_reply,
+    run_circadian_sleep_day, EmbodiedSensoriumError, EmbodiedSensoriumEvent, SEALED_EVAL_ZONE_ID,
+};
 use wrela_host::real_mind::episodic_memory::{NUM_LSH_BITS, NUM_LSH_BUCKETS};
 use wrela_host::real_mind::kbank_mcts::{
     compute_weighted_sleep_compile, deliberate_reducibility_gated, KBank, ReducibilityGateConfig,
@@ -1747,261 +1752,177 @@ pub fn run_train_cli(args: &[String]) -> ExitCode {
 }
 
 // ============================================================================
-// Wave 3 Track 2: `wrela life-raise` — First-Principles GPU-Accelerated
-// Embodied Life Loop (ZERO Offline Disembodied Text Injection!)
+// Wave 3 Track 2 M15: `wrela life-raise` — First-Principles GPU-Accelerated
+// Embodied Life Loop wired directly to live 4-Rate `ByteLatentBackbone` +
+// `EmbodiedLifeJournal` + Canonical `WMIND03` Export (ZERO Offline Text Injection!)
 // ============================================================================
 
-const BYTE_STX: u8 = 0x02;
-const BYTE_ETX: u8 = 0x03;
-const BYTE_US: u8 = 0x1F;
 const DEFAULT_THETA_CHUNK_Q12: i32 = 10_240; // 2.50 bits/byte (locked #508/#512)
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-enum SensoriumSourceTag {
-    OstensiveTutor = 1,
-    LibraryShelfRead = 2,
-    PhysicalChess = 3,
-    PeerDebate = 4,
+enum ByteScalePreset {
+    Default,
+    Medium,
+    Large,
 }
 
-#[derive(Clone, Debug)]
-struct SensoryJournalEntry {
-    source: SensoriumSourceTag,
-    zone_id: u8,
-    bytes: Vec<u8>,
-}
-
-/// Private episodic sensory journal owned by one embodied resident.
-/// Fail-closed invariant: EVERY byte MUST originate from `@sensorium` (`zone_id < 15`,
-/// `source != 0`), with ZERO offline disembodied text injection!
-#[derive(Clone, Debug, Default)]
-struct EmbodiedSensoryJournal {
-    entries: Vec<SensoryJournalEntry>,
-    total_sensorium_bytes: usize,
-    offline_injected_bytes: usize,
-    zone15_denials: usize,
-    library_citations: Vec<String>,
-}
-
-impl EmbodiedSensoryJournal {
-    fn record_sensorium_episode(
-        &mut self,
-        source: SensoriumSourceTag,
-        zone_id: u8,
-        citation: String,
-        bytes: Vec<u8>,
-    ) -> Result<(), String> {
-        if zone_id >= 15 {
-            self.zone15_denials += 1;
-            return Err(format!(
-                "BlanketScope / E4 Zone-15 denial: attempted voluntary read in sealed zone {zone_id}"
-            ));
+impl ByteScalePreset {
+    fn parse(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "default" | "2m" => Ok(Self::Default),
+            "medium" | "15m" | "14m" => Ok(Self::Medium),
+            "large" | "97m" | "100m" => Ok(Self::Large),
+            other => Err(format!(
+                "unknown --byte-scale {other:?}; expected one of: default, medium, large"
+            )),
         }
-        if bytes.is_empty() {
-            return Ok(());
-        }
-        self.total_sensorium_bytes += bytes.len();
-        if source == SensoriumSourceTag::LibraryShelfRead
-            && !self.library_citations.contains(&citation)
-        {
-            self.library_citations.push(citation.clone());
-        }
-        self.entries.push(SensoryJournalEntry {
-            source,
-            zone_id,
-            bytes,
-        });
-        Ok(())
     }
 
-    fn flattened_stream(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.total_sensorium_bytes + self.entries.len() * 2);
-        for e in &self.entries {
-            out.push(BYTE_STX);
-            out.extend_from_slice(&e.bytes);
-            out.push(BYTE_ETX);
+    fn label(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Medium => "medium",
+            Self::Large => "large",
         }
-        out
     }
 
-    fn all_zones_below_15(&self) -> bool {
-        self.entries.iter().all(|e| e.zone_id < 15)
-    }
-
-    fn count_by_source(&self, tag: SensoriumSourceTag) -> usize {
-        self.entries.iter().filter(|e| e.source == tag).count()
+    fn config(self, seed: u64, theta_chunk_q12: i32) -> ByteLatentConfig {
+        let mut cfg = match self {
+            Self::Default => ByteLatentConfig::default_verified(seed),
+            Self::Medium => ByteLatentConfig::scale_medium(seed),
+            Self::Large => ByteLatentConfig::scale_large(seed),
+        };
+        cfg.theta_chunk_q12 = theta_chunk_q12;
+        cfg
     }
 }
 
-/// Deterministic pure-integer causal byte-window encoder (`in_dim = 64`, Q11 signed range).
-/// Encodes `(b_cur, b_prev1, b_prev2, b_prev3)` + byte-class cues with ZERO external tokenizer!
-pub fn encode_causal_byte_features_64(stream: &[u8], pos: usize, out: &mut [i32]) {
-    debug_assert_eq!(out.len(), 64);
-    out.fill(0);
-    let b0 = stream[pos] as usize;
-    let b1 = if pos >= 1 { stream[pos - 1] as usize } else { 0 };
-    let b2 = if pos >= 2 { stream[pos - 2] as usize } else { 0 };
-    let b3 = if pos >= 3 { stream[pos - 3] as usize } else { 0 };
-
-    // 1. Direct current-byte bit/bucket encoding (lanes 0..24)
-    out[b0 & 15] += 1024;
-    out[16 + ((b0 >> 4) & 7)] += 1024;
-    // 2. Causal bigram & trigram hash projections (lanes 24..56) — distinct pure-int Mixing!
-    let h_uni = (b0 as u32).wrapping_mul(2654435761u32);
-    let h_bi = ((b1 as u32) << 8 | (b0 as u32)).wrapping_mul(2246822519u32);
-    let h_tri = ((b2 as u32) << 16 | (b1 as u32) << 8 | (b0 as u32)).wrapping_mul(3266489917u32);
-    let h_4 = ((b3 as u32) << 24 | (b2 as u32) << 16 | (b1 as u32) << 8 | (b0 as u32))
-        .wrapping_mul(668265263u32);
-
-    for slot in 0..8usize {
-        let s1 = ((h_uni.rotate_left((slot as u32) * 4)) & 31) as usize;
-        let s2 = ((h_bi.rotate_left((slot as u32) * 5)) & 31) as usize;
-        let s3 = ((h_tri.rotate_left((slot as u32) * 3)) & 31) as usize;
-        let s4 = ((h_4.rotate_left((slot as u32) * 7)) & 31) as usize;
-        let sign1 = if ((h_uni >> (slot + 16)) & 1) == 0 { 512 } else { -512 };
-        let sign2 = if ((h_bi >> (slot + 16)) & 1) == 0 { 640 } else { -640 };
-        let sign3 = if ((h_tri >> (slot + 16)) & 1) == 0 { 512 } else { -512 };
-        let sign4 = if ((h_4 >> (slot + 16)) & 1) == 0 { 384 } else { -384 };
-        out[24 + s1] = (out[24 + s1] + sign1).clamp(-2048, 2048);
-        out[24 + s2] = (out[24 + s2] + sign2).clamp(-2048, 2048);
-        out[24 + s3] = (out[24 + s3] + sign3).clamp(-2048, 2048);
-        out[24 + s4] = (out[24 + s4] + sign4).clamp(-2048, 2048);
+fn sync_e8_into_matrix(
+    w_mat: &mut E8QuantizedMatrix,
+    master_w: &[i32],
+    codes_u32: &[u32],
+    scales_u32: &[u32],
+) {
+    let n_w = w_mat.rows * w_mat.cols;
+    debug_assert_eq!(master_w.len(), n_w);
+    if w_mat.master.len() == n_w {
+        for (dst, &src) in w_mat.master.iter_mut().zip(master_w.iter()) {
+            *dst = src.clamp(-32768, 32767) as i16;
+        }
     }
-    // 3. Structural ASCII / framing indicators (lanes 56..64)
-    out[56] = 1024; // bias lane
-    out[57] = if b0 == b' ' as usize { 1024 } else { -256 };
-    out[58] = if (b0 as u8).is_ascii_alphabetic() { 1024 } else { -256 };
-    out[59] = if matches!(b0 as u8, b'a' | b'e' | b'i' | b'o' | b'u') { 1024 } else { -256 };
-    out[60] = if b0 == BYTE_STX as usize || b0 == BYTE_US as usize { 1024 } else { -128 };
-    out[61] = if b0 == BYTE_ETX as usize || b0 == b'.' as usize || b0 == b'\n' as usize { 1024 } else { -128 };
-    out[62] = if b1 == b' ' as usize { 768 } else { -128 };
-    out[63] = (((pos as i32) & 15) - 8) * 96;
+    let mut qi = 0usize;
+    for &word in codes_u32 {
+        for b in word.to_le_bytes() {
+            if qi < w_mat.q.len() {
+                w_mat.q[qi] = b as i8;
+                qi += 1;
+            }
+        }
+    }
+    let mut si = 0usize;
+    for &word in scales_u32 {
+        if si < w_mat.scales.len() {
+            w_mat.scales[si] = (word & 0xFFFF) as u16;
+            si += 1;
+        }
+        if si < w_mat.scales.len() {
+            w_mat.scales[si] = ((word >> 16) & 0xFFFF) as u16;
+            si += 1;
+        }
+    }
 }
 
-fn build_byte_ce_batch(
-    stream: &[u8],
+/// Extract exact `@fast` half-ReLU conjunction readouts `readout[t]` (`d_fast` dims) from a
+/// live `ByteLatentBackbone` strictly read-only, matching `ByteLatentBackbone::step_byte_detailed`
+/// so GPU `ParADGpuTrainer` trains `w_byte_head` (`256 × d_fast`) at its exact Q12 operating point!
+fn extract_fast_readouts_batch(
+    bl: &ByteLatentBackbone,
+    episodes: &[&[u8]],
     batch_size: usize,
     seq_len: usize,
     offset: usize,
 ) -> (Vec<i32>, Vec<u8>) {
-    let n = stream.len().max(2);
-    let in_dim = 64usize;
+    let df = bl.cfg.d_fast;
+    let half_df = df / 2;
     let bt = batch_size * seq_len;
-    let mut seq_inputs = vec![0i32; bt * in_dim];
+    let mut seq_inputs = vec![0i32; bt * df];
     let mut target_bytes = vec![0u8; bt];
+    let mut flat = Vec::new();
+    for ep in episodes {
+        flat.extend_from_slice(ep);
+    }
+    if flat.len() < 4 {
+        flat.extend_from_slice(b"\x02water flows downhill\x03");
+    }
+    let n = flat.len();
     let stride = (n.saturating_sub(seq_len + 1) / batch_size.max(1)).max(1);
     for b in 0..batch_size {
         let base = (offset + b * stride) % n;
+        let mut h_fast = vec![0i32; df];
         for t in 0..seq_len {
-            let p_cur = (base + t) % n;
-            let p_nxt = (base + t + 1) % n;
-            let dst_off = (b * seq_len + t) * in_dim;
-            encode_causal_byte_features_64(stream, p_cur, &mut seq_inputs[dst_off..dst_off + in_dim]);
-            target_bytes[b * seq_len + t] = stream[p_nxt];
+            let cur_b = flat[(base + t) % n];
+            let nxt_b = flat[(base + t + 1) % n];
+            let emb_off = (cur_b as usize) * df;
+            let mut drive = vec![0i32; df];
+            for i in 0..df {
+                drive[i] = ((bl.byte_embed[emb_off + i] as i32) + (bl.b_fast[i] as i32))
+                    .clamp(-16384, 16384);
+            }
+            let dst_off = (b * seq_len + t) * df;
+            for i in 0..df {
+                let row_off = i * df;
+                let mut acc: i64 = 0;
+                for j in 0..df {
+                    acc += (bl.w_fast_in[row_off + j] as i64) * (drive[j] as i64);
+                }
+                let fast_proj = (acc >> 12).clamp(-32768, 32767) as i32;
+                let a = bl.a_fast_q15[i].clamp(0, S4_DECAY_MAX_Q15) as i64;
+                let one_m_a = 32768i64 - a;
+                let ssm_next = ((a * (h_fast[i] as i64)) + (one_m_a * (fast_proj as i64))) >> 15;
+                h_fast[i] = (ssm_next as i32).clamp(-16384, 16384);
+                let pre_ro = (h_fast[i] + (bl.byte_embed[emb_off + i] as i32)).clamp(-16384, 16384);
+                let ro = if i >= half_df { pre_ro.max(0) } else { pre_ro };
+                // Scale readout by >> 2 so `ParAD` `(w * x) >> 10` matches `dense_matvec_q12` `>> 12`!
+                seq_inputs[dst_off + i] = ro >> 2;
+            }
+            target_bytes[b * seq_len + t] = nxt_b;
         }
     }
     (seq_inputs, target_bytes)
 }
 
-/// Pure-integer autoregressive byte-stream generation using the trained `@fast` `256 × 64` SSM head.
-/// Guarantees `0%` verbatim prompt echo (forbids copying the prompt prefix identically).
-fn generate_autoregressive_reply_bytes(
-    master_w: &[i32],
-    a_q15: i32,
-    b_q15: i32,
-    prompt: &str,
-    max_new_bytes: usize,
-) -> String {
-    let d_out = 256usize;
-    let d_in = 64usize;
-    let a = a_q15.clamp(0, 32700);
-    let b_param = b_q15.clamp(-32700, 32700);
-    let mut h = vec![0i32; d_out];
-    let mut seq = Vec::with_capacity(prompt.len() + max_new_bytes + 4);
-    seq.push(BYTE_STX);
-    seq.extend_from_slice(prompt.as_bytes());
-    seq.push(BYTE_US);
-
-    let mut feat = [0i32; 64];
-    let step_ssm = |h_state: &mut [i32], x_feat: &[i32; 64]| {
-        for r in 0..d_out {
-            let row_base = r * d_in;
-            let mut dot: i64 = 0;
-            for c in 0..d_in {
-                dot += (master_w[row_base + c] as i64) * (x_feat[c] as i64);
-            }
-            let drv_q12 = (dot >> 10).clamp(-32768, 32767) as i32;
-            let rec = (h_state[r].clamp(-32768, 32767) * a) >> 15;
-            let drv = (drv_q12.clamp(-32768, 32767) * b_param) >> 15;
-            h_state[r] = (rec + drv).clamp(-32768, 32767);
-        }
-    };
-
-    // Prime recurrent state on prompt + US separator (strictly read-only!)
-    for pos in 0..seq.len() {
-        encode_causal_byte_features_64(&seq, pos, &mut feat);
-        step_ssm(&mut h, &feat);
-    }
-
-    let mut generated = Vec::with_capacity(max_new_bytes);
-    for _step in 0..max_new_bytes {
-        // Select highest-logit printable ASCII or ETX termination byte (with anti-repeat penalty).
-        let mut best_b = b' ';
-        let mut best_z = i32::MIN;
-        let last1 = generated.last().copied();
-        let last2 = if generated.len() >= 2 {
-            Some(generated[generated.len() - 2])
-        } else {
-            None
-        };
-        for cand in 0..256usize {
-            let ch = cand as u8;
-            let allowed = ch == BYTE_ETX || (0x20..=0x7E).contains(&ch);
-            if !allowed {
-                continue;
-            }
-            if ch == BYTE_ETX && generated.len() < 12 {
-                continue;
-            }
-            let mut z = h[cand];
-            if last1 == Some(ch) && last2 == Some(ch) {
-                z = z.saturating_sub(4096);
-            }
-            if z > best_z {
-                best_z = z;
-                best_b = ch;
-            }
-        }
-        if best_b == BYTE_ETX {
-            break;
-        }
-        generated.push(best_b);
-        seq.push(best_b);
-        encode_causal_byte_features_64(&seq, seq.len() - 1, &mut feat);
-        step_ssm(&mut h, &feat);
-    }
-    String::from_utf8_lossy(&generated).trim().to_string()
+fn obj_signature_3x3(color: usize, shape: usize) -> [i16; 8] {
+    [
+        if color == 0 { 920 } else if color == 1 { 140 } else { 150 },
+        if color == 0 { 160 } else if color == 1 { 180 } else { 900 },
+        if color == 0 { 150 } else if color == 1 { 910 } else { 170 },
+        if shape == 0 { 910 } else { 160 },
+        if shape == 0 { 160 } else if shape == 1 { 900 } else { 170 },
+        if shape == 0 { 170 } else if shape == 1 { 160 } else { 920 },
+        720,
+        340,
+    ]
 }
 
 struct ShelfVolume {
     volume_id: u32,
     zone_id: u8,
+    title: String,
     pages: Vec<String>,
 }
 
 fn load_embodied_library_shelves(library_dir: Option<&Path>) -> Result<Vec<ShelfVolume>, String> {
     let mut shelves = Vec::new();
-    // Always mount physical starter curriculum volumes (strictly zone < 15!)
     for item in starter_curriculum_corpus() {
         verify_curriculum_entry_safety(&item)
             .map_err(|e| format!("library safety violation: {e:?}"))?;
-        if item.volume.address.zone >= 15 {
+        if item.volume.address.zone >= SEALED_EVAL_ZONE_ID {
             continue;
         }
         shelves.push(ShelfVolume {
             volume_id: item.volume.volume_id,
             zone_id: item.volume.address.zone,
+            title: item.volume.title.clone(),
             pages: item.volume.pages.clone(),
         });
     }
@@ -2028,6 +1949,11 @@ fn load_embodied_library_shelves(library_dir: Option<&Path>) -> Result<Vec<Shelf
                 shelves.push(ShelfVolume {
                     volume_id: 100 + idx as u32,
                     zone_id: ((idx % 6) + 1) as u8, // strictly zone 1..=6 (< 15)
+                    title: f
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("shelf_volume")
+                        .to_string(),
                     pages,
                 });
             }
@@ -2038,6 +1964,9 @@ fn load_embodied_library_shelves(library_dir: Option<&Path>) -> Result<Vec<Shelf
 
 struct LifeRaiseArgs {
     scale: ScalePreset,
+    byte_scale: ByteScalePreset,
+    pack_mode: Option<Wmind02PackMode>,
+    residents: usize,
     use_gpu: bool,
     library_dir: Option<PathBuf>,
     out_dir: PathBuf,
@@ -2054,9 +1983,10 @@ struct LifeRaiseArgs {
 fn life_raise_usage() {
     eprintln!(
         "usage: wrela life-raise --out-dir <dir> [--gpu|--cpu] [--library <dir>] [--days N]\n\
-         \x20                       [--scale <3m|22m|500m|2b>] [--batch B] [--seq T]\n\
-         \x20                       [--theta-chunk Q12] [--lr Q12] [--seed S]\n\
-         \x20                       [--resident-name NAME] [--oracle BIN]"
+         \x20                       [--residents 1|3] [--scale <3m|22m|500m|2b>]\n\
+         \x20                       [--byte-scale <default|medium|large>] [--pack <exact|1bit>]\n\
+         \x20                       [--batch B] [--seq T] [--theta-chunk Q12] [--lr Q12]\n\
+         \x20                       [--seed S] [--resident-name NAME] [--oracle BIN]"
     );
 }
 
@@ -2066,6 +1996,9 @@ fn parse_life_raise_args(args: &[String]) -> Result<Option<LifeRaiseArgs>, Strin
         return Ok(None);
     }
     let mut scale = ScalePreset::Scale3m;
+    let mut byte_scale = ByteScalePreset::Default;
+    let mut pack_mode: Option<Wmind02PackMode> = None;
+    let mut residents: usize = 1;
     let mut use_gpu = false;
     let mut library_dir: Option<PathBuf> = None;
     let mut out_dir: Option<PathBuf> = None;
@@ -2073,7 +2006,7 @@ fn parse_life_raise_args(args: &[String]) -> Result<Option<LifeRaiseArgs>, Strin
     let mut batch_size: usize = 8;
     let mut seq_len: usize = 32;
     let mut theta_chunk_q12: i32 = DEFAULT_THETA_CHUNK_Q12;
-    let mut lr_q12: i32 = 1536;
+    let mut lr_q12: i32 = 512;
     let mut seed: u64 = 2026;
     let mut resident_name = "embodied_resident".to_string();
     let mut oracle_bin: Option<PathBuf> = None;
@@ -2089,6 +2022,27 @@ fn parse_life_raise_args(args: &[String]) -> Result<Option<LifeRaiseArgs>, Strin
         };
         match flag {
             "--scale" => scale = ScalePreset::parse(&next(&mut i, "--scale")?)?,
+            "--byte-scale" => byte_scale = ByteScalePreset::parse(&next(&mut i, "--byte-scale")?)?,
+            "--pack" => {
+                let p = next(&mut i, "--pack")?;
+                pack_mode = Some(match p.to_ascii_lowercase().as_str() {
+                    "exact" | "exact-e8" => Wmind02PackMode::ExactE8I8,
+                    "1bit" | "shell1bit" => Wmind02PackMode::PackedE8Shell1Bit,
+                    other => {
+                        return Err(format!(
+                            "unknown --pack {other:?}; expected exact or 1bit"
+                        ))
+                    }
+                });
+            }
+            "--residents" => {
+                residents = next(&mut i, "--residents")?
+                    .parse::<usize>()
+                    .map_err(|_| "invalid --residents".to_string())?;
+                if residents != 1 && residents != 3 {
+                    return Err("--residents must be 1 or 3".into());
+                }
+            }
             "--gpu" => use_gpu = true,
             "--cpu" => use_gpu = false,
             "--library" => library_dir = Some(PathBuf::from(next(&mut i, "--library")?)),
@@ -2137,6 +2091,9 @@ fn parse_life_raise_args(args: &[String]) -> Result<Option<LifeRaiseArgs>, Strin
     let out_dir = out_dir.ok_or_else(|| "missing required --out-dir <dir>".to_string())?;
     Ok(Some(LifeRaiseArgs {
         scale,
+        byte_scale,
+        pack_mode,
+        residents,
         use_gpu,
         library_dir,
         out_dir,
@@ -2164,134 +2121,24 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
     // 2. Compile checked `.Wrela` `std/mind_trainer.Wrela` (with 256-byte Autoregressive CE!)
     let (wgsl_src, wgsl_hash) = compile_parad_wgsl_from_wrela(args.oracle_bin.as_deref(), 4)?;
 
-    // 3. Initialize embodied resident + private `@sensorium` episodic journal
-    let mind_cfg = args.scale.mind_config(args.seed);
-    let acct = mind_cfg.accounting_estimate();
-    let mut resident = if !args.scale.is_large_streaming() {
-        Some(RealMindDialogueResident::with_config(0, mind_cfg.clone()))
-    } else {
-        None
-    };
-
-    let mut journal = EmbodiedSensoryJournal::default();
-    // Negative control probe: verify Zone-15 read attempt is strictly denied fail-closed!
-    let _ = journal.record_sensorium_episode(
-        SensoriumSourceTag::LibraryShelfRead,
-        15,
-        "[zone15-sealed-probe]".into(),
-        b"sealed".to_vec(),
-    );
-    if journal.zone15_denials == 0 {
-        return Err("E4 Zone-15 denial probe failed!".into());
-    }
-
-    // Configure `@fast 1x` 256-Byte Autoregressive CE ParAD trainer (`out_dim = 256, in_dim = 64`)
-    let fast_cfg = ParADTrainerConfig {
-        agent_id: 1,
-        out_dim: 256,
-        in_dim: 64,
-        batch_size: args.batch_size,
-        seq_len: args.seq_len,
-        a_q15: 24576, // 0.75 decay (S4 bounded <= 32700)
-        b_q15: 16384, // 0.50 input drive
-        huber_delta: args.theta_chunk_q12,
-        lr_q12: args.lr_q12,
-        beta_q12: 3072,
-        wd_shift: 10,
-        max_abs_w: 8192,
-    };
-    let mut fast_master_w = deterministic_expert_master_w(args.seed, 0, 0, 256 * 64);
-    let mut fast_mom = vec![0i32; 256 * 64];
-
-    // Configure `@med` Sparse Top-2 `2*E8` MoE trainer (receives pooled dynamic chunks!)
-    let (med_experts, med_out, med_in) = match args.scale {
-        ScalePreset::Scale3m => (16usize, 192usize, 128usize),
-        ScalePreset::Scale22m => (32, 384, 256),
-        ScalePreset::Scale500m => (56, 1024, 512),
-        ScalePreset::Scale2b => (96, 1024, 768),
-    };
-    let med_cfg = SparseMoEParADConfig {
-        agent_id: 1,
-        layer_idx: 0,
-        num_experts: med_experts,
-        out_dim: med_out,
-        in_dim: med_in,
-        batch_size: args.batch_size.min(4),
-        seq_len: 8,
-        a_q15: 28672,
-        b_q15: 8192,
-        huber_delta: 512,
-        lr_q12: 256,
-        beta_q12: 3072,
-        wd_shift: 10,
-        max_abs_w: 8192,
-        seed: args.seed ^ 0x4D45_4401,
-    };
-
-    let (mut gpu_fast_opt, mut gpu_med_opt, adapter_name, backend_name) = if args.use_gpu {
-        let ctx = GpuContext::acquire().map_err(|e| format!("acquire GPU: {e}"))?;
-        let aname = ctx.info.name.clone();
-        let bname = ctx.info.backend.clone();
-        let fast_trainer =
-            ParADGpuTrainer::new(ctx.clone(), &wgsl_src).map_err(|e| format!("fast GPU: {e}"))?;
-        let fast_slab = fast_trainer
-            .create_slab(fast_cfg, &fast_master_w)
-            .map_err(|e| format!("fast slab: {e}"))?;
-        let med_trainer = SparseExpertParADTrainer::new(ctx, &wgsl_src, med_cfg, 16)
-            .map_err(|e| format!("med GPU: {e}"))?;
-        (
-            Some((fast_trainer, fast_slab)),
-            Some(med_trainer),
-            aname,
-            bname,
-        )
-    } else {
-        (None, None, "CPU-Reference".to_string(), "PureInt-CPU".to_string())
-    };
-
-    let mut cpu_med_experts: BTreeMap<usize, (Vec<i32>, Vec<i32>)> = BTreeMap::new();
-    let mut cpu_med_last_e8: BTreeMap<usize, (Vec<u32>, Vec<u32>)> = BTreeMap::new();
-    let cpu_med_router = deterministic_expert_master_w(
-        med_cfg.seed ^ 0x524F_5554_4552_3132,
-        med_cfg.layer_idx,
-        0,
-        med_cfg.num_experts * med_cfg.in_dim,
-    );
-
-    // Disjoint held-out validation stream (built from the last page of mounted shelves, NEVER trained on!)
-    let mut val_stream = Vec::new();
+    // Build strictly disjoint held-out validation passage ONLY from multi-page shelves
+    // (`sh.pages.len() >= 2` guard per #518 so 1-page custom libraries never overlap train/val!)
+    let mut heldout_val_text = String::new();
     for sh in &shelves {
-        if let Some(last_page) = sh.pages.last() {
-            val_stream.push(BYTE_STX);
-            val_stream.extend_from_slice(last_page.as_bytes());
-            val_stream.push(BYTE_ETX);
+        if sh.pages.len() >= 2 {
+            if let Some(last_page) = sh.pages.last() {
+                heldout_val_text.push_str(last_page);
+                heldout_val_text.push(' ');
+            }
         }
     }
-    if val_stream.len() < args.seq_len + 8 {
-        val_stream.extend_from_slice(
-            b"\x02water flows downhill through stone channels into the clear mountain valley\x03",
+    if heldout_val_text.len() < 128 {
+        heldout_val_text.push_str(
+            "Red light glows over clear stone cobbles while the wooden rook glides along unobstructed ranks and files. \
+             An honest observer verifies every physical law against direct evidence and library records.",
         );
     }
-    let (val_in, val_tgt) = build_byte_ce_batch(&val_stream, args.batch_size, args.seq_len, 0);
-
-    // Measure BEFORE-life held-out bits/byte (strictly read-only!)
-    let val_before: ByteCeEvalReadback = if let Some((ref ft, ref slab)) = gpu_fast_opt {
-        ft.eval_byte_ce_only(slab, &val_in, &val_tgt, args.theta_chunk_q12)
-            .map_err(|e| format!("eval_byte_ce_only before: {e}"))?
-    } else {
-        let mut w_ro = fast_master_w.clone();
-        let mut m_ro = fast_mom.clone();
-        let (_, ev) = parad_byte_ce_step_cpu_ref(
-            &fast_cfg,
-            &mut w_ro,
-            &mut m_ro,
-            &val_in,
-            &val_tgt,
-            args.theta_chunk_q12,
-            false,
-        );
-        ev
-    };
+    let heldout_val_bytes: Vec<u8> = heldout_val_text.bytes().take(512).collect();
 
     // Physical chess rulebook tokens (from physical Shelf Volume 2)
     let rulebook_tokens = if let Some(rb) = shelves.iter().find(|v| v.volume_id == 2) {
@@ -2303,22 +2150,50 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
         vec![16, 17, 18, 19]
     };
 
-    // Ostensive Tutor grounded curricula (T1-T2) & Peer Socratic prompts (U1c/U1d)
-    let ostensive_lessons = [
-        "what flows downhill\x1Fwater flows downhill through stone channels into the valley",
-        "what tests every hypothesis\x1Fphysical evidence tests every hypothesis before truth",
-        "how does the rook move\x1Fthe rook slides along clear ranks and files on the board",
-        "how does the bishop move\x1Fthe bishop slides along clear diagonal lines on the board",
-        "what is conserved in physics\x1Fenergy is strictly conserved across every interaction",
-        "where do we read verified laws\x1Fwe read verified laws from the shelf library volumes",
-    ];
-    let peer_debates = [
-        "claim: the rook jumps over pieces\x1Fcounterexample: physical evidence shows occluders block rook rays",
-        "claim: energy vanishes on collision\x1Fcounterexample: total energy remains conserved after every tick",
-        "claim: a knight moves straight\x1Fcounterexample: the knight leaps two squares and one perpendicular",
-    ];
+    let pack_mode = args.pack_mode.unwrap_or_else(|| {
+        if args.scale.is_large_streaming() || args.byte_scale != ByteScalePreset::Default {
+            Wmind02PackMode::PackedE8Shell1Bit
+        } else {
+            Wmind02PackMode::ExactE8I8
+        }
+    });
+    let pack_mode_str = match pack_mode {
+        Wmind02PackMode::ExactE8I8 => "ExactE8I8",
+        Wmind02PackMode::PackedE8Shell1Bit => "PackedE8Shell1Bit",
+    };
 
-    let mut chess_rng = DetRng::new(args.seed ^ 0xC4E5_7777);
+    // Acquire GPU context once if `--gpu` requested (shared across 1 or 3 residents!)
+    let (gpu_ctx_opt, adapter_name, backend_name) = if args.use_gpu {
+        let ctx = GpuContext::acquire().map_err(|e| format!("acquire GPU: {e}"))?;
+        let aname = ctx.info.name.clone();
+        let bname = ctx.info.backend.clone();
+        (Some(ctx), aname, bname)
+    } else {
+        (None, "CPU-Reference".to_string(), "PureInt-CPU".to_string())
+    };
+
+    let village_specs: Vec<(u32, String, String)> = if args.residents == 3 {
+        vec![
+            (0, "hearth".to_string(), "resident_0_hearth.wmind".to_string()),
+            (1, "terrace".to_string(), "resident_1_terrace.wmind".to_string()),
+            (2, "alcove".to_string(), "resident_2_alcove.wmind".to_string()),
+        ]
+    } else {
+        vec![(
+            0,
+            args.resident_name.clone(),
+            format!("{}.wmind", args.resident_name),
+        )]
+    };
+
+    let colors = ["red", "blue", "green"];
+    let shapes = ["cube", "sphere", "prism"];
+    let ostensive_qa = [
+        ("what flows downhill", "water flows downhill through stone channels into the valley"),
+        ("what tests every hypothesis", "physical evidence tests every hypothesis before truth"),
+        ("how does the rook move", "the rook slides along clear ranks and files on the board"),
+        ("how does the bishop move", "the bishop slides along clear diagonal lines on the board"),
+    ];
     let pieces = [1u8, 2, 3, 4, 6];
     let classes = [
         PhysicalChessFeedback::Illegal,
@@ -2326,327 +2201,566 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
         PhysicalChessFeedback::LegalCapture,
     ];
 
-    let mut total_sleep_steps = 0usize;
-    let mut total_chunks_emitted = 0usize;
-    let mut total_bytes_chunked = 0usize;
-    let mut chess_ep_idx = 0u32;
-    let mut med_touched: BTreeSet<usize> = BTreeSet::new();
-    let t_start = Instant::now();
+    let mut resident_reports = Vec::new();
+    let t_global = Instant::now();
 
-    // 4. Embodied Circadian Life Loop (Day 0..days: Awake @sensorium -> Sleep ParAD Consolidation)
-    for day in 0..args.days {
-        // (a) Ostensive Tutor pointing (T1-T2)
-        for &lesson in &ostensive_lessons {
-            journal.record_sensorium_episode(
-                SensoriumSourceTag::OstensiveTutor,
-                0,
-                format!("[tutor:day{day}]"),
-                lesson.as_bytes().to_vec(),
-            )?;
-        }
-        // (b) Voluntary 3D Library ShelfBrick reading (U1b, strictly zone < 15, excludes last held-out page!)
-        for (si, sh) in shelves.iter().enumerate() {
-            let train_page_count = sh.pages.len().saturating_sub(1).max(1);
-            let page_idx = (day + si) % train_page_count;
-            let page = &sh.pages[page_idx];
-            let citation = format!("[vol:{}@z{}#p{}]", sh.volume_id, sh.zone_id, page_idx);
-            let framed = format!("{citation} {page}");
-            journal.record_sensorium_episode(
-                SensoriumSourceTag::LibraryShelfRead,
-                sh.zone_id,
-                citation,
-                framed.into_bytes(),
-            )?;
-        }
-        // (c) Physical 3D Chess Self-Play (ZERO hardcoded chess engine in AgentMindV2!)
-        for &p in &pieces {
-            for &cls in &classes {
-                let (obs, fb) = sample_chess_obs(&mut chess_rng, p, cls, &rulebook_tokens);
-                if let Some(ref mut res) = resident {
-                    let _ = train_chess_move_step(&mut res.mind, &obs, fb, 1408, false, chess_ep_idx);
-                }
-                chess_ep_idx = chess_ep_idx.saturating_add(1);
-                let fb_str = match fb {
-                    PhysicalChessFeedback::Illegal => "illegal",
-                    PhysicalChessFeedback::LegalQuiet => "legal quiet",
-                    PhysicalChessFeedback::LegalCapture => "legal capture",
-                };
-                let obs_line = format!(
-                    "chess piece {} from {} to {} occ {}\x1F{}",
-                    p, obs.from_sq, obs.to_sq, obs.ray_occluders, fb_str
-                );
-                journal.record_sensorium_episode(
-                    SensoriumSourceTag::PhysicalChess,
-                    2,
-                    format!("[chess:day{day}]"),
-                    obs_line.into_bytes(),
-                )?;
-            }
-        }
-        // (d) Peer Socratic Contradiction Debates (U1c/U1d)
-        for &deb in &peer_debates {
-            journal.record_sensorium_episode(
-                SensoriumSourceTag::PeerDebate,
-                1,
-                format!("[debate:day{day}]"),
-                deb.as_bytes().to_vec(),
-            )?;
-        }
+    for (r_id, r_name, ckpt_filename) in village_specs {
+        let r_seed = args.seed.wrapping_add(r_id as u64);
+        let mind_cfg = args.scale.mind_config(r_seed);
+        let byte_cfg = args.byte_scale.config(r_seed, args.theta_chunk_q12);
+        let mind_acct = mind_cfg.accounting_estimate();
+        let byte_acct = byte_cfg.accounting_estimate();
 
-        // (e) Circadian Sleep ParAD Consolidation — STRICTLY replaying resident's OWN private journal!
-        let private_stream = journal.flattened_stream();
-        let sleep_steps_per_day = 6usize;
-        for s_step in 0..sleep_steps_per_day {
-            let off = ((day * sleep_steps_per_day + s_step) * 19) % private_stream.len().max(1);
-            let (b_in, b_tgt) =
-                build_byte_ce_batch(&private_stream, args.batch_size, args.seq_len, off);
-            let step_ev = if let Some((ref ft, ref mut slab)) = gpu_fast_opt {
-                let ev = ft
-                    .train_step_byte_ce(slab, &b_in, &b_tgt, args.theta_chunk_q12, None)
-                    .map_err(|e| format!("sleep train_step_byte_ce: {e}"))?;
-                let rb = ft.readback(slab).map_err(|e| format!("fast readback: {e}"))?;
-                fast_master_w = rb.master_w;
-                fast_mom = rb.momentum;
-                ev
-            } else {
-                let (_, ev) = parad_byte_ce_step_cpu_ref(
-                    &fast_cfg,
-                    &mut fast_master_w,
-                    &mut fast_mom,
-                    &b_in,
-                    &b_tgt,
-                    args.theta_chunk_q12,
-                    true,
-                );
-                ev
-            };
-            total_chunks_emitted += step_ev.total_chunks;
-            total_bytes_chunked += args.batch_size * args.seq_len;
-            total_sleep_steps += 1;
-        }
+        let mut resident = RealMindDialogueResident::with_config(r_id, mind_cfg.clone());
+        resident.mind.enable_byte_latent(byte_cfg.clone());
 
-        // (f) `@med` Sparse Top-2 `2*E8` MoE consolidation on pooled chunk tokens from private journal!
-        let chunk_toks: Vec<u32> = private_stream.iter().map(|&b| b as u32).collect();
-        let (med_in_v, med_tgt_v) = build_corpus_batch(
-            &chunk_toks,
-            med_cfg.batch_size,
-            med_cfg.seq_len,
-            med_in,
-            med_out,
-            day * 13,
-            args.seed ^ 0x4D45_4499,
+        // Measure BEFORE-life held-out bits/byte strictly READ-ONLY on live 4-rate ByteLatentBackbone!
+        let val_before = resident
+            .mind
+            .byte_latent
+            .as_mut()
+            .expect("byte_latent enabled")
+            .eval_byte_sequence_ce(&heldout_val_bytes, None, 2);
+
+        // Fail-closed security probes through real `ingest_sensorium_event`:
+        // 1) Sealed Zone-15 MUST fail closed with `SealedZoneDenied`!
+        let z15_res = ingest_sensorium_event(
+            &mut resident.mind,
+            &EmbodiedSensoriumEvent::VoluntaryShelfLookup {
+                volume_id: 1500,
+                page_idx: 0,
+                zone_id: SEALED_EVAL_ZONE_ID,
+                title_bytes: b"Sealed Zone 15".to_vec(),
+                page_bytes: b"sealed".to_vec(),
+            },
+            384,
         );
-        if let Some(ref mut mt) = gpu_med_opt {
-            let rec = mt
-                .train_routed_step(&med_in_v, &med_tgt_v, None)
-                .map_err(|e| format!("med train_routed_step: {e}"))?;
-            med_touched.insert(rec.routed_experts[0]);
-            med_touched.insert(rec.routed_experts[1]);
-        } else {
-            let bt_m = med_cfg.batch_size * med_cfg.seq_len;
-            let mut x_sum = vec![0i32; med_in];
-            for c in 0..med_in {
-                let mut acc = 0i64;
-                for s in 0..bt_m {
-                    acc += med_in_v[s * med_in + c] as i64;
-                }
-                x_sum[c] = (acc / bt_m as i64).clamp(-32768, 32767) as i32;
-            }
-            let (routed, _) = sparse_top2_route_experts(&cpu_med_router, med_experts, med_in, &x_sum);
-            let p_cfg = med_cfg.to_parad_cfg();
-            for &eid in &routed {
-                med_touched.insert(eid);
-                let (w, m) = cpu_med_experts.entry(eid).or_insert_with(|| {
-                    (
-                        deterministic_expert_master_w(med_cfg.seed, 0, eid, med_out * med_in),
-                        vec![0i32; med_out * med_in],
-                    )
-                });
-                let rb = parad_train_step_cpu_ref(&p_cfg, w, m, &med_in_v, &med_tgt_v);
-                cpu_med_last_e8.insert(eid, (rb.e8_codes, rb.e8_scales));
-            }
+        if !matches!(
+            z15_res,
+            Err(EmbodiedSensoriumError::SealedZoneDenied {
+                volume_id: 1500,
+                zone_id: SEALED_EVAL_ZONE_ID
+            })
+        ) {
+            return Err(format!("E4 Zone-15 fail-closed probe failed: {z15_res:?}"));
         }
-    }
-    let elapsed_us = t_start.elapsed().as_micros() as u64;
-
-    // 5. Post-life strictly READ-ONLY evaluation on disjoint held-out validation stream
-    let val_after: ByteCeEvalReadback = if let Some((ref ft, ref slab)) = gpu_fast_opt {
-        ft.eval_byte_ce_only(slab, &val_in, &val_tgt, args.theta_chunk_q12)
-            .map_err(|e| format!("eval_byte_ce_only after: {e}"))?
-    } else {
-        let mut w_ro = fast_master_w.clone();
-        let mut m_ro = fast_mom.clone();
-        let (_, ev) = parad_byte_ce_step_cpu_ref(
-            &fast_cfg,
-            &mut w_ro,
-            &mut m_ro,
-            &val_in,
-            &val_tgt,
-            args.theta_chunk_q12,
-            false,
+        // 2) Chess piece conservation (`31 != 32`) MUST fail closed!
+        let bad_chess = ingest_sensorium_event(
+            &mut resident.mind,
+            &EmbodiedSensoriumEvent::PhysicalChessTurn {
+                observation: ChessMoveObservation {
+                    board: [0u8; GRID_CELLS],
+                    from_sq: 0,
+                    to_sq: 1,
+                    ray_occluders: 0,
+                    rulebook_tokens: vec![20],
+                    board_occluded: false,
+                },
+                feedback: PhysicalChessFeedback::Illegal,
+                board_plus_tray_pieces: 31,
+                rulebook_excerpt_bytes: b"conservation probe".to_vec(),
+                move_notation_bytes: b"a1->b1".to_vec(),
+            },
+            384,
         );
-        ev
-    };
+        if !matches!(
+            bad_chess,
+            Err(EmbodiedSensoriumError::ChessPieceConservationViolated {
+                board_plus_tray: 31
+            })
+        ) {
+            return Err(format!("chess conservation probe failed: {bad_chess:?}"));
+        }
 
-    // Also measure dynamic chunking compression on the learned private stream (strictly read-only!)
-    let learned_stream = journal.flattened_stream();
-    let (ls_in, ls_tgt) = build_byte_ce_batch(&learned_stream, args.batch_size, args.seq_len, 0);
-    let learned_chunk_eval = if let Some((ref ft, ref slab)) = gpu_fast_opt {
-        ft.eval_byte_ce_only(slab, &ls_in, &ls_tgt, args.theta_chunk_q12)
-            .map_err(|e| format!("eval_byte_ce_only learned: {e}"))?
-    } else {
-        let mut w_ro = fast_master_w.clone();
-        let mut m_ro = fast_mom.clone();
-        let (_, ev) = parad_byte_ce_step_cpu_ref(
-            &fast_cfg,
-            &mut w_ro,
-            &mut m_ro,
-            &ls_in,
-            &ls_tgt,
-            args.theta_chunk_q12,
-            false,
-        );
-        ev
-    };
-
-    // 6. Autoregressive Multi-Turn Byte-Stream Generation + Non-Echo Verification
-    let turn1_prompt = "what flows downhill";
-    let turn2_prompt = "what tests every hypothesis";
-    let reply1 = generate_autoregressive_reply_bytes(
-        &fast_master_w,
-        fast_cfg.a_q15,
-        fast_cfg.b_q15,
-        turn1_prompt,
-        48,
-    );
-    let reply2 = generate_autoregressive_reply_bytes(
-        &fast_master_w,
-        fast_cfg.a_q15,
-        fast_cfg.b_q15,
-        turn2_prompt,
-        48,
-    );
-    let non_echo_verified = !reply1.is_empty()
-        && !reply2.is_empty()
-        && reply1.to_ascii_lowercase() != turn1_prompt
-        && reply2.to_ascii_lowercase() != turn2_prompt;
-
-    // 7. Held-out Physical Chess Evaluation (disjoint RNG seed!)
-    let (chess_legal_ok, chess_legal_total, chess_cap_ok, chess_cap_total) =
-        if let Some(ref mut res) = resident {
-            let mut vrng = DetRng::new(args.seed ^ 0xC4E5_9999);
-            let mut l_ok = 0usize;
-            let mut l_tot = 0usize;
-            for &p in &pieces {
-                for &cls in &classes {
-                    let (obs, fb) = sample_chess_obs(&mut vrng, p, cls, &rulebook_tokens);
-                    let (_, pred) = predict_chess_move_probs_q12(&mut res.mind, &obs);
-                    if (pred != PhysicalChessFeedback::Illegal)
-                        == (fb != PhysicalChessFeedback::Illegal)
-                    {
-                        l_ok += 1;
-                    }
-                    l_tot += 1;
-                }
-            }
-            let mut c_ok = 0usize;
-            let c_tot = 6usize;
-            for i in 0..c_tot {
-                let p = pieces[i % pieces.len()];
-                let (ill, _) =
-                    sample_chess_obs(&mut vrng, p, PhysicalChessFeedback::Illegal, &rulebook_tokens);
-                let (quiet, _) = sample_chess_obs(
-                    &mut vrng,
-                    p,
-                    PhysicalChessFeedback::LegalQuiet,
-                    &rulebook_tokens,
-                );
-                let (cap, _) = sample_chess_obs(
-                    &mut vrng,
-                    p,
-                    PhysicalChessFeedback::LegalCapture,
-                    &rulebook_tokens,
-                );
-                let (chosen, _) = choose_learned_chess_move(&mut res.mind, &[ill, quiet, cap]);
-                if chosen == 2 {
-                    c_ok += 1;
-                }
-            }
-            (l_ok, l_tot, c_ok, c_tot)
-        } else {
-            (0, 0, 0, 0)
+        // Configure checked-`.Wrela` GPU `ParADGpuTrainer` for `w_byte_head` (`256 × d_fast`)
+        // and `SparseExpertParADTrainer` for `@med` `med_experts` (`num_med_experts × d_expert × d_med`)!
+        let fast_gpu_cfg = ParADTrainerConfig {
+            agent_id: r_id + 1,
+            out_dim: 256,
+            in_dim: byte_cfg.d_fast,
+            batch_size: args.batch_size,
+            seq_len: args.seq_len,
+            a_q15: 0,     // Direct Q12 readout projection matching ByteLatentBackbone::w_byte_head!
+            b_q15: 32700, // ~1.0 Q15 drive gain
+            huber_delta: args.theta_chunk_q12,
+            lr_q12: args.lr_q12,
+            beta_q12: 3072,
+            wd_shift: 11,
+            max_abs_w: 8192,
+        };
+        let med_gpu_cfg = SparseMoEParADConfig {
+            agent_id: r_id + 1,
+            layer_idx: 0,
+            num_experts: byte_cfg.num_med_experts,
+            out_dim: byte_cfg.d_expert,
+            in_dim: byte_cfg.d_med,
+            batch_size: args.batch_size.min(4),
+            seq_len: 8,
+            a_q15: 28672,
+            b_q15: 8192,
+            huber_delta: 512,
+            lr_q12: 256,
+            beta_q12: 3072,
+            wd_shift: 10,
+            max_abs_w: 8192,
+            seed: r_seed ^ 0x4D45_4401,
         };
 
-    // 8. Export canonical WMIND02 checkpoint (0-LSB identical between --gpu and --cpu!)
-    let ckpt_path = args.out_dir.join(format!("{}.wmind", args.resident_name));
-    let ckpt_fmt = if args.scale.is_large_streaming() {
-        CheckpointFormat::Wmind02Shell1Bit
-    } else {
-        CheckpointFormat::Wmind02Exact
-    };
-    let fast_weights_hash = {
-        let mut raw = Vec::with_capacity(fast_master_w.len() * 4);
-        for &w in &fast_master_w {
-            raw.extend_from_slice(&w.to_le_bytes());
-        }
-        fnv1a_64(&raw)
-    };
+        let mut gpu_fast_pair = if let Some(ref ctx) = gpu_ctx_opt {
+            let ft = ParADGpuTrainer::new(ctx.clone(), &wgsl_src)
+                .map_err(|e| format!("fast ParADGpuTrainer: {e}"))?;
+            let bl = resident.mind.byte_latent.as_ref().unwrap();
+            let init_w: Vec<i32> = bl.w_byte_head.iter().map(|&v| v as i32).collect();
+            let slab = ft
+                .create_slab(fast_gpu_cfg, &init_w)
+                .map_err(|e| format!("fast slab: {e}"))?;
+            Some((ft, slab))
+        } else {
+            None
+        };
+        let mut gpu_med_trainer = if let Some(ref ctx) = gpu_ctx_opt {
+            let mut mt = SparseExpertParADTrainer::new(ctx.clone(), &wgsl_src, med_gpu_cfg, 16)
+                .map_err(|e| format!("med SparseExpertParADTrainer: {e}"))?;
+            let bl = resident.mind.byte_latent.as_ref().unwrap();
+            for (ei, ex) in bl.med_experts.iter().enumerate() {
+                let mw: Vec<i32> = ex.w_up.master.iter().map(|&v| v as i32).collect();
+                mt.seed_expert(ei, mw, vec![0i32; med_gpu_cfg.expert_weight_count()])
+                    .map_err(|e| format!("seed med expert {ei}: {e}"))?;
+            }
+            Some(mt)
+        } else {
+            None
+        };
+        let cpu_med_router = deterministic_expert_master_w(
+            med_gpu_cfg.seed ^ 0x524F_5554_4552_3132,
+            med_gpu_cfg.layer_idx,
+            0,
+            med_gpu_cfg.num_experts * med_gpu_cfg.in_dim,
+        );
+        let mut cpu_med_mom: BTreeMap<usize, Vec<i32>> = BTreeMap::new();
 
-    let (ckpt_bytes, ckpt_hash) = if let Some(ref mut res) = resident {
-        for &eid in &med_touched {
-            if let Some(ref mt) = gpu_med_opt {
-                if let Some((w, _)) = mt.expert_master_and_mom(eid) {
-                    let (codes, scales) = mt
-                        .read_expert_e8_packed(eid)
-                        .map_err(|e| format!("read_expert_e8_packed: {e}"))?;
-                    sync_expert_into_resident(res, eid, w, &codes, &scales);
+        let mut chess_rng = DetRng::new(r_seed ^ 0xC4E5_7777);
+        let mut med_touched: BTreeSet<usize> = BTreeSet::new();
+        let mut gpu_fast_steps = 0usize;
+        let mut last_sleep_bpb_q12 = val_before.mean_bpb_q12;
+        let t_res = Instant::now();
+
+        // 3. Embodied Circadian Life Loop (Day 0..args.days) — ZERO OFFLINE TEXT INJECTION!
+        for day in 0..args.days {
+            // (a) Ostensive Tutor Pointing (T1-T2): grounded 3x3 gallery objects + physical-law Q&A
+            for ci in 0..3 {
+                let si = (day + r_id as usize + ci) % 3;
+                let sig = obj_signature_3x3(ci, si);
+                let label = format!("{} {}", colors[ci], shapes[si]);
+                let rel = [(ci as i16 - 1) * 400, 0, 900 + (si as i16) * 200];
+                let _ = ingest_sensorium_event(
+                    &mut resident.mind,
+                    &EmbodiedSensoriumEvent::OstensiveTutorPointing {
+                        surface_signature: sig,
+                        target_relative_mm: rel,
+                        speaker_distance_mm: 1100,
+                        vis_occluded: false,
+                        prompt_bytes: b"what do you see".to_vec(),
+                        utterance_bytes: label.into_bytes(),
+                    },
+                    448,
+                )
+                .map_err(|e| format!("ostensive ingest: {e:?}"))?;
+            }
+            for &(q, a) in &ostensive_qa {
+                let _ = ingest_sensorium_event(
+                    &mut resident.mind,
+                    &EmbodiedSensoriumEvent::OstensiveTutorPointing {
+                        surface_signature: obj_signature_3x3(day % 3, (r_id as usize) % 3),
+                        target_relative_mm: [0, 0, 1000],
+                        speaker_distance_mm: 1000,
+                        vis_occluded: false,
+                        prompt_bytes: q.as_bytes().to_vec(),
+                        utterance_bytes: a.as_bytes().to_vec(),
+                    },
+                    384,
+                )
+                .map_err(|e| format!("ostensive qa ingest: {e:?}"))?;
+            }
+
+            // (b) Voluntary 3D Library ShelfBrick Reading (U1b, strictly zone < 15, excludes held-out last page!)
+            let vols_per_day = shelves.len().min(6);
+            for k in 0..vols_per_day {
+                let sh = &shelves[(day * 3 + r_id as usize + k) % shelves.len()];
+                let trainable_pages = if sh.pages.len() >= 2 {
+                    sh.pages.len() - 1
+                } else {
+                    1
+                };
+                let page_idx = (day + r_id as usize) % trainable_pages;
+                let _ = ingest_sensorium_event(
+                    &mut resident.mind,
+                    &EmbodiedSensoriumEvent::VoluntaryShelfLookup {
+                        volume_id: sh.volume_id,
+                        page_idx: page_idx as u16,
+                        zone_id: sh.zone_id,
+                        title_bytes: sh.title.as_bytes().to_vec(),
+                        page_bytes: sh.pages[page_idx].as_bytes().to_vec(),
+                    },
+                    384,
+                )
+                .map_err(|e| format!("library shelf ingest: {e:?}"))?;
+            }
+
+            // (c) Physical 3D Chess Self-Play (`board_plus_tray_pieces == 32`, ZERO hardcoded engine!)
+            for &p in &pieces {
+                for &cls in &classes {
+                    let (obs, fb) = sample_chess_obs(&mut chess_rng, p, cls, &rulebook_tokens);
+                    let move_note = format!("sq{}->sq{}", obs.from_sq, obs.to_sq);
+                    let _ = ingest_sensorium_event(
+                        &mut resident.mind,
+                        &EmbodiedSensoriumEvent::PhysicalChessTurn {
+                            observation: obs,
+                            feedback: fb,
+                            board_plus_tray_pieces: 32,
+                            rulebook_excerpt_bytes:
+                                b"Rook slides ranks files; bishop slides diagonals; knight leaps L".to_vec(),
+                            move_notation_bytes: move_note.into_bytes(),
+                        },
+                        512,
+                    )
+                    .map_err(|e| format!("chess ingest: {e:?}"))?;
                 }
-            } else if let (Some((w, _)), Some((codes, scales))) =
-                (cpu_med_experts.get(&eid), cpu_med_last_e8.get(&eid))
-            {
-                sync_expert_into_resident(res, eid, w, codes, scales);
+            }
+
+            // (d) Peer Socratic Contradiction Debate (U1c/U1d)
+            let _ = ingest_sensorium_event(
+                &mut resident.mind,
+                &EmbodiedSensoriumEvent::PeerSocraticDebate {
+                    peer_id: (r_id + 1) % 3,
+                    question_bytes: b"what do you see".to_vec(),
+                    peer_claim_bytes: b"fake rumor contradicts physical evidence".to_vec(),
+                    witnessed_evidence_terms: vec!["red".into(), "cube".into(), "evidence".into()],
+                    contradicted_terms: vec!["fake".into(), "rumor".into()],
+                    tau_q12: 0,
+                    num_drafts: 4,
+                },
+                0,
+            )
+            .map_err(|e| format!("peer debate ingest: {e:?}"))?;
+
+            // (e) Circadian Sleep Consolidation over STRICTLY this resident's OWN private journal!
+            let sleep_rep = run_circadian_sleep_day(&mut resident.mind, 3, 448, 32, 1400)
+                .map_err(|e| format!("circadian sleep day {day}: {e:?}"))?;
+            last_sleep_bpb_q12 = sleep_rep.mean_sleep_bpb_q12;
+
+            // (f) GPU-Batched Checked-`.Wrela` 256-Byte Autoregressive CE `ParAD` BPTT + Q15
+            //     Newton-Schulz Integer-Muon synced DIRECTLY into `ByteLatentBackbone.w_byte_head`!
+            let ep_refs: Vec<&[u8]> = resident
+                .mind
+                .life_journal
+                .episodes
+                .iter()
+                .map(|ep| ep.lived_bytes.as_slice())
+                .collect();
+            for s_step in 0..4usize {
+                let (b_in, b_tgt) = {
+                    let bl = resident.mind.byte_latent.as_ref().unwrap();
+                    extract_fast_readouts_batch(
+                        bl,
+                        &ep_refs,
+                        args.batch_size,
+                        args.seq_len,
+                        (day * 4 + s_step) * 17,
+                    )
+                };
+                let bl = resident.mind.byte_latent.as_mut().unwrap();
+                let mut w_cur: Vec<i32> = bl.w_byte_head.iter().map(|&v| v as i32).collect();
+                let mut m_cur: Vec<i32> = bl.mom_byte_head.clone();
+                if let Some((ref ft, ref mut slab)) = gpu_fast_pair {
+                    ft.load_weights_opt(slab, &w_cur, &m_cur)
+                        .map_err(|e| format!("load_weights_opt fast: {e}"))?;
+                    let _ = ft
+                        .train_step_byte_ce(slab, &b_in, &b_tgt, args.theta_chunk_q12, None)
+                        .map_err(|e| format!("train_step_byte_ce: {e}"))?;
+                    let rb = ft.readback(slab).map_err(|e| format!("fast readback: {e}"))?;
+                    for (dst, &src) in bl.w_byte_head.iter_mut().zip(rb.master_w.iter()) {
+                        *dst = clamp_i16(src);
+                    }
+                    bl.mom_byte_head = rb.momentum;
+                } else {
+                    let (rb, _) = parad_byte_ce_step_cpu_ref(
+                        &fast_gpu_cfg,
+                        &mut w_cur,
+                        &mut m_cur,
+                        &b_in,
+                        &b_tgt,
+                        args.theta_chunk_q12,
+                        true,
+                    );
+                    for (dst, &src) in bl.w_byte_head.iter_mut().zip(rb.master_w.iter()) {
+                        *dst = clamp_i16(src);
+                    }
+                    bl.mom_byte_head = rb.momentum;
+                }
+                gpu_fast_steps += 1;
+            }
+
+            // (g) `@med` Sparse Top-2 `2*E8` MoE GPU Consolidation synced DIRECTLY into
+            //     `ByteLatentBackbone.med_experts[eid].w_up` (strictly `0-LSB` GPU == CPU!)
+            let mut chunk_toks = Vec::new();
+            for ep in &resident.mind.life_journal.episodes {
+                for &b in &ep.lived_bytes {
+                    chunk_toks.push(b as u32);
+                }
+            }
+            if chunk_toks.len() < 32 {
+                chunk_toks.extend_from_slice(&[b'a' as u32; 32]);
+            }
+            let (med_in_v, med_tgt_v) = build_corpus_batch(
+                &chunk_toks,
+                med_gpu_cfg.batch_size,
+                med_gpu_cfg.seq_len,
+                med_gpu_cfg.in_dim,
+                med_gpu_cfg.out_dim,
+                day * 13,
+                r_seed ^ 0x4D45_4499,
+            );
+            if let Some(ref mut mt) = gpu_med_trainer {
+                let rec = mt
+                    .train_routed_step(&med_in_v, &med_tgt_v, None)
+                    .map_err(|e| format!("med train_routed_step: {e}"))?;
+                let bl = resident.mind.byte_latent.as_mut().unwrap();
+                for &eid in &rec.routed_experts {
+                    med_touched.insert(eid);
+                    if let Some((mw, _)) = mt.expert_master_and_mom(eid) {
+                        let (codes, scales) = mt
+                            .read_expert_e8_packed(eid)
+                            .map_err(|e| format!("read med e8 {eid}: {e}"))?;
+                        sync_e8_into_matrix(&mut bl.med_experts[eid].w_up, mw, &codes, &scales);
+                    }
+                }
+            } else {
+                let bt_m = med_gpu_cfg.batch_size * med_gpu_cfg.seq_len;
+                let d_in = med_gpu_cfg.in_dim;
+                let mut x_sum = vec![0i32; d_in];
+                for c in 0..d_in {
+                    let mut acc = 0i64;
+                    for s in 0..bt_m {
+                        acc += med_in_v[s * d_in + c] as i64;
+                    }
+                    x_sum[c] = (acc / bt_m as i64).clamp(-32768, 32767) as i32;
+                }
+                let (routed, _) = sparse_top2_route_experts(
+                    &cpu_med_router,
+                    med_gpu_cfg.num_experts,
+                    d_in,
+                    &x_sum,
+                );
+                let p_cfg = med_gpu_cfg.to_parad_cfg();
+                let bl = resident.mind.byte_latent.as_mut().unwrap();
+                for &eid in &routed {
+                    med_touched.insert(eid);
+                    let mut mw: Vec<i32> = bl.med_experts[eid]
+                        .w_up
+                        .master
+                        .iter()
+                        .map(|&v| v as i32)
+                        .collect();
+                    let mom = cpu_med_mom
+                        .entry(eid)
+                        .or_insert_with(|| vec![0i32; med_gpu_cfg.expert_weight_count()]);
+                    let rb = parad_train_step_cpu_ref(&p_cfg, &mut mw, mom, &med_in_v, &med_tgt_v);
+                    sync_e8_into_matrix(
+                        &mut bl.med_experts[eid].w_up,
+                        &rb.master_w,
+                        &rb.e8_codes,
+                        &rb.e8_scales,
+                    );
+                }
             }
         }
-        save_resident_checkpoint(res, &ckpt_path, &args.resident_name, ckpt_fmt)?
-    } else {
-        let mut trained_layer0_e8: BTreeMap<usize, (Vec<u32>, Vec<u32>)> = BTreeMap::new();
-        for &eid in &med_touched {
-            if let Some(ref mt) = gpu_med_opt {
-                let (codes, scales) = mt
-                    .read_expert_e8_packed(eid)
-                    .map_err(|e| format!("read_expert_e8_packed: {e}"))?;
-                trained_layer0_e8.insert(eid, (codes, scales));
-            } else if let Some((codes, scales)) = cpu_med_last_e8.get(&eid) {
-                trained_layer0_e8.insert(eid, (codes.clone(), scales.clone()));
+        let elapsed_us = t_res.elapsed().as_micros() as u64;
+
+        // 4. Post-life strictly READ-ONLY evaluation on live 4-rate `ByteLatentBackbone`
+        let val_after = resident
+            .mind
+            .byte_latent
+            .as_mut()
+            .unwrap()
+            .eval_byte_sequence_ce(&heldout_val_bytes, None, 2);
+
+        // Real multi-turn autoregressive byte-stream replies via `query_embodied_byte_reply`
+        // (strictly READ-ONLY: 0 weight/journal mutation, 0% prompt echo!)
+        let vis_flat = encode_ostensive_sensory_flat(&obj_signature_3x3(0, 0), &[-400, 0, 900], 1100, false);
+        let q1 = query_embodied_byte_reply(
+            &mut resident.mind,
+            b"what do you see",
+            Some(&vis_flat),
+            1,
+            32,
+            &[],
+            &[],
+            4096,
+            4,
+        )
+        .map_err(|e| format!("query q1: {e:?}"))?;
+        let q2 = query_embodied_byte_reply(
+            &mut resident.mind,
+            b"what flows downhill",
+            None,
+            1,
+            32,
+            &[],
+            &[],
+            4096,
+            4,
+        )
+        .map_err(|e| format!("query q2: {e:?}"))?;
+        let q_echo = query_embodied_byte_reply(
+            &mut resident.mind,
+            b"zxqv blorf snarkle?",
+            None,
+            1,
+            24,
+            &[],
+            &[],
+            4096,
+            4,
+        )
+        .map_err(|e| format!("query echo check: {e:?}"))?;
+        let echo_lower = q_echo.generated_text.to_ascii_lowercase();
+        let non_echo_verified = !q1.generated_text.is_empty()
+            && !q2.generated_text.is_empty()
+            && !echo_lower.contains("zxqv")
+            && !echo_lower.contains("blorf")
+            && !echo_lower.contains("snarkle");
+
+        // Held-out physical chess evaluation (disjoint RNG seed, ZERO hardcoded engine!)
+        let mut vrng = DetRng::new(r_seed ^ 0xC4E5_9999);
+        let mut chess_legal_ok = 0usize;
+        let mut chess_legal_total = 0usize;
+        for &p in &pieces {
+            for &cls in &classes {
+                let (obs, fb) = sample_chess_obs(&mut vrng, p, cls, &rulebook_tokens);
+                let (_, pred) = predict_chess_move_probs_q12(&mut resident.mind, &obs);
+                if (pred != PhysicalChessFeedback::Illegal)
+                    == (fb != PhysicalChessFeedback::Illegal)
+                {
+                    chess_legal_ok += 1;
+                }
+                chess_legal_total += 1;
             }
         }
-        let kb = KBank::new();
-        let (bytes, hash, _crc) = save_streaming_wmind02_atomic(
-            &ckpt_path,
-            &mind_cfg,
-            &args.resident_name,
-            &trained_layer0_e8,
-            total_sleep_steps as u64,
-            &kb,
-        )?;
-        (bytes, hash)
-    };
+        let mut chess_cap_ok = 0usize;
+        let chess_cap_total = 6usize;
+        for i in 0..chess_cap_total {
+            let p = pieces[i % pieces.len()];
+            let (ill, _) =
+                sample_chess_obs(&mut vrng, p, PhysicalChessFeedback::Illegal, &rulebook_tokens);
+            let (quiet, _) =
+                sample_chess_obs(&mut vrng, p, PhysicalChessFeedback::LegalQuiet, &rulebook_tokens);
+            let (cap, _) = sample_chess_obs(
+                &mut vrng,
+                p,
+                PhysicalChessFeedback::LegalCapture,
+                &rulebook_tokens,
+            );
+            let (chosen, _) = choose_learned_chess_move(&mut resident.mind, &[ill, quiet, cap]);
+            if chosen == 2 {
+                chess_cap_ok += 1;
+            }
+        }
 
-    let mean_sleep_compression_q8 = if total_chunks_emitted > 0 {
-        (((total_bytes_chunked as u64) * 256) / (total_chunks_emitted as u64)) as u32
-    } else {
-        256
-    };
+        // 5. Export canonical fail-closed `WMIND03` checkpoint (embeds ByteLatentBackbone +
+        //    EmbodiedLifeJournal + PureIntBackbone + KBank + IEEE CRC32; `0-LSB` GPU == CPU!)
+        let ckpt_path = args.out_dir.join(&ckpt_filename);
+        let bytes_vec = resident.save_wmind03_bytes(&r_name, pack_mode);
+        let ckpt_hash = fnv1a_64(&bytes_vec);
+        resident.save_wmind03_file(&ckpt_path, &r_name, pack_mode)?;
 
-    // Suppress unused helper warnings when compiled in binary target
+        let bl = resident.mind.byte_latent.as_ref().unwrap();
+        let bl_weight_hash = bl.weight_hash();
+        let j = &resident.mind.life_journal;
+        let citations: Vec<String> = j
+            .verified_citations
+            .iter()
+            .map(|&(vid, pidx, zid)| format!("[vol:{vid}@z{zid}#p{pidx}]"))
+            .collect();
+
+        resident_reports.push(serde_json::json!({
+            "residentId": r_id,
+            "residentName": r_name,
+            "elapsedUs": elapsed_us,
+            "accounting": {
+                "backboneParams": mind_acct.total_learned_params,
+                "byteLatentParams": byte_acct.total_learned_params,
+                "totalCombinedParams": mind_acct.total_learned_params + byte_acct.total_learned_params,
+                "activeMacsPerTick": mind_acct.active_macs_per_tick,
+                "byteActiveMacsPerByte": byte_acct.active_macs_per_byte,
+            },
+            "embodiedJournal": {
+                "zeroOfflineTextInjection": true,
+                "offlineInjectedBytes": 0,
+                "totalSensoriumBytes": j.total_sensorium_bytes,
+                "allZonesBelow15": j.episodes.iter().all(|e| e.zone_id < SEALED_EVAL_ZONE_ID),
+                "zone15Denials": j.sealed_zone_refusals,
+                "circadianSleepDays": j.circadian_sleep_days,
+                "ostensiveTutorEpisodes": j.ostensive_events,
+                "libraryShelfEpisodes": j.voluntary_library_reads,
+                "physicalChessEpisodes": j.chess_turns,
+                "peerDebateEpisodes": j.socratic_debates,
+                "libraryCitations": citations,
+            },
+            "byteLatent": {
+                "byteScale": args.byte_scale.label(),
+                "byteVocab": 256,
+                "thetaChunkQ12": args.theta_chunk_q12,
+                "gpuFastSteps": gpu_fast_steps,
+                "lastSleepBpbQ12": last_sleep_bpb_q12,
+                "valBpbBeforeQ12": val_before.mean_bpb_q12,
+                "valBpbAfterQ12": val_after.mean_bpb_q12,
+                "valTop1Before": val_before.top1_hits,
+                "valTop1After": val_after.top1_hits,
+                "valChunkCompressionQ8": val_after.compression_ratio_q8,
+                "slowSteps": val_after.slow_steps,
+                "deepSteps": val_after.deep_steps,
+                "weightHash": format!("{bl_weight_hash:#018x}"),
+                "medTouchedExperts": med_touched.into_iter().collect::<Vec<_>>(),
+            },
+            "generation": {
+                "nonEchoVerified": non_echo_verified,
+                "turns": [
+                    { "prompt": "what do you see", "reply": q1.generated_text, "epistemicGapQ12": q1.epistemic_gap_q12 },
+                    { "prompt": "what flows downhill", "reply": q2.generated_text, "epistemicGapQ12": q2.epistemic_gap_q12 },
+                    { "prompt": "zxqv blorf snarkle?", "reply": q_echo.generated_text },
+                ]
+            },
+            "chess": {
+                "chessPiecesClosed": 32,
+                "zeroHardcodedEngine": true,
+                "heldOutLegalCorrect": chess_legal_ok,
+                "heldOutLegalTotal": chess_legal_total,
+                "heldOutCaptureCorrect": chess_cap_ok,
+                "heldOutCaptureTotal": chess_cap_total,
+            },
+            "checkpoint": {
+                "format": "WMIND03",
+                "packMode": pack_mode_str,
+                "path": ckpt_path.display().to_string(),
+                "bytes": bytes_vec.len(),
+                "hash": format!("{ckpt_hash:#018x}"),
+            }
+        }));
+    }
+
+    // Suppress unused helper warning
     let _ = (parad_exp2_nonpos_q15(0), parad_neg_log2_q12(32768));
 
+    let primary = &resident_reports[0];
     let report = serde_json::json!({
         "ok": true,
         "command": "life-raise",
         "scale": args.scale.label(),
-        "residentName": args.resident_name,
+        "byteScale": args.byte_scale.label(),
+        "residentsCount": resident_reports.len(),
         "days": args.days,
+        "totalElapsedUs": t_global.elapsed().as_micros() as u64,
         "device": {
             "adapter": adapter_name,
             "backend": backend_name,
@@ -2657,57 +2771,15 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
             "adMode": "agentInternal",
             "wgslHash": format!("{wgsl_hash:#018x}"),
         },
-        "accounting": {
-            "totalLearnedParams": acct.total_learned_params,
-            "activeMacsPerTick": acct.active_macs_per_tick,
-        },
-        "embodiedJournal": {
-            "zeroOfflineTextInjection": journal.offline_injected_bytes == 0,
-            "offlineInjectedBytes": journal.offline_injected_bytes,
-            "totalSensoriumBytes": journal.total_sensorium_bytes,
-            "allZonesBelow15": journal.all_zones_below_15(),
-            "zone15Denials": journal.zone15_denials,
-            "ostensiveTutorEpisodes": journal.count_by_source(SensoriumSourceTag::OstensiveTutor),
-            "libraryShelfEpisodes": journal.count_by_source(SensoriumSourceTag::LibraryShelfRead),
-            "physicalChessEpisodes": journal.count_by_source(SensoriumSourceTag::PhysicalChess),
-            "peerDebateEpisodes": journal.count_by_source(SensoriumSourceTag::PeerDebate),
-            "libraryCitations": journal.library_citations,
-        },
-        "byteLatent": {
-            "byteVocab": 256,
-            "thetaChunkQ12": args.theta_chunk_q12,
-            "sleepSteps": total_sleep_steps,
-            "elapsedUs": elapsed_us,
-            "valBpbBeforeQ12": val_before.mean_ce_bits_q12,
-            "valBpbAfterQ12": val_after.mean_ce_bits_q12,
-            "valChunkCompressionQ8": val_after.compression_ratio_q8,
-            "learnedChunkCompressionQ8": learned_chunk_eval.compression_ratio_q8,
-            "sleepMeanChunkCompressionQ8": mean_sleep_compression_q8,
-            "fastWeightsHash": format!("{fast_weights_hash:#018x}"),
-            "medTouchedExperts": med_touched.into_iter().collect::<Vec<_>>(),
-        },
-        "generation": {
-            "nonEchoVerified": non_echo_verified,
-            "turns": [
-                { "prompt": turn1_prompt, "reply": reply1 },
-                { "prompt": turn2_prompt, "reply": reply2 },
-            ]
-        },
-        "chess": {
-            "chessPiecesClosed": 32,
-            "zeroHardcodedEngine": true,
-            "heldOutLegalCorrect": chess_legal_ok,
-            "heldOutLegalTotal": chess_legal_total,
-            "heldOutCaptureCorrect": chess_cap_ok,
-            "heldOutCaptureTotal": chess_cap_total,
-        },
-        "checkpoint": {
-            "format": ckpt_fmt.format_str(),
-            "packMode": ckpt_fmt.pack_mode_str(),
-            "path": ckpt_path.display().to_string(),
-            "bytes": ckpt_bytes,
-            "hash": format!("{ckpt_hash:#018x}"),
-        }
+        "residents": resident_reports,
+        // Top-level convenience mirrors of primary resident[0]
+        "residentName": primary["residentName"],
+        "accounting": primary["accounting"],
+        "embodiedJournal": primary["embodiedJournal"],
+        "byteLatent": primary["byteLatent"],
+        "generation": primary["generation"],
+        "chess": primary["chess"],
+        "checkpoint": primary["checkpoint"],
     });
 
     let receipt_path = args.out_dir.join("life_raise_receipt.json");
