@@ -1,0 +1,848 @@
+//! End-to-end live HTTP/JSON + SSE falsification tests for the compositional
+//! sequence dialogue channel (`wrela_host::dialogue_channel`) served through
+//! `wrela_web::dialogue_server::DialogueSessionServer`.
+//!
+//! Exercises the real integrated path on ephemeral localhost ports (`127.0.0.1:0`):
+//! - Positive control: walk -> look -> 3D point -> compositional multi-word talk
+//!   -> physical acoustic arrival + dual-LOS pointing + mJ energy conservation +
+//!   unscripted resident adaptive reply -> sleep consolidation -> recall -> SSE.
+//! - Negative control 1: Stone-Wall Occlusion (full wall & Occluded Referent LOS).
+//! - Negative control 2: Out-of-Range Inverse-Square Acoustic Attenuation.
+//! - Negative control 3: Zero / Insufficient Speaker Energy Fail-Closed.
+//! - Pluggable `DialogueResident` trait anti-telepathy contract (ready for
+//!   `real-mind`'s 1M–16M learned integer `AgentMindV2`).
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::sync::{Arc, Mutex};
+use wrela_host::dialogue_channel::{
+    default_study_dialogue_world, Aabb3Mm, AcousticArrival, DialogueResident, DialogueWorld,
+    Dir3Q14, EmissionError, EnergyLedger, HebbianSequenceResident, ListenerPointingLos, OpaqueWall,
+    PhonemeToken, PhysicalSensoryTurn, PointingRay, PointingRaycastHit, ResidentResponse,
+    SpeakerPose, UtteranceSequence, Vec3Mm, WorldObject, DEFAULT_TOKEN_INTENSITY_MJ,
+};
+use wrela_web::dialogue_server::{
+    AcousticArrivalDto, ApiError, DialogueSessionBackend, DialogueSessionServer, EnergyLedgerDto,
+    ListenerPointingLosDto, LookRequest, LookResponse, MoveRequest, MoveResponse, OpaqueWallDto,
+    PointRequest, PointResponse, PointingHitDto, ReceivedTokenDto, ResidentPublicStateDto,
+    ResidentTalkOutcomeDto, SessionStateDto, SleepReportDto, SleepRequest, SleepResponse,
+    TalkRequest, TalkResponse, TokenDto, WorldObjectDto,
+};
+
+/// Adapter connecting `wrela_web::dialogue_server::DialogueSessionServer`
+/// directly to `wrela_host::dialogue_channel::DialogueWorld<R>`.
+struct HostDialogueBackend<R: DialogueResident> {
+    world: DialogueWorld<R>,
+}
+
+impl<R: DialogueResident> HostDialogueBackend<R> {
+    fn new(world: DialogueWorld<R>) -> Self {
+        Self { world }
+    }
+
+    fn ledger_dto(l: EnergyLedger) -> EnergyLedgerDto {
+        EnergyLedgerDto {
+            initial_total_mj: l.initial_total_mj,
+            available_mj: l.available_mj,
+            thermal_heat_mj: l.thermal_heat_mj,
+            acoustic_radiated_mj: l.acoustic_radiated_mj,
+            total_spent_mj: l.total_spent_mj(),
+            drift_mj: l.drift_mj(),
+        }
+    }
+
+    fn token_dto(t: &PhonemeToken) -> TokenDto {
+        TokenDto {
+            token_id: t.token_id,
+            symbol: t.symbol.clone(),
+            duration_ms: t.duration_ms,
+            pitch_q8: t.pitch_q8,
+            intensity_mj: t.intensity_mj,
+        }
+    }
+
+    fn hit_dto(&self, hit: &PointingRaycastHit) -> PointingHitDto {
+        match *hit {
+            PointingRaycastHit::Object {
+                object_id,
+                hit_point_mm,
+                distance_mm,
+            } => {
+                let label = self
+                    .world
+                    .objects
+                    .iter()
+                    .find(|o| o.id == object_id)
+                    .map(|o| o.label.clone());
+                PointingHitDto {
+                    kind: "object".to_string(),
+                    object_id: Some(object_id),
+                    object_label: label,
+                    wall_id: None,
+                    hit_point_mm: Some(hit_point_mm.to_array()),
+                    distance_mm: Some(distance_mm),
+                }
+            }
+            PointingRaycastHit::Wall {
+                wall_id,
+                hit_point_mm,
+                distance_mm,
+            } => PointingHitDto {
+                kind: "wall".to_string(),
+                object_id: None,
+                object_label: None,
+                wall_id: Some(wall_id),
+                hit_point_mm: Some(hit_point_mm.to_array()),
+                distance_mm: Some(distance_mm),
+            },
+            PointingRaycastHit::None => PointingHitDto::none(),
+        }
+    }
+
+    fn los_dto(l: &ListenerPointingLos) -> ListenerPointingLosDto {
+        ListenerPointingLosDto {
+            resident_id: l.listener_id,
+            sees_speaker_gesture: l.sees_speaker_gesture,
+            sees_referent: l.sees_referent,
+            dual_los_clear: l.dual_los_clear,
+        }
+    }
+
+    fn arrival_dto(a: &AcousticArrival) -> AcousticArrivalDto {
+        AcousticArrivalDto {
+            distance_mm: a.distance_mm,
+            inv_square_gain_q16: a.inv_square_gain_q16,
+            wall_transmission_permille: a.wall_transmission_permille,
+            occluded_by_wall: a.occluded_by_wall,
+            out_of_range: a.out_of_range,
+            received_transcript: a.received_transcript(),
+            received_tokens: a
+                .received_tokens
+                .iter()
+                .map(|rt| ReceivedTokenDto {
+                    token: Self::token_dto(&rt.token),
+                    received_energy_uj: rt.received_energy_uj,
+                    snr_q12: rt.snr_q12,
+                })
+                .collect(),
+        }
+    }
+}
+
+impl<R: DialogueResident> DialogueSessionBackend for HostDialogueBackend<R> {
+    fn get_state(&self) -> SessionStateDto {
+        SessionStateDto {
+            tick: self.world.tick,
+            human_position_mm: self.world.human_pose.position_mm.to_array(),
+            human_look_dir_q14: self.world.human_pose.look_dir.to_array(),
+            human_energy_ledger: Self::ledger_dto(self.world.human_energy),
+            objects: self
+                .world
+                .objects
+                .iter()
+                .map(|o| WorldObjectDto {
+                    id: o.id,
+                    label: o.label.clone(),
+                    min_mm: o.bounds.min.to_array(),
+                    max_mm: o.bounds.max.to_array(),
+                    opaque: o.opaque,
+                })
+                .collect(),
+            walls: self
+                .world
+                .walls
+                .iter()
+                .map(|w| OpaqueWallDto {
+                    id: w.id,
+                    name: w.name.clone(),
+                    min_mm: w.bounds.min.to_array(),
+                    max_mm: w.bounds.max.to_array(),
+                    acoustic_attenuation_permille: w.acoustic_attenuation_permille,
+                })
+                .collect(),
+            residents: self
+                .world
+                .residents
+                .iter()
+                .map(|actor| {
+                    let tel = actor.resident.observable_telemetry();
+                    let (last_transcript, last_tokens) = match &actor.last_emitted_utterance {
+                        Some(u) => (
+                            u.transcript(),
+                            u.tokens.iter().map(Self::token_dto).collect(),
+                        ),
+                        None => (String::new(), Vec::new()),
+                    };
+                    ResidentPublicStateDto {
+                        resident_id: actor.resident.resident_id(),
+                        name: actor.name.clone(),
+                        position_mm: actor.pose.position_mm.to_array(),
+                        look_dir_q14: actor.pose.look_dir.to_array(),
+                        energy_ledger: Self::ledger_dto(actor.energy),
+                        last_utterance_transcript: last_transcript,
+                        last_utterance_tokens: last_tokens,
+                        last_pointing_dir_q14: actor.last_pointing_dir.map(|d| d.to_array()),
+                        last_heard_token_count: actor.last_heard_token_count,
+                        last_saw_pointing: actor.last_saw_pointing,
+                        sleep_cycles: tel.sleep_cycles,
+                        episodes_consolidated: tel.episodes_consolidated,
+                        learned_associations_count: tel.learned_associations_count,
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    fn move_human(&mut self, req: MoveRequest) -> Result<MoveResponse, ApiError> {
+        let next = if let Some(pos) = req.position_mm {
+            Vec3Mm::from_array(pos)
+        } else if let Some(delta) = req.delta_mm {
+            self.world
+                .human_pose
+                .position_mm
+                .add_clamped(Vec3Mm::from_array(delta))
+        } else {
+            return Err(ApiError::BadRequest(
+                "move requires position_mm or delta_mm".to_string(),
+            ));
+        };
+        let pose = self
+            .world
+            .move_human(next)
+            .map_err(ApiError::Collision)?;
+        Ok(MoveResponse {
+            ok: true,
+            tick: self.world.tick,
+            position_mm: pose.position_mm.to_array(),
+            look_dir_q14: pose.look_dir.to_array(),
+        })
+    }
+
+    fn look_human(&mut self, req: LookRequest) -> Result<LookResponse, ApiError> {
+        let dir = if let Some(target) = req.target_mm {
+            Dir3Q14::from_points(self.world.human_pose.position_mm, Vec3Mm::from_array(target))
+                .ok_or_else(|| ApiError::BadRequest("look target equals position".to_string()))?
+        } else if let Some(d) = req.dir_q14 {
+            Dir3Q14::from_delta(d[0] as i64, d[1] as i64, d[2] as i64)
+                .ok_or_else(|| ApiError::BadRequest("zero look direction".to_string()))?
+        } else {
+            return Err(ApiError::BadRequest(
+                "look requires dir_q14 or target_mm".to_string(),
+            ));
+        };
+        let pose = self.world.look_human(dir);
+        Ok(LookResponse {
+            ok: true,
+            tick: self.world.tick,
+            position_mm: pose.position_mm.to_array(),
+            look_dir_q14: pose.look_dir.to_array(),
+        })
+    }
+
+    fn point_human(&mut self, req: PointRequest) -> Result<PointResponse, ApiError> {
+        let origin = req
+            .origin_mm
+            .map(Vec3Mm::from_array)
+            .unwrap_or(self.world.human_pose.position_mm);
+        let dir = if let Some(target) = req.target_mm {
+            Dir3Q14::from_points(origin, Vec3Mm::from_array(target))
+                .ok_or_else(|| ApiError::BadRequest("point target equals origin".to_string()))?
+        } else if let Some(d) = req.dir_q14 {
+            Dir3Q14::from_delta(d[0] as i64, d[1] as i64, d[2] as i64)
+                .ok_or_else(|| ApiError::BadRequest("zero point direction".to_string()))?
+        } else {
+            self.world.human_pose.look_dir
+        };
+        let ray = PointingRay {
+            origin_mm: origin,
+            dir,
+        };
+        let (hit, los) = self.world.human_point(ray);
+        Ok(PointResponse {
+            ok: true,
+            tick: self.world.tick,
+            origin_mm: origin.to_array(),
+            dir_q14: dir.to_array(),
+            hit: self.hit_dto(&hit),
+            resident_los: los.iter().map(Self::los_dto).collect(),
+        })
+    }
+
+    fn talk(&mut self, req: TalkRequest) -> Result<TalkResponse, ApiError> {
+        let intensity = req
+            .intensity_per_token_mj
+            .unwrap_or(DEFAULT_TOKEN_INTENSITY_MJ);
+        let point_ray = if let Some(target) = req.point_target_mm {
+            let dir = Dir3Q14::from_points(
+                self.world.human_pose.position_mm,
+                Vec3Mm::from_array(target),
+            )
+            .ok_or_else(|| ApiError::BadRequest("point target equals position".to_string()))?;
+            Some(PointingRay {
+                origin_mm: self.world.human_pose.position_mm,
+                dir,
+            })
+        } else if let Some(d) = req.point_dir_q14 {
+            let dir = Dir3Q14::from_delta(d[0] as i64, d[1] as i64, d[2] as i64)
+                .ok_or_else(|| ApiError::BadRequest("zero point direction".to_string()))?;
+            Some(PointingRay {
+                origin_mm: self.world.human_pose.position_mm,
+                dir,
+            })
+        } else if req.use_last_point.unwrap_or(false) {
+            self.world.human_last_point
+        } else {
+            None
+        };
+
+        let utterance = if let Some(tokens) = req.tokens {
+            let built: Vec<PhonemeToken> = tokens
+                .into_iter()
+                .filter(|s| !s.trim().is_empty())
+                .enumerate()
+                .map(|(i, s)| PhonemeToken::from_symbol(s, intensity, ((i as i16 % 5) - 2) * 32))
+                .collect();
+            UtteranceSequence::from_tokens(
+                built,
+                self.world.human_pose,
+                point_ray,
+                self.world.tick,
+                220,
+            )
+        } else {
+            let text = req.text.unwrap_or_default();
+            UtteranceSequence::from_text(
+                &text,
+                self.world.human_pose,
+                point_ray,
+                self.world.tick,
+                intensity,
+            )
+        }
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+
+        let result = self.world.human_talk(utterance).map_err(|e| match e {
+            EmissionError::InsufficientEnergy {
+                required_mj,
+                available_mj,
+            } => ApiError::InsufficientEnergy {
+                tick: self.world.tick,
+                required_mj,
+                available_mj,
+                ledger: Self::ledger_dto(self.world.human_energy),
+            },
+            other => ApiError::BadRequest(other.to_string()),
+        })?;
+
+        let resident_outcomes = result
+            .resident_outcomes
+            .iter()
+            .map(|o| {
+                let (resp_transcript, resp_tokens) = match &o.response_utterance {
+                    Some(u) => (
+                        u.transcript(),
+                        u.tokens.iter().map(Self::token_dto).collect(),
+                    ),
+                    None => (String::new(), Vec::new()),
+                };
+                ResidentTalkOutcomeDto {
+                    resident_id: o.resident_id,
+                    resident_name: o.resident_name.clone(),
+                    acoustic_arrival: Self::arrival_dto(&o.acoustic_arrival),
+                    pointing_los: o.pointing_los.as_ref().map(Self::los_dto),
+                    response_transcript: resp_transcript,
+                    response_tokens: resp_tokens,
+                    response_energy_cost_mj: o.response_energy_cost.total_mj(),
+                    response_energy_rejected: o.response_energy_rejected,
+                    response_pointing_hit: o.response_pointing_hit.as_ref().map(|h| self.hit_dto(h)),
+                    resident_energy_ledger: Self::ledger_dto(o.resident_energy_after),
+                }
+            })
+            .collect();
+
+        Ok(TalkResponse {
+            ok: true,
+            error: None,
+            tick: result.tick,
+            emitted_transcript: result.speaker_utterance.transcript(),
+            emitted_tokens: result
+                .speaker_utterance
+                .tokens
+                .iter()
+                .map(Self::token_dto)
+                .collect(),
+            speaker_energy_cost_mj: result.speaker_energy_cost.total_mj(),
+            speaker_energy_ledger: Self::ledger_dto(result.speaker_energy_after),
+            pointing_hit: self.hit_dto(&result.pointing_hit),
+            resident_outcomes,
+        })
+    }
+
+    fn sleep(&mut self, req: SleepRequest) -> Result<SleepResponse, ApiError> {
+        let ticks = req.ticks.unwrap_or(3).max(1);
+        let reports = self.world.sleep_consolidate(req.resident_id, ticks);
+        Ok(SleepResponse {
+            ok: true,
+            tick: self.world.tick,
+            reports: reports
+                .into_iter()
+                .map(|r| SleepReportDto {
+                    resident_id: r.resident_id,
+                    sleep_ticks: r.sleep_ticks,
+                    episodes_replayed: r.episodes_replayed,
+                    associations_consolidated: r.associations_consolidated,
+                    prototype_clusters: r.prototype_clusters,
+                })
+                .collect(),
+        })
+    }
+}
+
+fn http_call(addr: SocketAddr, method: &str, path: &str, body: Option<&str>) -> (u16, String) {
+    let mut stream = TcpStream::connect(addr).expect("connect to live DialogueSessionServer");
+    let payload = body.unwrap_or("");
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    stream.write_all(req.as_bytes()).unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).unwrap();
+    let (head, resp_body) = raw.split_once("\r\n\r\n").expect("valid HTTP response");
+    let status = head
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse::<u16>()
+        .unwrap();
+    (status, resp_body.to_string())
+}
+
+#[test]
+fn live_human_resident_walk_point_talk_sleep_e2e() {
+    let world = default_study_dialogue_world(600, 600);
+    let server = DialogueSessionServer::start("127.0.0.1:0", Box::new(HostDialogueBackend::new(world)))
+        .expect("start live dialogue server on ephemeral port");
+    let addr = server.local_addr();
+
+    // 1. Health & initial observable state inspection.
+    let (st, health) = http_call(addr, "GET", "/api/health", None);
+    assert_eq!(st, 200);
+    assert!(health.contains("wrela-dialogue-v1"));
+
+    let (st, state_raw) = http_call(addr, "GET", "/api/state", None);
+    assert_eq!(st, 200);
+    let state0: SessionStateDto = serde_json::from_str(&state_raw).unwrap();
+    assert_eq!(state0.human_energy_ledger.available_mj, 600);
+    assert_eq!(state0.human_energy_ledger.drift_mj, 0);
+    assert_eq!(state0.residents.len(), 1);
+    assert_eq!(state0.residents[0].last_utterance_transcript, "");
+    // Ensure private internals are never serialized in public /api/state JSON.
+    assert!(!state_raw.contains("perceptual_lexicon"));
+    assert!(!state_raw.contains("episodic_buffer"));
+
+    // 2. Walk up close to the basalt_stone and resident via /api/move.
+    let (st, mv_raw) = http_call(
+        addr,
+        "POST",
+        "/api/move",
+        Some(r#"{"position_mm":[2000,1600,0]}"#),
+    );
+    assert_eq!(st, 200);
+    let mv: MoveResponse = serde_json::from_str(&mv_raw).unwrap();
+    assert_eq!(mv.position_mm, [2000, 1600, 0]);
+
+    // 3. Look toward basalt_stone via /api/look.
+    let (st, lk_raw) = http_call(
+        addr,
+        "POST",
+        "/api/look",
+        Some(r#"{"target_mm":[3300,1100,0]}"#),
+    );
+    assert_eq!(st, 200);
+    let lk: LookResponse = serde_json::from_str(&lk_raw).unwrap();
+    assert!(lk.look_dir_q14[0] > 0);
+
+    // 4. Point at basalt_stone via /api/point (3D raycast + dual-LOS).
+    let (st, pt_raw) = http_call(
+        addr,
+        "POST",
+        "/api/point",
+        Some(r#"{"target_mm":[3300,1100,0]}"#),
+    );
+    assert_eq!(st, 200);
+    let pt: PointResponse = serde_json::from_str(&pt_raw).unwrap();
+    assert_eq!(pt.hit.kind, "object");
+    assert_eq!(pt.hit.object_id, Some(1));
+    assert_eq!(pt.hit.object_label.as_deref(), Some("basalt_stone"));
+    assert!(pt.hit.distance_mm.unwrap() > 0);
+    assert!(pt.resident_los[0].sees_speaker_gesture);
+    assert!(pt.resident_los[0].sees_referent);
+    assert!(pt.resident_los[0].dual_los_clear);
+
+    // 5. Speak compositional 5-word sequence while pointing via /api/talk.
+    let (st, talk_raw) = http_call(
+        addr,
+        "POST",
+        "/api/talk",
+        Some(r#"{"text":"warm basalt stone near river","use_last_point":true}"#),
+    );
+    assert_eq!(st, 200);
+    let talk: TalkResponse = serde_json::from_str(&talk_raw).unwrap();
+    assert!(talk.ok);
+    assert_eq!(talk.emitted_tokens.len(), 5);
+    assert_eq!(talk.emitted_transcript, "warm basalt stone near river");
+    // 2 mJ init + 5 * (2 heat + 4 acoustic) = 32 mJ.
+    assert_eq!(talk.speaker_energy_cost_mj, 32);
+    assert_eq!(talk.speaker_energy_ledger.available_mj, 568);
+    assert_eq!(talk.speaker_energy_ledger.drift_mj, 0);
+    assert_eq!(talk.pointing_hit.object_id, Some(1));
+
+    let outcome = &talk.resident_outcomes[0];
+    assert_eq!(outcome.acoustic_arrival.received_tokens.len(), 5);
+    assert!(!outcome.acoustic_arrival.occluded_by_wall);
+    assert!(!outcome.acoustic_arrival.out_of_range);
+    assert!(outcome.pointing_los.as_ref().unwrap().dual_los_clear);
+    assert!(!outcome.response_tokens.is_empty());
+    assert_eq!(outcome.response_transcript, "warm basalt stone near river");
+    assert!(outcome.response_energy_cost_mj > 0);
+    assert_eq!(outcome.resident_energy_ledger.drift_mj, 0);
+    assert_eq!(
+        outcome
+            .response_pointing_hit
+            .as_ref()
+            .and_then(|h| h.object_id),
+        Some(1)
+    );
+
+    // 6. Trigger resident sleep consolidation via /api/sleep.
+    let (st, sleep_raw) = http_call(
+        addr,
+        "POST",
+        "/api/sleep",
+        Some(r#"{"resident_id":1,"ticks":3}"#),
+    );
+    assert_eq!(st, 200);
+    let slp: SleepResponse = serde_json::from_str(&sleep_raw).unwrap();
+    assert_eq!(slp.reports.len(), 1);
+    assert_eq!(slp.reports[0].episodes_replayed, 3);
+    assert!(slp.reports[0].associations_consolidated >= 5);
+
+    // 7. Silent point (0 spoken words) after sleep -> resident recalls learned compositional phrase!
+    let (st, recall_raw) = http_call(
+        addr,
+        "POST",
+        "/api/talk",
+        Some(r#"{"text":"","use_last_point":true}"#),
+    );
+    assert_eq!(st, 200);
+    let recall: TalkResponse = serde_json::from_str(&recall_raw).unwrap();
+    assert_eq!(recall.speaker_energy_cost_mj, 0);
+    assert_eq!(
+        recall.resident_outcomes[0].response_transcript,
+        "warm basalt stone near river"
+    );
+    assert_eq!(
+        recall.resident_outcomes[0].resident_energy_ledger.drift_mj,
+        0
+    );
+
+    // 8. Verify SSE event stream captured all committed events.
+    let (st, sse_raw) = http_call(addr, "GET", "/api/events?since=0", None);
+    assert_eq!(st, 200);
+    for kind in ["event: move", "event: look", "event: point", "event: talk", "event: sleep"] {
+        assert!(sse_raw.contains(kind), "missing SSE event {kind}: {sse_raw}");
+    }
+
+    server.shutdown();
+}
+
+#[test]
+fn negative_control_stone_wall_occlusion_and_occluded_referent_los() {
+    // Part A: Full stone wall separating human/object from resident_occluded,
+    // paired with resident_visible on the human's side as positive control.
+    let mut world = default_study_dialogue_world(500, 500);
+    world.add_wall(OpaqueWall::stone_wall(
+        10,
+        "granite_partition",
+        Aabb3Mm::new(Vec3Mm::new(5_500, 0, -4_000), Vec3Mm::new(6_000, 4_000, 4_000)),
+    ));
+    world.add_resident(
+        "resident_occluded",
+        SpeakerPose {
+            position_mm: Vec3Mm::new(7_000, 1_600, 0),
+            look_dir: Dir3Q14::from_delta(-1, 0, 0).unwrap(),
+        },
+        500,
+        HebbianSequenceResident::new(2),
+    );
+
+    let server = DialogueSessionServer::start("127.0.0.1:0", Box::new(HostDialogueBackend::new(world)))
+        .unwrap();
+    let addr = server.local_addr();
+
+    let (st, _) = http_call(addr, "POST", "/api/move", Some(r#"{"position_mm":[2000,1600,0]}"#));
+    assert_eq!(st, 200);
+    let (st, pt_raw) = http_call(addr, "POST", "/api/point", Some(r#"{"target_mm":[3300,1100,0]}"#));
+    assert_eq!(st, 200);
+    let pt: PointResponse = serde_json::from_str(&pt_raw).unwrap();
+    assert!(pt.resident_los[0].dual_los_clear);
+    assert!(!pt.resident_los[1].sees_speaker_gesture);
+    assert!(!pt.resident_los[1].sees_referent);
+    assert!(!pt.resident_los[1].dual_los_clear);
+
+    let (st, talk_raw) = http_call(
+        addr,
+        "POST",
+        "/api/talk",
+        Some(r#"{"text":"dense obsidian core","use_last_point":true}"#),
+    );
+    assert_eq!(st, 200);
+    let talk: TalkResponse = serde_json::from_str(&talk_raw).unwrap();
+    // Positive control receives everything.
+    assert_eq!(talk.resident_outcomes[0].acoustic_arrival.received_tokens.len(), 3);
+    assert!(!talk.resident_outcomes[0].response_tokens.is_empty());
+    // Stone-wall occluded resident receives ZERO tokens, ZERO pointing referent, spends 0 mJ.
+    let occ = &talk.resident_outcomes[1];
+    assert!(occ.acoustic_arrival.occluded_by_wall);
+    assert_eq!(occ.acoustic_arrival.wall_transmission_permille, 0);
+    assert!(occ.acoustic_arrival.received_tokens.is_empty());
+    assert!(!occ.pointing_los.as_ref().unwrap().dual_los_clear);
+    assert!(occ.response_tokens.is_empty());
+    assert_eq!(occ.resident_energy_ledger.available_mj, 500);
+    assert_eq!(occ.resident_energy_ledger.drift_mj, 0);
+    server.shutdown();
+
+    // Part B: Occluded Referent LOS — human and resident have open acoustic &
+    // visual LOS to each other, but an opaque stone pillar blocks ONLY the
+    // resident's LOS to the pointed object!
+    let mut ref_world = DialogueWorld::new(
+        SpeakerPose {
+            position_mm: Vec3Mm::new(0, 1_600, 0),
+            look_dir: Dir3Q14::default(),
+        },
+        500,
+    );
+    ref_world.add_object(WorldObject {
+        id: 7,
+        label: "copper_bell".to_string(),
+        bounds: Aabb3Mm::new(Vec3Mm::new(2_800, 1_200, -300), Vec3Mm::new(3_400, 1_800, 300)),
+        material_signature: [180, 90, -20, 40, 110, 50, 75, -15],
+        opaque: true,
+    });
+    // Resident sits at (0, 1600, 3000): direct LOS to human at (0, 1600, 0) along z-axis is clear,
+    // while a stone pillar at x=[1000..1600], z=[1200..1800] sits squarely on the segment from
+    // resident (0, 1600, 3000) to copper_bell (2800..3400, 1500, 0)!
+    ref_world.add_wall(OpaqueWall::stone_wall(
+        20,
+        "referent_pillar",
+        Aabb3Mm::new(Vec3Mm::new(1_000, 0, 1_200), Vec3Mm::new(1_700, 3_000, 1_900)),
+    ));
+    ref_world.add_resident(
+        "resident_referent_blocked",
+        SpeakerPose {
+            position_mm: Vec3Mm::new(0, 1_600, 3_000),
+            look_dir: Dir3Q14::from_delta(0, 0, -1).unwrap(),
+        },
+        500,
+        HebbianSequenceResident::new(3),
+    );
+
+    let ref_server =
+        DialogueSessionServer::start("127.0.0.1:0", Box::new(HostDialogueBackend::new(ref_world)))
+            .unwrap();
+    let ref_addr = ref_server.local_addr();
+    let (st, talk_raw) = http_call(
+        ref_addr,
+        "POST",
+        "/api/talk",
+        Some(r#"{"text":"ring copper bell","point_target_mm":[3100,1500,0]}"#),
+    );
+    assert_eq!(st, 200);
+    let talk: TalkResponse = serde_json::from_str(&talk_raw).unwrap();
+    assert_eq!(talk.pointing_hit.object_id, Some(7));
+    let out = &talk.resident_outcomes[0];
+    // Hears human and sees human's pointing gesture, but CANNOT see pointed object!
+    assert_eq!(out.acoustic_arrival.received_tokens.len(), 3);
+    let los = out.pointing_los.as_ref().unwrap();
+    assert!(los.sees_speaker_gesture);
+    assert!(!los.sees_referent);
+    assert!(!los.dual_los_clear);
+    // Verify resident did NOT gain any pointing-referent association.
+    let (st, state_raw) = http_call(ref_addr, "GET", "/api/state", None);
+    assert_eq!(st, 200);
+    let st_dto: SessionStateDto = serde_json::from_str(&state_raw).unwrap();
+    assert!(!st_dto.residents[0].last_saw_pointing);
+    assert_eq!(st_dto.residents[0].learned_associations_count, 0);
+    ref_server.shutdown();
+}
+
+#[test]
+fn negative_control_out_of_range_acoustic_attenuation() {
+    let world = default_study_dialogue_world(500, 500);
+    let server = DialogueSessionServer::start("127.0.0.1:0", Box::new(HostDialogueBackend::new(world)))
+        .unwrap();
+    let addr = server.local_addr();
+
+    // Move human 15 m away from resident (x = -11_000 vs resident x = 4_000).
+    let (st, _) = http_call(
+        addr,
+        "POST",
+        "/api/move",
+        Some(r#"{"position_mm":[-11000,1600,1000]}"#),
+    );
+    assert_eq!(st, 200);
+
+    let (st, talk_raw) = http_call(
+        addr,
+        "POST",
+        "/api/talk",
+        Some(r#"{"text":"can you hear me across the valley"}"#),
+    );
+    assert_eq!(st, 200);
+    let talk: TalkResponse = serde_json::from_str(&talk_raw).unwrap();
+    // Speaker still emitted tokens into open air and paid mJ energy with 0 mJ drift.
+    assert_eq!(talk.emitted_tokens.len(), 7);
+    assert!(talk.speaker_energy_cost_mj > 0);
+    assert_eq!(talk.speaker_energy_ledger.drift_mj, 0);
+
+    // Resident is beyond inverse-square hearing floor -> receives ZERO tokens!
+    let out = &talk.resident_outcomes[0];
+    assert!(!out.acoustic_arrival.occluded_by_wall);
+    assert!(out.acoustic_arrival.out_of_range);
+    assert!(out.acoustic_arrival.distance_mm >= 15_000);
+    assert!(out.acoustic_arrival.received_tokens.is_empty());
+    assert!(out.response_tokens.is_empty());
+    assert_eq!(out.resident_energy_ledger.available_mj, 500);
+    assert_eq!(out.resident_energy_ledger.drift_mj, 0);
+
+    server.shutdown();
+}
+
+#[test]
+fn negative_control_zero_energy_fails_closed() {
+    // Case 1: Completely depleted speaker (0 mJ).
+    let zero_world = default_study_dialogue_world(0, 500);
+    let server0 =
+        DialogueSessionServer::start("127.0.0.1:0", Box::new(HostDialogueBackend::new(zero_world)))
+            .unwrap();
+    let (st, body0) = http_call(
+        server0.local_addr(),
+        "POST",
+        "/api/talk",
+        Some(r#"{"text":"depleted speaker must stay silent"}"#),
+    );
+    assert_eq!(st, 422);
+    let resp0: TalkResponse = serde_json::from_str(&body0).unwrap();
+    assert!(!resp0.ok);
+    assert!(resp0
+        .error
+        .as_deref()
+        .unwrap_or("")
+        .contains("insufficient_energy"));
+    assert!(resp0.emitted_tokens.is_empty());
+    assert_eq!(resp0.speaker_energy_cost_mj, 0);
+    assert_eq!(resp0.speaker_energy_ledger.available_mj, 0);
+    assert_eq!(resp0.speaker_energy_ledger.drift_mj, 0);
+    assert!(resp0.resident_outcomes.is_empty());
+    server0.shutdown();
+
+    // Case 2: Partially depleted speaker (10 mJ available, 32 mJ required for 5 tokens).
+    let low_world = default_study_dialogue_world(10, 500);
+    let server_low =
+        DialogueSessionServer::start("127.0.0.1:0", Box::new(HostDialogueBackend::new(low_world)))
+            .unwrap();
+    let (st, body_low) = http_call(
+        server_low.local_addr(),
+        "POST",
+        "/api/talk",
+        Some(r#"{"text":"five tokens require thirtytwo millijoules"}"#),
+    );
+    assert_eq!(st, 422);
+    let resp_low: TalkResponse = serde_json::from_str(&body_low).unwrap();
+    assert!(!resp_low.ok);
+    assert!(resp_low.emitted_tokens.is_empty());
+    assert_eq!(resp_low.speaker_energy_cost_mj, 0);
+    assert_eq!(resp_low.speaker_energy_ledger.available_mj, 10);
+    assert_eq!(resp_low.speaker_energy_ledger.total_spent_mj, 0);
+    assert_eq!(resp_low.speaker_energy_ledger.drift_mj, 0);
+    server_low.shutdown();
+}
+
+/// Custom probe resident verifying the plug-in contract for `real-mind`'s
+/// 1M–16M learned integer `AgentMindV2`: confirms that `observe_and_respond`
+/// receives strictly physical sensory turns with zero ground-truth label leakage.
+struct SensoryBoundaryProbeResident {
+    id: u32,
+    observed_turns: Arc<Mutex<Vec<PhysicalSensoryTurn>>>,
+}
+
+impl DialogueResident for SensoryBoundaryProbeResident {
+    fn resident_id(&self) -> u32 {
+        self.id
+    }
+
+    fn observe_and_respond(&mut self, sensory_turn: &PhysicalSensoryTurn) -> ResidentResponse {
+        self.observed_turns.lock().unwrap().push(sensory_turn.clone());
+        ResidentResponse::default()
+    }
+}
+
+#[test]
+fn pluggable_dialogue_resident_trait_anti_telepathy_contract() {
+    let turns = Arc::new(Mutex::new(Vec::new()));
+    let mut world = DialogueWorld::new(
+        SpeakerPose {
+            position_mm: Vec3Mm::new(0, 1_600, 0),
+            look_dir: Dir3Q14::default(),
+        },
+        500,
+    );
+    let expected_sig = [11, 22, 33, 44, 55, 66, 77, 88];
+    world.add_object(WorldObject {
+        id: 99,
+        label: "secret_evaluator_only_name".to_string(),
+        bounds: Aabb3Mm::new(Vec3Mm::new(2_500, 1_000, -300), Vec3Mm::new(3_100, 1_600, 300)),
+        material_signature: expected_sig,
+        opaque: true,
+    });
+    world.add_resident(
+        "probe_mind_v2_slot",
+        SpeakerPose {
+            position_mm: Vec3Mm::new(1_500, 1_600, 1_500),
+            look_dir: Dir3Q14::from_delta(0, 0, -1).unwrap(),
+        },
+        500,
+        SensoryBoundaryProbeResident {
+            id: 42,
+            observed_turns: Arc::clone(&turns),
+        },
+    );
+
+    let server = DialogueSessionServer::start("127.0.0.1:0", Box::new(HostDialogueBackend::new(world)))
+        .unwrap();
+    let (st, _) = http_call(
+        server.local_addr(),
+        "POST",
+        "/api/talk",
+        Some(r#"{"text":"inspect raw signature","point_target_mm":[2800,1300,0]}"#),
+    );
+    assert_eq!(st, 200);
+    server.shutdown();
+
+    let recorded = turns.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    let turn = &recorded[0];
+    assert_eq!(turn.acoustic_arrival.received_tokens.len(), 3);
+    let ptr = turn
+        .perceived_pointing
+        .as_ref()
+        .expect("unoccluded dual-LOS delivers raw physical signature");
+    assert_eq!(ptr.target_signature, expected_sig);
+    // Double-check debug representation of the entire sensory turn NEVER contains the ground-truth object label!
+    let debug_dump = format!("{turn:?}");
+    assert!(!debug_dump.contains("secret_evaluator_only_name"));
+}
