@@ -19,8 +19,13 @@ use crate::real_mind::backbone::{
     MindConfig, PureIntBackbone, SsmMoeLayer, E8_SHELL_CODEBOOK_MAX, GRID_CELLS, GRID_COLORS,
     MAX_POS_LEN, MOTOR_DIM, S4_DECAY_MAX_Q15, SENSORY_FLAT_DIM,
 };
+use crate::real_mind::byte_latent::{ByteLatentBackbone, ByteLatentConfig, BYTE_VOCAB};
 use crate::real_mind::causal_discovery::crc32_pure_int;
 use crate::real_mind::dialogue_adapter::RealMindDialogueResident;
+use crate::real_mind::embodied_life::{
+    EmbodiedLifeJournal, JournalEpisode, SensoriumSourceTag, MAX_JOURNAL_EPISODES,
+    SEALED_EVAL_ZONE_ID,
+};
 use crate::real_mind::episodic_memory::{
     EpisodicSemanticMemory, MemorySlot, ReplayEpisode, ReplayTarget, ReplayTick, NUM_LSH_BUCKETS,
 };
@@ -37,6 +42,12 @@ const WMIND_VERSION: u32 = 1;
 /// `2B` fits in `~316 MiB` on Apple M4 16 GB!). Locked `#477`/`#478`.
 pub const WMIND02_MAGIC: &[u8; 8] = b"WMIND02\0";
 const WMIND02_VERSION: u32 = 2;
+
+/// Canonical 8-byte magic header for Wave 3 Byte-Latent + Embodied Life `.wmind` checkpoint files
+/// (`WMIND03\0` — backwards-compatible superset of `WMIND02` carrying `ByteLatentBackbone` +
+/// private `EmbodiedLifeJournal` + IEEE CRC32).
+pub const WMIND03_MAGIC: &[u8; 8] = b"WMIND03\0";
+const WMIND03_VERSION: u32 = 3;
 
 /// Compact `2*E8` packing mode for `WMIND02` checkpoints.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1209,17 +1220,448 @@ pub fn encode_wmind02_bytes(
     w.buf
 }
 
-/// Fail-closed deserialization supporting BOTH **`WMIND01\0`** (full training checkpoint) AND
-/// **`WMIND02\0`** (compact packed `2*E8` inference checkpoint), verifying magic, version,
-/// IEEE CRC32, S4 decay bounds, `2*E8` shell indices, and exact byte consumption!
+fn write_byte_latent(w: &mut Writer, bl: &ByteLatentBackbone, mode: Wmind02PackMode) {
+    w.u32(bl.cfg.d_fast as u32);
+    w.u32(bl.cfg.d_med as u32);
+    w.u32(bl.cfg.d_slow as u32);
+    w.u32(bl.cfg.d_deep as u32);
+    w.u32(bl.cfg.num_med_experts as u32);
+    w.u32(bl.cfg.d_expert as u32);
+    w.u32(bl.cfg.num_slow_experts as u32);
+    w.u32(bl.cfg.d_slow_expert as u32);
+    w.i32(bl.cfg.theta_chunk_q12);
+    w.u32(bl.cfg.min_chunk_bytes as u32);
+    w.u32(bl.cfg.max_chunk_bytes as u32);
+    w.u64(bl.cfg.seed);
+
+    w.vec_i16(&bl.byte_embed);
+    w.vec_i16(&bl.w_sens_fast);
+    w.vec_i16(&bl.w_fast_in);
+    w.vec_i32(&bl.a_fast_q15);
+    w.vec_i16(&bl.b_fast);
+    w.vec_i16(&bl.w_med_to_fast);
+    w.vec_i16(&bl.w_byte_head);
+    w.vec_i16(&bl.b_byte_head);
+
+    w.vec_i16(&bl.w_fast_to_med);
+    w.vec_i16(&bl.w_med_in);
+    w.vec_i32(&bl.a_med_q15);
+    w.vec_i16(&bl.b_med);
+    w.vec_i16(&bl.w_slow_to_med);
+    w.vec_i16(&bl.w_law_mod);
+    w.vec_i16(&bl.w_med_router);
+    w.vec_i16(&bl.b_med_router);
+    w.u32(bl.med_experts.len() as u32);
+    for ex in &bl.med_experts {
+        w.e8_mat_wmind02(&ex.w_up, mode);
+        w.vec_i16(&ex.b_up);
+        w.e8_mat_wmind02(&ex.w_down, mode);
+        w.vec_i16(&ex.b_down);
+    }
+
+    w.vec_i16(&bl.w_med_to_slow);
+    w.vec_i16(&bl.w_slow_in);
+    w.vec_i32(&bl.a_slow_q15);
+    w.vec_i16(&bl.b_slow);
+    w.vec_i16(&bl.w_deep_to_slow);
+    w.vec_i16(&bl.w_slow_router);
+    w.vec_i16(&bl.b_slow_router);
+    w.u32(bl.slow_experts.len() as u32);
+    for ex in &bl.slow_experts {
+        w.e8_mat_wmind02(&ex.w_up, mode);
+        w.vec_i16(&ex.b_up);
+        w.e8_mat_wmind02(&ex.w_down, mode);
+        w.vec_i16(&ex.b_down);
+    }
+
+    w.vec_i16(&bl.w_slow_to_deep);
+    w.vec_i16(&bl.w_deep_in);
+    w.vec_i32(&bl.a_deep_q15);
+    w.vec_i16(&bl.b_deep);
+
+    w.vec_i32(&bl.h_deep);
+    w.u64(bl.total_bytes_seen);
+    w.u64(bl.total_chunks_emitted);
+    w.u64(bl.total_slow_steps);
+    w.u64(bl.total_deep_steps);
+    w.u64(bl.bptt_steps);
+}
+
+fn read_byte_latent(r: &mut Reader<'_>, mode: Wmind02PackMode) -> Result<ByteLatentBackbone, String> {
+    let cfg = ByteLatentConfig {
+        d_fast: r.u32()? as usize,
+        d_med: r.u32()? as usize,
+        d_slow: r.u32()? as usize,
+        d_deep: r.u32()? as usize,
+        num_med_experts: r.u32()? as usize,
+        d_expert: r.u32()? as usize,
+        num_slow_experts: r.u32()? as usize,
+        d_slow_expert: r.u32()? as usize,
+        theta_chunk_q12: r.i32()?,
+        min_chunk_bytes: r.u32()? as usize,
+        max_chunk_bytes: r.u32()? as usize,
+        seed: r.u64()?,
+    };
+    let df = cfg.d_fast;
+    let dm = cfg.d_med;
+    let ds = cfg.d_slow;
+    let dd = cfg.d_deep;
+    if df == 0 || dm == 0 || ds == 0 || dd == 0 || df % 8 != 0 || dm % 8 != 0 || ds % 8 != 0 {
+        return Err("WMIND03 invalid ByteLatentConfig dims".into());
+    }
+
+    let byte_embed = r.vec_i16()?;
+    expect_len("bl.byte_embed", byte_embed.len(), BYTE_VOCAB * df)?;
+    let w_sens_fast = r.vec_i16()?;
+    expect_len("bl.w_sens_fast", w_sens_fast.len(), df * SENSORY_FLAT_DIM)?;
+    let w_fast_in = r.vec_i16()?;
+    expect_len("bl.w_fast_in", w_fast_in.len(), df * df)?;
+    let a_fast_q15 = r.vec_i32()?;
+    expect_len("bl.a_fast_q15", a_fast_q15.len(), df)?;
+    for &a in &a_fast_q15 {
+        if !(0..=S4_DECAY_MAX_Q15).contains(&a) {
+            return Err(format!("WMIND03 a_fast_q15 out of S4 bounds: {a}"));
+        }
+    }
+    let b_fast = r.vec_i16()?;
+    expect_len("bl.b_fast", b_fast.len(), df)?;
+    let w_med_to_fast = r.vec_i16()?;
+    expect_len("bl.w_med_to_fast", w_med_to_fast.len(), df * dm)?;
+    let w_byte_head = r.vec_i16()?;
+    expect_len("bl.w_byte_head", w_byte_head.len(), BYTE_VOCAB * df)?;
+    let b_byte_head = r.vec_i16()?;
+    expect_len("bl.b_byte_head", b_byte_head.len(), BYTE_VOCAB)?;
+
+    let w_fast_to_med = r.vec_i16()?;
+    expect_len("bl.w_fast_to_med", w_fast_to_med.len(), dm * df)?;
+    let w_med_in = r.vec_i16()?;
+    expect_len("bl.w_med_in", w_med_in.len(), dm * dm)?;
+    let a_med_q15 = r.vec_i32()?;
+    expect_len("bl.a_med_q15", a_med_q15.len(), dm)?;
+    for &a in &a_med_q15 {
+        if !(0..=S4_DECAY_MAX_Q15).contains(&a) {
+            return Err(format!("WMIND03 a_med_q15 out of S4 bounds: {a}"));
+        }
+    }
+    let b_med = r.vec_i16()?;
+    expect_len("bl.b_med", b_med.len(), dm)?;
+    let w_slow_to_med = r.vec_i16()?;
+    expect_len("bl.w_slow_to_med", w_slow_to_med.len(), dm * ds)?;
+    let w_law_mod = r.vec_i16()?;
+    expect_len("bl.w_law_mod", w_law_mod.len(), 16 * dm)?;
+    let w_med_router = r.vec_i16()?;
+    expect_len("bl.w_med_router", w_med_router.len(), cfg.num_med_experts * dm)?;
+    let b_med_router = r.vec_i16()?;
+    expect_len("bl.b_med_router", b_med_router.len(), cfg.num_med_experts)?;
+    let n_me = r.u32()? as usize;
+    if n_me != cfg.num_med_experts {
+        return Err("WMIND03 med_experts count mismatch".into());
+    }
+    let mut med_experts = Vec::with_capacity(n_me);
+    for _ in 0..n_me {
+        let w_up = r.e8_mat_wmind02(mode)?;
+        let b_up = r.vec_i16()?;
+        let w_down = r.e8_mat_wmind02(mode)?;
+        let b_down = r.vec_i16()?;
+        med_experts.push(E8Expert {
+            w_up,
+            b_up,
+            w_down,
+            b_down,
+        });
+    }
+
+    let w_med_to_slow = r.vec_i16()?;
+    expect_len("bl.w_med_to_slow", w_med_to_slow.len(), ds * dm)?;
+    let w_slow_in = r.vec_i16()?;
+    expect_len("bl.w_slow_in", w_slow_in.len(), ds * ds)?;
+    let a_slow_q15 = r.vec_i32()?;
+    expect_len("bl.a_slow_q15", a_slow_q15.len(), ds)?;
+    for &a in &a_slow_q15 {
+        if !(0..=S4_DECAY_MAX_Q15).contains(&a) {
+            return Err(format!("WMIND03 a_slow_q15 out of S4 bounds: {a}"));
+        }
+    }
+    let b_slow = r.vec_i16()?;
+    expect_len("bl.b_slow", b_slow.len(), ds)?;
+    let w_deep_to_slow = r.vec_i16()?;
+    expect_len("bl.w_deep_to_slow", w_deep_to_slow.len(), ds * dd)?;
+    let w_slow_router = r.vec_i16()?;
+    expect_len("bl.w_slow_router", w_slow_router.len(), cfg.num_slow_experts * ds)?;
+    let b_slow_router = r.vec_i16()?;
+    expect_len("bl.b_slow_router", b_slow_router.len(), cfg.num_slow_experts)?;
+    let n_se = r.u32()? as usize;
+    if n_se != cfg.num_slow_experts {
+        return Err("WMIND03 slow_experts count mismatch".into());
+    }
+    let mut slow_experts = Vec::with_capacity(n_se);
+    for _ in 0..n_se {
+        let w_up = r.e8_mat_wmind02(mode)?;
+        let b_up = r.vec_i16()?;
+        let w_down = r.e8_mat_wmind02(mode)?;
+        let b_down = r.vec_i16()?;
+        slow_experts.push(E8Expert {
+            w_up,
+            b_up,
+            w_down,
+            b_down,
+        });
+    }
+
+    let w_slow_to_deep = r.vec_i16()?;
+    expect_len("bl.w_slow_to_deep", w_slow_to_deep.len(), dd * ds)?;
+    let w_deep_in = r.vec_i16()?;
+    expect_len("bl.w_deep_in", w_deep_in.len(), dd * dd)?;
+    let a_deep_q15 = r.vec_i32()?;
+    expect_len("bl.a_deep_q15", a_deep_q15.len(), dd)?;
+    for &a in &a_deep_q15 {
+        if !(0..=S4_DECAY_MAX_Q15).contains(&a) {
+            return Err(format!("WMIND03 a_deep_q15 out of S4 bounds: {a}"));
+        }
+    }
+    let b_deep = r.vec_i16()?;
+    expect_len("bl.b_deep", b_deep.len(), dd)?;
+
+    let h_deep = r.vec_i32()?;
+    expect_len("bl.h_deep", h_deep.len(), dd)?;
+    let total_bytes_seen = r.u64()?;
+    let total_chunks_emitted = r.u64()?;
+    let total_slow_steps = r.u64()?;
+    let total_deep_steps = r.u64()?;
+    let bptt_steps = r.u64()?;
+
+    Ok(ByteLatentBackbone {
+        cfg,
+        byte_embed,
+        w_sens_fast,
+        w_fast_in,
+        a_fast_q15,
+        b_fast,
+        w_med_to_fast,
+        w_byte_head,
+        b_byte_head,
+        w_fast_to_med,
+        w_med_in,
+        a_med_q15,
+        b_med,
+        w_slow_to_med,
+        w_law_mod,
+        w_med_router,
+        b_med_router,
+        med_experts,
+        w_med_to_slow,
+        w_slow_in,
+        a_slow_q15,
+        b_slow,
+        w_deep_to_slow,
+        w_slow_router,
+        b_slow_router,
+        slow_experts,
+        w_slow_to_deep,
+        w_deep_in,
+        a_deep_q15,
+        b_deep,
+        h_fast: vec![0i32; df],
+        h_med: vec![0i32; dm],
+        h_slow: vec![0i32; ds],
+        h_deep,
+        chunk_acc: vec![0i32; df],
+        chunk_span_len: 0,
+        med_ticks_since_slow: 0,
+        slow_ticks_since_deep: 0,
+        mom_byte_head: vec![0i32; BYTE_VOCAB * df],
+        mom_fast_in: vec![0i32; df * df],
+        mom_med_to_fast: vec![0i32; df * dm],
+        mom_fast_to_med: vec![0i32; dm * df],
+        mom_sens_fast: vec![0i32; df * SENSORY_FLAT_DIM],
+        total_bytes_seen,
+        total_chunks_emitted,
+        total_slow_steps,
+        total_deep_steps,
+        bptt_steps,
+    })
+}
+
+fn write_life_journal(w: &mut Writer, j: &EmbodiedLifeJournal) {
+    w.u64(j.total_sensorium_bytes);
+    w.u64(j.ostensive_events);
+    w.u64(j.voluntary_library_reads);
+    w.u64(j.chess_turns);
+    w.u64(j.socratic_debates);
+    w.u64(j.sealed_zone_refusals);
+    w.u64(j.circadian_sleep_days);
+    w.u64(j.sleep_replayed_episodes);
+    w.u32(j.verified_citations.len() as u32);
+    for &(vid, pg, z) in &j.verified_citations {
+        w.u32(vid);
+        w.u16(pg);
+        w.u8(z);
+    }
+    w.u32(j.episodes.len() as u32);
+    for ep in &j.episodes {
+        w.u8(ep.source_tag as u8);
+        w.u8(ep.zone_id);
+        w.u32(ep.citation_volume_id);
+        w.u16(ep.citation_page_idx);
+        w.u32(ep.law_id);
+        w.u64(ep.recorded_tick);
+        w.i32(ep.salience_q12);
+        w.vec_i32(&ep.sensory_flat_q12);
+        w.bytes_lp(&ep.lived_bytes);
+    }
+}
+
+fn read_life_journal(r: &mut Reader<'_>) -> Result<EmbodiedLifeJournal, String> {
+    let total_sensorium_bytes = r.u64()?;
+    let ostensive_events = r.u64()?;
+    let voluntary_library_reads = r.u64()?;
+    let chess_turns = r.u64()?;
+    let socratic_debates = r.u64()?;
+    let sealed_zone_refusals = r.u64()?;
+    let circadian_sleep_days = r.u64()?;
+    let sleep_replayed_episodes = r.u64()?;
+    let n_cit = r.u32()? as usize;
+    if n_cit > 10_000 {
+        return Err("WMIND03 verified_citations count out of bounds".into());
+    }
+    let mut verified_citations = Vec::with_capacity(n_cit);
+    for _ in 0..n_cit {
+        let vid = r.u32()?;
+        let pg = r.u16()?;
+        let z = r.u8()?;
+        if z >= SEALED_EVAL_ZONE_ID {
+            return Err(format!("WMIND03 sealed zone {z} citation rejected fail-closed"));
+        }
+        verified_citations.push((vid, pg, z));
+    }
+    let n_ep = r.u32()? as usize;
+    if n_ep > MAX_JOURNAL_EPISODES {
+        return Err(format!("WMIND03 journal episodes {n_ep} > {MAX_JOURNAL_EPISODES}"));
+    }
+    let mut episodes = Vec::with_capacity(n_ep);
+    for _ in 0..n_ep {
+        let tag_u8 = r.u8()?;
+        let source_tag = SensoriumSourceTag::from_u8(tag_u8)
+            .ok_or_else(|| format!("WMIND03 invalid SensoriumSourceTag {tag_u8}"))?;
+        let zone_id = r.u8()?;
+        if zone_id >= SEALED_EVAL_ZONE_ID {
+            return Err(format!("WMIND03 sealed zone {zone_id} episode rejected fail-closed"));
+        }
+        let citation_volume_id = r.u32()?;
+        let citation_page_idx = r.u16()?;
+        let law_id = r.u32()?;
+        let recorded_tick = r.u64()?;
+        let salience_q12 = r.i32()?;
+        let sf = r.vec_i32()?;
+        expect_len("journal.sensory_flat_q12", sf.len(), SENSORY_FLAT_DIM)?;
+        let mut sensory_flat_q12 = [0i32; SENSORY_FLAT_DIM];
+        sensory_flat_q12.copy_from_slice(&sf);
+        let lived_bytes = r.bytes_lp()?.to_vec();
+        episodes.push(JournalEpisode {
+            source_tag,
+            zone_id,
+            citation_volume_id,
+            citation_page_idx,
+            law_id,
+            recorded_tick,
+            salience_q12,
+            sensory_flat_q12,
+            lived_bytes,
+        });
+    }
+    Ok(EmbodiedLifeJournal {
+        total_sensorium_bytes,
+        ostensive_events,
+        voluntary_library_reads,
+        chess_turns,
+        socratic_debates,
+        sealed_zone_refusals,
+        circadian_sleep_days,
+        sleep_replayed_episodes,
+        verified_citations,
+        episodes,
+    })
+}
+
+/// Serialize a `RealMindDialogueResident` (including optional Wave 3 `ByteLatentBackbone` and
+/// private `EmbodiedLifeJournal`) into canonical **`WMIND03\0`** binary format with IEEE CRC32!
+pub fn encode_wmind03_bytes(
+    resident: &RealMindDialogueResident,
+    name: &str,
+    mode: Wmind02PackMode,
+) -> Vec<u8> {
+    let est_bl = resident
+        .mind
+        .byte_latent
+        .as_ref()
+        .map(|b| b.cfg.accounting_estimate().estimated_wmind03_shell_bytes)
+        .unwrap_or(0);
+    let est = resident.mind.backbone.cfg.estimated_wmind02_shell_bytes() + est_bl + 65_536;
+    let mut w = Writer::new(est);
+    w.buf.extend_from_slice(WMIND03_MAGIC);
+    w.u32(WMIND03_VERSION);
+    w.u8(mode as u8);
+    w.u32(resident.resident_id_raw());
+    w.bytes_lp(name.as_bytes());
+
+    write_backbone_inner(&mut w, &resident.mind.backbone, Some(mode));
+    write_memory(&mut w, &resident.mind.memory);
+    write_elig(&mut w, &resident.mind.elig);
+    w.u64(resident.mind.energy_budget_mj);
+    w.u64(resident.mind.total_energy_spent_mj);
+    w.u64(resident.mind.awake_ticks);
+    w.u64(resident.mind.sleep_epochs);
+
+    let sym_map = resident.sym_to_vocab_ref();
+    w.u32(sym_map.len() as u32);
+    for (&tid, &vid) in sym_map {
+        w.u32(tid);
+        w.u16(vid);
+    }
+    let vocab_map = resident.vocab_to_sym_ref();
+    w.u32(vocab_map.len() as u32);
+    for (&vid, sym) in vocab_map {
+        w.u16(vid);
+        w.bytes_lp(sym.as_bytes());
+    }
+    w.u16(resident.next_vocab_id_raw());
+    w.i32(resident.online_lr_q12_raw());
+    w.u32(resident.observed_seq_len() as u32);
+    w.u64(resident.sleep_cycles());
+    w.u32(resident.episodes_consolidated() as u32);
+    w.u32(resident.teaching_turns() as u32);
+
+    let kb_bytes = resident.kbank().to_bytes();
+    w.bytes_lp(&kb_bytes);
+
+    match &resident.mind.byte_latent {
+        Some(bl) => {
+            w.u8(1);
+            write_byte_latent(&mut w, bl, mode);
+        }
+        None => {
+            w.u8(0);
+        }
+    }
+    write_life_journal(&mut w, &resident.mind.life_journal);
+
+    let crc = crc32_pure_int(&w.buf);
+    w.u32(crc);
+    w.buf
+}
+
+/// Fail-closed deserialization supporting **`WMIND01\0`**, **`WMIND02\0`**, AND **`WMIND03\0`**,
+/// verifying magic, version, IEEE CRC32, S4 decay bounds, `2*E8` shell indices, E4 Zone-15
+/// journal safety, and exact byte consumption!
 pub fn decode_wmind_bytes(bytes: &[u8]) -> Result<(RealMindDialogueResident, String), String> {
     if bytes.len() < 16 {
         return Err("WMIND truncated header".into());
     }
     let is_v1 = &bytes[0..8] == WMIND_MAGIC;
     let is_v2 = &bytes[0..8] == WMIND02_MAGIC;
-    if !is_v1 && !is_v2 {
-        return Err("WMIND bad magic (expected WMIND01 or WMIND02)".into());
+    let is_v3 = &bytes[0..8] == WMIND03_MAGIC;
+    if !is_v1 && !is_v2 && !is_v3 {
+        return Err("WMIND bad magic (expected WMIND01, WMIND02, or WMIND03)".into());
     }
     let body_len = bytes.len() - 4;
     let expected_crc = u32::from_le_bytes(bytes[body_len..].try_into().unwrap());
@@ -1238,9 +1680,14 @@ pub fn decode_wmind_bytes(bytes: &[u8]) -> Result<(RealMindDialogueResident, Str
             return Err(format!("WMIND01 unsupported version {ver}"));
         }
         None
-    } else {
+    } else if is_v2 {
         if ver != WMIND02_VERSION {
             return Err(format!("WMIND02 unsupported version {ver}"));
+        }
+        Some(Wmind02PackMode::from_u8(r.u8()?)?)
+    } else {
+        if ver != WMIND03_VERSION {
+            return Err(format!("WMIND03 unsupported version {ver}"));
         }
         Some(Wmind02PackMode::from_u8(r.u8()?)?)
     };
@@ -1253,7 +1700,6 @@ pub fn decode_wmind_bytes(bytes: &[u8]) -> Result<(RealMindDialogueResident, Str
     let bptt = if is_v1 {
         read_bptt(&mut r)?
     } else {
-        // WMIND02 keeps optimizer momenta transient; reconstruct clean zero momenta on demand!
         SleepBpttState::new(&backbone)
     };
     let energy_budget_mj = r.u64()?;
@@ -1261,7 +1707,7 @@ pub fn decode_wmind_bytes(bytes: &[u8]) -> Result<(RealMindDialogueResident, Str
     let awake_ticks = r.u64()?;
     let sleep_epochs = r.u64()?;
 
-    let mind = BlanketEnforcedResident::from_parts(
+    let mut mind = BlanketEnforcedResident::from_parts(
         resident_id,
         backbone,
         memory,
@@ -1298,9 +1744,21 @@ pub fn decode_wmind_bytes(bytes: &[u8]) -> Result<(RealMindDialogueResident, Str
     let kb_slice = r.bytes_lp()?;
     let kbank = KBank::from_bytes(kb_slice)?;
 
+    if is_v3 {
+        let mode = wmind02_mode.unwrap();
+        let has_bl = r.u8()?;
+        if has_bl > 1 {
+            return Err(format!("WMIND03 invalid has_byte_latent flag {has_bl}"));
+        }
+        if has_bl == 1 {
+            mind.byte_latent = Some(read_byte_latent(&mut r, mode)?);
+        }
+        mind.life_journal = read_life_journal(&mut r)?;
+    }
+
     if r.pos != body_len {
         return Err(format!(
-            "WMIND01 trailing bytes: parsed {} of {}",
+            "WMIND trailing bytes: parsed {} of {}",
             r.pos, body_len
         ));
     }
@@ -1386,6 +1844,53 @@ pub fn save_wmind02_to_path(
         _ => Path::new("."),
     };
     let bytes = encode_wmind02_bytes(resident, name, mode);
+    let base = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("resident.wmind");
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{base}.tmp.{}.{seq}", std::process::id()));
+
+    let write_res = (|| -> Result<(), String> {
+        let mut f = std::fs::File::create(&tmp_path)
+            .map_err(|e| format!("create {}: {e}", tmp_path.display()))?;
+        f.write_all(&bytes)
+            .map_err(|e| format!("write {}: {e}", tmp_path.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("sync {}: {e}", tmp_path.display()))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!(
+            "atomic rename {} -> {}: {e}",
+            tmp_path.display(),
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+pub fn save_wmind03_to_path(
+    resident: &RealMindDialogueResident,
+    path: impl AsRef<Path>,
+    name: &str,
+    mode: Wmind02PackMode,
+) -> Result<(), String> {
+    let path = path.as_ref();
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            std::fs::create_dir_all(p)
+                .map_err(|e| format!("create_dir_all {}: {e}", p.display()))?;
+            p
+        }
+        _ => Path::new("."),
+    };
+    let bytes = encode_wmind03_bytes(resident, name, mode);
     let base = path
         .file_name()
         .and_then(|s| s.to_str())
