@@ -343,8 +343,10 @@ impl Scanout {
 }
 
 /// Multi-pass read-only observation pipeline (`gbuf_main` -> N ping-pong à-trous
-/// `denoise_main` passes -> `tonemap_main`) submitting ALL compute passes in ONE
-/// `CommandEncoder` with zero intermediate CPU readbacks.
+/// `denoise_main` passes -> `tonemap_main`) with zero intermediate CPU readbacks.
+/// Large frames (`w * h >= 500_000`) split `gbuf_main` into horizontal strips
+/// with separate queue submits + `device.poll(Wait)` to prevent integrated-GPU
+/// TDR timeouts (e.g. Linux AMDGPU/RADV ring timeout) without altering any pixel.
 pub struct MultiPassScanout {
     ctx: GpuContext,
     width: u32,
@@ -359,7 +361,7 @@ pub struct MultiPassScanout {
     gbuf_pipeline: wgpu::ComputePipeline,
     denoise_pipeline: wgpu::ComputePipeline,
     tonemap_pipeline: wgpu::ComputePipeline,
-    gbuf_bg: wgpu::BindGroup,
+    gbuf_strips: Vec<(wgpu::BindGroup, u32)>,
     denoise_bgs: Vec<wgpu::BindGroup>,
     tonemap_bg: wgpu::BindGroup,
 }
@@ -507,6 +509,7 @@ impl MultiPassScanout {
             gbuf_bgl_entries.push(storage_bgl_entry(2, true));
         }
         gbuf_bgl_entries.push(storage_bgl_entry(4, false));
+        gbuf_bgl_entries.push(uniform_bgl_entry(5));
 
         let gbuf_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("MultiPass gbuf bgl"),
@@ -578,24 +581,6 @@ impl MultiPassScanout {
             return Err(e.to_string());
         }
 
-        let mut gbuf_entries = Vec::new();
-        if let Some(cam) = camera.as_ref() {
-            gbuf_entries.push(wgpu::BindGroupEntry {
-                binding: 1,
-                resource: cam.as_entire_binding(),
-            });
-        }
-        if let Some(snap) = snapshot.as_ref() {
-            gbuf_entries.push(wgpu::BindGroupEntry {
-                binding: 2,
-                resource: snap.as_entire_binding(),
-            });
-        }
-        gbuf_entries.push(wgpu::BindGroupEntry {
-            binding: 4,
-            resource: gbuf_a.as_entire_binding(),
-        });
-
         let make_cfg = |label: &str, words: [u32; 4]| -> wgpu::Buffer {
             let b = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -611,21 +596,70 @@ impl MultiPassScanout {
             b
         };
 
-        let mut pass_cfgs = Vec::with_capacity(strides.len() + 1);
+        // Split heavy large-frame primary G-buffer dispatches into 8 horizontal strips
+        // so integrated GPUs (e.g., AMD RADV Renoir) stay well below OS TDR limits.
+        let num_strips: u32 = if u64::from(width) * u64::from(height) >= 500_000 {
+            8.min(height)
+        } else {
+            1
+        };
+        let strip_rows = height.div_ceil(num_strips);
+        let mut strip_ranges = Vec::new();
+        let mut y0 = 0u32;
+        while y0 < height {
+            let y1 = (y0 + strip_rows).min(height);
+            strip_ranges.push((y0, y1));
+            y0 = y1;
+        }
+
+        let mut pass_cfgs = Vec::with_capacity(strip_ranges.len() + strides.len() + 1);
+        for &(sy0, sy1) in &strip_ranges {
+            pass_cfgs.push(make_cfg(
+                "MultiPass gbuf strip pass_cfg",
+                [sy0, sy1, width, height],
+            ));
+        }
+        let denoise_cfg_base = strip_ranges.len();
         for (i, &stride) in strides.iter().enumerate() {
             pass_cfgs.push(make_cfg(
                 "MultiPass denoise pass_cfg",
                 [i as u32, stride, width, height],
             ));
         }
+        let tonemap_cfg_idx = pass_cfgs.len();
         pass_cfgs.push(make_cfg("MultiPass tonemap pass_cfg", [0, 0, width, height]));
 
         device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let gbuf_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("MultiPass gbuf bg"),
-            layout: &gbuf_bgl,
-            entries: &gbuf_entries,
-        });
+        let mut gbuf_strips = Vec::with_capacity(strip_ranges.len());
+        for (s_idx, &(sy0, sy1)) in strip_ranges.iter().enumerate() {
+            let mut entries = Vec::with_capacity(4);
+            if let Some(cam) = camera.as_ref() {
+                entries.push(wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: cam.as_entire_binding(),
+                });
+            }
+            if let Some(snap) = snapshot.as_ref() {
+                entries.push(wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: snap.as_entire_binding(),
+                });
+            }
+            entries.push(wgpu::BindGroupEntry {
+                binding: 4,
+                resource: gbuf_a.as_entire_binding(),
+            });
+            entries.push(wgpu::BindGroupEntry {
+                binding: 5,
+                resource: pass_cfgs[s_idx].as_entire_binding(),
+            });
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("MultiPass gbuf strip bg"),
+                layout: &gbuf_bgl,
+                entries: &entries,
+            });
+            gbuf_strips.push((bg, (sy1 - sy0).div_ceil(8)));
+        }
         let mut denoise_bgs = Vec::with_capacity(strides.len());
         for i in 0..strides.len() {
             let (src, dst) = if i % 2 == 0 {
@@ -647,7 +681,7 @@ impl MultiPassScanout {
                     },
                     wgpu::BindGroupEntry {
                         binding: 5,
-                        resource: pass_cfgs[i].as_entire_binding(),
+                        resource: pass_cfgs[denoise_cfg_base + i].as_entire_binding(),
                     },
                 ],
             }));
@@ -671,7 +705,7 @@ impl MultiPassScanout {
                 },
                 wgpu::BindGroupEntry {
                     binding: 5,
-                    resource: pass_cfgs[strides.len()].as_entire_binding(),
+                    resource: pass_cfgs[tonemap_cfg_idx].as_entire_binding(),
                 },
             ],
         });
@@ -693,7 +727,7 @@ impl MultiPassScanout {
             gbuf_pipeline,
             denoise_pipeline,
             tonemap_pipeline,
-            gbuf_bg,
+            gbuf_strips,
             denoise_bgs,
             tonemap_bg,
         })
@@ -705,6 +739,10 @@ impl MultiPassScanout {
 
     pub fn height(&self) -> u32 {
         self.height
+    }
+
+    pub fn gbuf_strip_count(&self) -> usize {
+        self.gbuf_strips.len()
     }
 
     pub fn set_snapshot(&mut self, state: &[u8]) -> Result<(), String> {
@@ -733,21 +771,35 @@ impl MultiPassScanout {
         Ok(())
     }
 
-    /// Encode Pass 0 (`gbuf_main`) + N ping-pong à-trous `denoise_main` passes
-    /// + `tonemap_main` (+ optional texture copy) in ONE `CommandEncoder` submit
-    /// with ZERO intermediate CPU readbacks.
+    /// Execute Pass 0 (`gbuf_main`, row-striped on large frames `>= 500_000` px
+    /// to prevent integrated-GPU TDR) + N ping-pong à-trous `denoise_main` passes
+    /// + `tonemap_main` (+ optional texture copy) with ZERO intermediate CPU readbacks.
     pub fn render(&self, target: Option<&wgpu::Texture>) -> Result<(), String> {
         if !self.snapshot_bound {
             return Err("multi-pass observation requires a committed state snapshot".into());
         }
         let gx = self.width.div_ceil(8);
         let gy = self.height.div_ceil(8);
+        if self.gbuf_strips.len() > 1 {
+            for (strip_bg, strip_gy) in &self.gbuf_strips {
+                let mut enc = self.ctx.device.create_command_encoder(&Default::default());
+                {
+                    let mut pass = enc.begin_compute_pass(&Default::default());
+                    pass.set_pipeline(&self.gbuf_pipeline);
+                    pass.set_bind_group(0, strip_bg, &[]);
+                    pass.dispatch_workgroups(gx, *strip_gy, 1);
+                }
+                self.ctx.queue.submit(Some(enc.finish()));
+                let _ = self.ctx.device.poll(wgpu::Maintain::Wait);
+            }
+        }
         let mut encoder = self.ctx.device.create_command_encoder(&Default::default());
-        {
+        if self.gbuf_strips.len() == 1 {
+            let (strip_bg, strip_gy) = &self.gbuf_strips[0];
             let mut pass = encoder.begin_compute_pass(&Default::default());
             pass.set_pipeline(&self.gbuf_pipeline);
-            pass.set_bind_group(0, &self.gbuf_bg, &[]);
-            pass.dispatch_workgroups(gx, gy, 1);
+            pass.set_bind_group(0, strip_bg, &[]);
+            pass.dispatch_workgroups(gx, *strip_gy, 1);
         }
         for bg in &self.denoise_bgs {
             let mut pass = encoder.begin_compute_pass(&Default::default());

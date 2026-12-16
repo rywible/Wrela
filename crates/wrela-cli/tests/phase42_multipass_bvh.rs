@@ -834,6 +834,7 @@ fn phase42_multipass_bvh_all_prims_parity_and_controls() {
     let ctx = GpuContext::acquire().expect("GPU context");
     let mut mp = MultiPassScanout::new(ctx, &wgsl_v.artifact, &wgsl_v.metadata)
         .expect("MultiPassScanout::new");
+    assert_eq!(mp.gbuf_strip_count(), 1, "small frame must use 1 gbuf strip");
     mp.set_snapshot(&state).expect("set_snapshot");
     let new_eye = [128, 64, 96];
     let new_rotor = [0, 128, 0, 1016]; // slight Y yaw (norm^2 = 16384 + 1032256 <= 2097152)
@@ -964,11 +965,26 @@ fn phase42_multipass_bvh_1080p_metal_and_wasm_parity() {
     let wasm_emit_us = t_wasm_compile.elapsed().as_micros() as u64;
     assert!(wasm.accepted, "1080p multipass-wasm rejected: {}", wasm.metadata);
 
+    let ctx_1080 = GpuContext::acquire().expect("GPU context 1080p");
+    let mp_1080 = MultiPassScanout::new(ctx_1080, &wgsl.artifact, &wgsl.metadata)
+        .expect("1080p MultiPassScanout::new");
+    assert_eq!(
+        mp_1080.gbuf_strip_count(),
+        8,
+        "1080p frame must use 8 TDR-safe gbuf strips"
+    );
+    drop(mp_1080);
+
     let verified = verify_multipass(wgsl, Some(wasm), &state, 5)
         .expect("1920x1080 Metal == Wasmtime 0-LSB parity");
     assert_eq!(verified.artifact.len(), 1920 * 1080 * 3);
     assert_eq!(verified.metadata["deltaLsb"], 0);
     assert_eq!(verified.metadata["wasmExecuted"], true);
+    assert_eq!(
+        verified.metadata["frameHash"].as_u64().unwrap(),
+        0x522d_9958_7778_f933,
+        "row-striped 1080p gbuf must preserve exact 0-LSB frame hash"
+    );
 
     eprintln!(
         "[M9 1920x1080 0-LSB PARITY PASS] bytes={} hash=0x{:016x} leanWgslUs={wgsl_compile_us} leanWasmUs={wasm_emit_us} gpuSetupUs={} gpuColdUs={} gpuWarmP50Us={} gpuWarmP95Us={} wasmCompileUs={} wasmExecUs={} adapter={}",

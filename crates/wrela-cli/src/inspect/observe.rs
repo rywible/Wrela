@@ -530,6 +530,12 @@ pub fn run_multipass_wasm(
     } else {
         rayon::current_num_threads().min(8).min(height)
     };
+    // Strictly cap concurrency to `workers <= 8` on a dedicated Rayon pool so
+    // multi-stripe passes (>8 stripes) never exceed `max_instances` on 12/16/64-core hosts.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(workers)
+        .build()
+        .map_err(|e| format!("failed to build bounded multi-pass Wasm pool: {e}"))?;
     let host = WrelaHost::new(HostConfig {
         max_instances: workers as u32,
         max_memory_bytes: pages * 65536,
@@ -544,56 +550,61 @@ pub fn run_multipass_wasm(
     // Pass 0: observe_gbuf -> host gbuf_a (read-only state snapshot verified!)
     let mut gbuf_a = vec![0u8; height * row_gbuf_bytes];
     let gbuf_chunk_rows = height.div_ceil(workers);
-    let gbuf_fuels = gbuf_a
-        .par_chunks_mut(gbuf_chunk_rows * row_gbuf_bytes)
-        .enumerate()
-        .map(|(chunk_idx, dst_chunk)| -> Result<u64, String> {
-            let mut vm = program.instantiate().map_err(|e| e.to_string())?;
-            if vm.memory_bytes() != pages * 65536 {
-                return Err("unexpected multi-pass Wasm memory size".into());
-            }
-            if let Some(([ox, oy, oz], [rx, ry, rz, rw])) = pose_override {
-                let res = vm
-                    .call_args(
-                        "observe_set_camera",
-                        &[
-                            ReturnVal::I32(ox as u32),
-                            ReturnVal::I32(oy as u32),
-                            ReturnVal::I32(oz as u32),
-                            ReturnVal::I32(rx as u32),
-                            ReturnVal::I32(ry as u32),
-                            ReturnVal::I32(rz as u32),
-                            ReturnVal::I32(rw as u32),
-                        ],
-                        1_000_000,
-                    )
-                    .map_err(|e| format!("observe_set_camera: {e}"))?;
-                if res.return_val != Some(ReturnVal::I32(0)) {
-                    return Err("observe_set_camera failed".into());
+    let gbuf_fuels = pool.install(|| {
+        gbuf_a
+            .par_chunks_mut(gbuf_chunk_rows * row_gbuf_bytes)
+            .enumerate()
+            .map(|(chunk_idx, dst_chunk)| -> Result<u64, String> {
+                let mut vm = program.instantiate().map_err(|e| e.to_string())?;
+                if vm.memory_bytes() != pages * 65536 {
+                    return Err("unexpected multi-pass Wasm memory size".into());
                 }
-            }
-            if !state.is_empty() {
-                vm.linear_memory_mut()[data_off..data_off + state.len()].copy_from_slice(state);
-            }
-            let mut fuel = 0u64;
-            let base_y = chunk_idx * gbuf_chunk_rows;
-            for (j, dst_row) in dst_chunk.chunks_exact_mut(row_gbuf_bytes).enumerate() {
-                let y = base_y + j;
-                let res = vm
-                    .call_args("observe_gbuf", &[ReturnVal::I32(y as u32)], fuel_budget)
-                    .map_err(|e| format!("observe_gbuf row {y}: {e}"))?;
-                if res.return_val != Some(ReturnVal::I32(0)) {
-                    return Err(format!("observe_gbuf failed on row {y}"));
+                if let Some(([ox, oy, oz], [rx, ry, rz, rw])) = pose_override {
+                    let res = vm
+                        .call_args(
+                            "observe_set_camera",
+                            &[
+                                ReturnVal::I32(ox as u32),
+                                ReturnVal::I32(oy as u32),
+                                ReturnVal::I32(oz as u32),
+                                ReturnVal::I32(rx as u32),
+                                ReturnVal::I32(ry as u32),
+                                ReturnVal::I32(rz as u32),
+                                ReturnVal::I32(rw as u32),
+                            ],
+                            1_000_000,
+                        )
+                        .map_err(|e| format!("observe_set_camera: {e}"))?;
+                    if res.return_val != Some(ReturnVal::I32(0)) {
+                        return Err("observe_set_camera failed".into());
+                    }
                 }
-                fuel += res.fuel_used;
-                dst_row.copy_from_slice(&vm.linear_memory()[out_off..out_off + row_gbuf_bytes]);
-            }
-            if !state.is_empty() && &vm.linear_memory()[data_off..data_off + state.len()] != state {
-                return Err("multi-pass Wasm observation mutated read-only world snapshot".into());
-            }
-            Ok(fuel)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+                if !state.is_empty() {
+                    vm.linear_memory_mut()[data_off..data_off + state.len()].copy_from_slice(state);
+                }
+                let mut fuel = 0u64;
+                let base_y = chunk_idx * gbuf_chunk_rows;
+                for (j, dst_row) in dst_chunk.chunks_exact_mut(row_gbuf_bytes).enumerate() {
+                    let y = base_y + j;
+                    let res = vm
+                        .call_args("observe_gbuf", &[ReturnVal::I32(y as u32)], fuel_budget)
+                        .map_err(|e| format!("observe_gbuf row {y}: {e}"))?;
+                    if res.return_val != Some(ReturnVal::I32(0)) {
+                        return Err(format!("observe_gbuf failed on row {y}"));
+                    }
+                    fuel += res.fuel_used;
+                    dst_row
+                        .copy_from_slice(&vm.linear_memory()[out_off..out_off + row_gbuf_bytes]);
+                }
+                if !state.is_empty()
+                    && &vm.linear_memory()[data_off..data_off + state.len()] != state
+                {
+                    return Err("multi-pass Wasm observation mutated read-only world snapshot".into());
+                }
+                Ok(fuel)
+            })
+            .collect::<Result<Vec<_>, _>>()
+    })?;
 
     let mut total_fuel: u64 = gbuf_fuels.iter().sum();
 
@@ -611,52 +622,58 @@ pub fn run_multipass_wasm(
         } else {
             max_band_rows.saturating_sub(2 * margin).max(1)
         };
-        let fuels = dst_gbuf
-            .par_chunks_mut(stripe_rows * row_gbuf_bytes)
-            .enumerate()
-            .map(|(s_idx, dst_chunk)| -> Result<u64, String> {
-                let mut vm = program.instantiate().map_err(|e| e.to_string())?;
-                let y0 = s_idx * stripe_rows;
-                let out_rows = dst_chunk.len() / row_gbuf_bytes;
-                let y1 = y0 + out_rows;
-                let (band_y0, band_rows) = if height <= max_band_rows {
-                    (0usize, height)
-                } else {
-                    let b0 = y0.saturating_sub(margin);
-                    let b1 = (y1 + margin).min(height);
-                    (b0, b1 - b0)
-                };
-                if band_rows > max_band_rows {
-                    return Err("denoise band exceeded maxBandRows".into());
-                }
-                let band_bytes = band_rows * row_gbuf_bytes;
-                let band_src = &src_gbuf[band_y0 * row_gbuf_bytes..band_y0 * row_gbuf_bytes + band_bytes];
-                vm.linear_memory_mut()[data_off..data_off + band_bytes].copy_from_slice(band_src);
-                let mut fuel = 0u64;
-                for (j, dst_row) in dst_chunk.chunks_exact_mut(row_gbuf_bytes).enumerate() {
-                    let y = y0 + j;
-                    let res = vm
-                        .call_args(
-                            "observe_denoise",
-                            &[
-                                ReturnVal::I32(pass_idx as u32),
-                                ReturnVal::I32(stride),
-                                ReturnVal::I32(y as u32),
-                                ReturnVal::I32(band_y0 as u32),
-                                ReturnVal::I32(band_rows as u32),
-                            ],
-                            fuel_budget,
-                        )
-                        .map_err(|e| format!("observe_denoise p{pass_idx} row {y}: {e}"))?;
-                    if res.return_val != Some(ReturnVal::I32(0)) {
-                        return Err(format!("observe_denoise failed p{pass_idx} row {y}"));
+        let fuels = pool.install(|| {
+            dst_gbuf
+                .par_chunks_mut(stripe_rows * row_gbuf_bytes)
+                .enumerate()
+                .map(|(s_idx, dst_chunk)| -> Result<u64, String> {
+                    let mut vm = program.instantiate().map_err(|e| e.to_string())?;
+                    let y0 = s_idx * stripe_rows;
+                    let out_rows = dst_chunk.len() / row_gbuf_bytes;
+                    let y1 = y0 + out_rows;
+                    let (band_y0, band_rows) = if height <= max_band_rows {
+                        (0usize, height)
+                    } else {
+                        let b0 = y0.saturating_sub(margin);
+                        let b1 = (y1 + margin).min(height);
+                        (b0, b1 - b0)
+                    };
+                    if band_rows > max_band_rows {
+                        return Err("denoise band exceeded maxBandRows".into());
                     }
-                    fuel += res.fuel_used;
-                    dst_row.copy_from_slice(&vm.linear_memory()[out_off..out_off + row_gbuf_bytes]);
-                }
-                Ok(fuel)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+                    let band_bytes = band_rows * row_gbuf_bytes;
+                    let band_src = &src_gbuf
+                        [band_y0 * row_gbuf_bytes..band_y0 * row_gbuf_bytes + band_bytes];
+                    vm.linear_memory_mut()[data_off..data_off + band_bytes]
+                        .copy_from_slice(band_src);
+                    let mut fuel = 0u64;
+                    for (j, dst_row) in dst_chunk.chunks_exact_mut(row_gbuf_bytes).enumerate() {
+                        let y = y0 + j;
+                        let res = vm
+                            .call_args(
+                                "observe_denoise",
+                                &[
+                                    ReturnVal::I32(pass_idx as u32),
+                                    ReturnVal::I32(stride),
+                                    ReturnVal::I32(y as u32),
+                                    ReturnVal::I32(band_y0 as u32),
+                                    ReturnVal::I32(band_rows as u32),
+                                ],
+                                fuel_budget,
+                            )
+                            .map_err(|e| format!("observe_denoise p{pass_idx} row {y}: {e}"))?;
+                        if res.return_val != Some(ReturnVal::I32(0)) {
+                            return Err(format!("observe_denoise failed p{pass_idx} row {y}"));
+                        }
+                        fuel += res.fuel_used;
+                        dst_row.copy_from_slice(
+                            &vm.linear_memory()[out_off..out_off + row_gbuf_bytes],
+                        );
+                    }
+                    Ok(fuel)
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })?;
         total_fuel += fuels.iter().sum::<u64>();
     }
 
@@ -674,58 +691,59 @@ pub fn run_multipass_wasm(
     } else {
         max_band_rows.saturating_sub(2 * tone_margin).max(1)
     };
-    let tone_fuels = rgb
-        .par_chunks_mut(tone_stripe_rows * width * 3)
-        .enumerate()
-        .map(|(s_idx, dst_chunk)| -> Result<u64, String> {
-            let mut vm = program.instantiate().map_err(|e| e.to_string())?;
-            let y0 = s_idx * tone_stripe_rows;
-            let out_rows = dst_chunk.len() / (width * 3);
-            let y1 = y0 + out_rows;
-            let (band_y0, band_rows) = if height <= max_band_rows {
-                (0usize, height)
-            } else {
-                let b0 = y0.saturating_sub(tone_margin);
-                let b1 = (y1 + tone_margin).min(height);
-                (b0, b1 - b0)
-            };
-            let band_bytes = band_rows * row_gbuf_bytes;
-            let band_src =
-                &final_gbuf[band_y0 * row_gbuf_bytes..band_y0 * row_gbuf_bytes + band_bytes];
-            vm.linear_memory_mut()[data_off..data_off + band_bytes].copy_from_slice(band_src);
-            let mut fuel = 0u64;
-            for (j, dst_row) in dst_chunk.chunks_exact_mut(width * 3).enumerate() {
-                let y = y0 + j;
-                let res = vm
-                    .call_args(
-                        "observe_tonemap",
-                        &[
-                            ReturnVal::I32(y as u32),
-                            ReturnVal::I32(band_y0 as u32),
-                            ReturnVal::I32(band_rows as u32),
-                        ],
-                        fuel_budget,
-                    )
-                    .map_err(|e| format!("observe_tonemap row {y}: {e}"))?;
-                if res.return_val != Some(ReturnVal::I32(0)) {
-                    return Err(format!("observe_tonemap failed on row {y}"));
-                }
-                fuel += res.fuel_used;
-                let raw = &vm.linear_memory()[out_off..out_off + row_rgba_bytes];
-                for (x, (px, out_px)) in raw
-                    .chunks_exact(4)
-                    .zip(dst_row.chunks_exact_mut(3))
-                    .enumerate()
-                {
-                    if px[3] != 255 {
-                        return Err(format!("missing alpha in tonemap at ({x}, {y})"));
+    let tone_fuels = pool.install(|| {
+        rgb.par_chunks_mut(tone_stripe_rows * width * 3)
+            .enumerate()
+            .map(|(s_idx, dst_chunk)| -> Result<u64, String> {
+                let mut vm = program.instantiate().map_err(|e| e.to_string())?;
+                let y0 = s_idx * tone_stripe_rows;
+                let out_rows = dst_chunk.len() / (width * 3);
+                let y1 = y0 + out_rows;
+                let (band_y0, band_rows) = if height <= max_band_rows {
+                    (0usize, height)
+                } else {
+                    let b0 = y0.saturating_sub(tone_margin);
+                    let b1 = (y1 + tone_margin).min(height);
+                    (b0, b1 - b0)
+                };
+                let band_bytes = band_rows * row_gbuf_bytes;
+                let band_src = &final_gbuf
+                    [band_y0 * row_gbuf_bytes..band_y0 * row_gbuf_bytes + band_bytes];
+                vm.linear_memory_mut()[data_off..data_off + band_bytes].copy_from_slice(band_src);
+                let mut fuel = 0u64;
+                for (j, dst_row) in dst_chunk.chunks_exact_mut(width * 3).enumerate() {
+                    let y = y0 + j;
+                    let res = vm
+                        .call_args(
+                            "observe_tonemap",
+                            &[
+                                ReturnVal::I32(y as u32),
+                                ReturnVal::I32(band_y0 as u32),
+                                ReturnVal::I32(band_rows as u32),
+                            ],
+                            fuel_budget,
+                        )
+                        .map_err(|e| format!("observe_tonemap row {y}: {e}"))?;
+                    if res.return_val != Some(ReturnVal::I32(0)) {
+                        return Err(format!("observe_tonemap failed on row {y}"));
                     }
-                    out_px.copy_from_slice(&px[..3]);
+                    fuel += res.fuel_used;
+                    let raw = &vm.linear_memory()[out_off..out_off + row_rgba_bytes];
+                    for (x, (px, out_px)) in raw
+                        .chunks_exact(4)
+                        .zip(dst_row.chunks_exact_mut(3))
+                        .enumerate()
+                    {
+                        if px[3] != 255 {
+                            return Err(format!("missing alpha in tonemap at ({x}, {y})"));
+                        }
+                        out_px.copy_from_slice(&px[..3]);
+                    }
                 }
-            }
-            Ok(fuel)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+                Ok(fuel)
+            })
+            .collect::<Result<Vec<_>, _>>()
+    })?;
     total_fuel += tone_fuels.iter().sum::<u64>();
     let execute_us = exec_start.elapsed().as_micros() as u64;
     let payload_hash = fnv1a_64(&rgb);
