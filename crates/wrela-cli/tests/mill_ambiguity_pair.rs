@@ -18,9 +18,13 @@
 //!      1-bit checkpoint tamper rejection, and strict E4 separation from sealed held-out seeds.
 use wrela_flash::experiment_ledger::{BlindedFixtureRegistry, CustodyPartition, LedgerError};
 use wrela_host::mill_ambiguity::{
-    HiddenHydraulicCause, INITIAL_ENERGY_MJ, LOW_FLOW_QUANTA, MILL_SCROLL_BYTES,
-    MatchedAmbiguityPair, MillAction, MillError, MillLayout, MillWorld, PhysicalMechanism,
-    RESTORED_FLOW_QUANTA, StationId, TOTAL_WATER_QUANTA, walk_to_station,
+    ActorEpistemicDecision, ExperimentFamily, HiddenHydraulicCause, HostCacheKeyPolicy,
+    INITIAL_ENERGY_MJ, LOW_FLOW_QUANTA, MILL_SCROLL_BYTES, MatchedAmbiguityPair, MillAction,
+    MillError, MillLayout, MillWorld, PhysicalMechanism, RESTORED_FLOW_QUANTA, StationId,
+    TOTAL_WATER_QUANTA, TRICKLE_DENOM, TrickleGateFamily, audit_scroll_sufficiency,
+    calibrated_actor_probe_decision, find_separating_witness, min_upstream_probe_cost_mj,
+    observation_history_key, simulate_trickle_257, trickle_endpoint_equivalence_classes,
+    trickle_timing_equivalence_classes, validate_trickle_cache_key, walk_to_station,
 };
 
 fn assert_conserved(w: &MillWorld) {
@@ -439,4 +443,253 @@ fn mill_negative_controls_out_of_reach_unpowered_and_e4_custody_separation() {
             Err(LedgerError::SealedPartitionViolation { seed }) if seed == sealed_seed
         ));
     }
+}
+
+#[test]
+fn mill_separating_witness_host_cache_rejection_budget_uncertainty_and_scroll_sufficiency() {
+    // Demonstrates all THREE live uses of the exact same host-only `SeparatingWitness` structure
+    // (#167 item 1) across 8 randomized paired seeds while keeping actor-permitted types strictly
+    // isolated from host/evaluator witness data!
+    for seed in 6000u64..6008u64 {
+        let mut pair = MatchedAmbiguityPair::from_seed(seed);
+        let lay = pair.gate_restricted.layout().clone();
+
+        // Collect pre-probe observation history on both branches -> identical merged cache key!
+        let mut hist_a = Vec::new();
+        let mut hist_b = Vec::new();
+        for act in [MillAction::Rest, MillAction::InspectLocal] {
+            hist_a.push(pair.gate_restricted.step(&act));
+            hist_b.push(pair.supply_low.step(&act));
+        }
+        let merged_key = observation_history_key(&hist_a);
+        assert_eq!(merged_key, observation_history_key(&hist_b));
+
+        // Use (a) Host cache-key rejection:
+        //   - Under `PreProbeOnly`, the merged pre-probe key IS sound (Ok(())).
+        //   - Once the permitted experiment family widens to `UpstreamProbeAndRepair`,
+        //     `HostCacheKeyPolicy::validate_cache_key` MUST REJECT `merged_key` with an
+        //     explicit `SeparatingWitness` carrying shortest separating actions, first
+        //     observation divergence, and opposite downstream `DecisionConsequence`!
+        HostCacheKeyPolicy::validate_cache_key(
+            &pair.gate_restricted,
+            &pair.supply_low,
+            ExperimentFamily::PreProbeOnly,
+            merged_key,
+        )
+        .expect("pre-probe key must be sound under PreProbeOnly");
+
+        let witness = HostCacheKeyPolicy::validate_cache_key(
+            &pair.gate_restricted,
+            &pair.supply_low,
+            ExperimentFamily::UpstreamProbeAndRepair,
+            merged_key,
+        )
+        .expect_err("widened experiment family MUST reject pre-probe merged cache key!");
+        assert_eq!(witness.family, ExperimentFamily::UpstreamProbeAndRepair);
+        assert_eq!(witness.merged_key, merged_key);
+        assert_ne!(witness.h_a_digest, witness.h_b_digest);
+        assert!(!witness.shortest_separating_actions.is_empty());
+        assert_eq!(witness.first_obs_divergence_step, witness.shortest_separating_actions.len());
+        assert_ne!(witness.first_obs_a_digest, witness.first_obs_b_digest);
+        assert_ne!(witness.decision_consequence.best_slot_a, witness.decision_consequence.best_slot_b);
+        assert_eq!(witness.decision_consequence.flow_a_under_slot_a, RESTORED_FLOW_QUANTA);
+        assert_eq!(witness.decision_consequence.flow_b_under_slot_a, LOW_FLOW_QUANTA);
+        assert_eq!(witness.decision_consequence.flow_a_under_slot_b, LOW_FLOW_QUANTA);
+        assert_eq!(witness.decision_consequence.flow_b_under_slot_b, RESTORED_FLOW_QUANTA);
+
+        // Use (b) Resident probe / unprobeable-within-budget calibrated uncertainty contract:
+        //   - Compute exact minimum physical energy to cross the ridge into upstream LOS.
+        let min_cost = min_upstream_probe_cost_mj(&lay, lay.stations[StationId::MillRace as usize]);
+        assert!(min_cost >= 10, "upstream probe must require non-trivial physical travel energy");
+
+        //   (b1) Sufficient budget & informative upstream -> legal probe feasible -> actor acts!
+        assert_eq!(
+            calibrated_actor_probe_decision(&lay, lay.stations[StationId::MillRace as usize], min_cost, true),
+            ActorEpistemicDecision::Act(MillAction::StepToward(StationId::UpstreamHeadpond))
+        );
+        let w_exact_a = MillWorld::with_initial_energy(
+            lay.clone(),
+            HiddenHydraulicCause::RestrictedInletGate,
+            true,
+            min_cost,
+        );
+        let w_exact_b = MillWorld::with_initial_energy(
+            lay.clone(),
+            HiddenHydraulicCause::LowUpstreamSupply,
+            true,
+            min_cost,
+        );
+        assert!(
+            find_separating_witness(
+                &w_exact_a,
+                &w_exact_b,
+                ExperimentFamily::UpstreamProbeAndRepair,
+                merged_key
+            )
+            .is_some(),
+            "exact min_cost={min_cost} mJ must be sufficient to reach upstream LOS and separate!"
+        );
+
+        //   (b2) Insufficient budget (`min_cost - 1` mJ) -> NO legal separating probe exists within
+        //        budget -> calibrated actor MUST abstain (`CalibratedUncertainty`), NOT guess!
+        let under_budget = min_cost - 1;
+        let w_low_a = MillWorld::with_initial_energy(
+            lay.clone(),
+            HiddenHydraulicCause::RestrictedInletGate,
+            true,
+            under_budget,
+        );
+        let w_low_b = MillWorld::with_initial_energy(
+            lay.clone(),
+            HiddenHydraulicCause::LowUpstreamSupply,
+            true,
+            under_budget,
+        );
+        assert!(
+            find_separating_witness(
+                &w_low_a,
+                &w_low_b,
+                ExperimentFamily::UpstreamProbeAndRepair,
+                merged_key
+            )
+            .is_none(),
+            "under-budget ({under_budget} < {min_cost} mJ) must NOT admit a legal separating probe!"
+        );
+        assert_eq!(
+            calibrated_actor_probe_decision(
+                &lay,
+                lay.stations[StationId::MillRace as usize],
+                under_budget,
+                true
+            ),
+            ActorEpistemicDecision::CalibratedUncertainty {
+                remaining_energy_mj: under_budget,
+                min_probe_cost_mj: min_cost,
+                upstream_info_available: true,
+            }
+        );
+
+        //   (b3) Shuttered upstream control (`from_seed_without_upstream_info`, even with full 2000 mJ!)
+        //        -> NO legal separating probe exists -> calibrated actor MUST abstain!
+        let ctrl = MatchedAmbiguityPair::from_seed_without_upstream_info(seed);
+        assert!(
+            find_separating_witness(
+                &ctrl.gate_restricted,
+                &ctrl.supply_low,
+                ExperimentFamily::ShutteredUpstreamControl,
+                merged_key
+            )
+            .is_none()
+        );
+        assert_eq!(
+            calibrated_actor_probe_decision(
+                &lay,
+                lay.stations[StationId::MillRace as usize],
+                INITIAL_ENERGY_MJ,
+                false
+            ),
+            ActorEpistemicDecision::CalibratedUncertainty {
+                remaining_energy_mj: INITIAL_ENERGY_MJ,
+                min_probe_cost_mj: min_cost,
+                upstream_info_available: false,
+            }
+        );
+
+        // Use (c) Physical WaveScroll artifact sufficiency check for a fresh zero-mind successor:
+        //   (c1) Distinguishing scroll record (different diagnostic bytes for Gate vs Supply) -> SUFFICIENT!
+        let mut scroll_gate = [0u8; MILL_SCROLL_BYTES];
+        scroll_gate[0] = 0x47;
+        scroll_gate[1] = 0xA1;
+        let mut scroll_supply = [0u8; MILL_SCROLL_BYTES];
+        scroll_supply[0] = 0x53;
+        scroll_supply[1] = 0xB2;
+        let (ka, kb) = audit_scroll_sufficiency(seed, scroll_gate, scroll_supply)
+            .expect("separating WaveScroll must be certified sufficient for fresh successor");
+        assert_ne!(ka, kb);
+
+        //   (c2) Collapsed scroll record (same coarse bytes for both causes) -> REJECTED with live SeparatingWitness!
+        let collapsed_err = audit_scroll_sufficiency(seed, scroll_gate, scroll_gate)
+            .expect_err("collapsed WaveScroll MUST be rejected with a SeparatingWitness!");
+        assert_eq!(collapsed_err.family, ExperimentFamily::UpstreamProbeAndRepair);
+        assert_ne!(
+            collapsed_err.decision_consequence.best_slot_a,
+            collapsed_err.decision_consequence.best_slot_b
+        );
+
+        //   (c3) Erased scroll record ([0u8; 64] for both causes) -> REJECTED with live SeparatingWitness!
+        let erased_err = audit_scroll_sufficiency(seed, [0u8; MILL_SCROLL_BYTES], [0u8; MILL_SCROLL_BYTES])
+            .expect_err("erased WaveScroll MUST be rejected with a SeparatingWitness!");
+        assert_eq!(erased_err.family, ExperimentFamily::UpstreamProbeAndRepair);
+    }
+}
+
+#[test]
+fn mill_257_class_variable_gate_trickle_invalidation_control() {
+    // 257-Class Variable-Gate Trickle Invalidation Control (#167 item 2, matching phase40_regions.rs:397):
+    //   - Credit c in 0..=256 offers 1 mass unit on tick `257 - c` (conserving mass_src + mass_dst == 1).
+    //   - Under `FixedOpen257`:
+    //       * Endpoint-delivered (`delivered_at_257`) has EXACTLY 1 equivalence class (all deliver 1).
+    //       * Delivery timing (`first_delivery_tick`) has EXACTLY 257 equivalence classes (`1..=257`).
+    //   - Under `VariableCloseOneTick` (gate may close on any single chosen tick t in 1..=256):
+    //       * EVEN endpoint-only answers force ALL 257 distinct equivalence classes BEFORE the
+    //         closure tick is chosen!
+    //       * Any fixed-gate cache key / proof that merges two credits (e.g. `|_c| 0`, or even
+    //         mod-128 coarse bucketing `|c| (c % 128) as u64`) MUST be REJECTED (never reused!)
+    //         with an explicit separating closure tick `t_close in 1..=256`!
+    //       * Only a full 257-class credit key (`|c| u64::from(c)`) survives `VariableCloseOneTick`.
+    for c in 0..TRICKLE_DENOM {
+        let open_run = simulate_trickle_257(c, None);
+        assert!(open_run.mass_conserved);
+        assert_eq!(open_run.endpoint_delivered, 1);
+        assert_eq!(open_run.first_delivery_tick, Some(TRICKLE_DENOM - c));
+        if c > 0 {
+            let t_offer = TRICKLE_DENOM - c;
+            let blocked_run = simulate_trickle_257(c, Some(t_offer));
+            assert!(blocked_run.mass_conserved);
+            assert_eq!(blocked_run.endpoint_delivered, 0);
+            assert_eq!(blocked_run.first_delivery_tick, None);
+        }
+    }
+
+    assert_eq!(
+        trickle_endpoint_equivalence_classes(TrickleGateFamily::FixedOpen257),
+        1,
+        "fixed 257-tick open gate must have exactly 1 endpoint equivalence class"
+    );
+    assert_eq!(
+        trickle_timing_equivalence_classes(),
+        257,
+        "fixed 257-tick open gate must have exactly 257 timing equivalence classes"
+    );
+    assert_eq!(
+        trickle_endpoint_equivalence_classes(TrickleGateFamily::VariableCloseOneTick),
+        257,
+        "variable single-tick gate closure MUST force all 257 distinct endpoint classes!"
+    );
+
+    // Fixed-gate endpoint cache key (`|_c| 0`):
+    //   - Admitted under FixedOpen257 (endpoint-only).
+    //   - REJECTED immediately when the permitted intervention family widens to VariableCloseOneTick!
+    assert!(validate_trickle_cache_key(TrickleGateFamily::FixedOpen257, |_c| 0).is_ok());
+    let rej_const = validate_trickle_cache_key(TrickleGateFamily::VariableCloseOneTick, |_c| 0)
+        .expect_err("fixed-gate endpoint cache key MUST be invalidated under VariableCloseOneTick!");
+    assert_eq!(rej_const.merged_key, 0);
+    assert_ne!(rej_const.credit_a, rej_const.credit_b);
+    let close_t = rej_const.close_tick.expect("expected separating close_tick");
+    assert!((1..TRICKLE_DENOM).contains(&close_t));
+    assert_ne!(rej_const.endpoint_a, rej_const.endpoint_b);
+
+    // Any coarse bucket key (< 257 classes, e.g. 256 buckets `c % 256`) MUST ALSO be rejected!
+    let rej_256 =
+        validate_trickle_cache_key(TrickleGateFamily::VariableCloseOneTick, |c| u64::from(c % 256))
+            .expect_err("even 256-class bucket key merges c=0 and c=256 and MUST be rejected!");
+    assert_eq!((rej_256.credit_a, rej_256.credit_b), (0, 256));
+    assert_eq!(rej_256.close_tick, Some(1));
+    assert_eq!((rej_256.endpoint_a, rej_256.endpoint_b), (1, 0));
+
+    // Exact 257-class credit key (`|c| u64::from(c)`) is the minimal sufficient key and passes!
+    assert!(
+        validate_trickle_cache_key(TrickleGateFamily::VariableCloseOneTick, |c| u64::from(c))
+            .is_ok()
+    );
 }
