@@ -1125,35 +1125,84 @@ pub fn walk_to_station(world: &mut MillWorld, target: StationId, max_steps: usiz
 }
 
 // ============================================================================
-// Unifying SeparatingWitness, Calibrated Uncertainty & 257-Class Trickle Control
+// Unifying SeparatingWitness, EquivalenceVerdict, Calibrated Uncertainty &
+// 257-Class Trickle Control
 // ============================================================================
 //
 // Strict permission boundary:
 //   - Actor-permitted types: `MillAction`, `PermittedObservation`, `ActorEpistemicDecision`.
 //   - Host/evaluator-only types: `ExperimentFamily`, `DecisionConsequence`,
-//     `SeparatingWitness`, `HostCacheKeyPolicy`, `TrickleSeparatingWitness`.
+//     `SeparatingWitness`, `BoundedEquivalenceReason`, `BoundedEquivalenceProof`,
+//     `EquivalenceVerdict`, `CacheRejection`, `HostCacheKeyPolicy`,
+//     `ScrollByteDistinction`, `SuccessorCompetenceStatus`, `TrickleSeparatingWitness`.
 //   Host-only witness types NEVER enter `PermittedObservation` or any actor input.
 
+/// Default bounded horizon (ticks) for bounded-domain equivalence certification.
+pub const DEFAULT_EQUIVALENCE_HORIZON_TICKS: u32 = 64;
+
+/// Default maximum search steps per candidate strategy in `HostCacheKeyPolicy::validate_cache_key`.
+pub const DEFAULT_WITNESS_SEARCH_STEPS: usize = 32;
+
 /// Permitted future experiment family under which two histories are judged equivalent or separated.
+/// Each family enforces an explicit legal action set (`permits_action`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExperimentFamily {
-    /// Only pre-probe non-upstream observations (MillRace / Actuators / Distractor / Shelf).
-    PreProbeOnly,
-    /// Widened family permitting upstream headpond inspection and reversible actuator repairs.
+    /// Passive non-upstream observations only (`Rest`, `InspectLocal`, `InscribeScroll`,
+    /// `ReadScroll`, and `StepToward` non-upstream stations). Explicitly EXCLUDES both
+    /// `StepToward(UpstreamHeadpond)` and `ToggleActuator(_)`.
+    PassiveNonUpstreamOnly,
+    /// Passive observation/inspection anywhere including `UpstreamHeadpond`. Explicitly EXCLUDES
+    /// `ToggleActuator(_)` from the permitted action set! Bounded-domain equivalence holds on a
+    /// shuttered upstream control ONLY under this passive-only family (or below energy lower bound).
+    PassiveObservationOnly,
+    /// Full experiment family permitting BOTH upstream headpond inspection AND legal reversible
+    /// `ToggleActuator(0/1)` interventions + downstream observation.
     UpstreamProbeAndRepair,
-    /// Shuttered upstream control family (upstream gauge/sound masked; same travel cost & actuators).
-    ShutteredUpstreamControl,
+    /// Shuttered upstream control with legal reversible `ToggleActuator(0/1)` explicitly permitted.
+    /// Because the stone shutter hides the headpond gauge but NOT the physical experiment of
+    /// toggling a reversible actuator and observing downstream wheel RPM, merged pre-probe keys
+    /// MUST be rejected via the reversible toggle witness.
+    ShutteredUpstreamWithActuation,
+}
+
+impl ExperimentFamily {
+    pub fn permits_upstream_inspection(self) -> bool {
+        !matches!(self, Self::PassiveNonUpstreamOnly)
+    }
+
+    pub fn permits_actuation(self) -> bool {
+        matches!(
+            self,
+            Self::UpstreamProbeAndRepair | Self::ShutteredUpstreamWithActuation
+        )
+    }
+
+    /// Strict action-set predicate enforced on every candidate separating witness.
+    pub fn permits_action(self, act: &MillAction) -> bool {
+        match *act {
+            MillAction::Rest
+            | MillAction::InspectLocal
+            | MillAction::InscribeScroll(_)
+            | MillAction::ReadScroll => true,
+            MillAction::StepToward(StationId::UpstreamHeadpond) => {
+                self.permits_upstream_inspection()
+            }
+            MillAction::StepToward(_) => true,
+            MillAction::ToggleActuator(_) => self.permits_actuation(),
+        }
+    }
 }
 
 /// Actor-permitted epistemic decision: either act physically or report calibrated uncertainty
-/// when no legal separating probe fits within the available physical budget.
+/// when no legal separating experiment (within the permitted action set) fits in budget.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActorEpistemicDecision {
     Act(MillAction),
     CalibratedUncertainty {
         remaining_energy_mj: i32,
-        min_probe_cost_mj: i32,
+        min_experiment_cost_mj: i32,
         upstream_info_available: bool,
+        actuation_permitted: bool,
     },
 }
 
@@ -1183,18 +1232,137 @@ pub struct SeparatingWitness {
     pub decision_consequence: DecisionConsequence,
 }
 
-/// Exact physical energy cost (mJ) to walk from `start_pos` until crossing into
-/// `UpstreamHeadpond` line-of-sight (`z > ridge_z_mm && manhattan <= 1500`).
-pub fn min_upstream_probe_cost_mj(layout: &MillLayout, start_pos: Vec2Mm) -> i32 {
-    let hp = layout.stations[StationId::UpstreamHeadpond as usize];
+impl SeparatingWitness {
+    pub fn uses_reversible_actuation(&self) -> bool {
+        self.shortest_separating_actions
+            .iter()
+            .any(|a| matches!(a, MillAction::ToggleActuator(_)))
+    }
+
+    pub fn uses_upstream_inspection(&self) -> bool {
+        self.shortest_separating_actions
+            .iter()
+            .any(|a| matches!(a, MillAction::StepToward(StationId::UpstreamHeadpond)))
+    }
+}
+
+/// Explicit mathematical justification for bounded-domain equivalence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoundedEquivalenceReason {
+    /// Both worlds are bit-identical across every physical state field.
+    IdenticalWorldState,
+    /// Passive non-upstream family cannot cross the stone ridge or toggle actuators within the
+    /// steady untoggled hydraulic horizon.
+    PassiveNonUpstreamOccludedWithinHorizon,
+    /// Passive observation family explicitly excludes `ToggleActuator` and the upstream headpond
+    /// gauge is physically shuttered within the steady untoggled hydraulic horizon.
+    PassiveShutteredUpstreamWithinHorizon,
+    /// Remaining physical energy is strictly below the universal energy lower bound of EVERY
+    /// separating experiment permitted by `family`.
+    BelowUniversalSeparatingEnergyLowerBound {
+        remaining_energy_mj: i32,
+        universal_energy_lower_bound_mj: i32,
+    },
+}
+
+/// Certificate proving observation equivalence over `family` up to `proven_horizon_ticks`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundedEquivalenceProof {
+    pub family: ExperimentFamily,
+    pub merged_key: u64,
+    pub proven_horizon_ticks: u32,
+    pub reason: BoundedEquivalenceReason,
+}
+
+/// Three-valued host/evaluator equivalence verdict.
+/// Strictly distinguishes `NoWitnessFoundWithinSearch` (`Unknown`) from
+/// `ProvenEquivalentForBoundedDomain` so failed bounded search is NEVER mistaken for a proof!
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EquivalenceVerdict {
+    ProvenEquivalentForBoundedDomain(BoundedEquivalenceProof),
+    Separated(SeparatingWitness),
+    NoWitnessFoundWithinSearch {
+        family: ExperimentFamily,
+        merged_key: u64,
+        searched_paths: usize,
+        max_search_steps: usize,
+    },
+}
+
+/// Fail-closed host cache rejection reason (rejects BOTH concrete witnesses AND unknown verdicts!).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CacheRejection {
+    Separated(SeparatingWitness),
+    UnknownMustFailClosed {
+        family: ExperimentFamily,
+        merged_key: u64,
+        searched_paths: usize,
+        max_search_steps: usize,
+    },
+}
+
+/// Explicit status distinguishing raw `WaveScroll` byte/observation separation from end-to-end
+/// demonstrated successor task competence under changed conditions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SuccessorCompetenceStatus {
+    /// Host audit verified physical `WaveScroll` byte separation ONLY; actual zero-mind learned
+    /// successor repair competence under changed conditions is NOT yet demonstrated here (open until M2).
+    NotYetDemonstratedInHostAudit,
+    /// Reserved for M2+ end-to-end zero-mind successor repair evaluation under changed conditions.
+    DemonstratedSuccessorCompetence {
+        changed_condition_trials: u32,
+        repaired_trials: u32,
+    },
+}
+
+/// Result of auditing a physical `WaveScroll` for byte/observation distinction across a matched pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScrollByteDistinction {
+    pub scroll_obs_key_a: u64,
+    pub scroll_obs_key_b: u64,
+    pub successor_competence: SuccessorCompetenceStatus,
+}
+
+/// Maximum Manhattan distance (mm) coverable by ANY sequence of `StepToward` actions spending
+/// at most `energy_mj` mJ.
+///
+/// Each single `StepToward` tick of cost `c in 1..=5` covers `d <= min(2000, 500*c - 1)` mm, so
+/// `d / c <= 1999 / 4` on every step; hence `sum d_i <= (1999 * energy_mj) / 4` universally.
+pub fn max_manhattan_for_energy(energy_mj: i32) -> i32 {
+    if energy_mj <= 0 {
+        return 0;
+    }
+    ((i64::from(energy_mj) * 1_999) / 4).min(i64::from(i32::MAX)) as i32
+}
+
+/// Universal lower bound on energy (mJ) required by ANY sequence of `StepToward` actions
+/// (including arbitrary detours) to cover `manhattan_dist` mm.
+pub fn universal_travel_energy_lower_bound_mj(manhattan_dist: i32) -> i32 {
+    if manhattan_dist <= 0 {
+        return 0;
+    }
+    let mut c = (manhattan_dist / 500).max(1);
+    while max_manhattan_for_energy(c) < manhattan_dist {
+        c += 1;
+    }
+    c
+}
+
+/// Simulates exact raw `StepToward(target)` movement from `start_pos` until `stop_pred(pos)` holds,
+/// returning `(end_pos, total_energy_mj)`.
+fn simulate_direct_walk_cost(
+    start_pos: Vec2Mm,
+    target: Vec2Mm,
+    stop_pred: impl Fn(Vec2Mm) -> bool,
+) -> (Vec2Mm, i32) {
     let mut pos = start_pos;
     let mut total_mj = 0i32;
     for _ in 0..32 {
-        if pos.z > layout.ridge_z_mm && pos.manhattan(hp) <= 1_500 {
+        if stop_pred(pos) {
             break;
         }
-        let dx = hp.x - pos.x;
-        let dz = hp.z - pos.z;
+        let dx = target.x - pos.x;
+        let dz = target.z - pos.z;
         let max_step = 2_000i32;
         let step_x = dx.clamp(-max_step, max_step);
         let rem = max_step - step_x.abs();
@@ -1204,7 +1372,55 @@ pub fn min_upstream_probe_cost_mj(layout: &MillLayout, start_pos: Vec2Mm) -> i32
         pos.x += step_x;
         pos.z += step_z;
     }
-    total_mj
+    (pos, total_mj)
+}
+
+/// Exact physical energy cost (mJ) to walk directly from `start_pos` until crossing into
+/// `UpstreamHeadpond` line-of-sight (`z > ridge_z_mm && manhattan <= 1500`).
+pub fn min_upstream_probe_cost_mj(layout: &MillLayout, start_pos: Vec2Mm) -> i32 {
+    let hp = layout.stations[StationId::UpstreamHeadpond as usize];
+    let (_end_pos, cost) = simulate_direct_walk_cost(start_pos, hp, |p| {
+        p.z > layout.ridge_z_mm && p.manhattan(hp) <= 1_500
+    });
+    cost
+}
+
+/// Exact physical energy cost (mJ) to walk from `start_pos` within reach (`<= 500 mm`) of
+/// `ActuatorSlot(slot)`, execute `ToggleActuator(slot)` (`6 mJ`), and (if outside `near_mill <= 4500 mm`)
+/// step toward `MillRace` until `observed_mill_rpm_q8` is within sensory range.
+pub fn min_reversible_toggle_probe_cost_mj(
+    layout: &MillLayout,
+    start_pos: Vec2Mm,
+    slot: u8,
+) -> i32 {
+    assert!(slot <= 1, "actuator slot must be 0 or 1");
+    let st = if slot == 0 {
+        StationId::ActuatorSlot0
+    } else {
+        StationId::ActuatorSlot1
+    };
+    let act_pos = layout.stations[st as usize];
+    let mill_pos = layout.stations[StationId::MillRace as usize];
+    let (at_act_pos, walk_to_act_mj) =
+        simulate_direct_walk_cost(start_pos, act_pos, |p| p.manhattan(act_pos) <= 500);
+    let (_near_mill_pos, walk_to_obs_mj) =
+        simulate_direct_walk_cost(at_act_pos, mill_pos, |p| p.manhattan(mill_pos) <= 4_500);
+    walk_to_act_mj + 6 + walk_to_obs_mj
+}
+
+/// Returns `(cheapest_slot, station_id, cost_mj)` for a legal reversible actuator experiment
+/// from `start_pos`, using ONLY observable station geometry (zero hidden cause/mechanism leak).
+pub fn min_any_reversible_toggle_probe_cost_mj(
+    layout: &MillLayout,
+    start_pos: Vec2Mm,
+) -> (u8, StationId, i32) {
+    let c0 = min_reversible_toggle_probe_cost_mj(layout, start_pos, 0);
+    let c1 = min_reversible_toggle_probe_cost_mj(layout, start_pos, 1);
+    if c0 <= c1 {
+        (0, StationId::ActuatorSlot0, c0)
+    } else {
+        (1, StationId::ActuatorSlot1, c1)
+    }
 }
 
 /// Canonical digest of a permitted observation history (candidate pre-probe cache key).
@@ -1244,95 +1460,403 @@ fn evaluate_decision_consequence(a: &MillWorld, b: &MillWorld) -> DecisionConseq
     }
 }
 
-/// Host/evaluator-only witness finder: searches for the shortest legal action sequence under
-/// `family` (strictly respecting each world's current `energy_mj` and `upstream_info_enabled`)
-/// that produces a diverging `PermittedObservation` between `world_a` and `world_b`.
-pub fn find_separating_witness(
+/// Conservative tick horizon over which an untoggled `MillWorld` is mathematically guaranteed to
+/// maintain `q_gate == LOW_FLOW_QUANTA` (`8`) and `wheel_rpm_q8 == 256` without running dry.
+fn steady_untoggled_low_flow_horizon(w: &MillWorld) -> u32 {
+    if w.actuator_toggled != [false, false]
+        || w.last_gate_flow != LOW_FLOW_QUANTA
+        || w.wheel_rpm_q8 != LOW_FLOW_QUANTA * 32
+    {
+        return 0;
+    }
+    match w.hidden_cause {
+        HiddenHydraulicCause::RestrictedInletGate => {
+            if w.headpond_water < i64::from(LOW_FLOW_QUANTA) || w.main_spring_stock < 0 {
+                return 0;
+            }
+            (w.main_spring_stock / i64::from(RESTORED_FLOW_QUANTA))
+                .min(i64::from(u32::MAX)) as u32
+        }
+        HiddenHydraulicCause::LowUpstreamSupply => {
+            if w.headpond_water < i64::from(LOW_FLOW_QUANTA)
+                || w.headpond_water > i64::from(HEADPOND_LOW_INIT)
+                || w.main_spring_stock < 0
+            {
+                return 0;
+            }
+            (w.main_spring_stock / i64::from(LOW_FLOW_QUANTA))
+                .min(i64::from(u32::MAX)) as u32
+        }
+    }
+}
+
+/// Checks whether a mathematical bounded-domain equivalence proof holds for `(world_a, world_b)`
+/// under `family` over `horizon_ticks`. Returns `None` whenever ANY precondition is unmet
+/// (forcing `NoWitnessFoundWithinSearch` and fail-closed cache rejection).
+fn prove_bounded_domain_equivalence(
     world_a: &MillWorld,
     world_b: &MillWorld,
     family: ExperimentFamily,
     merged_key: u64,
-) -> Option<SeparatingWitness> {
-    let h_a_digest = fnv1a64(&world_a.to_checkpoint_bytes());
-    let h_b_digest = fnv1a64(&world_b.to_checkpoint_bytes());
+    horizon_ticks: u32,
+) -> Option<BoundedEquivalenceProof> {
+    if horizon_ticks == 0 {
+        return None;
+    }
+    if world_a == world_b {
+        return Some(BoundedEquivalenceProof {
+            family,
+            merged_key,
+            proven_horizon_ticks: horizon_ticks,
+            reason: BoundedEquivalenceReason::IdenticalWorldState,
+        });
+    }
 
-    let mut wa = world_a.clone();
-    let mut wb = world_b.clone();
-    let mut actions = Vec::new();
+    // All externally visible and non-hidden physical state must match identically,
+    // and both worlds must remain in the untoggled steady low-flow regime over `horizon_ticks`.
+    let matched_exterior = world_a.layout == world_b.layout
+        && world_a.tick == world_b.tick
+        && world_a.pos_mm == world_b.pos_mm
+        && world_a.energy_mj == world_b.energy_mj
+        && world_a.upstream_info_enabled == world_b.upstream_info_enabled
+        && world_a.distractor_rng == world_b.distractor_rng
+        && world_a.scroll_bytes == world_b.scroll_bytes
+        && world_a.actuator_toggled == [false, false]
+        && world_b.actuator_toggled == [false, false]
+        && world_a.last_gate_flow == LOW_FLOW_QUANTA
+        && world_b.last_gate_flow == LOW_FLOW_QUANTA
+        && world_a.wheel_rpm_q8 == LOW_FLOW_QUANTA * 32
+        && world_b.wheel_rpm_q8 == LOW_FLOW_QUANTA * 32
+        && world_a.channel_water == world_b.channel_water
+        && world_a.race_water == world_b.race_water
+        && world_a.grain_hopper_g == world_b.grain_hopper_g
+        && world_a.flour_milled_g == world_b.flour_milled_g;
+
+    if !matched_exterior {
+        return None;
+    }
+    let steady_h = steady_untoggled_low_flow_horizon(world_a)
+        .min(steady_untoggled_low_flow_horizon(world_b));
+    if horizon_ticks > steady_h {
+        return None;
+    }
 
     match family {
-        ExperimentFamily::PreProbeOnly => {
-            let probe_plan = [
-                MillAction::Rest,
-                MillAction::InspectLocal,
-                MillAction::StepToward(StationId::ActuatorSlot0),
-                MillAction::InspectLocal,
-                MillAction::StepToward(StationId::DistractorChime),
-                MillAction::InspectLocal,
+        ExperimentFamily::PassiveNonUpstreamOnly => {
+            // Prove that no non-upstream StepToward action can ever cross north of `ridge_z_mm`.
+            let non_upstream_stations = [
+                StationId::MillRace,
+                StationId::ActuatorSlot0,
+                StationId::ActuatorSlot1,
+                StationId::WaveScrollShelf,
+                StationId::DistractorChime,
             ];
-            for (idx, act) in probe_plan.iter().enumerate() {
-                let oa = wa.step(act);
-                let ob = wb.step(act);
-                actions.push(act.clone());
-                let ba = oa.to_bytes();
-                let bb = ob.to_bytes();
-                if ba != bb {
-                    return Some(SeparatingWitness {
-                        family,
-                        merged_key,
-                        h_a_digest,
-                        h_b_digest,
-                        shortest_separating_actions: actions,
-                        first_obs_divergence_step: idx + 1,
-                        first_obs_a_digest: fnv1a64(&ba),
-                        first_obs_b_digest: fnv1a64(&bb),
-                        decision_consequence: evaluate_decision_consequence(world_a, world_b),
-                    });
-                }
+            let all_south_of_ridge = world_a.pos_mm.z <= world_a.layout.ridge_z_mm
+                && non_upstream_stations
+                    .iter()
+                    .all(|&st| world_a.layout.stations[st as usize].z <= world_a.layout.ridge_z_mm);
+            if all_south_of_ridge {
+                return Some(BoundedEquivalenceProof {
+                    family,
+                    merged_key,
+                    proven_horizon_ticks: horizon_ticks,
+                    reason: BoundedEquivalenceReason::PassiveNonUpstreamOccludedWithinHorizon,
+                });
             }
             None
         }
-        ExperimentFamily::UpstreamProbeAndRepair | ExperimentFamily::ShutteredUpstreamControl => {
-            // Walk physically toward UpstreamHeadpond and inspect locally; stop at the VERY FIRST
-            // tick whose permitted observation bytes diverge within the worlds' actual mJ budget.
-            for step_idx in 0..24 {
-                let act = if wa.has_upstream_los() && wb.has_upstream_los() {
-                    MillAction::InspectLocal
-                } else {
-                    MillAction::StepToward(StationId::UpstreamHeadpond)
-                };
-                let oa = wa.step(&act);
-                let ob = wb.step(&act);
-                actions.push(act);
-                let ba = oa.to_bytes();
-                let bb = ob.to_bytes();
-                if ba != bb {
-                    return Some(SeparatingWitness {
-                        family,
-                        merged_key,
-                        h_a_digest,
-                        h_b_digest,
-                        shortest_separating_actions: actions,
-                        first_obs_divergence_step: step_idx + 1,
-                        first_obs_a_digest: fnv1a64(&ba),
-                        first_obs_b_digest: fnv1a64(&bb),
-                        decision_consequence: evaluate_decision_consequence(world_a, world_b),
-                    });
-                }
-                if !oa.action_executed && !ob.action_executed {
-                    break;
-                }
-                if wa.has_upstream_los() && matches!(actions.last(), Some(MillAction::InspectLocal)) {
-                    break;
-                }
+        ExperimentFamily::PassiveObservationOnly => {
+            if !world_a.upstream_info_enabled {
+                return Some(BoundedEquivalenceProof {
+                    family,
+                    merged_key,
+                    proven_horizon_ticks: horizon_ticks,
+                    reason: BoundedEquivalenceReason::PassiveShutteredUpstreamWithinHorizon,
+                });
+            }
+            let hp = world_a.layout.stations[StationId::UpstreamHeadpond as usize];
+            let d_up = (world_a.pos_mm.manhattan(hp) - 1_500)
+                .max(0)
+                .max((world_a.layout.ridge_z_mm + 1) - world_a.pos_mm.z);
+            let lb_up = universal_travel_energy_lower_bound_mj(d_up);
+            if world_a.energy_mj < lb_up {
+                return Some(BoundedEquivalenceProof {
+                    family,
+                    merged_key,
+                    proven_horizon_ticks: horizon_ticks,
+                    reason: BoundedEquivalenceReason::BelowUniversalSeparatingEnergyLowerBound {
+                        remaining_energy_mj: world_a.energy_mj,
+                        universal_energy_lower_bound_mj: lb_up,
+                    },
+                });
+            }
+            None
+        }
+        ExperimentFamily::UpstreamProbeAndRepair
+        | ExperimentFamily::ShutteredUpstreamWithActuation => {
+            // Actuation IS permitted! Equivalence holds ONLY when remaining physical energy is
+            // strictly below the universal lower bound of BOTH upstream LOS (when unshuttered)
+            // AND reaching+toggling EITHER actuator slot.
+            let act0 = world_a.layout.stations[StationId::ActuatorSlot0 as usize];
+            let act1 = world_a.layout.stations[StationId::ActuatorSlot1 as usize];
+            let d_act0 = (world_a.pos_mm.manhattan(act0) - 500).max(0);
+            let d_act1 = (world_a.pos_mm.manhattan(act1) - 500).max(0);
+            let lb_toggle = universal_travel_energy_lower_bound_mj(d_act0.min(d_act1)) + 6;
+            let lb_any = if world_a.upstream_info_enabled {
+                let hp = world_a.layout.stations[StationId::UpstreamHeadpond as usize];
+                let d_up = (world_a.pos_mm.manhattan(hp) - 1_500)
+                    .max(0)
+                    .max((world_a.layout.ridge_z_mm + 1) - world_a.pos_mm.z);
+                lb_toggle.min(universal_travel_energy_lower_bound_mj(d_up))
+            } else {
+                lb_toggle
+            };
+            if world_a.energy_mj < lb_any {
+                return Some(BoundedEquivalenceProof {
+                    family,
+                    merged_key,
+                    proven_horizon_ticks: horizon_ticks,
+                    reason: BoundedEquivalenceReason::BelowUniversalSeparatingEnergyLowerBound {
+                        remaining_energy_mj: world_a.energy_mj,
+                        universal_energy_lower_bound_mj: lb_any,
+                    },
+                });
             }
             None
         }
     }
 }
 
-/// Host cache-key validator (Use 1a): admits `merged_key` ONLY when no separating witness
-/// exists under the target `ExperimentFamily`; rejects unsafe merged keys with an explicit witness.
+/// Runs a single legal candidate action strategy on cloned `(world_a, world_b)` up to `max_steps`,
+/// strictly enforcing `family.permits_action(&act)` on every step.
+fn search_candidate_strategy(
+    world_a: &MillWorld,
+    world_b: &MillWorld,
+    family: ExperimentFamily,
+    merged_key: u64,
+    h_a_digest: u64,
+    h_b_digest: u64,
+    max_steps: usize,
+    mut next_action: impl FnMut(usize, &MillWorld, &MillWorld) -> Option<MillAction>,
+) -> Option<(SeparatingWitness, i32)> {
+    let mut wa = world_a.clone();
+    let mut wb = world_b.clone();
+    let mut actions = Vec::new();
+    let mut total_energy_spent = 0i32;
+
+    for step_idx in 0..max_steps {
+        let Some(act) = next_action(step_idx, &wa, &wb) else {
+            break;
+        };
+        if !family.permits_action(&act) {
+            break;
+        }
+        let oa = wa.step(&act);
+        let ob = wb.step(&act);
+        total_energy_spent += oa.energy_spent_mj.max(ob.energy_spent_mj);
+        actions.push(act);
+        let ba = oa.to_bytes();
+        let bb = ob.to_bytes();
+        if ba != bb {
+            return Some((
+                SeparatingWitness {
+                    family,
+                    merged_key,
+                    h_a_digest,
+                    h_b_digest,
+                    shortest_separating_actions: actions,
+                    first_obs_divergence_step: step_idx + 1,
+                    first_obs_a_digest: fnv1a64(&ba),
+                    first_obs_b_digest: fnv1a64(&bb),
+                    decision_consequence: evaluate_decision_consequence(world_a, world_b),
+                },
+                total_energy_spent,
+            ));
+        }
+        if !oa.action_executed && !ob.action_executed {
+            break;
+        }
+    }
+    None
+}
+
+/// Three-valued host/evaluator equivalence checker:
+///   1. Searches ALL legal separating strategies permitted by `family` (passive checks, upstream
+///      headpond inspection when permitted, AND reversible `ToggleActuator(0/1)` experiments +
+///      downstream observation when actuation is permitted!), returning the shortest/cheapest
+///      legal `SeparatingWitness` if any separates `(world_a, world_b)`.
+///   2. Only if no witness is found, checks strict mathematical preconditions for
+///      `ProvenEquivalentForBoundedDomain` over `horizon_ticks`.
+///   3. Otherwise returns `NoWitnessFoundWithinSearch` (`Unknown`), on which host caches MUST
+///      FAIL CLOSED!
+pub fn evaluate_equivalence(
+    world_a: &MillWorld,
+    world_b: &MillWorld,
+    family: ExperimentFamily,
+    merged_key: u64,
+    horizon_ticks: u32,
+    max_search_steps: usize,
+) -> EquivalenceVerdict {
+    let h_a_digest = fnv1a64(&world_a.to_checkpoint_bytes());
+    let h_b_digest = fnv1a64(&world_b.to_checkpoint_bytes());
+    let step_cap = max_search_steps.min(horizon_ticks as usize);
+
+    let mut searched_paths = 0usize;
+    let mut best: Option<(SeparatingWitness, i32)> = None;
+    let mut consider = |cand: Option<(SeparatingWitness, i32)>| {
+        if let Some((w, energy)) = cand {
+            let replace = match &best {
+                None => true,
+                Some((bw, b_energy)) => {
+                    (w.shortest_separating_actions.len(), energy)
+                        < (bw.shortest_separating_actions.len(), *b_energy)
+                }
+            };
+            if replace {
+                best = Some((w, energy));
+            }
+        }
+    };
+
+    // Strategy 1: Passive non-upstream inspection sweep (permitted by all families).
+    searched_paths += 1;
+    let passive_plan = [
+        MillAction::Rest,
+        MillAction::InspectLocal,
+        MillAction::StepToward(StationId::ActuatorSlot0),
+        MillAction::InspectLocal,
+        MillAction::StepToward(StationId::DistractorChime),
+        MillAction::InspectLocal,
+        MillAction::StepToward(StationId::WaveScrollShelf),
+        MillAction::ReadScroll,
+    ];
+    consider(search_candidate_strategy(
+        world_a,
+        world_b,
+        family,
+        merged_key,
+        h_a_digest,
+        h_b_digest,
+        step_cap,
+        |idx, _wa, _wb| passive_plan.get(idx).cloned(),
+    ));
+
+    // Strategy 2: Upstream headpond inspection (when upstream travel is permitted by `family`).
+    if family.permits_upstream_inspection() {
+        searched_paths += 1;
+        let mut inspected_upstream = false;
+        consider(search_candidate_strategy(
+            world_a,
+            world_b,
+            family,
+            merged_key,
+            h_a_digest,
+            h_b_digest,
+            step_cap,
+            |_idx, wa, wb| {
+                if inspected_upstream {
+                    return None;
+                }
+                if wa.has_upstream_los() && wb.has_upstream_los() {
+                    inspected_upstream = true;
+                    Some(MillAction::InspectLocal)
+                } else {
+                    Some(MillAction::StepToward(StationId::UpstreamHeadpond))
+                }
+            },
+        ));
+    }
+
+    // Strategies 3 & 4: Legal reversible actuation experiments (`ToggleActuator(0)` & `ToggleActuator(1)`)
+    // followed by downstream mill observation if not already within `near_mill <= 4500 mm`.
+    if family.permits_actuation() {
+        for slot in [0u8, 1u8] {
+            searched_paths += 1;
+            let st = if slot == 0 {
+                StationId::ActuatorSlot0
+            } else {
+                StationId::ActuatorSlot1
+            };
+            let mut toggled = false;
+            let mut post_checked = false;
+            consider(search_candidate_strategy(
+                world_a,
+                world_b,
+                family,
+                merged_key,
+                h_a_digest,
+                h_b_digest,
+                step_cap,
+                |_idx, wa, _wb| {
+                    let act_pos = wa.layout.stations[st as usize];
+                    let mill_pos = wa.layout.stations[StationId::MillRace as usize];
+                    if !toggled {
+                        if wa.pos_mm.manhattan(act_pos) <= 500 {
+                            toggled = true;
+                            Some(MillAction::ToggleActuator(slot))
+                        } else {
+                            Some(MillAction::StepToward(st))
+                        }
+                    } else if wa.pos_mm.manhattan(mill_pos) > 4_500 {
+                        Some(MillAction::StepToward(StationId::MillRace))
+                    } else if !post_checked {
+                        post_checked = true;
+                        Some(MillAction::InspectLocal)
+                    } else {
+                        None
+                    }
+                },
+            ));
+        }
+    }
+
+    if let Some((witness, _energy)) = best {
+        return EquivalenceVerdict::Separated(witness);
+    }
+
+    if let Some(proof) =
+        prove_bounded_domain_equivalence(world_a, world_b, family, merged_key, horizon_ticks)
+    {
+        EquivalenceVerdict::ProvenEquivalentForBoundedDomain(proof)
+    } else {
+        EquivalenceVerdict::NoWitnessFoundWithinSearch {
+            family,
+            merged_key,
+            searched_paths,
+            max_search_steps,
+        }
+    }
+}
+
+/// Host/evaluator-only witness finder: convenience wrapper over `evaluate_equivalence` returning
+/// `Some(witness)` iff a separating witness was found.
+///
+/// IMPORTANT: `None` means "no witness found within search" and MUST NEVER be treated as a proof
+/// of equivalence — use `evaluate_equivalence` or `HostCacheKeyPolicy::validate_cache_key` for
+/// fail-closed soundness!
+pub fn find_separating_witness(
+    world_a: &MillWorld,
+    world_b: &MillWorld,
+    family: ExperimentFamily,
+    merged_key: u64,
+) -> Option<SeparatingWitness> {
+    match evaluate_equivalence(
+        world_a,
+        world_b,
+        family,
+        merged_key,
+        DEFAULT_EQUIVALENCE_HORIZON_TICKS,
+        DEFAULT_WITNESS_SEARCH_STEPS,
+    ) {
+        EquivalenceVerdict::Separated(w) => Some(w),
+        EquivalenceVerdict::ProvenEquivalentForBoundedDomain(_)
+        | EquivalenceVerdict::NoWitnessFoundWithinSearch { .. } => None,
+    }
+}
+
+/// Host cache-key validator (Use 1a): FAILS CLOSED on BOTH concrete `SeparatingWitness` AND
+/// `NoWitnessFoundWithinSearch` (`Unknown`)! Admits `merged_key` ONLY when
+/// `EquivalenceVerdict::ProvenEquivalentForBoundedDomain` is established.
 pub struct HostCacheKeyPolicy;
 
 impl HostCacheKeyPolicy {
@@ -1341,45 +1865,120 @@ impl HostCacheKeyPolicy {
         world_b: &MillWorld,
         family: ExperimentFamily,
         merged_key: u64,
-    ) -> Result<(), SeparatingWitness> {
-        match find_separating_witness(world_a, world_b, family, merged_key) {
-            None => Ok(()),
-            Some(witness) => Err(witness),
+    ) -> Result<BoundedEquivalenceProof, CacheRejection> {
+        Self::validate_cache_key_bounded(
+            world_a,
+            world_b,
+            family,
+            merged_key,
+            DEFAULT_EQUIVALENCE_HORIZON_TICKS,
+            DEFAULT_WITNESS_SEARCH_STEPS,
+        )
+    }
+
+    pub fn validate_cache_key_bounded(
+        world_a: &MillWorld,
+        world_b: &MillWorld,
+        family: ExperimentFamily,
+        merged_key: u64,
+        horizon_ticks: u32,
+        max_search_steps: usize,
+    ) -> Result<BoundedEquivalenceProof, CacheRejection> {
+        let verdict = evaluate_equivalence(
+            world_a,
+            world_b,
+            family,
+            merged_key,
+            horizon_ticks,
+            max_search_steps,
+        );
+        Self::admit_from_verdict(verdict)
+    }
+
+    pub fn admit_from_verdict(
+        verdict: EquivalenceVerdict,
+    ) -> Result<BoundedEquivalenceProof, CacheRejection> {
+        match verdict {
+            EquivalenceVerdict::ProvenEquivalentForBoundedDomain(proof) => Ok(proof),
+            EquivalenceVerdict::Separated(witness) => Err(CacheRejection::Separated(witness)),
+            EquivalenceVerdict::NoWitnessFoundWithinSearch {
+                family,
+                merged_key,
+                searched_paths,
+                max_search_steps,
+            } => Err(CacheRejection::UnknownMustFailClosed {
+                family,
+                merged_key,
+                searched_paths,
+                max_search_steps,
+            }),
         }
     }
 }
 
-/// Calibrated actor decision contract (Use 1b): using ONLY permitted budget & reachability
-/// (never reading hidden cause!), decides whether to physically walk toward the upstream probe
-/// or emit explicit `CalibratedUncertainty` when no legal separating probe fits within budget
-/// (or when upstream probing is shuttered/uninformative).
+/// Calibrated actor decision contract (Use 1b): using ONLY permitted budget, observable geometry,
+/// and action-family rules (NEVER reading hidden cause or mechanism mapping!), decides whether to:
+///   1. Step toward `UpstreamHeadpond` when upstream inspection is unshuttered and affordable;
+///   2. Otherwise, when `actuation_permitted == true` and a legal reversible actuator experiment
+///      fits within `remaining_energy_mj`, pursue the reversible toggle experiment (NEVER forcing
+///      false abstention when a paid reversible intervention can still teach the actor!);
+///   3. Emit explicit `CalibratedUncertainty` ONLY when actuation is excluded (passive-only family
+///      with shuttered upstream or insufficient probe energy) OR `remaining_energy_mj` is strictly
+///      below EVERY legal separating experiment (`min(effective_upstream_cost, toggle_cost)`).
 pub fn calibrated_actor_probe_decision(
     layout: &MillLayout,
     current_pos: Vec2Mm,
     remaining_energy_mj: i32,
     upstream_info_available: bool,
+    actuation_permitted: bool,
 ) -> ActorEpistemicDecision {
-    let min_cost = min_upstream_probe_cost_mj(layout, current_pos);
-    if !upstream_info_available || remaining_energy_mj < min_cost {
-        ActorEpistemicDecision::CalibratedUncertainty {
-            remaining_energy_mj,
-            min_probe_cost_mj: min_cost,
-            upstream_info_available,
+    let upstream_cost = min_upstream_probe_cost_mj(layout, current_pos);
+    if upstream_info_available && remaining_energy_mj >= upstream_cost {
+        return ActorEpistemicDecision::Act(MillAction::StepToward(StationId::UpstreamHeadpond));
+    }
+    if actuation_permitted {
+        let (toggle_slot, toggle_station, toggle_cost) =
+            min_any_reversible_toggle_probe_cost_mj(layout, current_pos);
+        if remaining_energy_mj >= toggle_cost {
+            let act_pos = layout.stations[toggle_station as usize];
+            if current_pos.manhattan(act_pos) <= 500 {
+                return ActorEpistemicDecision::Act(MillAction::ToggleActuator(toggle_slot));
+            }
+            return ActorEpistemicDecision::Act(MillAction::StepToward(toggle_station));
         }
-    } else {
-        ActorEpistemicDecision::Act(MillAction::StepToward(StationId::UpstreamHeadpond))
+        let min_legal = if upstream_info_available {
+            upstream_cost.min(toggle_cost)
+        } else {
+            toggle_cost
+        };
+        return ActorEpistemicDecision::CalibratedUncertainty {
+            remaining_energy_mj,
+            min_experiment_cost_mj: min_legal,
+            upstream_info_available,
+            actuation_permitted: true,
+        };
+    }
+    ActorEpistemicDecision::CalibratedUncertainty {
+        remaining_energy_mj,
+        min_experiment_cost_mj: upstream_cost,
+        upstream_info_available,
+        actuation_permitted: false,
     }
 }
 
-/// Artifact / `WaveScroll` sufficiency audit (Use 1c): checks whether two physical `WaveScroll`
-/// records left on `WaveScrollShelf` separate fresh cold-started successors (zero inherited mind!)
-/// via legal `ReadScroll`. If the scroll collapsed/erased the distinction (`obs_a == obs_b`),
-/// rejects the artifact with the live `SeparatingWitness` proving downstream consequences still differ.
-pub fn audit_scroll_sufficiency(
+/// Artifact / `WaveScroll` byte-distinction audit (Use 1c): checks whether two physical
+/// `WaveScroll` records left on `WaveScrollShelf` yield distinct `PermittedObservation` bytes
+/// when read by fresh cold-started successors (`ReadScroll`).
+///
+/// Returns `Ok(ScrollByteDistinction)` with `NotYetDemonstratedInHostAudit` to explicitly separate
+/// physical byte/observation distinction from end-to-end `DemonstratedSuccessorCompetence` under
+/// changed conditions (which stays open until M2). If the scroll collapsed or erased the
+/// distinction (`obs_a == obs_b`), rejects it with a live `SeparatingWitness`.
+pub fn audit_scroll_byte_distinction(
     pair_seed: u64,
     scroll_for_gate_cause: [u8; MILL_SCROLL_BYTES],
     scroll_for_supply_cause: [u8; MILL_SCROLL_BYTES],
-) -> Result<(u64, u64), SeparatingWitness> {
+) -> Result<ScrollByteDistinction, SeparatingWitness> {
     let pair = MatchedAmbiguityPair::from_seed(pair_seed);
     let mut succ_a = pair.gate_restricted.clone();
     let mut succ_b = pair.supply_low.clone();
@@ -1391,8 +1990,16 @@ pub fn audit_scroll_sufficiency(
     assert!(succ_b.step(&MillAction::InscribeScroll(scroll_for_supply_cause)).action_executed);
 
     // Fresh cold-started successors start at MillRace, walk to WaveScrollShelf, and call ReadScroll.
-    let mut fresh_a = MillWorld::new(pair.gate_restricted.layout().clone(), HiddenHydraulicCause::RestrictedInletGate, true);
-    let mut fresh_b = MillWorld::new(pair.supply_low.layout().clone(), HiddenHydraulicCause::LowUpstreamSupply, true);
+    let mut fresh_a = MillWorld::new(
+        pair.gate_restricted.layout().clone(),
+        HiddenHydraulicCause::RestrictedInletGate,
+        true,
+    );
+    let mut fresh_b = MillWorld::new(
+        pair.supply_low.layout().clone(),
+        HiddenHydraulicCause::LowUpstreamSupply,
+        true,
+    );
     fresh_a.scroll_bytes = succ_a.scroll_bytes;
     fresh_b.scroll_bytes = succ_b.scroll_bytes;
 
@@ -1407,7 +2014,11 @@ pub fn audit_scroll_sufficiency(
     let key_a = fnv1a64(&ba);
     let key_b = fnv1a64(&bb);
     if ba != bb {
-        Ok((key_a, key_b))
+        Ok(ScrollByteDistinction {
+            scroll_obs_key_a: key_a,
+            scroll_obs_key_b: key_b,
+            successor_competence: SuccessorCompetenceStatus::NotYetDemonstratedInHostAudit,
+        })
     } else {
         // Collapsed/erased scroll merged both histories under `key_a`: produce live separating witness!
         let witness = find_separating_witness(
