@@ -41,9 +41,9 @@ pub use evoi_mill::{
     encode_diagnostic_procedure_scroll, encode_old_answer_only_scroll, encode_scrambled_scroll,
     estimate_walk_energy_mj, max_action_value_q8, mill_obs_to_sensory_packet,
     run_fresh_zero_mind_successor, run_mill_epistemic_episode, summarize_successor_competence,
-    walk_env, CandidateProbe, DecodedScroll, EpistemicPolicyKind, LearnedMillWorldModel,
+    walk_env, AlgorithmicMillCalibration, CandidateProbe, DecodedScroll, EpistemicPolicyKind,
     MillActorEnv, MillPolicyEpisodeReport, PermittedSiteMap, SiteActionPermissions,
-    SuccessorVisitReport, WaveScrollCondition,
+    SuccessorVisitReport, WaveScrollCondition, MILL_BASELINE_CLASSIFICATION,
 };
 pub use grounding_world::{
     grid_to_sensory_packet, puzzle_demo_packets, sample_spatial_puzzle, sample_sprite_grid,

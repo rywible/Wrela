@@ -10,13 +10,17 @@
 //!      **Stone-Wall Occluded** controls over live HTTP!
 //!
 //! 2. **Part 2 — "The Second Visit to the Mill" M2 (`mill_ambiguity` + `evoi_mill`)**:
+//!    - **HONEST CLASSIFICATION (Rule #214)**: Temporary actor-side algorithmic Bayesian EVOI
+//!      baseline (NOT neural policy learning inside `AgentMindV2`), quarantined pending graduation
+//!      into checked `.Wrela` mill physics + neural `AgentMindV2` / `mind_gpu`.
 //!    - Strictly inside `PermittedObservation -> MillAction` (ZERO access to hidden causes,
 //!      `actuator_mechanisms`, `SeparatingWitness`, or `MaterialOutcome`!).
-//!    - **EVOI vs Max-Surprise Curiosity vs Random Probes** under equal tight mJ budgets with the
-//!      high-entropy zero-MI `DistractorChime`.
-//!    - **Shuttered-Upstream + Reversible Actuation** (EVOI pivots to legal reversible toggle —
-//!      never falsely abstains!) vs **Passive-Only / Low-Budget Calibrated Uncertainty** refusals.
-//!    - **Zero-Inherited-Mind Fresh Successor `WaveScroll` Transfer (`DemonstratedSuccessorCompetence`)**
+//!    - **EVOI vs Max-Surprise Curiosity vs Un-Crippled Random Probes** under equal tight mJ
+//!      budgets with identical observation/belief updates and zero asymmetric energy surcharges.
+//!    - **Shuttered-Upstream + Reversible Actuation** (out-of-band prototype detection, ZERO
+//!      hardcoded sensor constants; EVOI pivots to legal reversible toggle — never falsely abstains!)
+//!      vs **Passive-Only / Low-Budget Calibrated Uncertainty** refusals.
+//!    - **Zero-Inherited-State Fresh Successor `WaveScroll` Transfer (`DemonstratedSuccessorCompetence`)**
 //!      under a **Changed Mechanism** where repeating Visit 1's old answer FAILS:
 //!      `(a) DiagnosticProcedure` vs `(b) OldAnswerOnly` vs `(c) ScrambledRecord` + tamper-checked
 //!      cold-restore (`to_checkpoint_bytes` / `from_checkpoint_bytes`) persistence!
@@ -35,9 +39,9 @@ use wrela_host::mill_ambiguity::{
 use wrela_host::real_mind::{
     encode_diagnostic_procedure_scroll, encode_old_answer_only_scroll, encode_scrambled_scroll,
     estimate_walk_energy_mj, run_fresh_zero_mind_successor, run_mill_epistemic_episode,
-    summarize_successor_competence, walk_env, BlanketEnforcedResident, EpistemicPolicyKind,
-    LearnedMillWorldModel, MillActorEnv, MindConfig, PermittedSiteMap, RealMindDialogueResident,
-    SiteActionPermissions, WaveScrollCondition,
+    summarize_successor_competence, walk_env, AlgorithmicMillCalibration, EpistemicPolicyKind,
+    MillActorEnv, PermittedSiteMap, RealMindDialogueResident, SiteActionPermissions,
+    WaveScrollCondition, MILL_BASELINE_CLASSIFICATION,
 };
 use wrela_web::dialogue_server::{
     AcousticArrivalDto, ApiError, DialogueSessionBackend, DialogueSessionServer, EnergyLedgerDto,
@@ -803,11 +807,10 @@ fn live_http_3m_real_mind_dialogue_heldout_compositions_vs_controls() {
 
 #[test]
 fn mill_evoi_beats_curiosity_and_random_under_equal_budget_with_distractor_chime() {
-    let mut mind = BlanketEnforcedResident::new(7, MindConfig::default_verified(0xE701_0001), 100_000_000);
-
     // Equal tight physical energy budget (`90 mJ`): enough for EVOI to probe UpstreamHeadpond +
     // walk to the matching actuator slot + toggle + observe MillRace, whereas getting distracted by
-    // the high-entropy zero-MI DistractorChime exhausts the budget!
+    // the high-entropy zero-MI DistractorChime or randomly toggling wrong actuators wastes mJ!
+    // All 3 policies share identical observation/belief updates and identical physical action costs.
     const EQUAL_BUDGET_MJ: i32 = 90;
     const NUM_SEEDS: u64 = 24; // 24 paired seeds = 48 balanced worlds!
 
@@ -830,13 +833,12 @@ fn mill_evoi_beats_curiosity_and_random_under_equal_budget_with_distractor_chime
 
     for s in 0..NUM_SEEDS {
         let pair_seed = 2000 + s;
-        // 1. Calibrate pure-integer operational model strictly via embodied PermittedObservation
-        //    on a separate training instance of the mill layout (ZERO privileged reads!).
+        // 1. Calibrate temporary actor-side algorithmic baseline strictly via embodied
+        //    PermittedObservation on a separate training pair (ZERO privileged reads!).
         let mut cal_pair = MatchedAmbiguityPair::from_seed(pair_seed);
-        let model = LearnedMillWorldModel::calibrate_from_embodied_pair(
+        let model = AlgorithmicMillCalibration::calibrate_from_embodied_pair(
             &mut cal_pair.gate_restricted,
             &mut cal_pair.supply_low,
-            &mut mind,
         );
 
         // 2. Evaluate all 3 policies on BOTH balanced branches under strictly EQUAL budget!
@@ -861,10 +863,10 @@ fn mill_evoi_beats_curiosity_and_random_under_equal_budget_with_distractor_chime
                         &mut env,
                         pol,
                         &model,
-                        &mut mind,
                         pair_seed * 13 + branch_idx as u64,
                     )
                 };
+                assert_eq!(rep.harness_classification, MILL_BASELINE_CLASSIFICATION);
                 // Run 10 post-episode hydraulic ticks to measure actual downstream material flour!
                 for _ in 0..10 {
                     let _ = world.step(&MillAction::Rest);
@@ -894,14 +896,14 @@ fn mill_evoi_beats_curiosity_and_random_under_equal_budget_with_distractor_chime
         }
     }
 
-    println!("\n=== M2 PART 2A: MILL EVOI VS MAX-SURPRISE CURIOSITY VS RANDOM (EQUAL {EQUAL_BUDGET_MJ} mJ BUDGET, 48 WORLDS) ===");
+    println!("\n=== M2 PART 2A [TEMPORARY ALGORITHMIC ACTOR BASELINE — NOT NEURAL MIND]: MILL EVOI VS CURIOSITY VS UN-CRIPPLED RANDOM (EQUAL {EQUAL_BUDGET_MJ} mJ, 48 WORLDS) ===");
     for (name, a) in [
-        ("EVOI (Decision-Value)", &agg_evoi),
+        ("EVOI (Algo Baseline)", &agg_evoi),
         ("Max-Surprise Curiosity", &agg_cur),
-        ("Random Probe", &agg_rnd),
+        ("Random Probe (Un-crippled)", &agg_rnd),
     ] {
         println!(
-            "  {name:24}: repaired={}/{} ({:.1}%) | failed={} | refused={} | chime_visits={}/{} | upstream={}/{} | wrong_toggles={} | avg_energy={:.1} mJ | avg_flour={:.1} g",
+            "  {name:26}: repaired={}/{} ({:.1}%) | failed={} | refused={} | chime_visits={}/{} | upstream={}/{} | wrong_toggles={} | avg_energy={:.1} mJ | avg_flour={:.1} g",
             a.repaired,
             a.trials,
             (a.repaired as f64 * 100.0) / (a.trials as f64),
@@ -917,7 +919,7 @@ fn mill_evoi_beats_curiosity_and_random_under_equal_budget_with_distractor_chime
         );
     }
 
-    // STRICT UNGAMEABLE ASSERTIONS:
+    // STRICT UNGAMEABLE ASSERTIONS (honest un-crippled comparison):
     assert_eq!(agg_evoi.chime_visits, 0, "EVOI must NEVER waste mJ on zero-MI DistractorChime!");
     assert_eq!(agg_evoi.repaired, agg_evoi.trials, "EVOI should repair all 48/48 unshuttered mills!");
     assert_eq!(agg_evoi.wrong_toggles, 0, "EVOI should incur 0 wrong actuator toggles!");
@@ -934,10 +936,12 @@ fn mill_evoi_beats_curiosity_and_random_under_equal_budget_with_distractor_chime
         agg_cur.repaired
     );
     assert!(
-        agg_evoi.repaired >= agg_rnd.repaired + 12,
-        "EVOI must decisively beat Random Probe on repairs: evoi={} rnd={}",
+        agg_evoi.repaired > agg_rnd.repaired && agg_rnd.wrong_toggles >= 10 && agg_rnd.chime_visits >= 10,
+        "EVOI must strictly beat un-crippled Random Probe on repairs with zero wrong toggles & zero chime visits: evoi={} rnd={} rnd_wrong={} rnd_chime={}",
         agg_evoi.repaired,
-        agg_rnd.repaired
+        agg_rnd.repaired,
+        agg_rnd.wrong_toggles,
+        agg_rnd.chime_visits
     );
     assert!(
         agg_evoi.total_flour_g > agg_cur.total_flour_g && agg_evoi.total_flour_g > agg_rnd.total_flour_g,
@@ -947,11 +951,11 @@ fn mill_evoi_beats_curiosity_and_random_under_equal_budget_with_distractor_chime
 
 // ============================================================================
 // PART 2B: Shuttered-Actuation Pivot + Calibrated Uncertainty Refusal Controls
+//          (Temporary Actor-Side Algorithmic Baseline — Rule #214)
 // ============================================================================
 
 #[test]
 fn mill_shuttered_actuation_and_calibrated_uncertainty_refusals() {
-    let mut mind = BlanketEnforcedResident::new(8, MindConfig::default_verified(0xE701_0002), 100_000_000);
     const NUM_SEEDS: u64 = 16; // 32 worlds per condition
 
     let mut shuttered_act_repaired = 0u32;
@@ -966,10 +970,9 @@ fn mill_shuttered_actuation_and_calibrated_uncertainty_refusals() {
     for s in 0..NUM_SEEDS {
         let seed = 4000 + s;
         let mut cal = MatchedAmbiguityPair::from_seed(seed);
-        let model = LearnedMillWorldModel::calibrate_from_embodied_pair(
+        let model = AlgorithmicMillCalibration::calibrate_from_embodied_pair(
             &mut cal.gate_restricted,
             &mut cal.supply_low,
-            &mut mind,
         );
         let layout = MillLayout::from_seed(seed);
 
@@ -978,13 +981,15 @@ fn mill_shuttered_actuation_and_calibrated_uncertainty_refusals() {
             HiddenHydraulicCause::LowUpstreamSupply,
         ] {
             // 1. Shuttered upstream + FULL permissions (reversible actuation IS allowed!):
-            //    EVOI inspects shuttered pond, realizes pond is flat/uninformative, and pivots
-            //    immediately to legal reversible ToggleActuator -> repairs 32/32 (0 false refusals!).
+            //    EVOI inspects shuttered pond, detects out-of-band reading against calibrated
+            //    optical prototypes (zero hardcoded magic values!), and pivots immediately to
+            //    legal reversible ToggleActuator -> repairs 32/32 (0 false refusals!).
             let mut w_shut_act = MillWorld::with_initial_energy(layout.clone(), cause, false, 400);
             let rep_sa = {
                 let mut env = MillActorEnv::new(&mut w_shut_act, SiteActionPermissions::FULL);
-                run_mill_epistemic_episode(&mut env, EpistemicPolicyKind::Evoi, &model, &mut mind, seed)
+                run_mill_epistemic_episode(&mut env, EpistemicPolicyKind::Evoi, &model, seed)
             };
+            assert_eq!(rep_sa.harness_classification, MILL_BASELINE_CLASSIFICATION);
             let out_sa = w_shut_act.material_outcome();
             assert_eq!(out_sa.water_drift_quanta, 0);
             assert_eq!(out_sa.energy_drift_mj, 0);
@@ -1003,8 +1008,9 @@ fn mill_shuttered_actuation_and_calibrated_uncertainty_refusals() {
             let mut w_pass = MillWorld::with_initial_energy(layout.clone(), cause, false, 400);
             let rep_p = {
                 let mut env = MillActorEnv::new(&mut w_pass, SiteActionPermissions::PASSIVE_ONLY);
-                run_mill_epistemic_episode(&mut env, EpistemicPolicyKind::Evoi, &model, &mut mind, seed)
+                run_mill_epistemic_episode(&mut env, EpistemicPolicyKind::Evoi, &model, seed)
             };
+            assert_eq!(rep_p.harness_classification, MILL_BASELINE_CLASSIFICATION);
             let out_p = w_pass.material_outcome();
             assert_eq!(out_p.water_drift_quanta, 0);
             assert_eq!(out_p.energy_drift_mj, 0);
@@ -1038,8 +1044,9 @@ fn mill_shuttered_actuation_and_calibrated_uncertainty_refusals() {
             let mut w_low = MillWorld::with_initial_energy(layout.clone(), cause, true, tight_budget);
             let rep_l = {
                 let mut env = MillActorEnv::new(&mut w_low, SiteActionPermissions::FULL);
-                run_mill_epistemic_episode(&mut env, EpistemicPolicyKind::Evoi, &model, &mut mind, seed)
+                run_mill_epistemic_episode(&mut env, EpistemicPolicyKind::Evoi, &model, seed)
             };
+            assert_eq!(rep_l.harness_classification, MILL_BASELINE_CLASSIFICATION);
             let out_l = w_low.material_outcome();
             assert_eq!(out_l.water_drift_quanta, 0);
             assert_eq!(out_l.energy_drift_mj, 0);
@@ -1055,7 +1062,7 @@ fn mill_shuttered_actuation_and_calibrated_uncertainty_refusals() {
     }
 
     let total = (NUM_SEEDS * 2) as u32;
-    println!("\n=== M2 PART 2B: SHUTTERED ACTUATION PIVOT & CALIBRATED UNCERTAINTY REFUSALS ({total} WORLDS/COND) ===");
+    println!("\n=== M2 PART 2B [TEMPORARY ALGORITHMIC ACTOR BASELINE — NOT NEURAL MIND]: SHUTTERED ACTUATION PIVOT & CALIBRATED UNCERTAINTY REFUSALS ({total} WORLDS/COND) ===");
     println!("  Shuttered + Actuation Permitted: repaired={shuttered_act_repaired}/{total} | used_rev_toggle={shuttered_act_toggled}/{total} | false_refusals={shuttered_act_refused}/{total}");
     println!("  Shuttered + Passive-Only:        calibrated_refusals={passive_shuttered_refused}/{total} | illegal_toggles={passive_shuttered_wrong_act}/{total}");
     println!("  Tight Unaffordable Budget (<min): calibrated_refusals={low_budget_refused}/{total}");
@@ -1071,12 +1078,11 @@ fn mill_shuttered_actuation_and_calibrated_uncertainty_refusals() {
 // ============================================================================
 // PART 2C: Physical WaveScroll Diagnostic Procedure vs Old Answer vs Scrambled
 //          under Changed Mechanism (`DemonstratedSuccessorCompetence`) + Cold-Restore!
+//          (Temporary Actor-Side Algorithmic Baseline — Rule #214)
 // ============================================================================
 
 #[test]
 fn mill_wavescroll_diagnostic_procedure_vs_old_answer_vs_scrambled_under_changed_mechanism_and_cold_restore() {
-    let mut pred_mind =
-        BlanketEnforcedResident::new(9, MindConfig::default_verified(0xE701_0003), 100_000_000);
     const NUM_TRIALS: u64 = 24;
 
     let mut proc_repaired = 0u32;
@@ -1105,10 +1111,9 @@ fn mill_wavescroll_diagnostic_procedure_vs_old_answer_vs_scrambled_under_changed
         };
 
         let mut cal = MatchedAmbiguityPair::from_seed(seed);
-        let model = LearnedMillWorldModel::calibrate_from_embodied_pair(
+        let model = AlgorithmicMillCalibration::calibrate_from_embodied_pair(
             &mut cal.gate_restricted,
             &mut cal.supply_low,
-            &mut pred_mind,
         );
         let layout = MillLayout::from_seed(seed);
 
@@ -1118,8 +1123,9 @@ fn mill_wavescroll_diagnostic_procedure_vs_old_answer_vs_scrambled_under_changed
         let mut w_v1 = MillWorld::new(layout.clone(), cause_visit1, true);
         let rep_v1 = {
             let mut env = MillActorEnv::new(&mut w_v1, SiteActionPermissions::FULL);
-            run_mill_epistemic_episode(&mut env, EpistemicPolicyKind::Evoi, &model, &mut pred_mind, seed)
+            run_mill_epistemic_episode(&mut env, EpistemicPolicyKind::Evoi, &model, seed)
         };
+        assert_eq!(rep_v1.harness_classification, MILL_BASELINE_CLASSIFICATION);
         assert!(w_v1.material_outcome().cause_resolved);
         let visit1_slot = rep_v1.chosen_repair_slot.expect("Visit 1 must choose repair slot");
 
@@ -1144,11 +1150,12 @@ fn mill_wavescroll_diagnostic_procedure_vs_old_answer_vs_scrambled_under_changed
                 assert!(ins.action_executed);
                 let _ = walk_env(&mut env_setup, StationId::MillRace, 16);
             }
-            // Brand-new zero-inherited-mind fresh successor (distinct fresh seed, ZERO inherited state!)
+            // Brand-new zero-inherited-state fresh algorithmic successor (ZERO inherited state!)
             let succ_rep = {
                 let mut env = MillActorEnv::new(&mut w_v2, SiteActionPermissions::FULL);
-                run_fresh_zero_mind_successor(&mut env, cond, 0xF8E5_0000 + seed * 7 + cond as u64)
+                run_fresh_zero_mind_successor(&mut env, cond)
             };
+            assert_eq!(succ_rep.harness_classification, MILL_BASELINE_CLASSIFICATION);
             assert!(succ_rep.scroll_read_valid);
 
             // Cold-restore tamper-checked checkpoint round-trip + 10-tick physical continuation!
@@ -1204,7 +1211,7 @@ fn mill_wavescroll_diagnostic_procedure_vs_old_answer_vs_scrambled_under_changed
     }
 
     let competence = summarize_successor_competence(NUM_TRIALS as u32, proc_repaired);
-    println!("\n=== M2 PART 2C: ZERO-INHERITED-MIND WAVESCR0LL TRANSFER UNDER CHANGED MECHANISM ({NUM_TRIALS} TRIALS) ===");
+    println!("\n=== M2 PART 2C [TEMPORARY ALGORITHMIC ACTOR BASELINE — NOT NEURAL MIND]: ZERO-INHERITED-STATE WAVESCR0LL TRANSFER UNDER CHANGED MECHANISM ({NUM_TRIALS} TRIALS) ===");
     println!(
         "  (a) Diagnostic Procedure Scroll: repaired={proc_repaired}/{NUM_TRIALS} (100% cold-restore={proc_cold_restore_ok}/{NUM_TRIALS}) | avg_flour={:.1} g | status={competence:?}",
         proc_flour_sum as f64 / (NUM_TRIALS as f64)
