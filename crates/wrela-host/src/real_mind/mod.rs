@@ -20,13 +20,14 @@ pub mod eprop_bptt;
 pub mod evoi_mill;
 pub mod grounding_world;
 pub mod neural_mill;
+pub mod spatial_reasoning;
 
 pub use backbone::{
     is_valid_2e8_point, quantize_e8_block, s4_decay_q15, sigmoid_q15, softmax_ce_q12,
-    BackboneTickTrace, DecodeSeqTrace, DetRng, E8QuantizedMatrix, MindAccounting, MindConfig,
-    PureIntBackbone, SpatialGridTrace, GRID_CELLS, GRID_COLORS, GRID_SIDE, MAX_UTT_LEN, MOTOR_DIM,
-    Q12_ONE, Q15_ONE, S4_DECAY_MAX_Q15, SENSORY_FLAT_DIM, SENSORY_GRID_DIM, SENSORY_POINT_DIM,
-    SENSORY_PROPRIO_DIM, SENSORY_RAY_DIM,
+    BackboneTickTrace, DecodeSeqTrace, DetRng, E8Expert, E8QuantizedMatrix, MindAccounting,
+    MindConfig, MoeLayerDispatcher, MoeTop2Result, PureIntBackbone, SpatialGridTrace, GRID_CELLS,
+    GRID_COLORS, GRID_SIDE, MAX_UTT_LEN, MOTOR_DIM, Q12_ONE, Q15_ONE, S4_DECAY_MAX_Q15,
+    SENSORY_FLAT_DIM, SENSORY_GRID_DIM, SENSORY_POINT_DIM, SENSORY_PROPRIO_DIM, SENSORY_RAY_DIM,
 };
 pub use dialogue_adapter::RealMindDialogueResident;
 pub use episodic_memory::{
@@ -34,8 +35,9 @@ pub use episodic_memory::{
 };
 pub use eprop_bptt::{
     energy_mj_from_work, integer_muon_update_i16, online_eprop_spatial_step,
-    online_eprop_utterance_step, run_sleep_bptt_epoch, EPropEligibility, SleepBpttState,
-    SleepEpochReport,
+    online_eprop_spatial_step_with_dispatcher, online_eprop_utterance_step,
+    online_eprop_utterance_step_with_dispatcher, run_sleep_bptt_epoch,
+    run_sleep_bptt_epoch_with_dispatcher, EPropEligibility, SleepBpttState, SleepEpochReport,
 };
 pub use evoi_mill::{
     bayes_update_q12, compute_probe_evoi_q8, decode_physical_scroll,
@@ -63,6 +65,11 @@ pub use neural_mill::{
     NEURAL_MILL_CLASSIFICATION, TOK_HEALTH_LOW_FLOW, TOK_HEALTH_OUT_OF_RANGE, TOK_HEALTH_RESTORED,
     TOK_HYD_REGIME_HIGH, TOK_HYD_REGIME_LOW, TOK_HYD_UNINFORMATIVE, TOK_MI_INVASIVE_ACTUATION,
     TOK_MI_NONINVASIVE, TOK_MI_ZERO, TOK_SLOT_0, TOK_SLOT_1,
+};
+pub use spatial_reasoning::{
+    compositional_demo_packets, eval_compositional_spatial_episode, sample_compositional_puzzle,
+    sample_input_for_task, sample_split_sprite_grid, CompositionalPuzzle,
+    CompositionalSpatialOutcome, CompositionalTask, PrimitiveOp,
 };
 
 /// Strict Markov-blanket sensory input crossing world -> resident.
@@ -165,7 +172,6 @@ pub struct SpatialEpisodeOutcome {
 /// Resident cognitive agent strictly encapsulated behind `BlanketScope`.
 /// Owns zero references to world internals; all I/O flows exclusively through `SensoryPacket`
 /// and `ActuatorPacket`, with physical energy (`mJ`) deducted on every forward/update/sleep step.
-#[derive(Clone, Debug)]
 pub struct BlanketEnforcedResident {
     pub resident_id: u32,
     pub backbone: PureIntBackbone,
@@ -176,6 +182,38 @@ pub struct BlanketEnforcedResident {
     pub total_energy_spent_mj: u64,
     pub awake_ticks: u64,
     pub sleep_epochs: u64,
+    moe_dispatcher: Option<Box<dyn MoeLayerDispatcher>>,
+}
+
+impl Clone for BlanketEnforcedResident {
+    fn clone(&self) -> Self {
+        Self {
+            resident_id: self.resident_id,
+            backbone: self.backbone.clone(),
+            memory: self.memory.clone(),
+            elig: self.elig.clone(),
+            bptt: self.bptt.clone(),
+            energy_budget_mj: self.energy_budget_mj,
+            total_energy_spent_mj: self.total_energy_spent_mj,
+            awake_ticks: self.awake_ticks,
+            sleep_epochs: self.sleep_epochs,
+            // Hardware dispatchers hold per-resident GPU resources and are intentionally not cloned.
+            moe_dispatcher: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for BlanketEnforcedResident {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BlanketEnforcedResident")
+            .field("resident_id", &self.resident_id)
+            .field("energy_budget_mj", &self.energy_budget_mj)
+            .field("total_energy_spent_mj", &self.total_energy_spent_mj)
+            .field("awake_ticks", &self.awake_ticks)
+            .field("sleep_epochs", &self.sleep_epochs)
+            .field("has_moe_dispatcher", &self.moe_dispatcher.is_some())
+            .finish()
+    }
 }
 
 impl BlanketEnforcedResident {
@@ -201,7 +239,30 @@ impl BlanketEnforcedResident {
             total_energy_spent_mj: 0,
             awake_ticks: 0,
             sleep_epochs: 0,
+            moe_dispatcher: None,
         }
+    }
+
+    /// Attach or detach a direct pure-integer `MoeLayerDispatcher` (e.g., `wrela-gpu::mind_gpu`)
+    /// so Top-2 `2*E8` MoE layers execute directly without duplicate CPU matvecs!
+    pub fn set_moe_dispatcher(&mut self, dispatcher: Option<Box<dyn MoeLayerDispatcher>>) {
+        self.moe_dispatcher = dispatcher;
+    }
+
+    pub fn take_moe_dispatcher(&mut self) -> Option<Box<dyn MoeLayerDispatcher>> {
+        self.moe_dispatcher.take()
+    }
+
+    pub fn has_moe_dispatcher(&self) -> bool {
+        self.moe_dispatcher.is_some()
+    }
+
+    pub fn moe_dispatcher(&self) -> Option<&(dyn MoeLayerDispatcher + 'static)> {
+        self.moe_dispatcher.as_deref()
+    }
+
+    pub fn moe_dispatcher_mut(&mut self) -> Option<&mut (dyn MoeLayerDispatcher + 'static)> {
+        self.moe_dispatcher.as_deref_mut()
     }
 
     pub fn accounting(&self) -> MindAccounting {
@@ -228,9 +289,13 @@ impl BlanketEnforcedResident {
         let flat = sensory.flatten_q12();
         let acoustic = sensory.acoustic_slice();
         let memory = &mut self.memory;
-        let trace = self
-            .backbone
-            .forward_tick_with_memory(flat, acoustic, |q| memory.retrieve(q));
+        let dispatcher = self.moe_dispatcher.as_deref_mut();
+        let trace = self.backbone.forward_tick_with_memory_and_dispatcher(
+            flat,
+            acoustic,
+            |q| memory.retrieve(q),
+            dispatcher,
+        );
         self.elig.update_from_trace(&trace);
         let (motor_cmd, m_macs) = self.backbone.predict_motor(&trace.latent_h);
         let mj = energy_mj_from_work(trace.macs + m_macs, 0);
@@ -308,13 +373,14 @@ impl BlanketEnforcedResident {
         let v = self.backbone.cfg.vocab_size;
         let steps = dec.logits_per_step.len().min(target_tokens.len());
         let (mean_loss_q12, token_hits) = if online_lr_q12 > 0 {
-            let (loss, hits, _, ep_mj) = online_eprop_utterance_step(
+            let (loss, hits, _, ep_mj) = online_eprop_utterance_step_with_dispatcher(
                 &mut self.backbone,
                 &mut self.elig,
                 &tr,
                 &dec,
                 target_tokens,
                 online_lr_q12,
+                self.moe_dispatcher.as_deref_mut(),
             );
             self.charge_energy(ep_mj);
             total_mj = total_mj.saturating_add(ep_mj);
@@ -416,13 +482,14 @@ impl BlanketEnforcedResident {
         total_mj = total_mj.saturating_add(g_mj);
 
         let (mean_cell_loss_q12, cell_hits) = if online_lr_q12 > 0 {
-            let (loss, hits, _, ep_mj) = online_eprop_spatial_step(
+            let (loss, hits, _, ep_mj) = online_eprop_spatial_step_with_dispatcher(
                 &mut self.backbone,
                 &mut self.elig,
                 &tr,
                 &gtr,
                 target_grid,
                 online_lr_q12,
+                self.moe_dispatcher.as_deref_mut(),
             );
             self.charge_energy(ep_mj);
             total_mj = total_mj.saturating_add(ep_mj);
@@ -491,13 +558,14 @@ impl BlanketEnforcedResident {
         batch_size: usize,
         max_episodes: usize,
     ) -> SleepEpochReport {
-        let rep = run_sleep_bptt_epoch(
+        let rep = run_sleep_bptt_epoch_with_dispatcher(
             &mut self.backbone,
             &mut self.memory,
             &mut self.bptt,
             lr_q12,
             batch_size,
             max_episodes,
+            self.moe_dispatcher.as_deref_mut(),
         );
         self.charge_energy(rep.energy_mj);
         self.sleep_epochs += 1;
