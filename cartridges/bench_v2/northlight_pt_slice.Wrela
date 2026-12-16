@@ -1010,8 +1010,9 @@ world NorthlightPtSlice {
     };
     let bump_s = if !use_pbr { 0 }
                  else { if is_study_oak { 52 }
-                 else { if is_study_slab || mat_id == 20 { 68 }
-                 else { if is_rock || is_nurse_log { 104 } else { 96 } } } };
+                 else { if is_study_slab { 28 }
+                 else { if mat_id == 20 { 68 }
+                 else { if is_rock || is_nurse_log { 104 } else { 96 } } } } };
     let np = if bump_s > 0 { perturb_normal_pbr_q12(nx0, ny0, nz0, lane8_i32(pbr, 4), lane8_i32(pbr, 5), bump_s) }
              else { pack8_i32(nx0, ny0, nz0, 0, 0, 0, 0, 0) };
     // flags_out: bit 0 = metallic/glass glossy, bit 1 = translucent foliage SSS, bit 2 = wet glossy,
@@ -1090,7 +1091,7 @@ world NorthlightPtSlice {
           let slate_pack = Cinema__study_slate_mortar_v10(
             lane8_i32(pbr, 0), lane8_i32(pbr, 1), lane8_i32(pbr, 2),
             lane8_i32(pbr, 3), lane8_i32(pbr, 6), px, pz);
-          let np = perturb_normal_pbr_q12(nx, ny, nz, lane8_i32(pbr, 4), lane8_i32(pbr, 5), 36);
+          let np = perturb_normal_pbr_q12(nx, ny, nz, lane8_i32(pbr, 4), lane8_i32(pbr, 5), 24);
           pack8_i32(slate_pack,
                     lane8_i32(np, 0), lane8_i32(np, 1), lane8_i32(np, 2), 0, 24, 0, 224)
         } else {
@@ -1315,8 +1316,91 @@ world NorthlightPtSlice {
     pack8_i32(out_r, out_g, out_b, Cinema__pack_norm_q9(nx, ny, nz), 0, 0, 0, 0)
   }
 
+  // Physical Northlight +Z glass-wall window-portal multi-bounce GI sampler (strictly inside Study z < 1040, y < 240).
+  // Samples 4 stratified Sobol points across the floor-to-ceiling Northlight glazing (x[-720..720], y[96..620], z=1056)
+  // with real Bank-1 BVH visibility so the bronze desk legs, stretcher & desk top cast silky dimensional contact shadows!
+  // Returns fiber8 [port_r_q12, port_g_q12, port_b_q12, port_vis_q8, 0, 0, 0, 0].
+  step @snapshot study_window_portal_gi_q12(b_ox: i32, b_oy: i32, b_oz: i32,
+                                            nx: i32, ny: i32, nz: i32,
+                                            px: i32, py: i32,
+                                            lamp_p: i32, use_ext: i32) -> fiber8<i32> {
+    let u0 = Cinema__lds_sobol_u16(px, py, 4, 0);
+    let v0 = Cinema__lds_sobol_u16(px, py, 4, 1);
+    let u1 = Cinema__lds_sobol_u16(px, py, 5, 0);
+    let v1 = Cinema__lds_sobol_u16(px, py, 5, 1);
+    let u2 = Cinema__lds_sobol_u16(px, py, 6, 0);
+    let v2 = Cinema__lds_sobol_u16(px, py, 6, 1);
+    let u3 = Cinema__lds_sobol_u16(px, py, 7, 0);
+    let v3 = Cinema__lds_sobol_u16(px, py, 7, 1);
+    let wx0 = -720 + ((u0 * 1440) >> 16);
+    let wy0 =   96 + ((v0 *  524) >> 16);
+    let wx1 = -720 + ((u1 * 1440) >> 16);
+    let wy1 =   96 + ((v1 *  524) >> 16);
+    let wx2 = -720 + ((u2 * 1440) >> 16);
+    let wy2 =   96 + ((v2 *  524) >> 16);
+    let wx3 = -720 + ((u3 * 1440) >> 16);
+    let wy3 =   96 + ((v3 *  524) >> 16);
+
+    let vx0 = wx0 - b_ox;
+    let vy0 = wy0 - b_oy;
+    let vz0 = 1056 - b_oz;
+    let d0 = max(64, Cinema__norm_len_q12(vx0, vy0, vz0));
+    let dx0 = (vx0 << 12) / d0;
+    let dy0 = (vy0 << 12) / d0;
+    let dz0 = (vz0 << 12) / d0;
+    let nd0 = max(0, (nx * dx0 + ny * dy0 + nz * dz0) >> 12);
+    let occ0 = if nd0 > 32 && dz0 > 64 { occ_bvh(use_ext, 1, b_ox, b_oy, b_oz, dx0, dy0, dz0, max(16, d0 - 24)) } else { 1 };
+
+    let vx1 = wx1 - b_ox;
+    let vy1 = wy1 - b_oy;
+    let vz1 = 1056 - b_oz;
+    let d1 = max(64, Cinema__norm_len_q12(vx1, vy1, vz1));
+    let dx1 = (vx1 << 12) / d1;
+    let dy1 = (vy1 << 12) / d1;
+    let dz1 = (vz1 << 12) / d1;
+    let nd1 = max(0, (nx * dx1 + ny * dy1 + nz * dz1) >> 12);
+    let occ1 = if nd1 > 32 && dz1 > 64 { occ_bvh(use_ext, 1, b_ox, b_oy, b_oz, dx1, dy1, dz1, max(16, d1 - 24)) } else { 1 };
+
+    let vx2 = wx2 - b_ox;
+    let vy2 = wy2 - b_oy;
+    let vz2 = 1056 - b_oz;
+    let d2 = max(64, Cinema__norm_len_q12(vx2, vy2, vz2));
+    let dx2 = (vx2 << 12) / d2;
+    let dy2 = (vy2 << 12) / d2;
+    let dz2 = (vz2 << 12) / d2;
+    let nd2 = max(0, (nx * dx2 + ny * dy2 + nz * dz2) >> 12);
+    let occ2 = if nd2 > 32 && dz2 > 64 { occ_bvh(use_ext, 1, b_ox, b_oy, b_oz, dx2, dy2, dz2, max(16, d2 - 24)) } else { 1 };
+
+    let vx3 = wx3 - b_ox;
+    let vy3 = wy3 - b_oy;
+    let vz3 = 1056 - b_oz;
+    let d3 = max(64, Cinema__norm_len_q12(vx3, vy3, vz3));
+    let dx3 = (vx3 << 12) / d3;
+    let dy3 = (vy3 << 12) / d3;
+    let dz3 = (vz3 << 12) / d3;
+    let nd3 = max(0, (nx * dx3 + ny * dy3 + nz * dz3) >> 12);
+    let occ3 = if nd3 > 32 && dz3 > 64 { occ_bvh(use_ext, 1, b_ox, b_oy, b_oz, dx3, dy3, dz3, max(16, d3 - 24)) } else { 1 };
+
+    // Physical inverse-distance + projected solid-angle form factor through glass wall
+    let f0 = if occ0 == 0 { clamp(((nd0 * dz0) >> 12) * 512 / max(256, d0), 0, 2048) } else { 0 };
+    let f1 = if occ1 == 0 { clamp(((nd1 * dz1) >> 12) * 512 / max(256, d1), 0, 2048) } else { 0 };
+    let f2 = if occ2 == 0 { clamp(((nd2 * dz2) >> 12) * 512 / max(256, d2), 0, 2048) } else { 0 };
+    let f3 = if occ3 == 0 { clamp(((nd3 * dz3) >> 12) * 512 / max(256, d3), 0, 2048) } else { 0 };
+    let form_q12 = (f0 + f1 + f2 + f3) >> 2;
+    let vis_q8 = (if occ0 == 0 { 64 } else { 0 }) + (if occ1 == 0 { 64 } else { 0 }) +
+                 (if occ2 == 0 { 64 } else { 0 }) + (if occ3 == 0 { 64 } else { 0 });
+    // Calibrated exterior Northlight sky + cedar/plaster room bounce + restrained warm lamp fill
+    // Preserves deep velvety architectural contact shadows under the bronze desk legs & stretcher!
+    let warm_room = (lamp_p * 3) >> 2;
+    let room_occ = clamp(24 + ((vis_q8 * 232) >> 8), 24, 256);
+    let sky_r = Cinema__mul_hdr_q12(1500, form_q12) + ((warm_room * room_occ) >> 8);
+    let sky_g = Cinema__mul_hdr_q12(1820, form_q12) + ((((warm_room * 184) >> 8) * room_occ) >> 8);
+    let sky_b = Cinema__mul_hdr_q12(2380, form_q12) + ((((warm_room * 96) >> 8) * room_occ) >> 8);
+    pack8_i32(sky_r, sky_g, sky_b, vis_q8, 0, 0, 0, 0)
+  }
+
   // Layer 2: Solid surface path-tracing shading (soft solar NEE + foliage SSS + warm lamp NEE
-  // + 2-bounce Sobol/Owen cosine GI + sharp GGX/mirror specular in e7 RGB9E4).
+  // + 2-bounce Sobol/Owen cosine GI + Study window-portal GI + sharp GGX/mirror specular in e7 RGB9E4).
   step @snapshot shade_solid_gbuf(
       origin: idx<Valley__Cell>, pbr_a: idx<Pbr__Texel>, gi0: idx<GiCell>,
       px: i32, py: i32,
@@ -1435,12 +1519,26 @@ world NorthlightPtSlice {
       let gi_r = Holo__delta_flux_gi_r_q12(gi_p, sky_w);
       let gi_g = Holo__delta_flux_gi_g_q12(gi_p, sky_w);
       let gi_b = Holo__delta_flux_gi_b_q12(gi_p, sky_w);
+      // Physical Northlight +Z window-portal multi-bounce GI inside the Study (strictly hz < 1040, hy < 240)
+      let use_portal = hz < 1040 && hy < 240 && !do_refl;
+      let portal = if use_portal {
+        study_window_portal_gi_q12(b_ox, b_oy, b_oz, nx, ny, nz, px, py, lamp_p, use_ext)
+      } else { pack8_i32(0, 0, 0, 0, 0, 0, 0, 0) };
+      let port_r = lane8_i32(portal, 0);
+      let port_g = lane8_i32(portal, 1);
+      let port_b = lane8_i32(portal, 2);
+      let port_vis = lane8_i32(portal, 3);
+      // Inside Study (`use_portal`), let real 2-bounce path tracing + Bank-1-occluded Northlight window-portal GI
+      // drive dimensional under-desk contact shadows instead of lifting shadows with the outdoor forest canopy GI floor!
       let raw_ind_r = if do_refl { gi_r }
-                      else { max((gi_r * 136) >> 8, ((b_ir_r * 156) >> 8) + ((gi_r * 136) >> 8)) };
+                      else { if use_portal { ((b_ir_r * 104) >> 8) + ((gi_r * 56) >> 8) + port_r }
+                      else { max((gi_r * 136) >> 8, ((b_ir_r * 156) >> 8) + ((gi_r * 136) >> 8)) } };
       let raw_ind_g = if do_refl { gi_g }
-                      else { max((gi_g * 136) >> 8, ((b_ir_g * 156) >> 8) + ((gi_g * 136) >> 8)) };
+                      else { if use_portal { ((b_ir_g * 104) >> 8) + ((gi_g * 56) >> 8) + port_g }
+                      else { max((gi_g * 136) >> 8, ((b_ir_g * 156) >> 8) + ((gi_g * 136) >> 8)) } };
       let raw_ind_b = if do_refl { gi_b }
-                      else { max((gi_b * 136) >> 8, ((b_ir_b * 156) >> 8) + ((gi_b * 136) >> 8)) };
+                      else { if use_portal { ((b_ir_b * 104) >> 8) + ((gi_b * 56) >> 8) + port_b }
+                      else { max((gi_b * 136) >> 8, ((b_ir_b * 156) >> 8) + ((gi_b * 136) >> 8)) } };
       let ind_r = Cinema__mul_hdr_q8(raw_ind_r, ao_soft);
       let ind_g = Cinema__mul_hdr_q8(raw_ind_g, ao_soft);
       let ind_b = Cinema__mul_hdr_q8(raw_ind_b, ao_soft);
@@ -1477,9 +1575,23 @@ world NorthlightPtSlice {
       let ndv_r = max(0, 0 - ((dx * nx + dy * ny + dz * nz) >> 12));
       let refl_f = if do_refl && is_metal { Cinema__fresnel_schlick_q12(ndv_r, if mat_id == 13 { 2800 } else { 2200 }) }
                    else { if do_refl { Cinema__fresnel_schlick_q12(ndv_r, f0) } else { 0 } };
-      let sp_r = sp_r0 + (if do_refl { Cinema__mul_hdr_q12(Cinema__mul_hdr_q12(lane8_i32(bounce_hit, 0), refl_f), ar_m) } else { 0 });
-      let sp_g = sp_g0 + (if do_refl { Cinema__mul_hdr_q12(Cinema__mul_hdr_q12(lane8_i32(bounce_hit, 1), refl_f), ag_m) } else { 0 });
-      let sp_b = sp_b0 + (if do_refl { Cinema__mul_hdr_q12(Cinema__mul_hdr_q12(lane8_i32(bounce_hit, 2), refl_f), ab_m) } else { 0 });
+      // Physical rough-GGX grazing dielectric window-wall sheen (F0=164 Q12, roughness-attenuated & portal-occluded)
+      // on honed/damp Study charcoal slate floor looking toward the Northlight +Z glass wall!
+      let is_study_slate_floor = use_portal && (mat_id == 0 || mat_id == 24) && hy <= 16 && ny > 3200;
+      let r_dz = lane8_i32(rv_dir, 2);
+      let sheen_w = if is_study_slate_floor && r_dz > 384 && port_vis > 0 {
+        let f_slate = Cinema__fresnel_schlick_q12(ndv_r, 164);
+        let smooth_q8 = clamp(256 - rough, 24, 152);
+        let rough_att = (smooth_q8 * smooth_q8) >> 8;
+        let win_align = clamp((r_dz - 384) >> 4, 0, 256);
+        ((((f_slate * rough_att) >> 8) * win_align) >> 8) * port_vis >> 8
+      } else { 0 };
+      let sh_r = if sheen_w > 0 { Cinema__mul_hdr_q12(520, sheen_w) } else { 0 };
+      let sh_g = if sheen_w > 0 { Cinema__mul_hdr_q12(640, sheen_w) } else { 0 };
+      let sh_b = if sheen_w > 0 { Cinema__mul_hdr_q12(860, sheen_w) } else { 0 };
+      let sp_r = sp_r0 + sh_r + (if do_refl { Cinema__mul_hdr_q12(Cinema__mul_hdr_q12(lane8_i32(bounce_hit, 0), refl_f), ar_m) } else { 0 });
+      let sp_g = sp_g0 + sh_g + (if do_refl { Cinema__mul_hdr_q12(Cinema__mul_hdr_q12(lane8_i32(bounce_hit, 1), refl_f), ag_m) } else { 0 });
+      let sp_b = sp_b0 + sh_b + (if do_refl { Cinema__mul_hdr_q12(Cinema__mul_hdr_q12(lane8_i32(bounce_hit, 2), refl_f), ab_m) } else { 0 });
       // Seamless C0 continuous golden-hour valley mist + cool Cascades Rayleigh depth past 16 m (4096 Q8 m)!
       let do_mist = (hit_src == 4 || hit_src == 1) && near_t > 4096;
       if do_mist {
