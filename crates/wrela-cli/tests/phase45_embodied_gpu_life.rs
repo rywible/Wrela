@@ -522,6 +522,7 @@ fn phase45_embodied_life_raise_cli_gpu_equals_cpu_zero_lsb_and_zero_offline_inje
     let gpu_dir = tmp_root.join("gpu_out");
     let cpu_dir = tmp_root.join("cpu_out");
     let village_dir = tmp_root.join("village_3res");
+    let slot_dir = tmp_root.join("village_slot1");
     let tainted_lib = tmp_root.join("tainted_lib");
     fs::create_dir_all(&tainted_lib).unwrap();
     fs::write(
@@ -530,7 +531,8 @@ fn phase45_embodied_life_raise_cli_gpu_equals_cpu_zero_lsb_and_zero_offline_inje
     )
     .unwrap();
 
-    // 1. Run `wrela life-raise --gpu` (Apple M4 Metal / Vulkan) -> live ByteLatentBackbone + WMIND03!
+    // 1. Run `wrela life-raise --gpu` (Apple M4 Metal / Vulkan) with hoisted GPU weight sync
+    //    (`--gpu-steps 6`) AND `--checkpoint-every 1` live Spot-resilient checkpointing!
     let gpu_out = Command::new(&wrela_bin)
         .args([
             "life-raise",
@@ -545,6 +547,16 @@ fn phase45_embodied_life_raise_cli_gpu_equals_cpu_zero_lsb_and_zero_offline_inje
             "1",
             "--days",
             "2",
+            "--pages-per-day",
+            "6",
+            "--sleep-epochs",
+            "3",
+            "--sleep-episodes",
+            "32",
+            "--gpu-steps",
+            "6",
+            "--checkpoint-every",
+            "1",
             "--batch",
             "8",
             "--seq",
@@ -564,10 +576,31 @@ fn phase45_embodied_life_raise_cli_gpu_equals_cpu_zero_lsb_and_zero_offline_inje
         String::from_utf8_lossy(&gpu_out.stdout),
         String::from_utf8_lossy(&gpu_out.stderr)
     );
+    let gpu_stderr = String::from_utf8_lossy(&gpu_out.stderr);
+    assert!(
+        gpu_stderr.contains("[life-raise]")
+            && gpu_stderr.contains("day=1/2")
+            && gpu_stderr.contains("val_bpb_q12=")
+            && gpu_stderr.contains("chess_legal=")
+            && gpu_stderr.contains("q1=")
+            && gpu_stderr.contains("q2="),
+        "expected live stderr checkpoint progress, got:\n{gpu_stderr}"
+    );
     let gpu_json: serde_json::Value =
         serde_json::from_slice(&gpu_out.stdout).expect("parse gpu json");
+    assert_eq!(gpu_json["pagesPerDay"], 6);
+    assert_eq!(gpu_json["sleepEpochs"], 3);
+    assert_eq!(gpu_json["sleepEpisodes"], 32);
+    assert_eq!(gpu_json["gpuSteps"], 6);
+    assert_eq!(gpu_json["checkpointEvery"], 1);
+    assert_eq!(gpu_json["byteLatent"]["gpuFastSteps"], 12);
+    assert_eq!(gpu_json["checkpoint"]["intermediateCheckpoints"], 1);
+    assert!(!gpu_json["generation"]["q1Reply"].as_str().unwrap().is_empty());
+    assert!(!gpu_json["generation"]["q2Reply"].as_str().unwrap().is_empty());
 
-    // 2. Run `wrela life-raise --cpu` (Pure-Int CPU reference) -> MUST be 0-LSB byte-identical!
+    // 2. Run `wrela life-raise --cpu` (Pure-Int CPU reference, `--checkpoint-every 0`) ->
+    //    MUST be 0-LSB byte-identical to GPU + `--checkpoint-every 1` (proving BOTH hoisted
+    //    GPU == CPU parity AND zero state perturbation from intermediate checkpoints)!
     let cpu_out = Command::new(&wrela_bin)
         .args([
             "life-raise",
@@ -582,6 +615,16 @@ fn phase45_embodied_life_raise_cli_gpu_equals_cpu_zero_lsb_and_zero_offline_inje
             "1",
             "--days",
             "2",
+            "--pages-per-day",
+            "6",
+            "--sleep-epochs",
+            "3",
+            "--sleep-episodes",
+            "32",
+            "--gpu-steps",
+            "6",
+            "--checkpoint-every",
+            "0",
             "--batch",
             "8",
             "--seq",
@@ -724,7 +767,55 @@ fn phase45_embodied_life_raise_cli_gpu_equals_cpu_zero_lsb_and_zero_offline_inje
     vil_hashes.dedup();
     assert_eq!(vil_hashes.len(), 3, "all 3 village residents must have distinct learned weights!");
 
-    // 4. Negative Control: E4 ARC-AGI-3 contamination in `--library` MUST fail closed!
+    // 3b. Parallel Blackwell Slot Mode (`--residents 1 --resident-slot 1`) -> MUST produce
+    //     `resident_1_terrace.wmind` 0-LSB BYTE-IDENTICAL to `--residents 3` slot 1 + dedicated
+    //     non-racing `life_raise_receipt_slot_1.json`!
+    let slot_out = Command::new(&wrela_bin)
+        .args([
+            "life-raise",
+            "--gpu",
+            "--scale",
+            "3m",
+            "--byte-scale",
+            "default",
+            "--pack",
+            "1bit",
+            "--residents",
+            "1",
+            "--resident-slot",
+            "1",
+            "--days",
+            "1",
+            "--batch",
+            "4",
+            "--seq",
+            "16",
+            "--seed",
+            "77",
+            "--out-dir",
+            slot_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn wrela life-raise --resident-slot 1");
+    assert!(
+        slot_out.status.success(),
+        "life-raise --resident-slot 1 failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&slot_out.stdout),
+        String::from_utf8_lossy(&slot_out.stderr)
+    );
+    let slot_bytes = fs::read(slot_dir.join("resident_1_terrace.wmind")).unwrap();
+    let vil_slot1_bytes = fs::read(village_dir.join("resident_1_terrace.wmind")).unwrap();
+    assert_eq!(
+        slot_bytes, vil_slot1_bytes,
+        "`--residents 1 --resident-slot 1` MUST be 0-LSB byte-identical to `--residents 3` slot 1!"
+    );
+    assert!(
+        slot_dir.join("life_raise_receipt_slot_1.json").exists(),
+        "slot mode must write race-free life_raise_receipt_slot_1.json"
+    );
+
+    // 4. Negative Controls:
+    //    (a) E4 ARC-AGI-3 contamination in `--library` MUST fail closed!
     let bad_out = Command::new(&wrela_bin)
         .args([
             "life-raise",
@@ -745,11 +836,23 @@ fn phase45_embodied_life_raise_cli_gpu_equals_cpu_zero_lsb_and_zero_offline_inje
         bad_err.contains("E4 contamination violation"),
         "expected E4 contamination error, got: {bad_err}"
     );
+    //    (b) Invalid `--resident-slot 3` and `--residents 3 --resident-slot 0` MUST fail closed!
+    for bad_args in [
+        vec!["life-raise", "--resident-slot", "3", "--out-dir", "/tmp/unused_bad_slot"],
+        vec!["life-raise", "--residents", "3", "--resident-slot", "0", "--out-dir", "/tmp/unused_bad_slot"],
+    ] {
+        let res = Command::new(&wrela_bin)
+            .args(&bad_args)
+            .output()
+            .expect("spawn invalid slot life-raise");
+        assert!(!res.status.success(), "invalid args {bad_args:?} must fail closed");
+    }
 
     println!(
-        "[phase45_m15 life-raise WMIND03 CLI] GPU == CPU 0-LSB PASS | WMIND03={}B (hash={}) | \
-         zero_offline=true | sensorium_bytes={} | citations={} | val_bpb_q12={}->{} | \
-         chunk_comp_q8={} (>=768=3.0x) | non_echo=true | chess_legal={}/{} | 3-res village 1-bit WMIND03 PASS | E4_rejected=true",
+        "[phase45_m15b life-raise WMIND03 CLI] GPU == CPU 0-LSB PASS (hoisted sync + ckpt-every=1) | \
+         WMIND03={}B (hash={}) | zero_offline=true | sensorium_bytes={} | citations={} | \
+         val_bpb_q12={}->{} | chunk_comp_q8={} (>=768=3.0x) | non_echo=true | chess_legal={}/{} | \
+         3-res village + parallel slot1 0-LSB PASS | E4_rejected=true",
         gpu_bytes.len(),
         gpu_json["checkpoint"]["hash"],
         gpu_json["embodiedJournal"]["totalSensoriumBytes"],
