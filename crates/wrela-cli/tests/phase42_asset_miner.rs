@@ -676,3 +676,438 @@ world HoloExportParity {
         alder_base.leaf_count()
     );
 }
+
+fn distill_checked_holo_boulder() -> (
+    wrela_tune::optical_miner::OpticalMeraAsset,
+    wrela_tune::optical_miner::WrelaHoloAssetExport,
+) {
+    let raw = generate_cc0_boulder_mesh(4201, 2);
+    let glb = encode_glb_mesh(&raw).unwrap();
+    let prov = MeshProvenance {
+        asset: "northlight_holo_boulder".into(),
+        license: "CC0-1.0".into(),
+        source_url: "https://polyhaven.com/a/river_boulder_02".into(),
+        dimensions_mm: [1100.0, 820.0, 940.0],
+        expected_size: glb.len(),
+        expected_sha256: sha256_hex(&glb),
+    };
+    let mesh = ingest_cc0_mesh(&glb, MeshFormat::Glb, &prov).unwrap();
+    let base = MeshRayOracle::from_mesh(&mesh, 256.0).unwrap();
+    let mut l0 = base.with_mera_level(0);
+    let mut l1 = base.with_mera_level(1);
+    let mut l2 = base.with_mera_level(2);
+    let mut cfg = OpticalMeraConfig::standard(
+        "northlight_holo_boulder",
+        "HoloBoulder",
+        HoloAssetKind::Photogrammetry3D,
+        mesh.triangle_count(),
+        4201,
+    );
+    cfg.cross_cycles = 2;
+    cfg.ste_steps = 32;
+    let asset = distill_optical_mera(
+        &mut l0,
+        &mut l1,
+        &mut l2,
+        &base.source_sha256,
+        base.hull.clone(),
+        &cfg,
+    )
+    .unwrap();
+    let export = export_wrela_holo_asset(&asset).unwrap();
+    (asset, export)
+}
+
+fn distill_checked_holo_alder() -> (
+    wrela_tune::optical_miner::OpticalMeraAsset,
+    wrela_tune::optical_miner::WrelaHoloAssetExport,
+) {
+    let bark_mesh = generate_cc0_boulder_mesh(4202, 1);
+    let dna = WatershedCrownDna {
+        trunk_area: 48,
+        depth: 6,
+        photo_x: 4,
+        photo_z: -2,
+        pruned_mask: 0b0001_0100,
+        is_conifer: false,
+    };
+    let bud_meta = 24 | (216 << 8) | (204 << 16);
+    let mut bot_cfg = BotanicalConfig::from_watershed_crown_dna(dna.pack(), bud_meta, 4202);
+    bot_cfg.species = BotanicalSpecies::Alder;
+    let base = BotanicalRayOracle::build(bot_cfg, Some(&bark_mesh)).unwrap();
+    assert!(base.leaf_count() >= 200_000);
+    let mut l0 = base.with_mera_level(0);
+    let mut l1 = base.with_mera_level(1);
+    let mut l2 = base.with_mera_level(2);
+    let mut cfg = OpticalMeraConfig::standard(
+        "northlight_holo_alder_200k",
+        "HoloAlder",
+        HoloAssetKind::Botanical200k,
+        base.leaf_count(),
+        4202,
+    );
+    cfg.cross_cycles = 2;
+    cfg.ste_steps = 32;
+    let asset = distill_optical_mera(
+        &mut l0,
+        &mut l1,
+        &mut l2,
+        &base.source_sha256,
+        base.hull.clone(),
+        &cfg,
+    )
+    .unwrap();
+    let export = export_wrela_holo_asset(&asset).unwrap();
+    (asset, export)
+}
+
+fn distill_checked_holo_spruce() -> (
+    wrela_tune::optical_miner::OpticalMeraAsset,
+    wrela_tune::optical_miner::WrelaHoloAssetExport,
+) {
+    let bark_mesh = generate_cc0_boulder_mesh(4203, 1);
+    let dna = WatershedCrownDna {
+        trunk_area: 52,
+        depth: 7,
+        photo_x: -2,
+        photo_z: 3,
+        pruned_mask: 0b0010_0010,
+        is_conifer: true,
+    };
+    let bud_meta = 32 | (228 << 8) | (196 << 16);
+    let mut bot_cfg = BotanicalConfig::from_watershed_crown_dna(dna.pack(), bud_meta, 4203);
+    bot_cfg.species = BotanicalSpecies::Spruce;
+    let base = BotanicalRayOracle::build(bot_cfg, Some(&bark_mesh)).unwrap();
+    assert!(base.leaf_count() >= 200_000);
+    let mut l0 = base.with_mera_level(0);
+    let mut l1 = base.with_mera_level(1);
+    let mut l2 = base.with_mera_level(2);
+    let mut cfg = OpticalMeraConfig::standard(
+        "northlight_holo_spruce_200k",
+        "HoloSpruce",
+        HoloAssetKind::Botanical200k,
+        base.leaf_count(),
+        4203,
+    );
+    cfg.cross_cycles = 2;
+    cfg.ste_steps = 32;
+    let asset = distill_optical_mera(
+        &mut l0,
+        &mut l1,
+        &mut l2,
+        &base.source_sha256,
+        base.hull.clone(),
+        &cfg,
+    )
+    .unwrap();
+    let export = export_wrela_holo_asset(&asset).unwrap();
+    (asset, export)
+}
+
+#[test]
+#[ignore = "generator utility: writes cartridges/std/materials/holo_{alder,spruce,boulder}.Wrela"]
+fn generate_checked_holo_material_assets() {
+    let mats = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../cartridges/std/materials");
+    let (_, boulder) = distill_checked_holo_boulder();
+    let (_, alder) = distill_checked_holo_alder();
+    let (_, spruce) = distill_checked_holo_spruce();
+    std::fs::write(mats.join("holo_boulder.Wrela"), &boulder.wrela_source).unwrap();
+    std::fs::write(mats.join("holo_alder.Wrela"), &alder.wrela_source).unwrap();
+    std::fs::write(mats.join("holo_spruce.Wrela"), &spruce.wrela_source).unwrap();
+    println!(
+        "Generated holo_boulder ({} B, sha={}), holo_alder ({} B, sha={}), holo_spruce ({} B, sha={})",
+        boulder.wrela_source.len(),
+        boulder.export_sha256,
+        alder.wrela_source.len(),
+        alder.export_sha256,
+        spruce.wrela_source.len(),
+        spruce.export_sha256,
+    );
+}
+
+#[test]
+fn checked_holo_alder_spruce_boulder_wrela_assets_compile_and_match_zero_lsb() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mats = root.join("cartridges/std/materials");
+
+    let (boulder_asset, boulder_exp) = distill_checked_holo_boulder();
+    let (alder_asset, alder_exp) = distill_checked_holo_alder();
+    let (spruce_asset, spruce_exp) = distill_checked_holo_spruce();
+
+    // 1. Byte-for-byte deterministic reproducibility against checked-in `.Wrela` files!
+    for (filename, exp, asset) in [
+        ("holo_boulder.Wrela", &boulder_exp, &boulder_asset),
+        ("holo_alder.Wrela", &alder_exp, &alder_asset),
+        ("holo_spruce.Wrela", &spruce_exp, &spruce_asset),
+    ] {
+        let on_disk = std::fs::read_to_string(mats.join(filename))
+            .unwrap_or_else(|e| panic!("missing checked asset {filename}: {e}"));
+        assert_eq!(
+            sha256_hex(on_disk.as_bytes()),
+            exp.export_sha256,
+            "checked-in {filename} diverged from deterministic distillation output"
+        );
+        assert!(exp.sram_bytes <= MAX_HOLO_SRAM_BYTES);
+        assert!(verify_wrela_holo_asset_parity(asset, exp).unwrap() >= 480);
+        for lv in &asset.levels {
+            println!(
+                "[Checked {filename} L{}] unseen_raw_tt={:.2}dB ({:.1}% tt-only) cert_domain: tt={} def={} fb={}/{} ({:.1}%) fast_psnr={:.2}dB sram={}B",
+                lv.level,
+                lv.unseen_eval_raw_tt_psnr_db,
+                lv.unseen_eval_tt_only_rate * 100.0,
+                lv.tt_only_certified_count,
+                lv.defect_rescued_count,
+                lv.fallback_count,
+                lv.cert_domain_samples.len(),
+                lv.fallback_rate * 100.0,
+                lv.certified_fast_path_psnr_db,
+                lv.workgroup_sram_bytes,
+            );
+        }
+    }
+
+    // 2. Link & typecheck all 3 checked `.Wrela` modules standalone via Lean `wrela-oracle`,
+    //    AND import all 3 SIMULTANEOUSLY into one unified `world` to prove zero symbol collisions
+    //    and 0-LSB Wasmtime parity across L0, L1, L2 + DefectM + metadata!
+    let oracle_bin = root.join("spec/.lake/build/bin/wrela-oracle");
+    let mut worker = OracleClient::discover(Some(&oracle_bin))
+        .unwrap()
+        .spawn_worker()
+        .unwrap();
+
+    for (filename, expected_mod) in [
+        ("holo_boulder.Wrela", "HoloBoulder"),
+        ("holo_alder.Wrela", "HoloAlder"),
+        ("holo_spruce.Wrela", "HoloSpruce"),
+    ] {
+        let path = mats.join(filename);
+        let bytes = std::fs::read(&path).unwrap();
+        let linked = worker.link_file(&path, &bytes).unwrap();
+        assert!(linked.accepted, "{filename} failed wrela-oracle link: {}", linked.metadata);
+        assert_eq!(
+            linked.metadata["modules"][0].as_str(),
+            Some(expected_mod),
+            "unexpected module name in {filename}: {}",
+            linked.metadata
+        );
+    }
+
+    let unified_world = r#"
+import "std/optical_tt.Wrela" as TT;
+import "std/materials/holo_alder.Wrela" as Alder;
+import "std/materials/holo_spruce.Wrela" as Spruce;
+import "std/materials/holo_boulder.Wrela" as Boulder;
+
+world HoloMaterialsUnified {
+  clock fast = @1x;
+  index Query = fin(1);
+  channel req[cap: 4] : i32 @input;
+  field req_key[Query] : i32 = 0 @world;
+  field alder_slot[Query] : idx<Alder__Slot> = 0 @world;
+  field spruce_slot[Query] : idx<Spruce__Slot> = 0 @world;
+  field boulder_slot[Query] : idx<Boulder__Slot> = 0 @world;
+  field alder_r[Query] : i32 = 0 @world;
+  field alder_g[Query] : i32 = 0 @world;
+  field alder_b[Query] : i32 = 0 @world;
+  field alder_op[Query] : i32 = 0 @world;
+  field spruce_r[Query] : i32 = 0 @world;
+  field spruce_g[Query] : i32 = 0 @world;
+  field spruce_b[Query] : i32 = 0 @world;
+  field spruce_op[Query] : i32 = 0 @world;
+  field boulder_r[Query] : i32 = 0 @world;
+  field boulder_g[Query] : i32 = 0 @world;
+  field boulder_b[Query] : i32 = 0 @world;
+  field boulder_op[Query] : i32 = 0 @world;
+  field alder_prims[Query] : i32 = 0 @world;
+  field spruce_prims[Query] : i32 = 0 @world;
+  field boulder_prims[Query] : i32 = 0 @world;
+  field max_sram[Query] : i32 = 0 @world;
+
+  dynamics actuate @fast (locality: 0, rewind: none) {
+    pop k = req;
+    for q: Query { store req_key[q] = k; }
+  }
+
+  dynamics eval_all @fast (locality: 0, rewind: none) {
+    for q: Query {
+      let key = req_key[q];
+
+      // Evaluate Alder L0 (Far canopy)
+      let ab = alder_slot[q];
+      let as0 = Alder__level0_words[index_at(ab, 1)];
+      let at0 = Alder__level0_words[index_at(ab, 2)];
+      let aa0 = 11 + 2 * (key & 31);
+      let ax0 = TT__first(Alder__level0_words[index_at(ab, aa0)], Alder__level0_words[index_at(ab, aa0+1)], TT__byte_at(as0, 0));
+      let aa1 = 75 + 16 * ((key >> 5) & 31);
+      let ax1 = TT__apply_core(ax0,
+        pack8_i32(Alder__level0_words[index_at(ab, aa1+0)], Alder__level0_words[index_at(ab, aa1+2)], Alder__level0_words[index_at(ab, aa1+4)], Alder__level0_words[index_at(ab, aa1+6)], Alder__level0_words[index_at(ab, aa1+8)], Alder__level0_words[index_at(ab, aa1+10)], Alder__level0_words[index_at(ab, aa1+12)], Alder__level0_words[index_at(ab, aa1+14)]),
+        pack8_i32(Alder__level0_words[index_at(ab, aa1+1)], Alder__level0_words[index_at(ab, aa1+3)], Alder__level0_words[index_at(ab, aa1+5)], Alder__level0_words[index_at(ab, aa1+7)], Alder__level0_words[index_at(ab, aa1+9)], Alder__level0_words[index_at(ab, aa1+11)], Alder__level0_words[index_at(ab, aa1+13)], Alder__level0_words[index_at(ab, aa1+15)]),
+        TT__byte_at(as0, 1));
+      let aa2 = 587 + 16 * ((key >> 10) & 31);
+      let ax2 = TT__apply_core(ax1,
+        pack8_i32(Alder__level0_words[index_at(ab, aa2+0)], Alder__level0_words[index_at(ab, aa2+2)], Alder__level0_words[index_at(ab, aa2+4)], Alder__level0_words[index_at(ab, aa2+6)], Alder__level0_words[index_at(ab, aa2+8)], Alder__level0_words[index_at(ab, aa2+10)], Alder__level0_words[index_at(ab, aa2+12)], Alder__level0_words[index_at(ab, aa2+14)]),
+        pack8_i32(Alder__level0_words[index_at(ab, aa2+1)], Alder__level0_words[index_at(ab, aa2+3)], Alder__level0_words[index_at(ab, aa2+5)], Alder__level0_words[index_at(ab, aa2+7)], Alder__level0_words[index_at(ab, aa2+9)], Alder__level0_words[index_at(ab, aa2+11)], Alder__level0_words[index_at(ab, aa2+13)], Alder__level0_words[index_at(ab, aa2+15)]),
+        TT__byte_at(as0, 2));
+      let aa3 = 1099 + 16 * ((key >> 15) & 31);
+      let ax3 = TT__apply_core(ax2,
+        pack8_i32(Alder__level0_words[index_at(ab, aa3+0)], Alder__level0_words[index_at(ab, aa3+2)], Alder__level0_words[index_at(ab, aa3+4)], Alder__level0_words[index_at(ab, aa3+6)], Alder__level0_words[index_at(ab, aa3+8)], Alder__level0_words[index_at(ab, aa3+10)], Alder__level0_words[index_at(ab, aa3+12)], Alder__level0_words[index_at(ab, aa3+14)]),
+        pack8_i32(Alder__level0_words[index_at(ab, aa3+1)], Alder__level0_words[index_at(ab, aa3+3)], Alder__level0_words[index_at(ab, aa3+5)], Alder__level0_words[index_at(ab, aa3+7)], Alder__level0_words[index_at(ab, aa3+9)], Alder__level0_words[index_at(ab, aa3+11)], Alder__level0_words[index_at(ab, aa3+13)], Alder__level0_words[index_at(ab, aa3+15)]),
+        TT__byte_at(as0, 3));
+      let aa4 = 1611 + 16 * ((key >> 20) & 31);
+      let ax4 = TT__apply_core(ax3,
+        pack8_i32(Alder__level0_words[index_at(ab, aa4+0)], Alder__level0_words[index_at(ab, aa4+2)], Alder__level0_words[index_at(ab, aa4+4)], Alder__level0_words[index_at(ab, aa4+6)], Alder__level0_words[index_at(ab, aa4+8)], Alder__level0_words[index_at(ab, aa4+10)], Alder__level0_words[index_at(ab, aa4+12)], Alder__level0_words[index_at(ab, aa4+14)]),
+        pack8_i32(Alder__level0_words[index_at(ab, aa4+1)], Alder__level0_words[index_at(ab, aa4+3)], Alder__level0_words[index_at(ab, aa4+5)], Alder__level0_words[index_at(ab, aa4+7)], Alder__level0_words[index_at(ab, aa4+9)], Alder__level0_words[index_at(ab, aa4+11)], Alder__level0_words[index_at(ab, aa4+13)], Alder__level0_words[index_at(ab, aa4+15)]),
+        TT__byte_at(at0, 0));
+      let aa5 = 2123 + 16 * ((key >> 25) & 31);
+      let ax5 = TT__apply_core(ax4,
+        pack8_i32(Alder__level0_words[index_at(ab, aa5+0)], Alder__level0_words[index_at(ab, aa5+2)], Alder__level0_words[index_at(ab, aa5+4)], Alder__level0_words[index_at(ab, aa5+6)], Alder__level0_words[index_at(ab, aa5+8)], Alder__level0_words[index_at(ab, aa5+10)], Alder__level0_words[index_at(ab, aa5+12)], Alder__level0_words[index_at(ab, aa5+14)]),
+        pack8_i32(Alder__level0_words[index_at(ab, aa5+1)], Alder__level0_words[index_at(ab, aa5+3)], Alder__level0_words[index_at(ab, aa5+5)], Alder__level0_words[index_at(ab, aa5+7)], Alder__level0_words[index_at(ab, aa5+9)], Alder__level0_words[index_at(ab, aa5+11)], Alder__level0_words[index_at(ab, aa5+13)], Alder__level0_words[index_at(ab, aa5+15)]),
+        TT__byte_at(at0, 1));
+      store alder_r[q] = Alder__level0_words[index_at(ab, 2635)] + TT__rounded(lane8_i32(ax5, 0), 6);
+      store alder_g[q] = Alder__level0_words[index_at(ab, 2636)] + TT__rounded(lane8_i32(ax5, 1), 6);
+      store alder_b[q] = Alder__level0_words[index_at(ab, 2637)] + TT__rounded(lane8_i32(ax5, 2), 6);
+      store alder_op[q] = Alder__level0_words[index_at(ab, 2638)] + TT__rounded(lane8_i32(ax5, 3), 6);
+
+      // Evaluate Spruce L1 (Mid boughs)
+      let sb = spruce_slot[q];
+      let ss0 = Spruce__level1_words[index_at(sb, 1)];
+      let st0 = Spruce__level1_words[index_at(sb, 2)];
+      let sa0 = 11 + 2 * (key & 31);
+      let sx0 = TT__first(Spruce__level1_words[index_at(sb, sa0)], Spruce__level1_words[index_at(sb, sa0+1)], TT__byte_at(ss0, 0));
+      let sa1 = 75 + 16 * ((key >> 5) & 31);
+      let sx1 = TT__apply_core(sx0,
+        pack8_i32(Spruce__level1_words[index_at(sb, sa1+0)], Spruce__level1_words[index_at(sb, sa1+2)], Spruce__level1_words[index_at(sb, sa1+4)], Spruce__level1_words[index_at(sb, sa1+6)], Spruce__level1_words[index_at(sb, sa1+8)], Spruce__level1_words[index_at(sb, sa1+10)], Spruce__level1_words[index_at(sb, sa1+12)], Spruce__level1_words[index_at(sb, sa1+14)]),
+        pack8_i32(Spruce__level1_words[index_at(sb, sa1+1)], Spruce__level1_words[index_at(sb, sa1+3)], Spruce__level1_words[index_at(sb, sa1+5)], Spruce__level1_words[index_at(sb, sa1+7)], Spruce__level1_words[index_at(sb, sa1+9)], Spruce__level1_words[index_at(sb, sa1+11)], Spruce__level1_words[index_at(sb, sa1+13)], Spruce__level1_words[index_at(sb, sa1+15)]),
+        TT__byte_at(ss0, 1));
+      let sa2 = 587 + 16 * ((key >> 10) & 31);
+      let sx2 = TT__apply_core(sx1,
+        pack8_i32(Spruce__level1_words[index_at(sb, sa2+0)], Spruce__level1_words[index_at(sb, sa2+2)], Spruce__level1_words[index_at(sb, sa2+4)], Spruce__level1_words[index_at(sb, sa2+6)], Spruce__level1_words[index_at(sb, sa2+8)], Spruce__level1_words[index_at(sb, sa2+10)], Spruce__level1_words[index_at(sb, sa2+12)], Spruce__level1_words[index_at(sb, sa2+14)]),
+        pack8_i32(Spruce__level1_words[index_at(sb, sa2+1)], Spruce__level1_words[index_at(sb, sa2+3)], Spruce__level1_words[index_at(sb, sa2+5)], Spruce__level1_words[index_at(sb, sa2+7)], Spruce__level1_words[index_at(sb, sa2+9)], Spruce__level1_words[index_at(sb, sa2+11)], Spruce__level1_words[index_at(sb, sa2+13)], Spruce__level1_words[index_at(sb, sa2+15)]),
+        TT__byte_at(ss0, 2));
+      let sa3 = 1099 + 16 * ((key >> 15) & 31);
+      let sx3 = TT__apply_core(sx2,
+        pack8_i32(Spruce__level1_words[index_at(sb, sa3+0)], Spruce__level1_words[index_at(sb, sa3+2)], Spruce__level1_words[index_at(sb, sa3+4)], Spruce__level1_words[index_at(sb, sa3+6)], Spruce__level1_words[index_at(sb, sa3+8)], Spruce__level1_words[index_at(sb, sa3+10)], Spruce__level1_words[index_at(sb, sa3+12)], Spruce__level1_words[index_at(sb, sa3+14)]),
+        pack8_i32(Spruce__level1_words[index_at(sb, sa3+1)], Spruce__level1_words[index_at(sb, sa3+3)], Spruce__level1_words[index_at(sb, sa3+5)], Spruce__level1_words[index_at(sb, sa3+7)], Spruce__level1_words[index_at(sb, sa3+9)], Spruce__level1_words[index_at(sb, sa3+11)], Spruce__level1_words[index_at(sb, sa3+13)], Spruce__level1_words[index_at(sb, sa3+15)]),
+        TT__byte_at(ss0, 3));
+      let sa4 = 1611 + 16 * ((key >> 20) & 31);
+      let sx4 = TT__apply_core(sx3,
+        pack8_i32(Spruce__level1_words[index_at(sb, sa4+0)], Spruce__level1_words[index_at(sb, sa4+2)], Spruce__level1_words[index_at(sb, sa4+4)], Spruce__level1_words[index_at(sb, sa4+6)], Spruce__level1_words[index_at(sb, sa4+8)], Spruce__level1_words[index_at(sb, sa4+10)], Spruce__level1_words[index_at(sb, sa4+12)], Spruce__level1_words[index_at(sb, sa4+14)]),
+        pack8_i32(Spruce__level1_words[index_at(sb, sa4+1)], Spruce__level1_words[index_at(sb, sa4+3)], Spruce__level1_words[index_at(sb, sa4+5)], Spruce__level1_words[index_at(sb, sa4+7)], Spruce__level1_words[index_at(sb, sa4+9)], Spruce__level1_words[index_at(sb, sa4+11)], Spruce__level1_words[index_at(sb, sa4+13)], Spruce__level1_words[index_at(sb, sa4+15)]),
+        TT__byte_at(st0, 0));
+      let sa5 = 2123 + 16 * ((key >> 25) & 31);
+      let sx5 = TT__apply_core(sx4,
+        pack8_i32(Spruce__level1_words[index_at(sb, sa5+0)], Spruce__level1_words[index_at(sb, sa5+2)], Spruce__level1_words[index_at(sb, sa5+4)], Spruce__level1_words[index_at(sb, sa5+6)], Spruce__level1_words[index_at(sb, sa5+8)], Spruce__level1_words[index_at(sb, sa5+10)], Spruce__level1_words[index_at(sb, sa5+12)], Spruce__level1_words[index_at(sb, sa5+14)]),
+        pack8_i32(Spruce__level1_words[index_at(sb, sa5+1)], Spruce__level1_words[index_at(sb, sa5+3)], Spruce__level1_words[index_at(sb, sa5+5)], Spruce__level1_words[index_at(sb, sa5+7)], Spruce__level1_words[index_at(sb, sa5+9)], Spruce__level1_words[index_at(sb, sa5+11)], Spruce__level1_words[index_at(sb, sa5+13)], Spruce__level1_words[index_at(sb, sa5+15)]),
+        TT__byte_at(st0, 1));
+      store spruce_r[q] = Spruce__level1_words[index_at(sb, 2635)] + TT__rounded(lane8_i32(sx5, 0), 6);
+      store spruce_g[q] = Spruce__level1_words[index_at(sb, 2636)] + TT__rounded(lane8_i32(sx5, 1), 6);
+      store spruce_b[q] = Spruce__level1_words[index_at(sb, 2637)] + TT__rounded(lane8_i32(sx5, 2), 6);
+      store spruce_op[q] = Spruce__level1_words[index_at(sb, 2638)] + TT__rounded(lane8_i32(sx5, 3), 6);
+
+      // Evaluate Boulder L2 (Close rock detail)
+      let bb = boulder_slot[q];
+      let bs0 = Boulder__level2_words[index_at(bb, 1)];
+      let bt0 = Boulder__level2_words[index_at(bb, 2)];
+      let ba0 = 11 + 2 * (key & 31);
+      let bx0 = TT__first(Boulder__level2_words[index_at(bb, ba0)], Boulder__level2_words[index_at(bb, ba0+1)], TT__byte_at(bs0, 0));
+      let ba1 = 75 + 16 * ((key >> 5) & 31);
+      let bx1 = TT__apply_core(bx0,
+        pack8_i32(Boulder__level2_words[index_at(bb, ba1+0)], Boulder__level2_words[index_at(bb, ba1+2)], Boulder__level2_words[index_at(bb, ba1+4)], Boulder__level2_words[index_at(bb, ba1+6)], Boulder__level2_words[index_at(bb, ba1+8)], Boulder__level2_words[index_at(bb, ba1+10)], Boulder__level2_words[index_at(bb, ba1+12)], Boulder__level2_words[index_at(bb, ba1+14)]),
+        pack8_i32(Boulder__level2_words[index_at(bb, ba1+1)], Boulder__level2_words[index_at(bb, ba1+3)], Boulder__level2_words[index_at(bb, ba1+5)], Boulder__level2_words[index_at(bb, ba1+7)], Boulder__level2_words[index_at(bb, ba1+9)], Boulder__level2_words[index_at(bb, ba1+11)], Boulder__level2_words[index_at(bb, ba1+13)], Boulder__level2_words[index_at(bb, ba1+15)]),
+        TT__byte_at(bs0, 1));
+      let ba2 = 587 + 16 * ((key >> 10) & 31);
+      let bx2 = TT__apply_core(bx1,
+        pack8_i32(Boulder__level2_words[index_at(bb, ba2+0)], Boulder__level2_words[index_at(bb, ba2+2)], Boulder__level2_words[index_at(bb, ba2+4)], Boulder__level2_words[index_at(bb, ba2+6)], Boulder__level2_words[index_at(bb, ba2+8)], Boulder__level2_words[index_at(bb, ba2+10)], Boulder__level2_words[index_at(bb, ba2+12)], Boulder__level2_words[index_at(bb, ba2+14)]),
+        pack8_i32(Boulder__level2_words[index_at(bb, ba2+1)], Boulder__level2_words[index_at(bb, ba2+3)], Boulder__level2_words[index_at(bb, ba2+5)], Boulder__level2_words[index_at(bb, ba2+7)], Boulder__level2_words[index_at(bb, ba2+9)], Boulder__level2_words[index_at(bb, ba2+11)], Boulder__level2_words[index_at(bb, ba2+13)], Boulder__level2_words[index_at(bb, ba2+15)]),
+        TT__byte_at(bs0, 2));
+      let ba3 = 1099 + 16 * ((key >> 15) & 31);
+      let bx3 = TT__apply_core(bx2,
+        pack8_i32(Boulder__level2_words[index_at(bb, ba3+0)], Boulder__level2_words[index_at(bb, ba3+2)], Boulder__level2_words[index_at(bb, ba3+4)], Boulder__level2_words[index_at(bb, ba3+6)], Boulder__level2_words[index_at(bb, ba3+8)], Boulder__level2_words[index_at(bb, ba3+10)], Boulder__level2_words[index_at(bb, ba3+12)], Boulder__level2_words[index_at(bb, ba3+14)]),
+        pack8_i32(Boulder__level2_words[index_at(bb, ba3+1)], Boulder__level2_words[index_at(bb, ba3+3)], Boulder__level2_words[index_at(bb, ba3+5)], Boulder__level2_words[index_at(bb, ba3+7)], Boulder__level2_words[index_at(bb, ba3+9)], Boulder__level2_words[index_at(bb, ba3+11)], Boulder__level2_words[index_at(bb, ba3+13)], Boulder__level2_words[index_at(bb, ba3+15)]),
+        TT__byte_at(bs0, 3));
+      let ba4 = 1611 + 16 * ((key >> 20) & 31);
+      let bx4 = TT__apply_core(bx3,
+        pack8_i32(Boulder__level2_words[index_at(bb, ba4+0)], Boulder__level2_words[index_at(bb, ba4+2)], Boulder__level2_words[index_at(bb, ba4+4)], Boulder__level2_words[index_at(bb, ba4+6)], Boulder__level2_words[index_at(bb, ba4+8)], Boulder__level2_words[index_at(bb, ba4+10)], Boulder__level2_words[index_at(bb, ba4+12)], Boulder__level2_words[index_at(bb, ba4+14)]),
+        pack8_i32(Boulder__level2_words[index_at(bb, ba4+1)], Boulder__level2_words[index_at(bb, ba4+3)], Boulder__level2_words[index_at(bb, ba4+5)], Boulder__level2_words[index_at(bb, ba4+7)], Boulder__level2_words[index_at(bb, ba4+9)], Boulder__level2_words[index_at(bb, ba4+11)], Boulder__level2_words[index_at(bb, ba4+13)], Boulder__level2_words[index_at(bb, ba4+15)]),
+        TT__byte_at(bt0, 0));
+      let ba5 = 2123 + 16 * ((key >> 25) & 31);
+      let bx5 = TT__apply_core(bx4,
+        pack8_i32(Boulder__level2_words[index_at(bb, ba5+0)], Boulder__level2_words[index_at(bb, ba5+2)], Boulder__level2_words[index_at(bb, ba5+4)], Boulder__level2_words[index_at(bb, ba5+6)], Boulder__level2_words[index_at(bb, ba5+8)], Boulder__level2_words[index_at(bb, ba5+10)], Boulder__level2_words[index_at(bb, ba5+12)], Boulder__level2_words[index_at(bb, ba5+14)]),
+        pack8_i32(Boulder__level2_words[index_at(bb, ba5+1)], Boulder__level2_words[index_at(bb, ba5+3)], Boulder__level2_words[index_at(bb, ba5+5)], Boulder__level2_words[index_at(bb, ba5+7)], Boulder__level2_words[index_at(bb, ba5+9)], Boulder__level2_words[index_at(bb, ba5+11)], Boulder__level2_words[index_at(bb, ba5+13)], Boulder__level2_words[index_at(bb, ba5+15)]),
+        TT__byte_at(bt0, 1));
+      store boulder_r[q] = Boulder__level2_words[index_at(bb, 2635)] + TT__rounded(lane8_i32(bx5, 0), 6);
+      store boulder_g[q] = Boulder__level2_words[index_at(bb, 2636)] + TT__rounded(lane8_i32(bx5, 1), 6);
+      store boulder_b[q] = Boulder__level2_words[index_at(bb, 2637)] + TT__rounded(lane8_i32(bx5, 2), 6);
+      store boulder_op[q] = Boulder__level2_words[index_at(bb, 2638)] + TT__rounded(lane8_i32(bx5, 3), 6);
+
+      store alder_prims[q] = Alder__primitive_count();
+      store spruce_prims[q] = Spruce__primitive_count();
+      store boulder_prims[q] = Boulder__primitive_count();
+      store max_sram[q] = max(Alder__sram_bytes(), max(Spruce__sram_bytes(), Boulder__sram_bytes()));
+    }
+  }
+}
+"#;
+
+    let bench_anchor = root.join("cartridges/bench_v2/phase42_holo_forest.Wrela");
+    let linked = worker
+        .link_file(&bench_anchor, unified_world.as_bytes())
+        .unwrap();
+    assert!(linked.accepted, "unified 3-asset Wrela link failed: {}", linked.metadata);
+    let wasm = worker
+        .request(Operation::Inspect, &linked.artifact, "wasm")
+        .unwrap();
+    assert!(wasm.accepted, "unified 3-asset wasm failed: {}", wasm.metadata);
+    let init = World::load_checked(&mut worker, &linked.artifact).unwrap();
+    let init_bytes = init.state().to_vec();
+    let mut vm = WrelaHost::with_layout(init.manifest.layout().into())
+        .unwrap()
+        .instantiate_cartridge(&wasm.artifact, &wasm.metadata, init.manifest)
+        .unwrap();
+    vm.state_mut().copy_from_slice(&init_bytes);
+
+    for i in 0..8usize {
+        let ray = boulder_asset.levels[2].unseen_eval_samples[i].0;
+        let key30 = encode(ray).unwrap() as i32;
+        assert!(vm.push_channel("req", &key30.to_le_bytes()).unwrap());
+        vm.step_v2(400_000_000).unwrap();
+
+        let exp_alder = eval_optical_tt_int(&alder_asset.levels[0].fit, ray).unwrap();
+        let exp_spruce = eval_optical_tt_int(&spruce_asset.levels[1].fit, ray).unwrap();
+        let exp_boulder = eval_optical_tt_int(&boulder_asset.levels[2].fit, ray).unwrap();
+        assert_eq!(
+            [
+                vm.read_field::<i32>("alder_r", 0).unwrap(),
+                vm.read_field::<i32>("alder_g", 0).unwrap(),
+                vm.read_field::<i32>("alder_b", 0).unwrap(),
+                vm.read_field::<i32>("alder_op", 0).unwrap(),
+            ],
+            [exp_alder[0], exp_alder[1], exp_alder[2], exp_alder[3]],
+            "Alder L0 Wasm mismatch on {ray:?}"
+        );
+        assert_eq!(
+            [
+                vm.read_field::<i32>("spruce_r", 0).unwrap(),
+                vm.read_field::<i32>("spruce_g", 0).unwrap(),
+                vm.read_field::<i32>("spruce_b", 0).unwrap(),
+                vm.read_field::<i32>("spruce_op", 0).unwrap(),
+            ],
+            [exp_spruce[0], exp_spruce[1], exp_spruce[2], exp_spruce[3]],
+            "Spruce L1 Wasm mismatch on {ray:?}"
+        );
+        assert_eq!(
+            [
+                vm.read_field::<i32>("boulder_r", 0).unwrap(),
+                vm.read_field::<i32>("boulder_g", 0).unwrap(),
+                vm.read_field::<i32>("boulder_b", 0).unwrap(),
+                vm.read_field::<i32>("boulder_op", 0).unwrap(),
+            ],
+            [exp_boulder[0], exp_boulder[1], exp_boulder[2], exp_boulder[3]],
+            "Boulder L2 Wasm mismatch on {ray:?}"
+        );
+    }
+    assert!(vm.read_field::<i32>("alder_prims", 0).unwrap() >= 200_000);
+    assert!(vm.read_field::<i32>("spruce_prims", 0).unwrap() >= 200_000);
+    assert_eq!(vm.read_field::<i32>("boulder_prims", 0).unwrap(), 320);
+    assert!(vm.read_field::<i32>("max_sram", 0).unwrap() as usize <= MAX_HOLO_SRAM_BYTES);
+}
