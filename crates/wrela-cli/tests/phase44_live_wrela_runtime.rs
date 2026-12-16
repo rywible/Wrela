@@ -8,6 +8,8 @@
 //! Zero standalone Rust mini-worlds or synthetic toy grids!
 
 use std::path::PathBuf;
+use std::process::Command;
+use wrela_cli::inspect::WatchPrograms;
 use wrela_cli::spatial_runtime::{
     measure_wrela_page_hashlife_dedup, run_live_wrela_bitslice_breach_control,
     run_live_wrela_bitslice_column_scan, run_live_wrela_bitslice_consensus3,
@@ -16,6 +18,7 @@ use wrela_cli::spatial_runtime::{
     LiveWrelaPararealSystem, LiveWrelaSpatialSession, SpatialRuntimeError, WrelaCanonicalState,
     WrelaCoarsePredictor, WrelaDetectorState, WrelaFirstStopRule, WrelaTickInput,
 };
+use wrela_gpu::{GpuContext, WrelaGpuSession};
 use wrela_host::archipelago::ArchipelagoError;
 use wrela_host::bitslice_exec::{BitSliceError, TritPlane64};
 use wrela_host::fnv1a_64;
@@ -24,7 +27,9 @@ use wrela_host::lightcone_sched::{Box3D, BubbleScheduleConfig, LightConeError};
 use wrela_host::parareal_sched::{run_serial, run_serial_windowed, HistoryCursor, PararealConfig};
 use wrela_host::spatial_os::SpatialOsError;
 use wrela_host::time_schedule::Tick64;
-use wrela_tune::oracle::{OracleClient, OracleWorker};
+use wrela_host::{CartridgeManifest, WrelaHost};
+use wrela_tune::oracle::{Operation, OracleClient, OracleWorker};
+use wrela_tune::world::World;
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1551,5 +1556,267 @@ fn phase44_bitslice64_live_wrela_watershed_columns_parity_breach_and_latency() {
     println!(
         "[PHASE44-LIVE-BITSLICE64-CTRL] consensus3(water,load,heat) pos={} neg={} exact={} | breach_water=2027(ok={}) breach_stag=4095(ok={}) | corrupt_trit_rejected=true",
         maj_pos, maj_neg, maj_exact, water_breach_ok, stag_breach_ok
+    );
+}
+
+#[test]
+fn phase44_ac8_convergence_cartridge_check_six_path_and_live_spatial_cli() {
+    let oracle_bin = std::env::var_os("WRELA_ORACLE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo_root().join("spec/.lake/build/bin/wrela-oracle"));
+    let oracle_s = oracle_bin.to_string_lossy().to_string();
+    let cart_path = repo_root().join("cartridges/bench_v2/phase44_ac8_convergence.Wrela");
+    let cart_s = cart_path.to_string_lossy().to_string();
+    let wrela_bin = env!("CARGO_BIN_EXE_wrela");
+
+    // 1. Live `wrela check` on `phase44_ac8_convergence.Wrela` (importing BOTH `std/time_warp.Wrela` + `std/hub_convergence.Wrela`)
+    let chk = Command::new(wrela_bin)
+        .args(["check", &cart_s, "--oracle", &oracle_s])
+        .output()
+        .expect("spawn wrela check");
+    assert!(
+        chk.status.success(),
+        "wrela check phase44_ac8_convergence.Wrela failed:\n{}\n{}",
+        String::from_utf8_lossy(&chk.stdout),
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    // 2. Live `wrela prove --v2 --require-all --require-integer` (2/2 static conservation proofs!)
+    let prv = Command::new(wrela_bin)
+        .args([
+            "prove",
+            &cart_s,
+            "--v2",
+            "--require-all",
+            "--require-integer",
+            "archipelago_mass_closed",
+            "--require-integer",
+            "reservoir_mass_closed",
+            "--oracle",
+            &oracle_s,
+        ])
+        .output()
+        .expect("spawn wrela prove");
+    let prv_out = String::from_utf8_lossy(&prv.stdout);
+    assert!(
+        prv.status.success(),
+        "wrela prove phase44_ac8_convergence.Wrela failed:\n{prv_out}\n{}",
+        String::from_utf8_lossy(&prv.stderr)
+    );
+    assert!(
+        prv_out.contains("world=Phase44Ac8Convergence proved=2/2 route=v2"),
+        "unexpected prove output: {prv_out}"
+    );
+
+    // 3. Live `wrela inspect --stage isolation` (`privateHistory: true`, `physicalDependencies: false`)
+    let iso = Command::new(wrela_bin)
+        .args(["inspect", &cart_s, "--stage", "isolation", "--oracle", &oracle_s])
+        .output()
+        .expect("spawn wrela inspect isolation");
+    assert!(
+        iso.status.success(),
+        "wrela inspect isolation failed: {}",
+        String::from_utf8_lossy(&iso.stderr)
+    );
+    let iso_json: serde_json::Value = serde_json::from_slice(&iso.stdout).unwrap();
+    assert_eq!(iso_json["privateHistory"], true, "{iso_json}");
+    assert_eq!(iso_json["physicalDependencies"], false, "{iso_json}");
+
+    // 4. Full 6-path bit-exact parity (`Typed`, `ParIR`, `AuditWasm`, `Wasmtime`, `WGSL`, `2-step SRAM WGSL`)
+    let mut w = spawn_oracle_worker();
+    let src_bytes = std::fs::read(&cart_path).unwrap();
+    let linked = w.link_file(&cart_path, &src_bytes).unwrap();
+    assert!(linked.accepted, "{}", linked.metadata);
+
+    let mut gpu = Some(GpuContext::acquire().expect("GPU/Vulkan adapter required"));
+    let is_physical = matches!(
+        gpu.as_ref().unwrap().info.device_type.as_str(),
+        "IntegratedGpu" | "DiscreteGpu"
+    );
+    let shared_bytes: u64 = if is_physical {
+        let mut programs = WatchPrograms::default();
+        let rep = programs
+            .compare(&mut w, &linked.artifact, 6, &mut gpu, |_tick, _world| Ok(()))
+            .unwrap();
+        assert_eq!(rep["verified"].as_array().unwrap().len(), 6);
+        rep["sram"]["sharedBytes"].as_u64().unwrap()
+    } else {
+        let ctx = gpu.as_ref().unwrap().clone();
+        let abi = w.request(Operation::Inspect, &linked.artifact, "abi").unwrap();
+        assert!(abi.accepted, "{}", abi.metadata);
+        let wasm = w.request(Operation::Inspect, &linked.artifact, "wasm").unwrap();
+        assert!(wasm.accepted, "{}", wasm.metadata);
+        let wgsl = w.request(Operation::Inspect, &linked.artifact, "wgsl").unwrap();
+        assert!(wgsl.accepted, "{}", wgsl.metadata);
+        let sram = w.request(Operation::Inspect, &linked.artifact, "sram").unwrap();
+        assert!(
+            sram.accepted && sram.metadata["stepsPerDispatch"] == 2,
+            "{}",
+            sram.metadata
+        );
+        let sb = sram.metadata["passes"]
+            .as_array()
+            .map(|ps| {
+                ps.iter()
+                    .filter_map(|p| p["sharedBytes"].as_u64())
+                    .max()
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
+        let mut world = World::load_checked(&mut w, &linked.artifact).unwrap();
+        let manifest = || CartridgeManifest::parse(&abi.metadata).unwrap();
+        let host = WrelaHost::with_layout(world.manifest.layout().into()).unwrap();
+        let mut cpu = host
+            .instantiate_cartridge(&wasm.artifact, &wasm.metadata, manifest())
+            .unwrap();
+        let mut gpu_sess = WrelaGpuSession::new(
+            ctx.clone(),
+            std::str::from_utf8(&wgsl.artifact).unwrap(),
+            &wgsl.metadata,
+            manifest(),
+        )
+        .unwrap();
+        let mut tile_sess = WrelaGpuSession::new(
+            ctx,
+            std::str::from_utf8(&sram.artifact).unwrap(),
+            &sram.metadata,
+            manifest(),
+        )
+        .unwrap();
+        cpu.state_mut().copy_from_slice(world.state());
+        cpu.input_mut().copy_from_slice(world.input());
+        cpu.output_mut().copy_from_slice(world.output());
+        gpu_sess
+            .write_frame(world.state(), world.input(), world.output())
+            .unwrap();
+        tile_sess
+            .write_frame(world.state(), world.input(), world.output())
+            .unwrap();
+
+        for t in 1..=6u32 {
+            let next = world.cross_check(1).unwrap();
+            assert_eq!(next["lawViolation"], false, "step {t}: {next}");
+            assert_eq!(next["checkedSteps"], 1);
+            assert_eq!(next["scheduledParSteps"], 1);
+            assert_eq!(next["referenceKernels"], serde_json::json!([]));
+            cpu.step_v2(u64::MAX).unwrap();
+            gpu_sess.run(1);
+            assert_eq!(cpu.state(), world.state(), "Wasmtime diverged at tick {t}");
+            assert_eq!(
+                gpu_sess.read_state().unwrap().as_slice(),
+                world.state(),
+                "WGSL diverged at tick {t}"
+            );
+            if t % 2 == 0 {
+                tile_sess.run(1);
+                assert_eq!(
+                    tile_sess.read_state().unwrap().as_slice(),
+                    world.state(),
+                    "SRAM WGSL diverged at tick {t}"
+                );
+            }
+        }
+        sb
+    };
+    assert!(shared_bytes <= 16_384, "SRAM sharedBytes {shared_bytes} > 16384");
+
+    // 5. Live compiled causal interventions on `TimeWarp` + `HubConvergence` fields in Wasmtime
+    let compiled = CompiledWrelaWorld::compile_from_file(&mut w, &cart_path)
+        .expect("compile phase44_ac8_convergence.Wrela");
+    assert_eq!(compiled.world_name, "phase44_ac8_convergence");
+
+    let mut vm_default = compiled.instantiate(&compiled.init_state_bytes).unwrap();
+    for _ in 0..10 {
+        vm_default.step_v2(1_000_000_000).unwrap();
+    }
+    let mut arch_sum = 0i32;
+    let mut res_sum = 0i32;
+    let mut total_fees = 0i32;
+    let mut total_consumed = 0i32;
+    for i in 0..4usize {
+        assert_eq!(vm_default.read_field::<i32>("morton_roundtrip_ok", i).unwrap(), 1);
+        assert_eq!(vm_default.read_field::<i32>("cones_disjoint_out", i).unwrap(), 1);
+        assert_eq!(vm_default.read_field::<i32>("sheaf_h1_out", i).unwrap(), 0);
+        assert_eq!(vm_default.read_field::<i32>("curated_verified_out", i).unwrap(), 4);
+        assert!(vm_default.read_field::<i32>("pub_export_out", i).unwrap() > 0);
+        arch_sum += vm_default.read_field::<i32>("island_inv", i).unwrap()
+            + vm_default.read_field::<i32>("transit_escrow", i).unwrap()
+            + vm_default.read_field::<i32>("transit_fee_sink", i).unwrap();
+        res_sum += vm_default.read_field::<i32>("res_source", i).unwrap()
+            + vm_default.read_field::<i32>("res_level", i).unwrap();
+        total_fees += vm_default.read_field::<i32>("transit_fee_sink", i).unwrap();
+        total_consumed += vm_default.read_field::<i32>("rx_consumed", i).unwrap();
+    }
+    assert_eq!(arch_sum, 4000, "archipelago_mass_closed drift");
+    assert_eq!(res_sum, 2400, "reservoir_mass_closed drift");
+    assert!(total_fees > 0 && total_consumed >= 4, "expected live transit fees & admitted receipts");
+
+    // Causal intervention: revoke public export (bit 4) + inject H1 sheaf obstruction (bit 5)
+    let mut vm_h1 = compiled.instantiate(&compiled.init_state_bytes).unwrap();
+    let ctrl_revoke_and_h1: i32 = (1 << 4) | (1 << 5);
+    for _ in 0..4 {
+        assert!(vm_h1.push_channel("hub_ctrl", &ctrl_revoke_and_h1.to_le_bytes()).unwrap());
+        vm_h1.step_v2(1_000_000_000).unwrap();
+    }
+    for i in 0..4usize {
+        assert_eq!(vm_h1.read_field::<i32>("pub_export_out", i).unwrap(), 0);
+        assert_eq!(vm_h1.read_field::<i32>("sheaf_h1_out", i).unwrap(), 1);
+        assert_eq!(vm_h1.read_field::<i32>("curated_verified_out", i).unwrap(), 3);
+    }
+
+    // 6. Live `wrela spatial --check cartridges/bench_v2/phase44_ac8_convergence.Wrela` (deterministic JSON receipt!)
+    let run_spatial = || {
+        Command::new(wrela_bin)
+            .args([
+                "spatial",
+                "--check",
+                &cart_s,
+                "--ticks",
+                "24",
+                "--islands",
+                "16",
+                "--workers",
+                "4",
+                "--oracle",
+                &oracle_s,
+            ])
+            .output()
+            .expect("spawn wrela spatial --check")
+    };
+    let out1 = run_spatial();
+    assert!(
+        out1.status.success(),
+        "wrela spatial --check phase44_ac8_convergence failed:\n{}\n{}",
+        String::from_utf8_lossy(&out1.stdout),
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let out2 = run_spatial();
+    assert!(out2.status.success());
+
+    let j1: serde_json::Value = serde_json::from_slice(&out1.stdout).unwrap();
+    let j2: serde_json::Value = serde_json::from_slice(&out2.stdout).unwrap();
+    assert_eq!(j1["status"], "ok");
+    assert_eq!(
+        j1["deterministic_receipt"], j2["deterministic_receipt"],
+        "wrela spatial deterministic_receipt must be 100% identical across repeated runs"
+    );
+    let r = &j1["deterministic_receipt"];
+    assert_eq!(r["world"], "phase44_ac8_convergence");
+    assert_eq!(r["parir_verified"], true);
+    assert_eq!(r["parareal"]["bit_exact"], true);
+    assert_eq!(r["parareal"]["runtime_jit_compiles"], 0);
+    assert_eq!(r["bitslice_exec"]["zero_lsb_exact"], true);
+    assert_eq!(r["bitslice_exec"]["breach_control_pinpointed"], true);
+    assert_eq!(r["bitslice_exec"]["corrupt_trit_rejected"], true);
+    assert_eq!(r["experiment_ledger"]["roundtrip_verified"], true);
+    assert_eq!(r["experiment_ledger"]["tamper_rejected"], true);
+
+    println!(
+        "[PHASE44-AC8-CONVERGENCE-WRELA] world=Phase44Ac8Convergence proved=2/2 isolation=privateHistory:true six_path=6/6 sram_B={} fees={} receipts={} spatial_hash={} parareal_warm={}x",
+        shared_bytes,
+        total_fees,
+        total_consumed,
+        r["spatial_os"]["final_state_hash"],
+        j1["timing_telemetry"]["warm_speedup"]
     );
 }
