@@ -35,22 +35,42 @@ fn oracle_path() -> PathBuf {
     root().join("spec/.lake/build/bin/wrela-oracle")
 }
 
-/// Discover optional external read-only v7 binary assets (`northlight_v7.{wbvh2,wpbr1}`)
-/// outside git (checks `WRELA_NORTHLIGHT_ASSETS_DIR`, worktree `.wrela-assets/`, and primary repo `.wrela-assets/`).
-fn load_v7_ext_assets() -> Option<(Vec<u8>, Vec<u8>)> {
+/// Resolve primary repo `.wrela-assets` directory cleanly when running inside a git worktree
+/// (reads `.git` `gitdir:` pointer -> walks up to `.git/worktrees/<name>` -> common repo root).
+fn primary_repo_assets_dir() -> Option<PathBuf> {
+    let dot_git = root().join(".git");
+    if dot_git.is_file() {
+        let text = fs::read_to_string(&dot_git).ok()?;
+        let gitdir_str = text.trim().strip_prefix("gitdir:")?.trim();
+        let gitdir = PathBuf::from(gitdir_str);
+        // <primary_repo>/.git/worktrees/<name> -> parent().parent().parent() == <primary_repo>
+        let repo_root = gitdir.parent()?.parent()?.parent()?;
+        return Some(repo_root.join(".wrela-assets"));
+    }
+    None
+}
+
+/// Discover optional external read-only binary assets (`northlight_v8.{wbvh2,wpbr1}` preferred,
+/// falling back gracefully to `northlight_v7.{wbvh2,wpbr1}`) outside git.
+/// Checks `WRELA_NORTHLIGHT_ASSETS_DIR`, worktree `.wrela-assets/`, and primary repo `.wrela-assets/`.
+fn load_ext_assets() -> Option<(&'static str, Vec<u8>, Vec<u8>)> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(dir) = std::env::var("WRELA_NORTHLIGHT_ASSETS_DIR") {
         candidates.push(PathBuf::from(dir));
     }
     candidates.push(root().join(".wrela-assets"));
-    candidates.push(PathBuf::from("/Users/ryanwible/projects/wrela-next-next/.wrela-assets"));
-    for dir in candidates {
-        let bvh_p = dir.join("northlight_v7.wbvh2");
-        let tex_p = dir.join("northlight_v7.wpbr1");
-        if bvh_p.is_file() && tex_p.is_file() {
-            let bvh = fs::read(&bvh_p).expect("read northlight_v7.wbvh2");
-            let tex = fs::read(&tex_p).expect("read northlight_v7.wpbr1");
-            return Some((bvh, tex));
+    if let Some(primary) = primary_repo_assets_dir() {
+        candidates.push(primary);
+    }
+    for (tag, stem) in [("v8-WBVH2+WPBR1", "northlight_v8"), ("v7-WBVH2+WPBR1", "northlight_v7")] {
+        for dir in &candidates {
+            let bvh_p = dir.join(format!("{stem}.wbvh2"));
+            let tex_p = dir.join(format!("{stem}.wpbr1"));
+            if bvh_p.is_file() && tex_p.is_file() {
+                let bvh = fs::read(&bvh_p).expect("read northlight external wbvh2");
+                let tex = fs::read(&tex_p).expect("read northlight external wpbr1");
+                return Some((tag, bvh, tex));
+            }
         }
     }
     None
@@ -168,16 +188,16 @@ fn northlight_pt_slice_1080p_zero_lsb_metal_and_wasm_parity() {
     let mut worker = spawn_worker();
     let (linked, vm) = build_mature_northlight_pt_state(&mut worker);
     let mut state = vm.state().to_vec();
-    let ext_assets = load_v7_ext_assets();
+    let ext_assets = load_ext_assets();
     let has_ext = ext_assets.is_some();
     let (off_ext, _, _) = column_span(&vm, "use_ext_assets");
     state[off_ext..off_ext + 4].copy_from_slice(&(if has_ext { 1i32 } else { 0i32 }).to_le_bytes());
     let state_hash_before = fnv1a_64(&state);
-    let ext_bvh_ref = ext_assets.as_ref().map(|(b, _)| b.as_slice());
-    let ext_tex_ref = ext_assets.as_ref().map(|(_, t)| t.as_slice());
+    let ext_bvh_ref = ext_assets.as_ref().map(|(_, b, _)| b.as_slice());
+    let ext_tex_ref = ext_assets.as_ref().map(|(_, _, t)| t.as_slice());
     let bvh_hash_before = ext_bvh_ref.map(fnv1a_64);
     let tex_hash_before = ext_tex_ref.map(fnv1a_64);
-    let mode_tag = if has_ext { "v7-WBVH2+WPBR1" } else { "v6-inline-fallback" };
+    let mode_tag = ext_assets.as_ref().map(|(tag, _, _)| *tag).unwrap_or("v6-inline-fallback");
 
     // Exact 1:1 hero poses for direct visual comparison across m9d -> v6 -> v7!
     let hero_poses: [(&str, [i32; 3], [i32; 4]); 3] = [
@@ -308,7 +328,7 @@ fn northlight_pt_slice_causal_controls_and_ablation() {
     let mut worker = spawn_worker();
     let (linked, vm) = build_mature_northlight_pt_state(&mut worker);
     let mut base_state = vm.state().to_vec();
-    let ext_assets = load_v7_ext_assets();
+    let ext_assets = load_ext_assets();
     let has_ext = ext_assets.is_some();
     let (off_ext, _, _) = column_span(&vm, "use_ext_assets");
     base_state[off_ext..off_ext + 4]
@@ -370,13 +390,13 @@ fn northlight_pt_slice_causal_controls_and_ablation() {
     let desk_eye = [0, 305, -140];
     let desk_rot = [126, 0, 0, 1016];
 
-    let base_bvh = ext_assets.as_ref().map(|(b, _)| b.as_slice());
-    let base_tex = ext_assets.as_ref().map(|(_, t)| t.as_slice());
+    let base_bvh = ext_assets.as_ref().map(|(_, b, _)| b.as_slice());
+    let base_tex = ext_assets.as_ref().map(|(_, _, t)| t.as_slice());
 
     let wl_base = render_both(&base_state, base_bvh, base_tex, wl_eye, wl_rot, "waterline_base");
     let desk_base = render_both(&base_state, base_bvh, base_tex, desk_eye, desk_rot, "desk_base");
 
-    if let Some((ref wbvh2, ref wpbr1)) = ext_assets {
+    if let Some((_, ref wbvh2, ref wpbr1)) = ext_assets {
         // 1. Layer 1 Causal Control: Corrupt WBVH2 magic -> fail-closed & massive valley forest ablation!
         let mut bad_bvh = wbvh2.clone();
         bad_bvh[0..4].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
