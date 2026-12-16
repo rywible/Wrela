@@ -1,5 +1,7 @@
 mod adjoint;
 mod advance;
+mod bench_v2;
+pub use bench_v2::bench_v2;
 mod lens;
 pub use lens::compare_spectra;
 mod observe;

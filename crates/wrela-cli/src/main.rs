@@ -738,7 +738,11 @@ fn cmd_bench(args: &[String]) -> ExitCode {
     let mut fn_name: Option<String> = None;
     let mut iters: u32 = 1_000;
     let mut warmup: u32 = 64;
+    let mut warmup_explicit = false;
     let mut clone_iters: u32 = 10_000;
+    let mut ticks: u32 = 100;
+    let mut repeats: u32 = 5;
+    let mut v2_mode = false;
     let mut scaling_mode = false;
     let mut gpu_mode = false;
 
@@ -778,9 +782,30 @@ fn cmd_bench(args: &[String]) -> ExitCode {
             "--warmup" => match next_val(args, &mut i, "--warmup")
                 .and_then(|v| v.parse::<u32>().map_err(|_| "invalid u32".to_string()))
             {
-                Ok(n) => warmup = n,
+                Ok(n) => {
+                    warmup = n;
+                    warmup_explicit = true;
+                }
                 Err(e) => {
                     eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--ticks" => match next_val(args, &mut i, "--ticks")
+                .and_then(|v| v.parse::<u32>().map_err(|_| "invalid u32".to_string()))
+            {
+                Ok(n) if n >= 1 => ticks = n,
+                _ => {
+                    eprintln!("error: --ticks must be >= 1");
+                    return ExitCode::from(2);
+                }
+            },
+            "--repeats" => match next_val(args, &mut i, "--repeats")
+                .and_then(|v| v.parse::<u32>().map_err(|_| "invalid u32".to_string()))
+            {
+                Ok(n) if n >= 1 => repeats = n,
+                _ => {
+                    eprintln!("error: --repeats must be >= 1");
                     return ExitCode::from(2);
                 }
             },
@@ -816,6 +841,7 @@ fn cmd_bench(args: &[String]) -> ExitCode {
             },
             "--scaling" => scaling_mode = true,
             "--gpu" => gpu_mode = true,
+            "--v2" => v2_mode = true,
             "--strict-prod" => build_opts.strict_prod = true,
             "--internal-core-ir" => build_opts.internal_core_ir = true,
             other if !other.starts_with('-') && source.is_none() => {
@@ -833,6 +859,23 @@ fn cmd_bench(args: &[String]) -> ExitCode {
         eprintln!("error: source `.Wrela` path is required");
         return ExitCode::from(2);
     };
+    if v2_mode {
+        let v2_warmup = if warmup_explicit { warmup } else { 10 };
+        return match inspect::bench_v2(&src, oracle_bin.as_deref(), ticks, v2_warmup, repeats) {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+                if rep["ok"] == true {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                }
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::from(1)
+            }
+        };
+    }
     if gpu_mode {
         let oracle = match OracleClient::discover(oracle_bin.as_deref()) {
             Ok(o) => o,

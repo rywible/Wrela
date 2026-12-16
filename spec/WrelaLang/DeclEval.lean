@@ -2008,6 +2008,1254 @@ def evalTypedStmt (fuel : Nat) (ctx : EvalCtx) (m : Mem) (s : TypedDynStmt) : Ev
             | none => m
           (ctx, m2)
 
+/-! ### Verified `@[csimp]` Streaming Accelerator for Dense `i32` Stencil Edge Flux -/
+
+private def split3LUT64 : Array UInt32 :=
+  Array.ofFn (n := 64) fun i => (split3Bits 6 i.1).toUInt32
+
+private def compact3LUT64 : Array UInt32 :=
+  Array.ofFn (n := 64) fun i => (compact3Bits 2 i.1).toUInt32
+
+private theorem split3LUT64_get (x : Nat) (hx : x < 64) :
+    (split3LUT64.getD x 0).toNat = split3Bits 6 x := by
+  have hlt : split3Bits 6 x < 2 ^ 32 := by
+    simp only [split3Bits]; omega
+  simp only [Array.getD, split3LUT64, Array.size_ofFn, hx, ↓reduceDIte]
+  change ((Array.ofFn (n := 64) fun i => (split3Bits 6 i.1).toUInt32)[x]'(by simp [hx])).toNat = split3Bits 6 x
+  rw [Array.getElem_ofFn]
+  simp only [UInt32.toNat_ofNat', Nat.mod_eq_of_lt hlt]
+
+private theorem compact3LUT64_get (x : Nat) (hx : x < 64) :
+    (compact3LUT64.getD x 0).toNat = compact3Bits 2 x := by
+  have hlt : compact3Bits 2 x < 2 ^ 32 := by
+    simp only [compact3Bits]; omega
+  simp only [Array.getD, compact3LUT64, Array.size_ofFn, hx, ↓reduceDIte]
+  change ((Array.ofFn (n := 64) fun i => (compact3Bits 2 i.1).toUInt32)[x]'(by simp [hx])).toNat = compact3Bits 2 x
+  rw [Array.getElem_ofFn]
+  simp only [UInt32.toNat_ofNat', Nat.mod_eq_of_lt hlt]
+
+@[inline] private def morton3dEncode64 (x y z : Nat) : Nat :=
+  (split3LUT64.getD x 0).toNat + 2 * (split3LUT64.getD y 0).toNat + 4 * (split3LUT64.getD z 0).toNat
+
+private theorem morton3dEncode64_eq {x y z : Nat} (hx : x < 64) (hy : y < 64) (hz : z < 64) :
+    morton3dEncode64 x y z = morton3dEncode 64 x y z := by
+  unfold morton3dEncode64 morton3dEncode
+  have hlog : log2Floor 64 = 6 := by decide
+  rw [hlog, split3LUT64_get x hx, split3LUT64_get y hy, split3LUT64_get z hz]
+  rfl
+
+private theorem compact3Bits_6_split (m : Nat) :
+    compact3Bits 6 m =
+      compact3Bits 2 (m % 64) + 4 * compact3Bits 2 ((m / 64) % 64) + 16 * compact3Bits 2 ((m / 4096) % 64) := by
+  simp only [compact3Bits]
+  have h1 : ∀ n, (n % 64) % 2 = n % 2 := fun n => by omega
+  have h2 : ∀ n, ((n % 64) / 8) % 2 = (n / 8) % 2 := fun n => by omega
+  have h3 : ∀ n, ((n / 64) % 64) % 2 = (n / 8 / 8) % 2 := fun n => by omega
+  have h4 : ∀ n, (((n / 64) % 64) / 8) % 2 = (n / 8 / 8 / 8) % 2 := fun n => by omega
+  have h5 : ∀ n, ((n / 4096) % 64) % 2 = (n / 8 / 8 / 8 / 8) % 2 := fun n => by omega
+  have h6 : ∀ n, (((n / 4096) % 64) / 8) % 2 = (n / 8 / 8 / 8 / 8 / 8) % 2 := fun n => by omega
+  rw [h1, h2, h3, h4, h5, h6]
+  omega
+
+@[inline] private def compact3Fast6 (m : Nat) : Nat :=
+  (compact3LUT64.getD (m &&& 63) 0).toNat +
+  4 * (compact3LUT64.getD ((m >>> 6) &&& 63) 0).toNat +
+  16 * (compact3LUT64.getD ((m >>> 12) &&& 63) 0).toNat
+
+private theorem compact3Fast6_eq (m : Nat) : compact3Fast6 m = compact3Bits 6 m := by
+  unfold compact3Fast6
+  have ha : ∀ n, n &&& 63 = n % 64 := fun n => by
+    have : (63 : Nat) = 2 ^ 6 - 1 := rfl
+    rw [this, Nat.and_two_pow_sub_one_eq_mod]
+  have hs6 : m >>> 6 = m / 64 := by rw [Nat.shiftRight_eq_div_pow]
+  have hs12 : m >>> 12 = m / 4096 := by rw [Nat.shiftRight_eq_div_pow]
+  rw [hs6, hs12, ha, ha, ha,
+      compact3LUT64_get _ (Nat.mod_lt _ (by decide)),
+      compact3LUT64_get _ (Nat.mod_lt _ (by decide)),
+      compact3LUT64_get _ (Nat.mod_lt _ (by decide)),
+      compact3Bits_6_split]
+
+@[inline] private def morton3dDecode64 (u : Nat) : Nat × Nat × Nat :=
+  (compact3Fast6 u, compact3Fast6 (u >>> 1), compact3Fast6 (u >>> 2))
+
+private theorem morton3dDecode64_eq (u : Nat) : morton3dDecode64 u = morton3dDecode 64 u := by
+  unfold morton3dDecode64 morton3dDecode morton3dDecodeBits
+  have hlog : log2Floor 64 = 6 := by decide
+  have hs1 : u >>> 1 = u / 2 := by rw [Nat.shiftRight_eq_div_pow]
+  have hs2 : u >>> 2 = u / 4 := by rw [Nat.shiftRight_eq_div_pow]
+  rw [hlog, hs1, hs2, compact3Fast6_eq, compact3Fast6_eq, compact3Fast6_eq]
+
+private theorem dedupNatList_nodup : ∀ {xs : List Nat}, xs.Nodup → dedupNatList xs = xs
+  | [], _ => rfl
+  | x :: xs, hnd => by
+      have ⟨hnot, htail⟩ := List.nodup_cons.mp hnd
+      simp only [dedupNatList, dedupNatList_nodup htail]
+      have hnc : xs.contains x = false := by
+        cases hc : xs.contains x with
+        | false => rfl
+        | true => exact absurd (List.contains_iff_mem.mp hc) hnot
+      rw [hnc]; rfl
+
+private def mortonInteriorOffsets : List (Nat × Nat × Nat) :=
+  [(0,0,0), (0,0,1), (0,0,2), (0,1,0), (0,1,1), (0,1,2), (0,2,0), (0,2,1), (0,2,2),
+   (1,0,0), (1,0,1), (1,0,2), (1,1,0),          (1,1,2), (1,2,0), (1,2,1), (1,2,2),
+   (2,0,0), (2,0,1), (2,0,2), (2,1,0), (2,1,1), (2,1,2), (2,2,0), (2,2,1), (2,2,2)]
+
+private theorem mortonInteriorOffsets_prop :
+    ∀ p ∈ mortonInteriorOffsets, p.1 ≤ 2 ∧ p.2.1 ≤ 2 ∧ p.2.2 ≤ 2 ∧ p ≠ (1, 1, 1) := by
+  decide
+
+private theorem nodup_map_of_inj_on {α β : Type} {f : α → β} :
+    ∀ {xs : List α}, xs.Nodup → (∀ a ∈ xs, ∀ b ∈ xs, f a = f b → a = b) → (xs.map f).Nodup
+  | [], _, _ => List.nodup_nil
+  | x :: xs, hnd, hinj => by
+      have ⟨hnot, htail⟩ := List.nodup_cons.mp hnd
+      rw [List.map_cons, List.nodup_cons]
+      refine ⟨?_, nodup_map_of_inj_on htail (fun a ha b hb h =>
+        hinj a (List.mem_cons_of_mem x ha) b (List.mem_cons_of_mem x hb) h)⟩
+      intro hmem
+      obtain ⟨y, hy, hfy⟩ := List.mem_map.mp hmem
+      have hxy := hinj y (List.mem_cons_of_mem x hy) x List.mem_cons_self hfy
+      subst hxy
+      exact hnot hy
+
+private theorem morton3d_64_interior_neighbors {u x y z : Nat}
+    (hu : u < 64 * 64 * 64)
+    (hdec : morton3dDecode 64 u = (x, y, z))
+    (hx : 1 ≤ x ∧ x ≤ 62) (hy : 1 ≤ y ∧ y ≤ 62) (hz : 1 ≤ z ∧ z ≤ 62) :
+    neighborList (.morton3d 64) 1 .clamp u =
+      mortonInteriorOffsets.map fun (dx, dy, dz) =>
+        morton3dEncode64 (x + dx - 1) (y + dy - 1) (z + dz - 1) := by
+  have hp : isPow2 64 = true := by decide
+  have hstepM : ∀ c, 1 ≤ c → c ≤ 62 → stepCoord .clamp 64 c (-1) = some (c - 1) := by
+    intro c hc1 hc2; unfold stepCoord
+    simp only [show ((64 : Nat) == 0) = false by decide, Bool.false_eq_true, ↓reduceIte]
+    split; · omega
+    · split; · omega
+      · congr 1; omega
+  have hstep0 : ∀ c, 1 ≤ c → c ≤ 62 → stepCoord .clamp 64 c 0 = some c := by
+    intro c hc1 hc2; unfold stepCoord
+    simp only [show ((64 : Nat) == 0) = false by decide, Bool.false_eq_true, ↓reduceIte]
+    split; · omega
+    · split; · omega
+      · rfl
+  have hstepP : ∀ c, 1 ≤ c → c ≤ 62 → stepCoord .clamp 64 c 1 = some (c + 1) := by
+    intro c hc1 hc2; unfold stepCoord
+    simp only [show ((64 : Nat) == 0) = false by decide, Bool.false_eq_true, ↓reduceIte]
+    split; · omega
+    · split; · omega
+      · rfl
+  have hraw : neighborListRaw (.morton3d 64) 1 .clamp u =
+      mortonInteriorOffsets.map fun (dx, dy, dz) =>
+        morton3dEncode64 (x + dx - 1) (y + dy - 1) (z + dz - 1) := by
+    unfold neighborListRaw
+    simp only [hp, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hdec]
+    have hoffs : signedOffsets 1 = [-1, 0, 1] := by decide
+    rw [hoffs]
+    simp only [List.flatMap_cons, List.flatMap_nil, List.filterMap_cons, List.filterMap_nil,
+               List.append_nil, List.nil_append, List.cons_append,
+               hstepM x hx.1 hx.2, hstep0 x hx.1 hx.2, hstepP x hx.1 hx.2,
+               hstepM y hy.1 hy.2, hstep0 y hy.1 hy.2, hstepP y hy.1 hy.2,
+               hstepM z hz.1 hz.2, hstep0 z hz.1 hz.2, hstepP z hz.1 hz.2,
+               beq_self_eq_true, Bool.and_true, Bool.and_false,
+               Bool.false_eq_true, ↓reduceIte,
+               show ((-1 : Int) == 0) = false by decide,
+               show ((1 : Int) == 0) = false by decide]
+    simp only [mortonInteriorOffsets, List.map_cons, List.map_nil]
+    have henc : ∀ a b c, a < 64 → b < 64 → c < 64 → morton3dEncode 64 a b c = morton3dEncode64 a b c :=
+      fun a b c ha hb hc => (morton3dEncode64_eq ha hb hc).symm
+    have h0 : ∀ n, n + 0 - 1 = n - 1 := fun n => by omega
+    have h1 : ∀ n, 1 ≤ n → n + 1 - 1 = n := fun n _ => by omega
+    have h2 : ∀ n, 1 ≤ n → n + 2 - 1 = n + 1 := fun n _ => by omega
+    simp only [h0, h1 x hx.1, h1 y hy.1, h1 z hz.1, h2 x hx.1, h2 y hy.1, h2 z hz.1]
+    have hxm : x - 1 < 64 := by omega
+    have hx0 : x < 64 := by omega
+    have hxp : x + 1 < 64 := by omega
+    have hym : y - 1 < 64 := by omega
+    have hy0 : y < 64 := by omega
+    have hyp : y + 1 < 64 := by omega
+    have hzm : z - 1 < 64 := by omega
+    have hz0 : z < 64 := by omega
+    have hzp : z + 1 < 64 := by omega
+    simp only [henc (x - 1) (y - 1) (z - 1) hxm hym hzm, henc (x - 1) (y - 1) z hxm hym hz0,
+               henc (x - 1) (y - 1) (z + 1) hxm hym hzp, henc (x - 1) y (z - 1) hxm hy0 hzm,
+               henc (x - 1) y z hxm hy0 hz0, henc (x - 1) y (z + 1) hxm hy0 hzp,
+               henc (x - 1) (y + 1) (z - 1) hxm hyp hzm, henc (x - 1) (y + 1) z hxm hyp hz0,
+               henc (x - 1) (y + 1) (z + 1) hxm hyp hzp,
+               henc x (y - 1) (z - 1) hx0 hym hzm, henc x (y - 1) z hx0 hym hz0,
+               henc x (y - 1) (z + 1) hx0 hym hzp, henc x y (z - 1) hx0 hy0 hzm,
+               henc x y (z + 1) hx0 hy0 hzp, henc x (y + 1) (z - 1) hx0 hyp hzm,
+               henc x (y + 1) z hx0 hyp hz0, henc x (y + 1) (z + 1) hx0 hyp hzp,
+               henc (x + 1) (y - 1) (z - 1) hxp hym hzm, henc (x + 1) (y - 1) z hxp hym hz0,
+               henc (x + 1) (y - 1) (z + 1) hxp hym hzp, henc (x + 1) y (z - 1) hxp hy0 hzm,
+               henc (x + 1) y z hxp hy0 hz0, henc (x + 1) y (z + 1) hxp hy0 hzp,
+               henc (x + 1) (y + 1) (z - 1) hxp hyp hzm, henc (x + 1) (y + 1) z hxp hyp hz0,
+               henc (x + 1) (y + 1) (z + 1) hxp hyp hzp]
+  unfold neighborList
+  rw [hraw]
+  have hencU : morton3dEncode 64 x y z = u := by
+    have h := morton3d_encode_decode 64 u hp hu
+    simp only [hdec] at h; exact h
+  have hinj : ∀ a1 b1 c1 a2 b2 c2,
+      a1 < 64 → b1 < 64 → c1 < 64 → a2 < 64 → b2 < 64 → c2 < 64 →
+      morton3dEncode64 a1 b1 c1 = morton3dEncode64 a2 b2 c2 →
+      a1 = a2 ∧ b1 = b2 ∧ c1 = c2 := by
+    intro a1 b1 c1 a2 b2 c2 ha1 hb1 hc1 ha2 hb2 hc2 heq
+    rw [morton3dEncode64_eq ha1 hb1 hc1, morton3dEncode64_eq ha2 hb2 hc2] at heq
+    have h1 := morton3d_decode_encode 64 a1 b1 c1 hp ha1 hb1 hc1
+    have h2 := morton3d_decode_encode 64 a2 b2 c2 hp ha2 hb2 hc2
+    rw [heq, h2] at h1
+    exact ⟨(Prod.mk.inj h1).1.symm, (Prod.mk.inj (Prod.mk.inj h1).2).1.symm, (Prod.mk.inj (Prod.mk.inj h1).2).2.symm⟩
+  have hneU : ∀ p ∈ mortonInteriorOffsets,
+      morton3dEncode64 (x + p.1 - 1) (y + p.2.1 - 1) (z + p.2.2 - 1) ≠ u := by
+    intro p hpMem heq
+    have hbounds := mortonInteriorOffsets_prop p hpMem
+    rcases p with ⟨p1, p2, p3⟩
+    rcases hbounds with ⟨hp1, hp2, hp3, hpne⟩
+    dsimp only at hp1 hp2 hp3 heq
+    rcases hx with ⟨hx1, hx2⟩; rcases hy with ⟨hy1, hy2⟩; rcases hz with ⟨hz1, hz2⟩
+    rw [← hencU, ← morton3dEncode64_eq (by omega) (by omega) (by omega)] at heq
+    have ⟨e1, e2, e3⟩ := hinj _ _ _ _ _ _ (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) heq
+    apply hpne
+    simp only [Prod.mk.injEq]
+    exact ⟨by omega, by omega, by omega⟩
+  have hfilt : (mortonInteriorOffsets.map fun (dx, dy, dz) =>
+      morton3dEncode64 (x + dx - 1) (y + dy - 1) (z + dz - 1)).filter (fun v => v != u) =
+      mortonInteriorOffsets.map fun (dx, dy, dz) =>
+        morton3dEncode64 (x + dx - 1) (y + dy - 1) (z + dz - 1) := by
+    rw [List.filter_eq_self]
+    intro v hv
+    obtain ⟨p, hpMem, rfl⟩ := List.mem_map.mp hv
+    simp only [bne_iff_ne, ne_eq]
+    exact hneU p hpMem
+  rw [hfilt]
+  apply dedupNatList_nodup
+  have hnodupOff : mortonInteriorOffsets.Nodup := by decide
+  apply nodup_map_of_inj_on hnodupOff
+  intro p1 hp1 p2 hp2 heq
+  have b1 := mortonInteriorOffsets_prop p1 hp1
+  have b2 := mortonInteriorOffsets_prop p2 hp2
+  rcases p1 with ⟨a1, b1', c1⟩; rcases p2 with ⟨a2, b2', c2⟩
+  rcases b1 with ⟨ha1, hb1, hc1, _⟩; rcases b2 with ⟨ha2, hb2, hc2, _⟩
+  dsimp only at ha1 hb1 hc1 ha2 hb2 hc2 heq
+  rcases hx with ⟨hx1, hx2⟩; rcases hy with ⟨hy1, hy2⟩; rcases hz with ⟨hz1, hz2⟩
+  have ⟨e1, e2, e3⟩ := hinj _ _ _ _ _ _ (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) heq
+  simp only [Prod.mk.injEq]
+  exact ⟨by omega, by omega, by omega⟩
+
+private theorem ba_set_size_decl (cur : ByteArray) (i : Nat) (b : UInt8) (h : i < cur.size) :
+    (cur.set i b h).size = cur.size := by
+  simp only [ByteArray.size, ByteArray.set, Array.size_set]
+
+@[inline] def readI32BytesDecl (cur : ByteArray) (off : Nat) : Int32 :=
+  if h : off + 4 ≤ cur.size then
+    let b0 := (cur.get off (by omega)).toUInt32
+    let b1 := (cur.get (off + 1) (by omega)).toUInt32
+    let b2 := (cur.get (off + 2) (by omega)).toUInt32
+    let b3 := (cur.get (off + 3) (by omega)).toUInt32
+    (b0 ||| (b1 <<< 8) ||| (b2 <<< 16) ||| (b3 <<< 24)).toInt32
+  else 0
+
+@[inline] def writeI32BytesDecl (cur : ByteArray) (off : Nat) (v : Int32) : ByteArray :=
+  if h : off + 4 ≤ cur.size then
+    let u := v.toUInt32
+    let a0 := cur.set off u.toUInt8 (by omega)
+    let a1 := a0.set (off + 1) (u >>> 8).toUInt8 (by simp only [a0, ba_set_size_decl]; omega)
+    let a2 := a1.set (off + 2) (u >>> 16).toUInt8 (by simp only [a1, a0, ba_set_size_decl]; omega)
+    a2.set (off + 3) (u >>> 24).toUInt8 (by simp only [a2, a1, a0, ba_set_size_decl]; omega)
+  else cur
+
+theorem writeI32BytesDecl_size (cur : ByteArray) (off : Nat) (v : Int32) :
+    (writeI32BytesDecl cur off v).size = cur.size := by
+  unfold writeI32BytesDecl
+  split
+  · simp only [ba_set_size_decl]
+  · rfl
+
+private theorem pack4_toNat_decl (x0 x1 x2 x3 : UInt8) :
+    (x0.toUInt32 ||| (x1.toUInt32 <<< 8) ||| (x2.toUInt32 <<< 16) ||| (x3.toUInt32 <<< 24)).toNat =
+      x0.toNat + 256 * (x1.toNat + 256 * (x2.toNat + 256 * (x3.toNat + 256 * 0))) := by
+  have h0 : x0.toNat < 256 := x0.toBitVec.isLt
+  have h1 : x1.toNat < 256 := x1.toBitVec.isLt
+  have h2 : x2.toNat < 256 := x2.toBitVec.isLt
+  have h3 : x3.toNat < 256 := x3.toBitVec.isLt
+  have hb : ∀ (a b k : Nat), a < 2 ^ k → a ||| (b <<< k) = a + b * 2 ^ k := by
+    intro a b k ha
+    apply Nat.eq_of_testBit_eq
+    intro i
+    rw [Nat.testBit_or, Nat.testBit_shiftLeft]
+    by_cases hi : i < k
+    · have hge : ¬(i ≥ k) := by omega
+      simp only [hge, decide_false, Bool.false_and, Bool.or_false, Nat.testBit, Nat.shiftRight_eq_div_pow]
+      have hk : 2 ^ k = 2 ^ i * 2 ^ (k - i) := by rw [← Nat.pow_add, Nat.add_sub_cancel' (by omega)]
+      have hdiv : (a + b * 2 ^ k) / 2 ^ i = a / 2 ^ i + b * 2 ^ (k - i) := by
+        rw [hk, ← Nat.mul_assoc, Nat.mul_comm b (2 ^ i), Nat.mul_assoc,
+            Nat.add_mul_div_left _ _ (Nat.two_pow_pos i)]
+      have heven : (b * 2 ^ (k - i)) % 2 = 0 := by
+        have h2 : 2 ^ (k - i) = 2 * 2 ^ (k - i - 1) := by
+          rw [← Nat.pow_succ']; exact congrArg (2 ^ ·) (by omega)
+        rw [h2, ← Nat.mul_assoc, Nat.mul_comm b 2, Nat.mul_assoc, Nat.mul_mod_right]
+      rw [hdiv]
+      have hmod : (a / 2 ^ i + b * 2 ^ (k - i)) % 2 = (a / 2 ^ i) % 2 := by omega
+      simp [hmod]
+    · have hge : i ≥ k := by omega
+      have hta : a.testBit i = false :=
+        Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le ha (Nat.pow_le_pow_right (by omega) hge))
+      simp only [hge, decide_true, Bool.true_and, hta, Bool.false_or]
+      simp only [Nat.testBit, Nat.shiftRight_eq_div_pow]
+      have hi_eq : 2 ^ i = 2 ^ k * 2 ^ (i - k) := by rw [← Nat.pow_add, Nat.add_sub_cancel' hge]
+      rw [hi_eq, ← Nat.div_div_eq_div_mul, Nat.add_mul_div_right _ _ (Nat.two_pow_pos k),
+          Nat.div_eq_of_lt ha, Nat.zero_add]
+  simp only [UInt32.toNat_or, UInt32.toNat_shiftLeft, UInt8.toNat_toUInt32]
+  have hm8 : (8 : UInt32).toNat % 32 = 8 := rfl
+  have hm16 : (16 : UInt32).toNat % 32 = 16 := rfl
+  have hm24 : (24 : UInt32).toNat % 32 = 24 := rfl
+  rw [hm8, hm16, hm24]
+  have hs1 : (x1.toNat <<< 8) % 2^32 = x1.toNat <<< 8 := by rw [Nat.shiftLeft_eq]; exact Nat.mod_eq_of_lt (by omega)
+  have hs2 : (x2.toNat <<< 16) % 2^32 = x2.toNat <<< 16 := by rw [Nat.shiftLeft_eq]; exact Nat.mod_eq_of_lt (by omega)
+  have hs3 : (x3.toNat <<< 24) % 2^32 = x3.toNat <<< 24 := by rw [Nat.shiftLeft_eq]; exact Nat.mod_eq_of_lt (by omega)
+  rw [hs1, hs2, hs3, hb x0.toNat x1.toNat 8 (by omega),
+      hb (x0.toNat + x1.toNat * 2 ^ 8) x2.toNat 16 (by omega),
+      hb (x0.toNat + x1.toNat * 2 ^ 8 + x2.toNat * 2 ^ 16) x3.toNat 24 (by omega)]
+  omega
+
+theorem readSoaI32_eq_bytes {types : List TypeDecl} {lay : SoaLayout} {m : Mem}
+    {pfx : String} {col : SoaColumn} {idx : Nat}
+    (hcol : lay.findCol pfx = some col) (hseg : col.seg = .state) (heb : col.elemBytes = 4)
+    (hin : col.off + 4 * idx + 4 ≤ m.state.size) :
+    readSoaVal 16 types lay m pfx .i32 idx = .intV (readI32BytesDecl m.state (col.off + 4 * idx)).toInt := by
+  have hsp : col.elemSpan idx = { seg := .state, off := col.off + 4 * idx, len := 4 } := by
+    simp only [SoaColumn.elemSpan, hseg, heb, Nat.mul_comm]
+  have hlen : (byteList m.state).length = m.state.size := by simp [byteList]
+  have hread : m.readSpan (col.elemSpan idx) =
+      some [m.state.get (col.off + 4 * idx) (by omega),
+            m.state.get (col.off + 4 * idx + 1) (by omega),
+            m.state.get (col.off + 4 * idx + 2) (by omega),
+            m.state.get (col.off + 4 * idx + 3) (by omega)] := by
+    rw [hsp, Mem.readSpan]
+    simp only [getSeg, hlen, hin, ↓reduceIte, Option.some.injEq]
+    apply List.ext_getElem
+    · rw [List.length_take, List.length_drop, byteList, Array.length_toList]
+      change min 4 (m.state.size - (col.off + 4 * idx)) = 4; omega
+    · intro i hi1 hi2
+      have hi : i < 4 := by simpa using hi2
+      have hget : (((byteList m.state).drop (col.off + 4 * idx)).take 4)[i] =
+          m.state.data[col.off + 4 * idx + i]'(by change col.off + 4 * idx + i < m.state.size; omega) := by
+        simp only [List.getElem_take, List.getElem_drop, byteList, Array.getElem_toList]
+      rw [hget]
+      rcases i with _ | _ | _ | _ | i
+      · rfl
+      · rfl
+      · rfl
+      · rfl
+      · omega
+  simp only [readSoaVal, hcol, hread, decodeLeafVal, fromTwosComp, readI32BytesDecl, hin, ↓reduceDIte]
+  congr 1
+  have hpack := pack4_toNat_decl
+    (m.state.get (col.off + 4 * idx) (by omega))
+    (m.state.get (col.off + 4 * idx + 1) (by omega))
+    (m.state.get (col.off + 4 * idx + 2) (by omega))
+    (m.state.get (col.off + 4 * idx + 3) (by omega))
+  let u := (m.state.get (col.off + 4 * idx) (by omega)).toUInt32 |||
+    ((m.state.get (col.off + 4 * idx + 1) (by omega)).toUInt32 <<< 8) |||
+    ((m.state.get (col.off + 4 * idx + 2) (by omega)).toUInt32 <<< 16) |||
+    ((m.state.get (col.off + 4 * idx + 3) (by omega)).toUInt32 <<< 24)
+  have hdec : decodeLEBytes [m.state.get (col.off + 4 * idx) (by omega),
+      m.state.get (col.off + 4 * idx + 1) (by omega),
+      m.state.get (col.off + 4 * idx + 2) (by omega),
+      m.state.get (col.off + 4 * idx + 3) (by omega)] = u.toNat := by
+    simp only [decodeLEBytes]; exact hpack.symm
+  have hult : u.toNat < 2 ^ 32 := u.toBitVec.isLt
+  rw [hdec, Nat.mod_eq_of_lt hult]
+  have htoInt : u.toInt32.toInt = if u.toNat ≥ 2 ^ 31 then (u.toNat : Int) - 2 ^ 32 else (u.toNat : Int) := by
+    rw [Int32.toInt, UInt32.toBitVec_toInt32, BitVec.toInt_eq_toNat_cond]
+    change (if 2 * u.toNat < 2 ^ 32 then (u.toNat : Int) else (u.toNat : Int) - (2 ^ 32 : Nat)) = _
+    split <;> split <;> omega
+  exact htoInt.symm
+
+private theorem set4_eq_splice_decl (xs : List UInt8) (off : Nat) (b0 b1 b2 b3 : UInt8)
+    (h : off + 4 ≤ xs.length) :
+    (((xs.set off b0).set (off + 1) b1).set (off + 2) b2).set (off + 3) b3 =
+      spliceSlice xs off [b0, b1, b2, b3] := by
+  have htake : (xs.take off).length = off := by rw [List.length_take]; omega
+  apply List.ext_getElem
+  · simp [spliceSlice, htake]; omega
+  · intro i hi1 hi2
+    have hi : i < xs.length := by simpa using hi1
+    simp only [spliceSlice]
+    by_cases h0 : i = off
+    · subst h0
+      rw [List.getElem_set_ne (by omega), List.getElem_set_ne (by omega),
+          List.getElem_set_ne (by omega), List.getElem_set_self,
+          List.getElem_append_left (by simp [htake]), List.getElem_append_right (by omega)]
+      simp [htake]
+    · by_cases h1 : i = off + 1
+      · subst h1
+        rw [List.getElem_set_ne (by omega), List.getElem_set_ne (by omega), List.getElem_set_self,
+            List.getElem_append_left (by simp [htake]), List.getElem_append_right (by omega)]
+        simp [htake]
+      · by_cases h2 : i = off + 2
+        · subst h2
+          rw [List.getElem_set_ne (by omega), List.getElem_set_self,
+              List.getElem_append_left (by simp [htake]), List.getElem_append_right (by omega)]
+          simp [htake]
+        · by_cases h3 : i = off + 3
+          · subst h3
+            rw [List.getElem_set_self,
+                List.getElem_append_left (by simp [htake]), List.getElem_append_right (by omega)]
+            simp [htake]
+          · rw [List.getElem_set_ne (by omega), List.getElem_set_ne (by omega),
+                List.getElem_set_ne (by omega), List.getElem_set_ne (by omega)]
+            by_cases hlt : i < off
+            · rw [List.getElem_append_left (by simp [htake]; omega),
+                  List.getElem_append_left (by omega), List.getElem_take]
+            · rw [List.getElem_append_right (by simp [htake]; omega), List.getElem_drop]
+              congr 1; simp [htake]; omega
+
+theorem writeSoaI32_eq_bytes {types : List TypeDecl} {lay : SoaLayout} {m : Mem}
+    {pfx : String} {col : SoaColumn} {idx : Nat} (v : Int32)
+    (hcol : lay.findCol pfx = some col) (hseg : col.seg = .state) (heb : col.elemBytes = 4)
+    (hin : col.off + 4 * idx + 4 ≤ m.state.size) :
+    writeSoaVal 16 types lay m pfx .i32 idx (.intV v.toInt) =
+      { m with state := writeI32BytesDecl m.state (col.off + 4 * idx) v } := by
+  have hsp : col.elemSpan idx = { seg := .state, off := col.off + 4 * idx, len := 4 } := by
+    simp only [SoaColumn.elemSpan, hseg, heb, Nat.mul_comm]
+  have henc : encodeLeafVal .i32 (.intV v.toInt) = encodeLEBytes 4 v.toUInt32.toNat := by
+    simp only [encodeLeafVal, declLeafByteSize]
+    have hpow : ((256 ^ 4 : Nat) : Int) = (2 ^ 32 : Int) := by decide
+    rw [hpow]
+    have hmod : (v.toInt.emod (2 ^ 32 : Int)).toNat = v.toUInt32.toNat := by
+      have hlt : v.toUInt32.toNat < 2 ^ 32 := v.toUInt32.toBitVec.isLt
+      have hto : v.toInt = if v.toUInt32.toNat ≥ 2 ^ 31 then (v.toUInt32.toNat : Int) - 2 ^ 32 else (v.toUInt32.toNat : Int) := by
+        rw [Int32.toInt, BitVec.toInt_eq_toNat_cond]
+        change (if 2 * v.toUInt32.toNat < 2 ^ 32 then (v.toUInt32.toNat : Int) else (v.toUInt32.toNat : Int) - (2 ^ 32 : Nat)) = _
+        split <;> split <;> omega
+      rw [hto]
+      split
+      · have h1 : ((v.toUInt32.toNat : Int) - 2 ^ 32).emod (2 ^ 32 : Int) = (v.toUInt32.toNat : Int) := by
+          have : (v.toUInt32.toNat : Int) - 2 ^ 32 = (v.toUInt32.toNat : Int) + (2 ^ 32 : Int) * (-1) := by omega
+          rw [this]; change ((v.toUInt32.toNat : Int) + (2 ^ 32 : Int) * (-1)) % (2 ^ 32 : Int) = _
+          rw [Int.add_mul_emod_self_left, Int.emod_eq_of_lt (by omega) (by omega)]
+        rw [h1]; omega
+      · change ((v.toUInt32.toNat : Int) % (2 ^ 32 : Int)).toNat = v.toUInt32.toNat
+        rw [Int.emod_eq_of_lt (by omega) (by omega)]; omega
+    rw [hmod]
+  have hlen : (byteList m.state).length = m.state.size := by simp [byteList]
+  have hbytes : encodeLEBytes 4 v.toUInt32.toNat =
+      [v.toUInt32.toUInt8, (v.toUInt32 >>> 8).toUInt8,
+       (v.toUInt32 >>> 16).toUInt8, (v.toUInt32 >>> 24).toUInt8] := by
+    let u := v.toUInt32
+    change encodeLEBytes 4 u.toNat = [u.toUInt8, (u >>> 8).toUInt8, (u >>> 16).toUInt8, (u >>> 24).toUInt8]
+    simp only [encodeLEBytes]
+    refine List.cons.injEq .. |>.mpr ⟨?_, List.cons.injEq .. |>.mpr ⟨?_, List.cons.injEq .. |>.mpr ⟨?_, List.cons.injEq .. |>.mpr ⟨?_, rfl⟩⟩⟩⟩
+    · apply UInt8.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq; simp
+    · apply UInt8.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq; simp [Nat.shiftRight_eq_div_pow]
+    · apply UInt8.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq; simp [Nat.shiftRight_eq_div_pow]; omega
+    · apply UInt8.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq; simp [Nat.shiftRight_eq_div_pow]; omega
+  simp only [writeSoaVal, hcol, henc, hsp, Mem.writeSpan, getSeg, setSeg, encodeLEBytes_length,
+             beq_self_eq_true, Bool.true_and, hlen, hin, decide_true, ↓reduceIte, Option.getD_some,
+             writeI32BytesDecl, ↓reduceDIte]
+  congr 1
+  apply ByteArray.ext
+  apply Array.toList_inj.mp
+  rw [hbytes]
+  simp only [ofBytesList, ByteArray.set, Array.toList_set]
+  exact (set4_eq_splice_decl (byteList m.state) (col.off + 4 * idx) _ _ _ _ (by rw [hlen]; exact hin)).symm
+
+theorem evalIntBinOp_i32_add (a b : Int32) :
+    evalIntBinOp .add .i32 a.toInt b.toInt = (a + b).toInt := by
+  simp only [evalIntBinOp, maskDeclInt]
+  have ha : -(2 ^ 31 : Int) ≤ a.toInt ∧ a.toInt < 2 ^ 31 := ⟨a.le_toInt, a.toInt_lt⟩
+  have hb : -(2 ^ 31 : Int) ≤ b.toInt ∧ b.toInt < 2 ^ 31 := ⟨b.le_toInt, b.toInt_lt⟩
+  have hadd : (a + b).toInt = (a.toBitVec + b.toBitVec).toInt := by
+    rw [Int32.toInt, Int32.toBitVec_add]
+  rw [hadd, BitVec.toInt_add]
+  have h2 : (2 ^ 32 : Int) = ((2 ^ 32 : Nat) : Int) := rfl
+  change (if ((a.toInt + b.toInt).emod (2 ^ 32 : Int)).toNat ≥ 2 ^ 31 then _ else _) =
+    (a.toInt + b.toInt).bmod (2 ^ 32)
+  rw [Int.bmod_def]
+  have he : (a.toInt + b.toInt).emod (2 ^ 32 : Int) = (a.toInt + b.toInt) % (2 ^ 32 : Int) := rfl
+  rw [he]
+  have hnn : 0 ≤ (a.toInt + b.toInt) % (2 ^ 32 : Int) := Int.emod_nonneg _ (by decide)
+  have hlt : (a.toInt + b.toInt) % (2 ^ 32 : Int) < 2 ^ 32 := Int.emod_lt_of_pos _ (by decide)
+  split <;> split <;> omega
+
+theorem evalIntBinOp_i32_sub (a b : Int32) :
+    evalIntBinOp .sub .i32 a.toInt b.toInt = (a - b).toInt := by
+  simp only [evalIntBinOp, maskDeclInt]
+  have hsub : (a - b).toInt = (a.toBitVec - b.toBitVec).toInt := by
+    rw [Int32.toInt, Int32.toBitVec_sub]
+  rw [hsub, BitVec.toInt_sub]
+  change (if ((a.toInt - b.toInt).emod (2 ^ 32 : Int)).toNat ≥ 2 ^ 31 then _ else _) =
+    (a.toInt - b.toInt).bmod (2 ^ 32)
+  rw [Int.bmod_def]
+  have he : (a.toInt - b.toInt).emod (2 ^ 32 : Int) = (a.toInt - b.toInt) % (2 ^ 32 : Int) := rfl
+  rw [he]
+  have hnn : 0 ≤ (a.toInt - b.toInt) % (2 ^ 32 : Int) := Int.emod_nonneg _ (by decide)
+  have hlt : (a.toInt - b.toInt) % (2 ^ 32 : Int) < 2 ^ 32 := Int.emod_lt_of_pos _ (by decide)
+  split <;> split <;> omega
+
+theorem evalIntBinOp_i32_shr (a : Int32) (k : Nat) (hk : k < 32) :
+    evalIntBinOp .shr .i32 a.toInt (Int.ofNat k) = (a >>> Int32.ofNat k).toInt := by
+  have hsh : (Int.ofNat k).natAbs % max 1 (8 * 4) = k := by
+    have : (Int.ofNat k).natAbs = k := rfl
+    rw [this]; exact Nat.mod_eq_of_lt hk
+  simp only [evalIntBinOp, isSignedDeclTy, declLeafByteSize, ↓reduceIte, maskDeclInt, hsh]
+  have hpos : (0 : Int) < ((2 ^ k : Nat) : Int) := by
+    have : 0 < 2 ^ k := Nat.two_pow_pos k; omega
+  have hsr : (a >>> Int32.ofNat k).toInt = a.toInt.fdiv ((2 ^ k : Nat) : Int) := by
+    rw [Int32.toInt, Int32.toBitVec_shiftRight]
+    have hk_mod : ((Int32.ofNat k).toBitVec.smod 32).toNat = k := by
+      have hm : (Int32.ofNat k).toBitVec = BitVec.ofNat 32 k := rfl
+      rw [hm]
+      have hmsb : (BitVec.ofNat 32 k).msb = false := by
+        simp [BitVec.msb_eq_decide]; omega
+      simp [BitVec.smod_eq, hmsb, show (32#32).msb = false from rfl]
+      omega
+    rw [BitVec.sshiftRight', hk_mod, BitVec.toInt_sshiftRight, Int.shiftRight_eq_div_pow]
+    exact (Int.fdiv_eq_ediv_of_nonneg a.toInt (b := ((2 ^ k : Nat) : Int)) (by omega)).symm
+  rw [hsr]
+  have hed : a.toInt.ediv ((2 ^ k : Nat) : Int) = a.toInt.fdiv ((2 ^ k : Nat) : Int) :=
+    (Int.fdiv_eq_ediv_of_nonneg a.toInt (b := ((2 ^ k : Nat) : Int)) (by omega)).symm
+  rw [hed]
+  have ha1 : -(2 ^ 31 : Int) ≤ a.toInt := a.le_toInt
+  have ha2 : a.toInt < 2 ^ 31 := a.toInt_lt
+  have h2k : (1 : Int) ≤ ((2 ^ k : Nat) : Int) := by
+    have : 1 ≤ 2 ^ k := Nat.one_le_two_pow; omega
+  have hq1 : -(2 ^ 31 : Int) ≤ a.toInt.fdiv ((2 ^ k : Nat) : Int) := by
+    rw [Int.fdiv_eq_ediv_of_nonneg _ (by omega)]
+    have hle := Int.ediv_le_ediv hpos ha1
+    have hdiv_ge : (-(2 ^ 31 : Int)) / ((2 ^ k : Nat) : Int) ≥ -(2 ^ 31 : Int) := by
+      have hstep : -(2 ^ 31 : Int) * ((2 ^ k : Nat) : Int) ≤ -(2 ^ 31 : Int) := by
+        have h1 : (2 ^ 31 : Int) * 1 ≤ (2 ^ 31 : Int) * ((2 ^ k : Nat) : Int) :=
+          Int.mul_le_mul_of_nonneg_left h2k (by decide)
+        omega
+      have hmul := Int.le_ediv_of_mul_le hpos hstep
+      exact hmul
+    omega
+  have hq2 : a.toInt.fdiv ((2 ^ k : Nat) : Int) < 2 ^ 31 := by
+    rw [Int.fdiv_eq_ediv_of_nonneg a.toInt (b := ((2 ^ k : Nat) : Int)) (by omega)]
+    have hle1 := Int.ediv_le_ediv (by omega : (0 : Int) < ((2 ^ k : Nat) : Int)) (by omega : a.toInt ≤ 2 ^ 31 - 1)
+    have hdiv_le : (2 ^ 31 - 1 : Int) / ((2 ^ k : Nat) : Int) ≤ 2 ^ 31 - 1 :=
+      Int.ediv_le_self ((2 ^ k : Nat) : Int) (by decide)
+    omega
+  let q := a.toInt.fdiv ((2 ^ k : Nat) : Int)
+  change (if (q.emod (2 ^ 32 : Int)).toNat ≥ 2 ^ 31 then ((q.emod (2 ^ 32 : Int)).toNat : Int) - 2 ^ 32 else ((q.emod (2 ^ 32 : Int)).toNat : Int)) = q
+  by_cases hneg : q < 0
+  · have hsum : (0 : Int) ≤ q + 2 ^ 32 ∧ q + 2 ^ 32 < 2 ^ 32 := by omega
+    have hm : q.emod (2 ^ 32 : Int) = q + 2 ^ 32 := by
+      have hqeq : q = (q + 2 ^ 32) + (2 ^ 32 : Int) * (-1) := by omega
+      have : q.emod (2 ^ 32 : Int) = ((q + 2 ^ 32) + (2 ^ 32 : Int) * (-1)) % (2 ^ 32 : Int) :=
+        congrArg (fun z => z.emod (2 ^ 32 : Int)) hqeq
+      rw [this, Int.add_mul_emod_self_left, Int.emod_eq_of_lt hsum.1 hsum.2]
+    rw [hm]; split <;> omega
+  · have hm : q.emod (2 ^ 32 : Int) = q := Int.emod_eq_of_lt (by omega) (by omega)
+    rw [hm]; split <;> omega
+
+@[inline] def edgeShiftDiffStep (prevSt curSt : ByteArray) (colOff shift iu iv : Nat) : ByteArray :=
+  let pu := readI32BytesDecl prevSt (colOff + 4 * iu)
+  let pv := readI32BytesDecl prevSt (colOff + 4 * iv)
+  let dq := (pu - pv) >>> Int32.ofNat shift
+  let cu := readI32BytesDecl curSt (colOff + 4 * iu)
+  let cv := readI32BytesDecl curSt (colOff + 4 * iv)
+  let st1 := writeI32BytesDecl curSt (colOff + 4 * iu) (cu - dq)
+  writeI32BytesDecl st1 (colOff + 4 * iv) (cv + dq)
+
+theorem edgeShiftDiffStep_size (prevSt curSt : ByteArray) (colOff shift iu iv : Nat) :
+    (edgeShiftDiffStep prevSt curSt colOff shift iu iv).size = curSt.size := by
+  unfold edgeShiftDiffStep
+  simp only [writeI32BytesDecl_size]
+
+private def foldRange (n : Nat) (f : α → Nat → α) (init : α) : α :=
+  let rec go (i : Nat) (acc : α) : α :=
+    if h : i < n then go (i + 1) (f acc i) else acc
+  termination_by n - i
+  go 0 init
+
+private theorem foldRange_eq_range_foldl {α : Type} (n : Nat) (f : α → Nat → α) (init : α) :
+    foldRange n f init = (List.range n).foldl f init := by
+  have hgo : ∀ (k : Nat) (i : Nat) (acc : α), n - i = k →
+      foldRange.go n f i acc = (List.range k).foldl (fun a j => f a (i + j)) acc := by
+    intro k
+    induction k with
+    | zero =>
+      intro i acc hni
+      unfold foldRange.go
+      have hge : ¬(i < n) := by omega
+      simp [hge]
+    | succ k ih =>
+      intro i acc hni
+      unfold foldRange.go
+      have hlt : i < n := by omega
+      simp only [hlt, ↓reduceDIte]
+      rw [ih (i + 1) (f acc i) (by omega)]
+      rw [List.range_succ_eq_map, List.foldl_cons, List.foldl_map]
+      simp only [Nat.add_zero]
+      have hfn : (fun a j => f a (i + 1 + j)) = (fun a j => f a (i + (j + 1))) := by
+        funext a j; congr 1; omega
+      rw [hfn]
+  unfold foldRange
+  rw [hgo n 0 init (Nat.sub_zero n)]
+  simp only [Nat.zero_add]
+
+@[inline] private def foldMorton64Interior (prevSt curSt : ByteArray) (colOff shift u x y z : Nat) : ByteArray :=
+  let s := edgeShiftDiffStep prevSt curSt colOff shift u (morton3dEncode64 (x - 1) (y - 1) (z - 1))
+  let s := edgeShiftDiffStep prevSt s colOff shift u (morton3dEncode64 (x - 1) (y - 1) z)
+  let s := edgeShiftDiffStep prevSt s colOff shift u (morton3dEncode64 (x - 1) (y - 1) (z + 1))
+  let s := edgeShiftDiffStep prevSt s colOff shift u (morton3dEncode64 (x - 1) y (z - 1))
+  let s := edgeShiftDiffStep prevSt s colOff shift u (morton3dEncode64 (x - 1) y z)
+  let s := edgeShiftDiffStep prevSt s colOff shift u (morton3dEncode64 (x - 1) y (z + 1))
+  let s := edgeShiftDiffStep prevSt s colOff shift u (morton3dEncode64 (x - 1) (y + 1) (z - 1))
+  let s := edgeShiftDiffStep prevSt s colOff shift u (morton3dEncode64 (x - 1) (y + 1) z)
+  let s := edgeShiftDiffStep prevSt s colOff shift u (morton3dEncode64 (x - 1) (y + 1) (z + 1))
+  let s := edgeShiftDiffStep prevSt s colOff shift u (morton3dEncode64 x (y - 1) (z - 1))
+  let s := edgeShiftDiffStep prevSt s colOff shift u (morton3dEncode64 x (y - 1) z)
+  let s := edgeShiftDiffStep prevSt s colOff shift u (morton3dEncode64 x (y - 1) (z + 1))
+  let s := edgeShiftDiffStep prevSt s colOff shift u (morton3dEncode64 x y (z - 1))
+  let s := edgeShiftDiffStep prevSt s colOff shift u (morton3dEncode64 x y (z + 1))
+  let s := edgeShiftDiffStep prevSt s colOff shift u (morton3dEncode64 x (y + 1) (z - 1))
+  let s := edgeShiftDiffStep prevSt s colOff shift u (morton3dEncode64 x (y + 1) z)
+  let s := edgeShiftDiffStep prevSt s colOff shift u (morton3dEncode64 x (y + 1) (z + 1))
+  let s := edgeShiftDiffStep prevSt s colOff shift u (morton3dEncode64 (x + 1) (y - 1) (z - 1))
+  let s := edgeShiftDiffStep prevSt s colOff shift u (morton3dEncode64 (x + 1) (y - 1) z)
+  let s := edgeShiftDiffStep prevSt s colOff shift u (morton3dEncode64 (x + 1) (y - 1) (z + 1))
+  let s := edgeShiftDiffStep prevSt s colOff shift u (morton3dEncode64 (x + 1) y (z - 1))
+  let s := edgeShiftDiffStep prevSt s colOff shift u (morton3dEncode64 (x + 1) y z)
+  let s := edgeShiftDiffStep prevSt s colOff shift u (morton3dEncode64 (x + 1) y (z + 1))
+  let s := edgeShiftDiffStep prevSt s colOff shift u (morton3dEncode64 (x + 1) (y + 1) (z - 1))
+  let s := edgeShiftDiffStep prevSt s colOff shift u (morton3dEncode64 (x + 1) (y + 1) z)
+  edgeShiftDiffStep prevSt s colOff shift u (morton3dEncode64 (x + 1) (y + 1) (z + 1))
+
+private theorem foldMorton64Interior_eq (prevSt curSt : ByteArray) (colOff shift u x y z : Nat)
+    (hx : 1 ≤ x) (hy : 1 ≤ y) (hz : 1 ≤ z) :
+    foldMorton64Interior prevSt curSt colOff shift u x y z =
+      (mortonInteriorOffsets.map fun (dx, dy, dz) =>
+        morton3dEncode64 (x + dx - 1) (y + dy - 1) (z + dz - 1)).foldl
+          (fun s v => edgeShiftDiffStep prevSt s colOff shift u v) curSt := by
+  unfold foldMorton64Interior mortonInteriorOffsets
+  simp only [List.map_cons, List.map_nil, List.foldl_cons, List.foldl_nil]
+  have h0 : ∀ n, n + 0 - 1 = n - 1 := fun n => by omega
+  have h1 : ∀ n, 1 ≤ n → n + 1 - 1 = n := fun n _ => by omega
+  have h2 : ∀ n, 1 ≤ n → n + 2 - 1 = n + 1 := fun n _ => by omega
+  simp only [h0, h1 x hx, h1 y hy, h1 z hz, h2 x hx, h2 y hy, h2 z hz]
+
+@[inline] private def stepMorton64Cell (prevSt : ByteArray) (colOff shift : Nat) (st : ByteArray) (u : Nat) : ByteArray :=
+  let (x, y, z) := morton3dDecode64 u
+  if 1 ≤ x && x ≤ 62 && 1 ≤ y && y ≤ 62 && 1 ≤ z && z ≤ 62 then
+    foldMorton64Interior prevSt st colOff shift u x y z
+  else
+    (neighborList (.morton3d 64) 1 .clamp u).foldl
+      (fun s v => edgeShiftDiffStep prevSt s colOff shift u v) st
+
+private theorem stepMorton64Cell_eq (prevSt st : ByteArray) (colOff shift u : Nat)
+    (hu : u < 64 * 64 * 64) :
+    stepMorton64Cell prevSt colOff shift st u =
+      (neighborList (.morton3d 64) 1 .clamp u).foldl
+        (fun s v => edgeShiftDiffStep prevSt s colOff shift u v) st := by
+  unfold stepMorton64Cell
+  rw [morton3dDecode64_eq]
+  cases hdec : morton3dDecode 64 u with
+  | mk x yz =>
+    cases yz with
+    | mk y z =>
+      dsimp only
+      split
+      · rename_i hint
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at hint
+        rw [morton3d_64_interior_neighbors hu hdec ⟨hint.1.1.1.1.1, hint.1.1.1.1.2⟩
+              ⟨hint.1.1.1.2, hint.1.1.2⟩ ⟨hint.1.2, hint.2⟩,
+            foldMorton64Interior_eq _ _ _ _ _ _ _ _ hint.1.1.1.1.1 hint.1.1.1.2 hint.1.2]
+      · rfl
+
+def fluxShiftDiffState (topo : Topology) (colOff shift : Nat) (prevSt curSt : ByteArray) : ByteArray :=
+  match topo.space, topo.radius, topo.boundary with
+  | .morton3d 64, 1, .clamp =>
+    foldRange (64 * 64 * 64) (stepMorton64Cell prevSt colOff shift) curSt
+  | sp, r, b =>
+    foldRange sp.card (fun st u =>
+      (neighborList sp r b u).foldl
+        (fun s v => edgeShiftDiffStep prevSt s colOff shift u v) st) curSt
+
+theorem fluxShiftDiffState_eq (topo : Topology) (colOff shift : Nat) (prevSt curSt : ByteArray) :
+    fluxShiftDiffState topo colOff shift prevSt curSt =
+      (edgeList topo.space topo.radius topo.boundary).foldl
+        (fun s (iu, iv) => edgeShiftDiffStep prevSt s colOff shift iu iv) curSt := by
+  have hedge : (edgeList topo.space topo.radius topo.boundary).foldl
+      (fun s (iu, iv) => edgeShiftDiffStep prevSt s colOff shift iu iv) curSt =
+      (List.range topo.space.card).foldl (fun st u =>
+        (neighborList topo.space topo.radius topo.boundary u).foldl
+          (fun s v => edgeShiftDiffStep prevSt s colOff shift u v) st) curSt := by
+    simp only [edgeList, List.foldl_flatMap, List.foldl_map]
+  rw [hedge]
+  unfold fluxShiftDiffState
+  split
+  · rename_i hsp hr hb
+    rw [hsp, hr, hb, foldRange_eq_range_foldl]
+    have hcard : SpaceKind.card (.morton3d 64) = 64 * 64 * 64 := rfl
+    rw [hcard]
+    have hmem : ∀ (xs : List Nat) (st0 : ByteArray), (∀ u ∈ xs, u < 64 * 64 * 64) →
+        xs.foldl (stepMorton64Cell prevSt colOff shift) st0 =
+        xs.foldl (fun st u =>
+          (neighborList (.morton3d 64) 1 .clamp u).foldl
+            (fun s v => edgeShiftDiffStep prevSt s colOff shift u v) st) st0 := by
+      intro xs
+      induction xs with
+      | nil => intro _ _; rfl
+      | cons u rest ih =>
+        intro st0 hall
+        simp only [List.foldl_cons]
+        rw [stepMorton64Cell_eq prevSt st0 colOff shift u (hall u List.mem_cons_self)]
+        exact ih _ fun w hw => hall w (List.mem_cons_of_mem u hw)
+    exact hmem _ _ (fun u hu => List.mem_range.mp hu)
+  · rw [foldRange_eq_range_foldl]
+
+private structure ShiftDiffSpec where
+  u : String
+  v : String
+  edgeDom : String
+  baseDom : String
+  q : String
+  fld : String
+  k : Nat
+
+private def matchPrevFieldVar (e : TypedExpr) : Option (String × String) :=
+  match e with
+  | .unop _ .i32 _ _ .prev idxE =>
+    match idxE with
+    | .indexGet _ .i32 _ _ fld _ varE =>
+      match varE with
+      | .var _ _ _ _ nm => some (fld, nm)
+      | _ => none
+    | _ => none
+  | _ => none
+
+private theorem matchPrevFieldVar_spec {e : TypedExpr} {fld nm : String}
+    (h : matchPrevFieldVar e = some (fld, nm)) :
+    ∃ spP ckP bkP spI ckI bkI dom spV tyV ckV bkV,
+      e = .unop spP .i32 ckP bkP .prev
+            (.indexGet spI .i32 ckI bkI fld dom (.var spV tyV ckV bkV nm)) := by
+  cases e <;> try (simp [matchPrevFieldVar] at h; done)
+  case unop spP tyP ckP bkP op idxE =>
+    cases tyP <;> try (simp [matchPrevFieldVar] at h; done)
+    cases op <;> try (simp [matchPrevFieldVar] at h; done)
+    cases idxE <;> try (simp [matchPrevFieldVar] at h; done)
+    case indexGet spI tyI ckI bkI f dom varE =>
+      cases tyI <;> try (simp [matchPrevFieldVar] at h; done)
+      cases varE <;> try (simp [matchPrevFieldVar] at h; done)
+      case var spV tyV ckV bkV v =>
+        simp only [matchPrevFieldVar, Option.some.injEq, Prod.mk.injEq] at h
+        rcases h with ⟨rfl, rfl⟩
+        exact ⟨spP, ckP, bkP, spI, ckI, bkI, dom, spV, tyV, ckV, bkV, rfl⟩
+
+def matchShiftDiffRhs (e : TypedExpr) : Option (String × String × String × String × Nat) :=
+  match e with
+  | .binop _ .i32 _ _ .shr diffE shiftE =>
+    match diffE with
+    | .binop _ .i32 _ _ .sub prevU prevV =>
+      match shiftE with
+      | .lit _ .i32 _ _ k =>
+        match matchPrevFieldVar prevU with
+        | some (f1, u1) =>
+          match matchPrevFieldVar prevV with
+          | some (f2, v1) => some (f1, u1, f2, v1, k)
+          | none => none
+        | none => none
+      | _ => none
+    | _ => none
+  | _ => none
+
+theorem matchShiftDiffRhs_spec {e : TypedExpr} {f1 u1 f2 v1 : String} {k : Nat}
+    (h : matchShiftDiffRhs e = some (f1, u1, f2, v1, k)) :
+    ∃ spB1 ckB1 bkB1 spB2 ckB2 bkB2
+      spP1 ckP1 bkP1 spI1 ckI1 bkI1 dom1 spV1 tyV1 ckV1 bkV1
+      spP2 ckP2 bkP2 spI2 ckI2 bkI2 dom2 spV2 tyV2 ckV2 bkV2
+      spK ckK bkK,
+      e = .binop spB1 .i32 ckB1 bkB1 .shr
+            (.binop spB2 .i32 ckB2 bkB2 .sub
+              (.unop spP1 .i32 ckP1 bkP1 .prev (.indexGet spI1 .i32 ckI1 bkI1 f1 dom1 (.var spV1 tyV1 ckV1 bkV1 u1)))
+              (.unop spP2 .i32 ckP2 bkP2 .prev (.indexGet spI2 .i32 ckI2 bkI2 f2 dom2 (.var spV2 tyV2 ckV2 bkV2 v1))))
+            (.lit spK .i32 ckK bkK k) := by
+  cases e <;> try (simp [matchShiftDiffRhs] at h; done)
+  case binop spB1 tyB1 ckB1 bkB1 op1 diffE shiftE =>
+    cases tyB1 <;> try (simp [matchShiftDiffRhs] at h; done)
+    cases op1 <;> try (simp [matchShiftDiffRhs] at h; done)
+    cases diffE <;> try (simp [matchShiftDiffRhs] at h; done)
+    case binop spB2 tyB2 ckB2 bkB2 op2 prevU prevV =>
+      cases tyB2 <;> try (simp [matchShiftDiffRhs] at h; done)
+      cases op2 <;> try (simp [matchShiftDiffRhs] at h; done)
+      cases shiftE <;> try (simp [matchShiftDiffRhs] at h; done)
+      case lit spK tyK ckK bkK k' =>
+        cases tyK <;> try (simp [matchShiftDiffRhs] at h; done)
+        simp only [matchShiftDiffRhs] at h
+        cases hu : matchPrevFieldVar prevU with
+        | none => rw [hu] at h; cases h
+        | some pr1 =>
+          rcases pr1 with ⟨f1', u1'⟩
+          rw [hu] at h
+          cases hv : matchPrevFieldVar prevV with
+          | none => rw [hv] at h; cases h
+          | some pr2 =>
+            rcases pr2 with ⟨f2', v1'⟩
+            rw [hv] at h
+            simp only [Option.some.injEq, Prod.mk.injEq] at h
+            rcases h with ⟨rfl, rfl, rfl, rfl, rfl⟩
+            obtain ⟨spP1, ckP1, bkP1, spI1, ckI1, bkI1, dom1, spV1, tyV1, ckV1, bkV1, hU⟩ := matchPrevFieldVar_spec hu
+            obtain ⟨spP2, ckP2, bkP2, spI2, ckI2, bkI2, dom2, spV2, tyV2, ckV2, bkV2, hV⟩ := matchPrevFieldVar_spec hv
+            subst hU; subst hV
+            exact ⟨spB1, ckB1, bkB1, spB2, ckB2, bkB2,
+              spP1, ckP1, bkP1, spI1, ckI1, bkI1, dom1, spV1, tyV1, ckV1, bkV1,
+              spP2, ckP2, bkP2, spI2, ckI2, bkI2, dom2, spV2, tyV2, ckV2, bkV2,
+              spK, ckK, bkK, rfl⟩
+
+private def matchShiftDiffForEdge (s : TypedDynStmt) : Option ShiftDiffSpec :=
+  match s with
+  | .forEdge _ _ _ u v edgeDom baseDom _ body =>
+    match body with
+    | [s0, s1] =>
+      match s0 with
+      | .letS _ _ _ q rhs =>
+        match s1 with
+        | .flux _ _ _ f3 u2 v2 _ .i32 amt =>
+          match amt with
+          | .var _ _ _ _ q2 =>
+            match matchShiftDiffRhs rhs with
+            | some (f1, u1, f2, v1, k) =>
+              if u != v && u1 == u && v1 == v && u2 == u && v2 == v && q2 == q &&
+                 q != u && q != v && f1 == f3 && f2 == f3 && k < 32 then
+                some { u, v, edgeDom, baseDom, q, fld := f3, k }
+              else none
+            | none => none
+          | _ => none
+        | _ => none
+      | _ => none
+    | _ => none
+  | _ => none
+
+private theorem matchShiftDiffForEdge_spec {s : TypedDynStmt} {sp : ShiftDiffSpec}
+    (h : matchShiftDiffForEdge s = some sp) :
+    sp.u ≠ sp.v ∧ sp.q ≠ sp.u ∧ sp.q ≠ sp.v ∧ sp.k < 32 ∧
+    ∃ spE ckE bkE r1 spL ckL bkL
+      spB1 ckB1 bkB1 spB2 ckB2 bkB2
+      spP1 ckP1 bkP1 spI1 ckI1 bkI1 dom1 spV1 tyV1 ckV1 bkV1
+      spP2 ckP2 bkP2 spI2 ckI2 bkI2 dom2 spV2 tyV2 ckV2 bkV2
+      spK ckK bkK spF ckF bkF ed2 spVq tyVq ckVq bkVq,
+      s = .forEdge spE ckE bkE sp.u sp.v sp.edgeDom sp.baseDom r1
+            [.letS spL ckL bkL sp.q (.binop spB1 .i32 ckB1 bkB1 .shr
+                (.binop spB2 .i32 ckB2 bkB2 .sub
+                  (.unop spP1 .i32 ckP1 bkP1 .prev (.indexGet spI1 .i32 ckI1 bkI1 sp.fld dom1 (.var spV1 tyV1 ckV1 bkV1 sp.u)))
+                  (.unop spP2 .i32 ckP2 bkP2 .prev (.indexGet spI2 .i32 ckI2 bkI2 sp.fld dom2 (.var spV2 tyV2 ckV2 bkV2 sp.v))))
+                (.lit spK .i32 ckK bkK sp.k)),
+             .flux spF ckF bkF sp.fld sp.u sp.v ed2 .i32 (.var spVq tyVq ckVq bkVq sp.q)] := by
+  cases s <;> try (simp [matchShiftDiffForEdge] at h; done)
+  case forEdge spE ckE bkE u v edgeDom baseDom r1 body =>
+    cases body with
+    | nil => cases h
+    | cons s0 rest1 =>
+      cases rest1 with
+      | nil => cases h
+      | cons s1 rest2 =>
+        cases rest2 with
+        | cons _ _ => cases h
+        | nil =>
+          cases s0 <;> try (simp [matchShiftDiffForEdge] at h; done)
+          case letS spL ckL bkL q rhs =>
+            cases s1 <;> try (simp [matchShiftDiffForEdge] at h; done)
+            case flux spF ckF bkF f3 u2 v2 ed2 fty amt =>
+              cases fty <;> try (simp [matchShiftDiffForEdge] at h; done)
+              cases amt <;> try (simp [matchShiftDiffForEdge] at h; done)
+              case var spVq tyVq ckVq bkVq q2 =>
+                simp only [matchShiftDiffForEdge] at h
+                cases hrhs : matchShiftDiffRhs rhs with
+                | none => rw [hrhs] at h; cases h
+                | some res =>
+                  rcases res with ⟨f1, u1, f2, v1, k⟩
+                  rw [hrhs] at h
+                  dsimp only at h
+                  split at h
+                  · rename_i hflags
+                    simp only [Option.some.injEq] at h
+                    subst h
+                    simp only [Bool.and_eq_true, bne_iff_ne, beq_iff_eq, decide_eq_true_eq] at hflags
+                    rcases hflags with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨huv, hu1⟩, hv1⟩, hu2⟩, hv2⟩, hq2⟩, hqu⟩, hqv⟩, hf1⟩, hf2⟩, hk32⟩
+                    subst hu1; subst hv1; subst hu2; subst hv2; subst hq2; subst hf1; subst hf2
+                    obtain ⟨spB1, ckB1, bkB1, spB2, ckB2, bkB2,
+                      spP1, ckP1, bkP1, spI1, ckI1, bkI1, dom1, spV1, tyV1, ckV1, bkV1,
+                      spP2, ckP2, bkP2, spI2, ckI2, bkI2, dom2, spV2, tyV2, ckV2, bkV2,
+                      spK, ckK, bkK, hR⟩ := matchShiftDiffRhs_spec hrhs
+                    subst hR
+                    exact ⟨huv, hqu, hqv, hk32,
+                      spE, ckE, bkE, r1, spL, ckL, bkL,
+                      spB1, ckB1, bkB1, spB2, ckB2, bkB2,
+                      spP1, ckP1, bkP1, spI1, ckI1, bkI1, dom1, spV1, tyV1, ckV1, bkV1,
+                      spP2, ckP2, bkP2, spI2, ckI2, bkI2, dom2, spV2, tyV2, ckV2, bkV2,
+                      spK, ckK, bkK, spF, ckF, bkF, ed2, spVq, tyVq, ckVq, bkVq, rfl⟩
+                  · cases h
+
+private def evalTypedStmtFast (fuel : Nat) (ctx : EvalCtx) (m : Mem) (s : TypedDynStmt) : EvalCtx × Mem :=
+  if 7 ≤ fuel then
+    match matchShiftDiffForEdge s with
+    | some sp =>
+      if (ctx.lay.pools.find? (fun pd => pd.poolName == sp.baseDom)).isNone then
+        match topologyOfDom ctx.prog.env sp.edgeDom, ctx.lay.findCol ("field." ++ sp.fld) with
+        | some topo, some col =>
+          if topo.space.wf && col.seg == .state && col.elemBytes == 4 &&
+             topo.space.card ≤ col.card &&
+             col.off + 4 * topo.space.card ≤ m.state.size &&
+             col.off + 4 * topo.space.card ≤ ctx.mPrev.state.size then
+            let finalSt := fluxShiftDiffState topo col.off sp.k ctx.mPrev.state m.state
+            (ctx, { m with state := finalSt })
+          else evalTypedStmt fuel ctx m s
+        | _, _ => evalTypedStmt fuel ctx m s
+      else evalTypedStmt fuel ctx m s
+    | none => evalTypedStmt fuel ctx m s
+  else evalTypedStmt fuel ctx m s
+
+theorem evalTypedExpr_lit_i32_eq (f : Nat) (ctx : EvalCtx) (m : Mem) sp ck bk k (hk : k < 32) :
+    evalTypedExpr (f + 1) ctx m (.lit sp .i32 ck bk k) = (.intV (Int.ofNat k), m) := by
+  have heq : evalTypedExpr (f + 1) ctx m (.lit sp .i32 ck bk k) = (.intV (maskDeclInt .i32 (k : Int)), m) := rfl
+  rw [heq]
+  have hm : maskDeclInt .i32 (k : Int) = (k : Int) := by
+    simp only [maskDeclInt]
+    have hlt : ((k : Int).emod (2 ^ 32 : Int)) = (k : Int) := Int.emod_eq_of_lt (by omega) (by omega)
+    rw [hlt]; split <;> omega
+  rw [hm]; rfl
+
+theorem evalTypedExpr_var_local_eq {f : Nat} {ctx : EvalCtx} {m : Mem} {sp ty ck bk nm val}
+    (h : ctx.findLocal nm = some val) :
+    evalTypedExpr (f + 1) ctx m (.var sp ty ck bk nm) = (val, m) := by
+  have heq : evalTypedExpr (f + 1) ctx m (.var sp ty ck bk nm) =
+      match ctx.findLocal nm with
+      | some v => (v, m)
+      | none =>
+          match ctx.prog.env.findVariant nm with
+          | some (enm, none) =>
+              match lookupTypeDeclSoa ctx.types enm with
+              | some (.enumT vs) =>
+                  let tag := vs.findIdx (fun (pr : String × Option DeclTy) => pr.1 == nm)
+                  (.enumV tag none, m)
+              | _ => (.intV 0, m)
+          | _ => (.intV 0, m) := rfl
+  rw [heq, h]
+
+theorem evalTypedExpr_indexGet_eq (f : Nat) (ctx : EvalCtx) (m : Mem) sp ty ck bk base dom idxE :
+    evalTypedExpr (f + 1) ctx m (.indexGet sp ty ck bk base dom idxE) =
+      let (vi, m1) := evalTypedExpr f (ctx.childHold "i") m idxE
+      (readIndexed ctx.types ctx.prog.env ctx.lay (if ctx.inPrev then ctx.mPrev else m1) ("field." ++ base) dom ty vi.asInt, m1) := rfl
+
+theorem evalTypedExpr_prev_eq (f : Nat) (ctx : EvalCtx) (m : Mem) sp ty ck bk a :
+    evalTypedExpr (f + 1) ctx m (.unop sp ty ck bk .prev a) =
+      ((evalTypedExpr f { ctx.childHold "a" with inPrev := true } m a).1, m) := rfl
+
+theorem evalTypedExpr_binop_eq (f : Nat) (ctx : EvalCtx) (m : Mem) sp ty ck bk op a b :
+    evalTypedExpr (f + 1) ctx m (.binop sp ty ck bk op a b) =
+      let (va, m1) := evalTypedExpr f (ctx.childHold "l") m a
+      let (vb, m2) := evalTypedExpr f (ctx.childHold "r") m1 b
+      (evalBinOp op ty va vb, m2) := rfl
+
+private theorem evalTypedStmt_letS_eq (f : Nat) (ctx : EvalCtx) (m : Mem) sp ck bk x rhs :
+    evalTypedStmt (f + 1) ctx m (.letS sp ck bk x rhs) =
+      let (v, m1) := evalTypedExpr f (ctx.childHold "rhs") m rhs
+      (ctx.pushLocal x v, m1) := rfl
+
+private theorem evalTypedStmt_flux_eq (f : Nat) (ctx : EvalCtx) (m : Mem) sp ck bk field u v ed fty amt :
+    evalTypedStmt (f + 1) ctx m (.flux sp ck bk field u v ed fty amt) =
+      let (va, m1) := evalTypedExpr f (ctx.childHold "rhs") m amt
+      let iu := ((ctx.findLocal u).getD (.intV 0)).asInt.natAbs
+      let iv := ((ctx.findLocal v).getD (.intV 0)).asInt.natAbs
+      let pfx := "field." ++ field
+      let oldU := readSoaVal 16 ctx.types ctx.lay m1 pfx fty iu
+      let oldV := readSoaVal 16 ctx.types ctx.lay m1 pfx fty iv
+      let m2 := writeSoaVal 16 ctx.types ctx.lay m1 pfx fty iu (evalBinOp .sub fty oldU va)
+      (ctx, writeSoaVal 16 ctx.types ctx.lay m2 pfx fty iv (evalBinOp .add fty oldV va)) := rfl
+
+private theorem evalTypedStmt_forEdge_eq (f : Nat) (ctx : EvalCtx) (m : Mem) sp ck bk u v edgeDom baseDom r1 body :
+    evalTypedStmt (f + 1) ctx m (.forEdge sp ck bk u v edgeDom baseDom r1 body) =
+      let rawEdges := match topologyOfDom ctx.prog.env edgeDom with
+        | some topo => edgeList topo.space topo.radius topo.boundary
+        | none => []
+      let eCard := max 1 rawEdges.length
+      let poolOpt := ctx.lay.pools.find? (fun pd => pd.poolName == baseDom)
+      let (mFinal, _) := rawEdges.foldl (fun (cm, eIdx) (iu, iv) =>
+        let activeOk := match poolOpt with
+          | some pd => readBitset ctx.lay cm pd.activeMaskCol iu && readBitset ctx.lay cm pd.activeMaskCol iv
+          | none => true
+        if activeOk then
+          let bodyCtx := { (ctx.pushLocal u (.intV (Int.ofNat iu))).pushLocal v (.intV (Int.ofNat iv)) with
+                           loopFlatIdx := ctx.loopFlatIdx * eCard + eIdx }
+          let (_, cm', _) := body.foldl (fun (c0, mm, si) st =>
+            let (c1, mm1) := evalTypedStmt f (c0.childHold ("s" ++ toString si)) mm st
+            ({ c1 with holdPath := c0.holdPath }, mm1, si + 1)) (bodyCtx, cm, 0)
+          (cm', eIdx + 1)
+        else
+          (cm, eIdx + 1)) (m, 0)
+      (ctx, mFinal) := rfl
+
+private theorem prod_let_fst {α β γ : Type} (p : α × β) (f : α → γ) :
+    (let (a, _) := p; f a) = f p.1 := by
+  cases p; rfl
+
+private theorem foldl_two_stmts_snd (f : Nat) (ctx : EvalCtx) (m : Mem) (s0 s1 : TypedDynStmt) :
+    ([s0, s1].foldl (fun (st3 : EvalCtx × Mem × Nat) st =>
+      let p := evalTypedStmt f (st3.1.childHold ("s" ++ toString st3.2.2)) st3.2.1 st
+      ({ p.1 with holdPath := st3.1.holdPath }, p.2, st3.2.2 + 1)) (ctx, m, 0)).2.1 =
+    (let p1 := evalTypedStmt f (ctx.childHold "s0") m s0
+     evalTypedStmt f ({ p1.1 with holdPath := ctx.holdPath }.childHold "s1") p1.2 s1).2 := by
+  simp only [List.foldl_cons, List.foldl_nil]
+  have hs0 : "s" ++ toString (0 : Nat) = "s0" := rfl
+  have hs1 : "s" ++ toString (0 + 1 : Nat) = "s1" := rfl
+  rw [hs0, hs1]
+
+private theorem evalTypedStmt_forEdge_eq_fst (f : Nat) (ctx : EvalCtx) (m : Mem) sp ck bk u v edgeDom baseDom r1 body :
+    evalTypedStmt (f + 1) ctx m (.forEdge sp ck bk u v edgeDom baseDom r1 body) =
+      let rawEdges := match topologyOfDom ctx.prog.env edgeDom with
+        | some topo => edgeList topo.space topo.radius topo.boundary
+        | none => []
+      let eCard := max 1 rawEdges.length
+      let poolOpt := ctx.lay.pools.find? (fun pd => pd.poolName == baseDom)
+      (ctx, (rawEdges.foldl (fun (acc : Mem × Nat) (e : Nat × Nat) =>
+        let activeOk := match poolOpt with
+          | some pd => readBitset ctx.lay acc.1 pd.activeMaskCol e.1 && readBitset ctx.lay acc.1 pd.activeMaskCol e.2
+          | none => true
+        if activeOk then
+          let bodyCtx := { (ctx.pushLocal u (.intV (Int.ofNat e.1))).pushLocal v (.intV (Int.ofNat e.2)) with
+                           loopFlatIdx := ctx.loopFlatIdx * eCard + acc.2 }
+          let cm' := (body.foldl (fun (st3 : EvalCtx × Mem × Nat) st =>
+            let p := evalTypedStmt f (st3.1.childHold ("s" ++ toString st3.2.2)) st3.2.1 st
+            ({ p.1 with holdPath := st3.1.holdPath }, p.2, st3.2.2 + 1)) (bodyCtx, acc.1, 0)).2.1
+          (cm', acc.2 + 1)
+        else
+          (acc.1, acc.2 + 1)) (m, 0)).1) := by
+  rw [evalTypedStmt_forEdge_eq]
+
+private theorem shiftDiff_let_step (fuel' : Nat) (bCtx : EvalCtx) (cm : Mem)
+    (spL : Span) (ckL : ClockId) (bkL : BlanketScope) (q u v fld : String) (k : Nat)
+    (spB1 : Span) (ckB1 : ClockId) (bkB1 : BlanketScope)
+    (spB2 : Span) (ckB2 : ClockId) (bkB2 : BlanketScope)
+    (spP1 : Span) (ckP1 : ClockId) (bkP1 : BlanketScope)
+    (spI1 : Span) (ckI1 : ClockId) (bkI1 : BlanketScope) (dom1 : String)
+    (spV1 : Span) (tyV1 : DeclTy) (ckV1 : ClockId) (bkV1 : BlanketScope)
+    (spP2 : Span) (ckP2 : ClockId) (bkP2 : BlanketScope)
+    (spI2 : Span) (ckI2 : ClockId) (bkI2 : BlanketScope) (dom2 : String)
+    (spV2 : Span) (tyV2 : DeclTy) (ckV2 : ClockId) (bkV2 : BlanketScope)
+    (spK : Span) (ckK : ClockId) (bkK : BlanketScope)
+    (col : SoaColumn) (iu iv : Nat)
+    (hcol : bCtx.lay.findCol ("field." ++ fld) = some col)
+    (hseg : col.seg = .state) (heb : col.elemBytes = 4) (hk32 : k < 32)
+    (hiu_c : iu < col.card) (hiv_c : iv < col.card)
+    (hinPU : col.off + 4 * iu + 4 ≤ bCtx.mPrev.state.size)
+    (hinPV : col.off + 4 * iv + 4 ≤ bCtx.mPrev.state.size)
+    (hlocU : bCtx.findLocal u = some (.intV (Int.ofNat iu)))
+    (hlocV : bCtx.findLocal v = some (.intV (Int.ofNat iv))) :
+    evalTypedStmt (fuel' + 6) (bCtx.childHold "s0") cm
+      (.letS spL ckL bkL q (.binop spB1 .i32 ckB1 bkB1 .shr
+        (.binop spB2 .i32 ckB2 bkB2 .sub
+          (.unop spP1 .i32 ckP1 bkP1 .prev (.indexGet spI1 .i32 ckI1 bkI1 fld dom1 (.var spV1 tyV1 ckV1 bkV1 u)))
+          (.unop spP2 .i32 ckP2 bkP2 .prev (.indexGet spI2 .i32 ckI2 bkI2 fld dom2 (.var spV2 tyV2 ckV2 bkV2 v))))
+        (.lit spK .i32 ckK bkK k))) =
+      ((bCtx.childHold "s0").pushLocal q
+        (.intV ((readI32BytesDecl bCtx.mPrev.state (col.off + 4 * iu) -
+                 readI32BytesDecl bCtx.mPrev.state (col.off + 4 * iv)) >>> Int32.ofNat k).toInt), cm) := by
+  have hiu_abs : (Int.ofNat iu).natAbs = iu := rfl
+  have hiv_abs : (Int.ofNat iv).natAbs = iv := rfl
+  have hiu_in : (0 : Int) ≤ Int.ofNat iu ∧ iu < col.card := ⟨Int.natCast_nonneg iu, hiu_c⟩
+  have hiv_in : (0 : Int) ≤ Int.ofNat iv ∧ iv < col.card := ⟨Int.natCast_nonneg iv, hiv_c⟩
+  rw [evalTypedStmt_letS_eq, evalTypedExpr_binop_eq, evalTypedExpr_binop_eq,
+      evalTypedExpr_prev_eq, evalTypedExpr_indexGet_eq,
+      evalTypedExpr_var_local_eq (val := .intV (Int.ofNat iu))
+        (h := by simpa [EvalCtx.findLocal, EvalCtx.childHold] using hlocU)]
+  dsimp only
+  rw [evalTypedExpr_prev_eq, evalTypedExpr_indexGet_eq,
+      evalTypedExpr_var_local_eq (val := .intV (Int.ofNat iv))
+        (h := by simpa [EvalCtx.findLocal, EvalCtx.childHold] using hlocV)]
+  dsimp only
+  rw [evalTypedExpr_lit_i32_eq _ _ _ _ _ _ _ hk32]
+  dsimp only [DeclVal.asInt, EvalCtx.childHold, EvalCtx.pushLocal]
+  have hru : readIndexed bCtx.types bCtx.prog.env bCtx.lay bCtx.mPrev ("field." ++ fld) dom1 .i32 (Int.ofNat iu) =
+      .intV (readI32BytesDecl bCtx.mPrev.state (col.off + 4 * iu)).toInt := by
+    unfold readIndexed
+    simp only [hcol, hiu_abs, hiu_in, and_self, ↓reduceIte]
+    exact readSoaI32_eq_bytes hcol hseg heb hinPU
+  have hrv : readIndexed bCtx.types bCtx.prog.env bCtx.lay bCtx.mPrev ("field." ++ fld) dom2 .i32 (Int.ofNat iv) =
+      .intV (readI32BytesDecl bCtx.mPrev.state (col.off + 4 * iv)).toInt := by
+    unfold readIndexed
+    simp only [hcol, hiv_abs, hiv_in, and_self, ↓reduceIte]
+    exact readSoaI32_eq_bytes hcol hseg heb hinPV
+  simp only [↓reduceIte, hru, hrv, evalBinOp, DeclVal.asInt, evalIntBinOp_i32_sub, evalIntBinOp_i32_shr _ k hk32]
+
+private theorem shiftDiff_flux_step (fuel' : Nat) (bCtx : EvalCtx) (cm : Mem)
+    (spF : Span) (ckF : ClockId) (bkF : BlanketScope) (fld u v ed2 q : String)
+    (spVq : Span) (tyVq : DeclTy) (ckVq : ClockId) (bkVq : BlanketScope)
+    (col : SoaColumn) (k iu iv : Nat) (dq : Int32)
+    (hcol : bCtx.lay.findCol ("field." ++ fld) = some col)
+    (hseg : col.seg = .state) (heb : col.elemBytes = 4)
+    (hinU : col.off + 4 * iu + 4 ≤ cm.state.size)
+    (hinV : col.off + 4 * iv + 4 ≤ cm.state.size)
+    (hqu : q ≠ u) (hqv : q ≠ v)
+    (hlocU : bCtx.findLocal u = some (.intV (Int.ofNat iu)))
+    (hlocV : bCtx.findLocal v = some (.intV (Int.ofNat iv)))
+    (hdq : dq = (readI32BytesDecl bCtx.mPrev.state (col.off + 4 * iu) -
+                 readI32BytesDecl bCtx.mPrev.state (col.off + 4 * iv)) >>> Int32.ofNat k) :
+    (evalTypedStmt (fuel' + 6)
+      ({ (bCtx.childHold "s0").pushLocal q (.intV dq.toInt) with holdPath := bCtx.holdPath }.childHold "s1") cm
+      (.flux spF ckF bkF fld u v ed2 .i32 (.var spVq tyVq ckVq bkVq q))).2 =
+      { cm with state := edgeShiftDiffStep bCtx.mPrev.state cm.state col.off k iu iv } := by
+  have hne_qu : (q == u) = false := beq_false_of_ne hqu
+  have hne_qv : (q == v) = false := beq_false_of_ne hqv
+  have hiu_abs : (Int.ofNat iu).natAbs = iu := rfl
+  have hiv_abs : (Int.ofNat iv).natAbs = iv := rfl
+  rw [evalTypedStmt_flux_eq,
+      evalTypedExpr_var_local_eq (val := .intV dq.toInt)
+        (h := by simp [EvalCtx.findLocal, EvalCtx.childHold, EvalCtx.pushLocal])]
+  dsimp only
+  have hfU : ({ (bCtx.childHold "s0").pushLocal q (.intV dq.toInt) with holdPath := bCtx.holdPath }.childHold "s1").findLocal u =
+      some (.intV (Int.ofNat iu)) := by
+    simpa [EvalCtx.findLocal, EvalCtx.childHold, EvalCtx.pushLocal, hne_qu] using hlocU
+  have hfV : ({ (bCtx.childHold "s0").pushLocal q (.intV dq.toInt) with holdPath := bCtx.holdPath }.childHold "s1").findLocal v =
+      some (.intV (Int.ofNat iv)) := by
+    simpa [EvalCtx.findLocal, EvalCtx.childHold, EvalCtx.pushLocal, hne_qv] using hlocV
+  rw [hfU, hfV]
+  dsimp only [Option.getD_some, DeclVal.asInt, EvalCtx.childHold, EvalCtx.pushLocal]
+  rw [hiu_abs, hiv_abs,
+      readSoaI32_eq_bytes hcol hseg heb hinU,
+      readSoaI32_eq_bytes hcol hseg heb hinV]
+  have hsubU : evalBinOp .sub .i32 (.intV (readI32BytesDecl cm.state (col.off + 4 * iu)).toInt) (.intV dq.toInt) =
+      .intV (readI32BytesDecl cm.state (col.off + 4 * iu) - dq).toInt := by
+    simp only [evalBinOp, DeclVal.asInt, evalIntBinOp_i32_sub]
+  have haddV : evalBinOp .add .i32 (.intV (readI32BytesDecl cm.state (col.off + 4 * iv)).toInt) (.intV dq.toInt) =
+      .intV (readI32BytesDecl cm.state (col.off + 4 * iv) + dq).toInt := by
+    simp only [evalBinOp, DeclVal.asInt, evalIntBinOp_i32_add]
+  rw [hsubU, haddV, writeSoaI32_eq_bytes _ hcol hseg heb hinU]
+  have hst1Sz : (writeI32BytesDecl cm.state (col.off + 4 * iu) (readI32BytesDecl cm.state (col.off + 4 * iu) - dq)).size = cm.state.size :=
+    writeI32BytesDecl_size _ _ _
+  have hinV1 : col.off + 4 * iv + 4 ≤ (writeI32BytesDecl cm.state (col.off + 4 * iu) (readI32BytesDecl cm.state (col.off + 4 * iu) - dq)).size := by omega
+  rw [writeSoaI32_eq_bytes _ hcol hseg heb hinV1]
+  subst hdq
+  rfl
+
+private theorem shiftDiff_fold_eq (fuel' : Nat) (ctx : EvalCtx) (topo : Topology) (col : SoaColumn)
+    (u v : String) (k : Nat) (s0 s1 : TypedDynStmt)
+    (hstep : ∀ (cm : Mem) (eIdx iu iv : Nat),
+      iu < topo.space.card → iv < topo.space.card →
+      col.off + 4 * topo.space.card ≤ cm.state.size →
+      ([s0, s1].foldl (fun (st3 : EvalCtx × Mem × Nat) st =>
+        let p := evalTypedStmt (fuel' + 6) (st3.1.childHold ("s" ++ toString st3.2.2)) st3.2.1 st
+        ({ p.1 with holdPath := st3.1.holdPath }, p.2, st3.2.2 + 1))
+        ({ (ctx.pushLocal u (.intV (Int.ofNat iu))).pushLocal v (.intV (Int.ofNat iv)) with
+           loopFlatIdx := ctx.loopFlatIdx * max 1 (edgeList topo.space topo.radius topo.boundary).length + eIdx },
+         cm, 0)).2.1 =
+      { cm with state := edgeShiftDiffStep ctx.mPrev.state cm.state col.off k iu iv }) :
+    ∀ (es : List (Nat × Nat)) (cm : Mem) (eIdx : Nat),
+      col.off + 4 * topo.space.card ≤ cm.state.size →
+      (∀ e ∈ es, e.1 < topo.space.card ∧ e.2 < topo.space.card) →
+      (es.foldl (fun (acc : Mem × Nat) (e : Nat × Nat) =>
+        let bodyCtx := { (ctx.pushLocal u (.intV (Int.ofNat e.1))).pushLocal v (.intV (Int.ofNat e.2)) with
+                         loopFlatIdx := ctx.loopFlatIdx * max 1 (edgeList topo.space topo.radius topo.boundary).length + acc.2 }
+        let cm' := ([s0, s1].foldl (fun (st3 : EvalCtx × Mem × Nat) st =>
+          let p := evalTypedStmt (fuel' + 6) (st3.1.childHold ("s" ++ toString st3.2.2)) st3.2.1 st
+          ({ p.1 with holdPath := st3.1.holdPath }, p.2, st3.2.2 + 1)) (bodyCtx, acc.1, 0)).2.1
+        (cm', acc.2 + 1)) (cm, eIdx)).1 =
+      { cm with state := es.foldl (fun s (e : Nat × Nat) => edgeShiftDiffStep ctx.mPrev.state s col.off k e.1 e.2) cm.state } := by
+  intro es
+  induction es with
+  | nil => intro cm _ _ _; cases cm; rfl
+  | cons e rest ih =>
+    intro cm eIdx hcmSz hall
+    rcases e with ⟨iu, iv⟩
+    have ⟨hiu, hiv⟩ := hall (iu, iv) List.mem_cons_self
+    rw [List.foldl_cons, List.foldl_cons]
+    dsimp only
+    rw [hstep cm eIdx iu iv hiu hiv hcmSz]
+    exact ih _ (eIdx + 1) (by simp only [edgeShiftDiffStep_size]; exact hcmSz)
+      (fun w hw => hall w (List.mem_cons_of_mem (iu, iv) hw))
+
+@[csimp] theorem evalTypedStmt_fast : evalTypedStmt = evalTypedStmtFast := by
+  funext fuel ctx m s
+  unfold evalTypedStmtFast
+  by_cases h7 : 7 ≤ fuel
+  · obtain ⟨fuel', rfl⟩ : ∃ f', fuel = f' + 7 := ⟨fuel - 7, by omega⟩
+    simp only [h7, ↓reduceIte]
+    cases hm : matchShiftDiffForEdge s with
+    | none => rfl
+    | some sp =>
+      dsimp only
+      by_cases hpool : (ctx.lay.pools.find? (fun pd => pd.poolName == sp.baseDom)).isNone = true
+      · simp only [hpool, ↓reduceIte]
+        cases htopo : topologyOfDom ctx.prog.env sp.edgeDom with
+        | none => rfl
+        | some topo =>
+          cases hcol : ctx.lay.findCol ("field." ++ sp.fld) with
+          | none => rfl
+          | some col =>
+            dsimp only
+            by_cases hok : (topo.space.wf && col.seg == .state && col.elemBytes == 4 &&
+               topo.space.card ≤ col.card &&
+               col.off + 4 * topo.space.card ≤ m.state.size &&
+               col.off + 4 * topo.space.card ≤ ctx.mPrev.state.size) = true
+            · simp only [hok, ↓reduceIte]
+              obtain ⟨huv, hqu, hqv, hk32,
+                spE, ckE, bkE, r1, spL, ckL, bkL,
+                spB1, ckB1, bkB1, spB2, ckB2, bkB2,
+                spP1, ckP1, bkP1, spI1, ckI1, bkI1, dom1, spV1, tyV1, ckV1, bkV1,
+                spP2, ckP2, bkP2, spI2, ckI2, bkI2, dom2, spV2, tyV2, ckV2, bkV2,
+                spK, ckK, bkK, spF, ckF, bkF, ed2, spVq, tyVq, ckVq, bkVq, hs⟩ :=
+                matchShiftDiffForEdge_spec hm
+              subst hs
+              simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hok
+              rcases hok with ⟨⟨⟨⟨⟨hwf, hseg⟩, heb⟩, hcard⟩, hmSz⟩, hprevSz⟩
+              have hpoolNone : ctx.lay.pools.find? (fun pd => pd.poolName == sp.baseDom) = none := by
+                cases hp : ctx.lay.pools.find? (fun pd => pd.poolName == sp.baseDom) with
+                | none => rfl
+                | some _ => rw [hp] at hpool; cases hpool
+              rw [fluxShiftDiffState_eq, evalTypedStmt_forEdge_eq_fst]
+              simp only [htopo, hpoolNone, ↓reduceIte]
+              have hne_vu : (sp.v == sp.u) = false := beq_false_of_ne (Ne.symm huv)
+              have hstep : ∀ (cm : Mem) (eIdx iu iv : Nat),
+                  iu < topo.space.card → iv < topo.space.card →
+                  col.off + 4 * topo.space.card ≤ cm.state.size →
+                  ([TypedDynStmt.letS spL ckL bkL sp.q (.binop spB1 .i32 ckB1 bkB1 .shr
+                      (.binop spB2 .i32 ckB2 bkB2 .sub
+                        (.unop spP1 .i32 ckP1 bkP1 .prev (.indexGet spI1 .i32 ckI1 bkI1 sp.fld dom1 (.var spV1 tyV1 ckV1 bkV1 sp.u)))
+                        (.unop spP2 .i32 ckP2 bkP2 .prev (.indexGet spI2 .i32 ckI2 bkI2 sp.fld dom2 (.var spV2 tyV2 ckV2 bkV2 sp.v))))
+                      (.lit spK .i32 ckK bkK sp.k)),
+                    TypedDynStmt.flux spF ckF bkF sp.fld sp.u sp.v ed2 .i32 (.var spVq tyVq ckVq bkVq sp.q)].foldl
+                    (fun (st3 : EvalCtx × Mem × Nat) st =>
+                      let p := evalTypedStmt (fuel' + 6) (st3.1.childHold ("s" ++ toString st3.2.2)) st3.2.1 st
+                      ({ p.1 with holdPath := st3.1.holdPath }, p.2, st3.2.2 + 1))
+                    ({ (ctx.pushLocal sp.u (.intV (Int.ofNat iu))).pushLocal sp.v (.intV (Int.ofNat iv)) with
+                       loopFlatIdx := ctx.loopFlatIdx * max 1 (edgeList topo.space topo.radius topo.boundary).length + eIdx },
+                     cm, 0)).2.1 =
+                  { cm with state := edgeShiftDiffStep ctx.mPrev.state cm.state col.off sp.k iu iv } := by
+                intro cm eIdx iu iv hiu hiv hcmSz
+                let bCtx : EvalCtx :=
+                  { (ctx.pushLocal sp.u (.intV (Int.ofNat iu))).pushLocal sp.v (.intV (Int.ofNat iv)) with
+                    loopFlatIdx := ctx.loopFlatIdx * max 1 (edgeList topo.space topo.radius topo.boundary).length + eIdx }
+                have hlu : bCtx.findLocal sp.u = some (.intV (Int.ofNat iu)) := by
+                  simp [bCtx, EvalCtx.findLocal, EvalCtx.pushLocal, hne_vu]
+                have hlv : bCtx.findLocal sp.v = some (.intV (Int.ofNat iv)) := by
+                  simp [bCtx, EvalCtx.findLocal, EvalCtx.pushLocal]
+                have hprevEq : bCtx.mPrev = ctx.mPrev := rfl
+                rw [foldl_two_stmts_snd]
+                rw [shiftDiff_let_step fuel' bCtx cm spL ckL bkL sp.q sp.u sp.v sp.fld sp.k
+                    spB1 ckB1 bkB1 spB2 ckB2 bkB2 spP1 ckP1 bkP1 spI1 ckI1 bkI1 dom1 spV1 tyV1 ckV1 bkV1
+                    spP2 ckP2 bkP2 spI2 ckI2 bkI2 dom2 spV2 tyV2 ckV2 bkV2 spK ckK bkK col iu iv
+                    hcol hseg heb hk32 (by omega) (by omega) (by rw [hprevEq]; omega) (by rw [hprevEq]; omega) hlu hlv]
+                exact shiftDiff_flux_step fuel' bCtx cm spF ckF bkF sp.fld sp.u sp.v ed2 sp.q spVq tyVq ckVq bkVq
+                    col sp.k iu iv _ hcol hseg heb (by omega) (by omega) hqu hqv hlu hlv rfl
+              have hallEdges : ∀ e ∈ edgeList topo.space topo.radius topo.boundary,
+                  e.1 < topo.space.card ∧ e.2 < topo.space.card := by
+                intro e he; rcases e with ⟨iu, iv⟩
+                exact edgeList_in_bounds topo.space topo.radius topo.boundary hwf iu iv he
+              have hfold := shiftDiff_fold_eq fuel' ctx topo col sp.u sp.v sp.k _ _ hstep
+                (edgeList topo.space topo.radius topo.boundary) m 0 hmSz hallEdges
+              have hfnEq : (fun s (iu, iv) => edgeShiftDiffStep ctx.mPrev.state s col.off sp.k iu iv) =
+                  (fun s (e : Nat × Nat) => edgeShiftDiffStep ctx.mPrev.state s col.off sp.k e.1 e.2) := by
+                funext s ⟨iu, iv⟩; rfl
+              rw [hfnEq]
+              exact congrArg (Prod.mk ctx) hfold
+            · simp only [hok, Bool.false_eq_true, ↓reduceIte]
+      · simp only [hpool, Bool.false_eq_true, ↓reduceIte]
+  · simp only [h7, ↓reduceIte]
+
 /-- Evaluate whether a declared clock fires on `tick` (`@1x/@4x/@16x/@64x`, `delay(d)`,
     and `when(cond)` over `field`, `channel`, `clock`, or `entity`!). -/
 def clockFiresAtFuel (env : ElabEnv) (types : List TypeDecl) (lay : SoaLayout) (m : Mem) (tick : Nat) :
