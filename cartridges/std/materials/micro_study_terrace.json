@@ -1,0 +1,27 @@
+{
+  "externalScans": [
+    {
+      "asset": "rock_moss_set_01",
+      "bin_sha256": "de8360e6175879aaf02c171911069cf5f1852547f9ca7f10e440085dbcc3315e",
+      "diffuse_sha256": "40cea65d8aa4ee73a93b04af19963834d061eee9779c3fc2c1cba76eef812ccc",
+      "gltf_sha256": "c36675aca9c6b2be7785c2534cf413b03ec82a5a2a5407a2b1c0cdb0346c9727",
+      "license": "CC0-1.0",
+      "roughness_sha256": "4d6ec46623abd8e2cdb855f59c7ce31873ad61b36b60e4de579e9e776a497c6b",
+      "source_triangles": 11000,
+      "source_url": "https://polyhaven.com/a/rock_moss_set_01",
+      "source_vertices": 6078
+    }
+  ],
+  "fixturePrims": 120,
+  "insts": 5,
+  "license": "CC0-1.0",
+  "module": "MicroStudyTerrace",
+  "nodes": 501,
+  "plankCount": 8,
+  "prims": 821,
+  "slabCount": 18,
+  "terraceBoulders": 4,
+  "wbvh1Sha256": "5a78936a038ba2e8a439a47de17affa42068901b1e80ab9bf8b9ea98957d0396",
+  "wbvh1Words": 13948,
+  "wrelaModuleSha256": "051c9b4f3eb11c85e00b9bbae6032768dd30e7e5c9b1239bce1fdf78446c8057"
+}

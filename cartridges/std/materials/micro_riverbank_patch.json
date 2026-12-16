@@ -1,0 +1,95 @@
+{
+  "externalScans": [
+    {
+      "asset": "boulder_01",
+      "bin_sha256": "7f5b06503d62bd95bfe9c6b8a354a5cc8ff04a4d271a8cf87a3e3125db4232d7",
+      "diffuse_sha256": "c38f0e918f6dc16b8d386ba3cdd89805c78320c119a1ceec85856f82b09a65b8",
+      "gltf_sha256": "51487934db898b4c24072780a451e34eca5c02e3ada24a62bbc600bbc4019e92",
+      "license": "CC0-1.0",
+      "roughness_sha256": "c57187c5746b6be913fa53846cb44ff78743e7ca5000f131c9627b99563c2b87",
+      "source_triangles": 66122,
+      "source_url": "https://polyhaven.com/a/boulder_01",
+      "source_vertices": 67042
+    },
+    {
+      "asset": "stone_01",
+      "bin_sha256": "ad037d15be3619be6aa3ddb144d450aea43b5efb66b670ba756272bf839418e3",
+      "diffuse_sha256": "c3171a6108bf1b3656b4a3576b329065d7acf6e337506a9e1a15511300c8fc88",
+      "gltf_sha256": "e06d59972ef910acde1cc64f9450ddb9c12dcd052031bc9982a7c46e108f6111",
+      "license": "CC0-1.0",
+      "roughness_sha256": "1cb342823b2883e9885bf7bfe0ed12cd897d2f99a49d3c25b5e2c8f30f38263e",
+      "source_triangles": 53520,
+      "source_url": "https://polyhaven.com/a/stone_01",
+      "source_vertices": 27888
+    },
+    {
+      "asset": "rock_moss_set_01",
+      "bin_sha256": "de8360e6175879aaf02c171911069cf5f1852547f9ca7f10e440085dbcc3315e",
+      "diffuse_sha256": "40cea65d8aa4ee73a93b04af19963834d061eee9779c3fc2c1cba76eef812ccc",
+      "gltf_sha256": "c36675aca9c6b2be7785c2534cf413b03ec82a5a2a5407a2b1c0cdb0346c9727",
+      "license": "CC0-1.0",
+      "roughness_sha256": "4d6ec46623abd8e2cdb855f59c7ce31873ad61b36b60e4de579e9e776a497c6b",
+      "source_triangles": 11000,
+      "source_url": "https://polyhaven.com/a/rock_moss_set_01",
+      "source_vertices": 6078
+    },
+    {
+      "asset": "fern_02",
+      "bin_sha256": "fe1abb762bcbbc7ad9e86925c8080437a62add257d9280e9142fdc85c226e64c",
+      "diffuse_sha256": "a828a6e7b4c01c826911e2eac4b3afc7457dab7b3b392a31c681ed88b7d50029",
+      "gltf_sha256": "33974295ee19670af4877705fc7d91f33f42d6302f0d44a625e072271223031f",
+      "license": "CC0-1.0",
+      "roughness_sha256": "ebfb5d76ce9cbdaec20bcd22dce9b755f0b1b8650ef29ca13555e3e6961025d7",
+      "source_triangles": 2384,
+      "source_url": "https://polyhaven.com/a/fern_02",
+      "source_vertices": 1660
+    },
+    {
+      "asset": "root_cluster_01",
+      "bin_sha256": "8f91654c0b72edf978082e8edf97bf3f0cde72027a8a4d8d5e6c1b84231b5f93",
+      "diffuse_sha256": "3f4dbb0864982d228d37ee283125b8f8eb442b019fa5469249b332cb7b9d6d62",
+      "gltf_sha256": "b9060cfe2c1db4326428a0bf834e8409a99988082c8e5465cb09738d72117463",
+      "license": "CC0-1.0",
+      "roughness_sha256": "493dde9d58cd89366af63277148bcdfef50e3df9167ce965742eecd111cbd798",
+      "source_triangles": 225261,
+      "source_url": "https://polyhaven.com/a/root_cluster_01",
+      "source_vertices": 117551
+    },
+    {
+      "asset": "dry_branches_medium_01",
+      "bin_sha256": "969da1e8cbb2d8201e7fa0fc0dac5b19ef354b32c3d8c62dd9faa7cb3833d8ca",
+      "diffuse_sha256": "1fbaf810a9ca29d2faf0a179834e8dce10cf4854bafe13f63af111030b3ec660",
+      "gltf_sha256": "23f328ded9be1e151ccd7994b303c70221551544c4857a71474c1c01a14b8a22",
+      "license": "CC0-1.0",
+      "roughness_sha256": "6d1ba6f4763d2815301a15bf62eaf68c345cecafb107e2681d12f26fbc657f5a",
+      "source_triangles": 5616,
+      "source_url": "https://polyhaven.com/a/dry_branches_medium_01",
+      "source_vertices": 3641
+    }
+  ],
+  "insts": 592,
+  "license": "CC0-1.0",
+  "liveValleyTick": 5140,
+  "module": "MicroRiverbankPatch",
+  "nodes": 1754,
+  "prims": 1606,
+  "scatter": {
+    "alder_leaf_clusters": 224,
+    "duff_wrack_clusters": 26,
+    "effective_bricks": 170,
+    "effective_capsules": 1941,
+    "effective_leaves": 12576,
+    "effective_triangles": 61300,
+    "exposed_root_moss": 11,
+    "granite_boulders": 14,
+    "hero_alder_trunks": 2,
+    "hero_spruce_trunks": 2,
+    "riparian_sedges": 30,
+    "river_cobbles": 134,
+    "spruce_needle_plumes": 141,
+    "sword_ferns": 8
+  },
+  "wbvh1Sha256": "cb52bfee823463587520a1b25b7ae05af31ea6dc0ca161b71c75f41f866f8288",
+  "wbvh1Words": 42784,
+  "wrelaModuleSha256": "3223607d0b7c17e2ae158161b6aaada88531294865a29cee6cf89d9f17b0b6a3"
+}

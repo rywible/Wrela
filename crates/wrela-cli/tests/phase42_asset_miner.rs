@@ -1611,3 +1611,202 @@ world MicroPatchVerify {
     );
     let _ = (pack_n_q9(0, 511, 0), Pga16TransformQ12::from_pga16_angles_and_scale(0.0, 0.0, 0.0, 0.0, 0.0, 4096));
 }
+
+#[test]
+fn phase42_m7_real_polyhaven_cc0_scans_study_terrace_and_pbr_atlas_compile_and_verify() {
+    use wrela_tune::micro_geo_exporter::{
+        build_study_terrace_micro_patch, normalize_q12_int, validate_wbvh1, wbvh1_occluded,
+        wbvh1_trace, WBVH1_INST_WORDS, WBVH1_MAGIC, WBVH1_NODE_WORDS, WBVH1_PRIM_WORDS,
+        WBVH1_VERSION,
+    };
+    use wrela_tune::photogrammetry_ingest::{
+        sha256_hex, verify_gltf_scan_provenance, GltfScanProvenance,
+    };
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mat_dir = root.join("cartridges/std/materials");
+
+    // 1. Verify all 3 checked JSON provenance receipts match exact on-disk `.Wrela` SHA-256
+    //    and strictly carry `CC0-1.0` Poly Haven URLs + 64-hex SHA-256 digests!
+    for &(wrela_file, json_file, min_ext_scans) in &[
+        ("micro_riverbank_patch.Wrela", "micro_riverbank_patch.json", 6usize),
+        ("micro_study_terrace.Wrela", "micro_study_terrace.json", 1usize),
+    ] {
+        let wrela_bytes = std::fs::read(mat_dir.join(wrela_file))
+            .unwrap_or_else(|e| panic!("read {wrela_file}: {e}"));
+        let receipt_str = std::fs::read_to_string(mat_dir.join(json_file))
+            .unwrap_or_else(|e| panic!("read {json_file}: {e}"));
+        let receipt: serde_json::Value = serde_json::from_str(&receipt_str).unwrap();
+        assert_eq!(receipt["license"], "CC0-1.0", "{json_file} must be CC0-1.0");
+        assert_eq!(
+            receipt["wrelaModuleSha256"].as_str().unwrap(),
+            sha256_hex(&wrela_bytes),
+            "{json_file} module SHA-256 must match checked {wrela_file} on disk"
+        );
+        let scans = receipt["externalScans"].as_array().unwrap();
+        assert!(
+            scans.len() >= min_ext_scans,
+            "{json_file}: expected >= {min_ext_scans} real Poly Haven CC0 scans, got {}",
+            scans.len()
+        );
+        for s in scans {
+            let prov: GltfScanProvenance = serde_json::from_value(s.clone()).unwrap();
+            verify_gltf_scan_provenance(&prov).unwrap();
+            assert!(
+                prov.source_url.starts_with("https://polyhaven.com/a/"),
+                "expected real Poly Haven URL, got {}",
+                prov.source_url
+            );
+            assert!(prov.source_triangles >= 1000, "expected real high-poly scan {}", prov.asset);
+            assert!(prov.diffuse_sha256.as_ref().map(|d| d.len()) == Some(64));
+        }
+    }
+
+    // Verify `pbr_measured_atlas.json` provenance receipt for all 4 real Poly Haven 1K PBR sets!
+    let atlas_bytes = std::fs::read(mat_dir.join("pbr_measured_atlas.Wrela")).unwrap();
+    let atlas_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(mat_dir.join("pbr_measured_atlas.json")).unwrap())
+            .unwrap();
+    assert_eq!(atlas_json["license"], "CC0-1.0");
+    assert_eq!(atlas_json["wrelaModuleSha256"].as_str().unwrap(), sha256_hex(&atlas_bytes));
+    assert_eq!(atlas_json["tileSide"], 64);
+    assert_eq!(atlas_json["materialCount"], 4);
+    let surfaces = atlas_json["surfaces"].as_array().unwrap();
+    assert_eq!(surfaces.len(), 4);
+    for s in surfaces {
+        assert_eq!(s["license"], "CC0-1.0");
+        assert!(s["sourceUrl"].as_str().unwrap().starts_with("https://polyhaven.com/a/"));
+        for k in ["diffuseSha256", "normalSha256", "roughSha256", "dispSha256"] {
+            assert_eq!(s[k].as_str().unwrap().len(), 64, "missing 64-hex {k}");
+        }
+    }
+
+    // 2. Compile ALL THREE checked M7 modules (`MicroRiverbankPatch`, `MicroStudyTerrace`,
+    //    `PbrMeasuredAtlas`) together inside ONE real compiled Wrela Wasm world!
+    let unified_m7 = r#"
+import "std/materials/micro_riverbank_patch.Wrela" as River;
+import "std/materials/micro_study_terrace.Wrela" as Study;
+import "std/materials/pbr_measured_atlas.Wrela" as Pbr;
+
+world NorthlightM7Unified {
+  index Query = fin(1);
+  clock fast = @1x;
+  field rv_ref[Query] : idx<River__BvhSlot> = 0 @world;
+  field st_ref[Query] : idx<Study__BvhSlot> = 0 @world;
+  field pbr_ref[Query] : idx<Pbr__Texel> = 0 @world;
+  field rv_magic[Query] : i32 = 0 @world;
+  field st_magic[Query] : i32 = 0 @world;
+  field st_version[Query] : i32 = 0 @world;
+  field st_nodes[Query] : i32 = 0 @world;
+  field st_prims[Query] : i32 = 0 @world;
+  field st_insts[Query] : i32 = 0 @world;
+  field st_slabs[Query] : i32 = 0 @world;
+  field st_planks[Query] : i32 = 0 @world;
+  field pbr_mats[Query] : i32 = 0 @world;
+  field pbr_side[Query] : i32 = 0 @world;
+  field pbr_s0_base[Query] : i32 = 0 @world;
+  field pbr_s1_base[Query] : i32 = 0 @world;
+  field pbr_s2_base[Query] : i32 = 0 @world;
+  field pbr_s3_base[Query] : i32 = 0 @world;
+  field pbr_s0_det[Query] : i32 = 0 @world;
+
+  dynamics check_all @fast (locality: 0, rewind: none) {
+    for q: Query {
+      let rv = rv_ref[q];
+      let st = st_ref[q];
+      let pb = pbr_ref[q];
+      store rv_magic[q] = River__bvh_words[index_at(rv, 0)];
+      store st_magic[q] = Study__bvh_words[index_at(st, 0)];
+      store st_version[q] = Study__bvh_words[index_at(st, 1)];
+      store st_nodes[q] = Study__bvh_words[index_at(st, 2)];
+      store st_prims[q] = Study__bvh_words[index_at(st, 3)];
+      store st_insts[q] = Study__bvh_words[index_at(st, 7)];
+      store st_slabs[q] = Study__slab_count();
+      store st_planks[q] = Study__plank_count();
+      store pbr_mats[q] = Pbr__material_count();
+      store pbr_side[q] = Pbr__tile_side();
+      store pbr_s0_base[q] = Pbr__base[index_at(pb, Pbr__texel_index(0, 17, 23))];
+      store pbr_s1_base[q] = Pbr__base[index_at(pb, Pbr__texel_index(1, 17, 23))];
+      store pbr_s2_base[q] = Pbr__base[index_at(pb, Pbr__texel_index(2, 17, 23))];
+      store pbr_s3_base[q] = Pbr__base[index_at(pb, Pbr__texel_index(3, 17, 23))];
+      store pbr_s0_det[q] = Pbr__detail[index_at(pb, Pbr__texel_index(0, 17, 23))];
+    }
+  }
+}
+"#;
+
+    let mut worker = OracleClient::discover(Some(&root.join("spec/.lake/build/bin/wrela-oracle")))
+        .unwrap()
+        .spawn_worker()
+        .unwrap();
+    let anchor = root.join("cartridges/bench_v2/phase42_holo_forest.Wrela");
+    let linked = worker.link_file(&anchor, unified_m7.as_bytes()).unwrap();
+    assert!(linked.accepted, "unified M7 link failed: {}", linked.metadata);
+    let wasm = worker
+        .request(Operation::Inspect, &linked.artifact, "wasm")
+        .unwrap();
+    assert!(wasm.accepted, "unified M7 wasm failed: {}", wasm.metadata);
+    let init = World::load_checked(&mut worker, &linked.artifact).unwrap();
+    let init_bytes = init.state().to_vec();
+    let mut vm = WrelaHost::with_layout(init.manifest.layout().into())
+        .unwrap()
+        .instantiate_cartridge(&wasm.artifact, &wasm.metadata, init.manifest)
+        .unwrap();
+    vm.state_mut().copy_from_slice(&init_bytes);
+    vm.step_v2(200_000_000).unwrap();
+
+    assert_eq!(vm.read_field::<i32>("rv_magic", 0).unwrap(), WBVH1_MAGIC);
+    assert_eq!(vm.read_field::<i32>("st_magic", 0).unwrap(), WBVH1_MAGIC);
+    assert_eq!(vm.read_field::<i32>("st_version", 0).unwrap(), WBVH1_VERSION);
+    assert_eq!(vm.read_field::<i32>("st_slabs", 0).unwrap(), 18);
+    assert_eq!(vm.read_field::<i32>("st_planks", 0).unwrap(), 8);
+    assert_eq!(vm.read_field::<i32>("pbr_mats", 0).unwrap(), 4);
+    assert_eq!(vm.read_field::<i32>("pbr_side", 0).unwrap(), 64);
+
+    // All 4 real Poly Haven PBR texture slots must be distinct non-zero measured samples.
+    let s0 = vm.read_field::<i32>("pbr_s0_base", 0).unwrap();
+    let s1 = vm.read_field::<i32>("pbr_s1_base", 0).unwrap();
+    let s2 = vm.read_field::<i32>("pbr_s2_base", 0).unwrap();
+    let s3 = vm.read_field::<i32>("pbr_s3_base", 0).unwrap();
+    assert!(s0 != 0 && s1 != 0 && s2 != 0 && s3 != 0);
+    assert!(s0 != s1 && s1 != s2 && s2 != s3);
+    assert_ne!(vm.read_field::<i32>("pbr_s0_det", 0).unwrap(), 0);
+
+    // Read FULL `Study__bvh_words` out of compiled Wasm memory, validate `WBVH1`, and trace desk camera!
+    let st_nodes = vm.read_field::<i32>("st_nodes", 0).unwrap() as usize;
+    let st_prims = vm.read_field::<i32>("st_prims", 0).unwrap() as usize;
+    let st_insts = vm.read_field::<i32>("st_insts", 0).unwrap() as usize;
+    let st_words_len = 8 + st_nodes * WBVH1_NODE_WORDS + st_prims * WBVH1_PRIM_WORDS + st_insts * WBVH1_INST_WORDS;
+    let mut st_words = Vec::with_capacity(st_words_len);
+    for i in 0..st_words_len {
+        st_words.push(vm.read_field::<i32>("Study__bvh_words", i).unwrap());
+    }
+    let st_audit = validate_wbvh1(&st_words).expect("compiled MicroStudyTerrace WBVH1 invalid");
+    assert_eq!(st_audit.inst_count, 5);
+    assert!(st_audit.total_words <= 25_000);
+
+    // Trace from Northlight study desk camera `[0, 305, -140]` -> must hit beveled desk planks,
+    // lamp/folio/plinth, and outdoor stone patio slabs with exact `wbvh1_occluded` agreement!
+    let mut desk_hits = 0usize;
+    for gy in -16..=16 {
+        for gx in -24..=24 {
+            let d = normalize_q12_int(gx * 110, gy * 90 - 420, 4096);
+            let h = wbvh1_trace(&st_words, 0, 305, -140, d[0], d[1], d[2], 7680);
+            if h[0] >= 0 {
+                desk_hits += 1;
+                assert_eq!(
+                    wbvh1_occluded(&st_words, 0, 305, -140, d[0], d[1], d[2], h[0] + 2),
+                    1
+                );
+            }
+        }
+    }
+    assert!(desk_hits >= 500, "expected rich desk+patio hits from study camera, got {desk_hits}");
+
+    // 3. Offline deterministic CI fallback works with zero network / zero cache!
+    let offline_st = build_study_terrace_micro_patch(None, 0x570D).expect("offline study/terrace fallback");
+    assert_eq!(offline_st.slab_count, 18);
+    assert_eq!(offline_st.plank_count, 8);
+    assert_eq!(offline_st.terrace_boulders, 4);
+    assert!(offline_st.external_scan_receipts.is_empty());
+}

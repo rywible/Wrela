@@ -1,0 +1,74 @@
+{
+  "license": "CC0-1.0",
+  "materialCount": 4,
+  "module": "PbrMeasuredAtlas",
+  "surfaces": [
+    {
+      "asset": "slab_tiles",
+      "diffuseSha256": "e92e60c242e6de1c758419ff04eae005524a09ca0ea4e574fd911586a35e796c",
+      "dispSha256": "6feeeaf5861810297b551e300a305e0df73513cf917623f83fd289398c5709cd",
+      "license": "CC0-1.0",
+      "meanRgb": [
+        62,
+        58,
+        52
+      ],
+      "meanRoughness": 83,
+      "normalSha256": "5b22a5800d9ecf607c9287cb2b7cb2fc845d76101b407829dbfe72f0a6307705",
+      "roughSha256": "e0d0d17112b36d233a7ba5e72171638f840e0abc5a25fdfd0d9eedcab961dcf0",
+      "slot": 0,
+      "sourceUrl": "https://polyhaven.com/a/slab_tiles"
+    },
+    {
+      "asset": "oak_wood_planks",
+      "diffuseSha256": "f715ed3e4346e94f971ef8dd61221ff6cc774886c20f65381e01e1dc0bb0a634",
+      "dispSha256": "ddcf07081436d60c855bd21b530e7e7a3b7e4a84d77a748325149cc2df05ef39",
+      "license": "CC0-1.0",
+      "meanRgb": [
+        162,
+        117,
+        84
+      ],
+      "meanRoughness": 112,
+      "normalSha256": "b4272cb2818f8f33f2620a2dc093c962f34920e9d485a4e132eb6d69de1ba950",
+      "roughSha256": "10ced559145df3c537bf1ccef6dc767ef6c47e134c21a9650bab261fa95ecacf",
+      "slot": 1,
+      "sourceUrl": "https://polyhaven.com/a/oak_wood_planks"
+    },
+    {
+      "asset": "river_small_rocks",
+      "diffuseSha256": "adbcaae1f1445d5b49797c71ea2c3f43ccaf7b109f933a427f0d0993d1dbbc51",
+      "dispSha256": "6752a6beff2d59fdeb9a62aeb443f01d1c7549e8f3a7196980695b183402713c",
+      "license": "CC0-1.0",
+      "meanRgb": [
+        122,
+        109,
+        93
+      ],
+      "meanRoughness": 213,
+      "normalSha256": "983f99bd61cdcdeb3d2ebe0cbba851fd58f249d38f9e76a25084a558ee56e8e6",
+      "roughSha256": "c5cd1953e559339c588f01d21509eff8894cd49f03da193b1dbb3161483a8113",
+      "slot": 2,
+      "sourceUrl": "https://polyhaven.com/a/river_small_rocks"
+    },
+    {
+      "asset": "moss_wood",
+      "diffuseSha256": "758a9720d29ca030d505fac0f8fdd90db172882ff149d8ea730c11d57c98924c",
+      "dispSha256": "707e5967aa35859ad4ebad807ff4492a98d01315e4712c572a110dadaf3b184f",
+      "license": "CC0-1.0",
+      "meanRgb": [
+        99,
+        112,
+        40
+      ],
+      "meanRoughness": 130,
+      "normalSha256": "008a7f7c7b76f9200bf623418b8d350cd81c42e107e9afed01d1102f176d8797",
+      "roughSha256": "5f42eec5345db9efa7b10c7c5915f008cb2f0464edba481e4fa62e9bb10f6371",
+      "slot": 3,
+      "sourceUrl": "https://polyhaven.com/a/moss_wood"
+    }
+  ],
+  "tileSide": 64,
+  "totalTexels": 16384,
+  "wrelaModuleSha256": "657a307fa9437007e9600361349025de2314996b10b83685a78c5515a6b35645"
+}
