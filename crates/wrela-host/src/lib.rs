@@ -23,6 +23,7 @@ mod cartridge;
 pub use cartridge::ModuleCache;
 pub mod archipelago;
 pub mod bitslice_exec;
+pub mod dialogue_channel;
 pub mod hashlife_dag;
 pub mod landauer_godel;
 pub mod lightcone_sched;
