@@ -1,0 +1,1340 @@
+// Wave 4 Track 4A / Phase 45 M24 AC9 Unified World (`NorthlightLiving.Wrela`):
+// Fuses Northlight Study (3D Chess `32/32` with ZERO hardcoded legality engine, 3D Library
+// ShelfBrick/WaveScroll with E4 Zone-15 seal, stone Alcove partition) + Outdoor Fold Valley
+// 2D `grid2d(8, 8)` Watershed anchored to Northlight Q8 world coordinates (`water`, `soil`,
+// `alder`, `fir`, `biomass`, `litter`, `stagnation_ticks`, `dissolved_tannin`, `conifer_duff`,
+// `weir_height`, `tree_felled_mask`) + 16 Outdoor Craft/Kiln/Bloomery/Mine/Weir Sites
+// (`index Site = fin(16)`) directly outside Northlight's +Z glass wall using conserved
+// `std/matter.Wrela` (`oxidize`, `pyrolyze`, `reduce_oxide`, `bind_carbon`, `kiln_fire`,
+// exact `elem_C/Fe/Si` and `extended_formation` conservation) + `std/assemblies.Wrela`
+// (`valve_open` weir gate & pin-drum stateful counter) + `mine_depth`/`extracted_ore` ready
+// for `ChunkPager::mine_voxel` sync + 3 Embodied `Body21` Residents (`Agent = fin(3)`, strict
+// `BlanketScope`: `owners: 3, privateHistory: true, physicalDependencies: false`).
+//
+// Certifies 10/10 statically proved nonnegative integer conservation laws (`wrela prove --v2
+// --require-all --require-integer`): `water_closed`, `sheet_moisture_closed`, `soil_closed`,
+// `carbon_closed`, `iron_closed`, `ceramic_si_closed`, `kiln_thermal_closed`,
+// `chess_pieces_closed`, `human_energy_closed`, `residents_energy_closed`.
+// Pure integer arithmetic, zero floats, pure ASCII, `sram <= 16384 B` on 2-step SRAM WGSL.
+import "std/physics.Wrela" as Physics;
+import "std/world_regions.Wrela" as Hydro;
+import "std/botany.Wrela" as Plants;
+import "std/matter.Wrela" as Matter;
+import "std/assemblies.Wrela" as Asm;
+import "std/body_21.Wrela" as Body<Agent>;
+import "std/sensorium_24d.Wrela" as Sense<Agent>;
+import "std/knowledge.Wrela" as Know;
+import "std/library_3d.Wrela" as Lib3D;
+import "std/games_3d.Wrela" as Games3D;
+import "std/socratic_tutor.Wrela" as Socratic;
+import "std/pred_lang.Wrela" as Lang;
+import "std/moral_v2.Wrela" as Moral;
+
+world NorthlightLiving {
+  index Basin = fin(1);
+  index Cell = grid2d(8, 8);
+  index Edge = neighbors(Cell, radius: 1);
+  index Site = fin(16);
+  index Agent = fin(3);
+  index ChessPiece = fin(32);
+  index ChessSq = fin(64);
+  clock fast = @1x;
+
+  // Pure-integer input channels (zero English strings):
+  //   valley_cfg:  bit 0       = wall_present (1=Study Library Alcove stone partition present, 0=open);
+  //                bit 1       = soundproof_wall (0=800 permille stone trans, 1=0 permille);
+  //                bits 2..13  = energy_override (0=20000 mJ default, k+1 => k mJ on tick 1).
+  //   agent_cmd0..2: per-resident Body21 commands:
+  //                 0 = rest (1 mJ)
+  //                 1 = walk north (dz=-1, 2 mJ), 2 = walk east (dx=+1, 2 mJ),
+  //                 3 = walk south (dz=+1, 2 mJ), 4 = walk west (dx=-1, 2 mJ)
+  //                 5 = chop live tree at current outdoor site (5 mJ; requires sx in 2..5, sz in 3..6)
+  //                 6 = speak peer acoustic token (8 mJ: 4 mJ acoustic + 4 mJ heat)
+  //                 7 = stoke kiln/bloomery + set air_damper (5 mJ; payload&1 = 0 sealed, 1 open air)
+  //                 8 = pyrolyze wood -> charcoal via Matter__pyrolyze (4 mJ; requires sealed & T>=623K)
+  //                 9 = mine subterranean iron ore (5 mJ; crust_ore -> oxide, mine_depth += 1)
+  //                10 = smelt iron via Matter__reduce_oxide (6 mJ; sealed, T>=1450K, H>=47820, 2 oxide + 3 coke)
+  //                11 = carburize steel via Matter__bind_carbon (4 mJ; T>=1100K, coke>=1, iron>=8*(alloy+1))
+  //                12 = fire ceramic via Matter__kiln_fire (4 mJ; T>=1300K, H>=500, clay>=1)
+  //                13 = build stone weir & step counter assembly (5 mJ; rock -> weir_stone, raises weir_height)
+  //                14 = inscribe WaveScroll (5 mJ; Study Library Alcove z <= 1)
+  //                15 = read WaveScroll (2 mJ; optical Lib3D__shelf_brick_read_8d)
+  //                16 = kindle/oxidize wood via Matter__oxidize (3 mJ; open air_damper==1 & T>=573K)
+  //   shared_payload: opaque integer word (spoken token, scroll word, damper bit, or pin-drum override).
+  //   chess_cmd:   bits 0..1   = op (0=idle, 1=grasp_place_move [2 mJ], 2=reset_from_tray, 3=place_from_tray);
+  //                bits 2..7   = src_sq (0..63); bits 8..13 = dst_sq (0..63);
+  //                bits 14..15 = actor (0=Human, 1=Agent 0, 2=Agent 1, 3=Agent 2).
+  //   library_cmd: bits 0..1   = lib_op (0=idle, 1=read_shelf_brick [2 mJ], 2=read_chess_rulebook [2 mJ]);
+  //                bits 2..15  = vol_id (0..10239; Zone 15 = vol_id >= 9600 strictly sealed!);
+  //                bits 16..18 = page_idx (0..7); bit 19 = license_open; bit 20 = eval_unlocked.
+  channel valley_cfg[cap: 8] : i32 @input;
+  channel agent_cmd0[cap: 8] : i32 @input;
+  channel agent_cmd1[cap: 8] : i32 @input;
+  channel agent_cmd2[cap: 8] : i32 @input;
+  channel shared_payload[cap: 8] : i32 @input;
+  channel chess_cmd[cap: 8] : i32 @input;
+  channel library_cmd[cap: 8] : i32 @input;
+
+  // --- Basin Links, Config & Anchors (@world, hidden from blanket(a)) ---
+  field agent_basin[Agent] : idx<Basin> = 0 @world;
+  field agent_site[Agent] : idx<Site> = 0 @world;
+  field cell_basin[Cell] : idx<Basin> = 0 @world;
+  field cell_site[Cell] : idx<Site> = 0 @world;
+  field site_basin[Site] : idx<Basin> = 0 @world;
+  field piece_basin[ChessPiece] : idx<Basin> = 0 @world;
+  field sq_basin[ChessSq] : idx<Basin> = 0 @world;
+  field agent_anchor[Basin] : idx<Agent> = 0 @world;
+  field site_anchor[Basin] : idx<Site> = 0 @world;
+  field piece_anchor[Basin] : idx<ChessPiece> = 0 @world;
+  field sq_anchor[Basin] : idx<ChessSq> = 0 @world;
+
+  field world_tick[Basin] : i32 = 0 @world;
+  field cfg_latched[Basin] : i32 = 0 @world;
+  field cmd0_latched[Basin] : i32 = 0 @world;
+  field cmd1_latched[Basin] : i32 = 0 @world;
+  field cmd2_latched[Basin] : i32 = 0 @world;
+  field payload_latched[Basin] : i32 = 0 @world;
+  field chess_cmd_latched[Basin] : i32 = 0 @world;
+  field library_cmd_latched[Basin] : i32 = 0 @world;
+  field wall_present[Basin] : i32 = 1 @world;
+  field soundproof_wall[Basin] : i32 = 0 @world;
+  field scroll_word[Basin] : i32 = 0 @world;
+  field scroll_intact[Basin] : i32 = 1 @world;
+  field valley_tree_felled_bits[Basin] : i32 = 0 @world;
+  field river_weir_level[Basin] : i32 = 0 @world;
+  field e5_welfare_flags[Basin] : i32 = 0 @world;
+
+  // Library3D ShelfBrick & Chess Rulebook staging (@world).
+  field lib_op_active[Basin] : i32 = 0 @world;
+  field lib_vol_id[Basin] : i32 = 0 @world;
+  field lib_page_idx[Basin] : i32 = 0 @world;
+  field lib_license_ok[Basin] : i32 = 0 @world;
+  field lib_eval_unlocked[Basin] : i32 = 0 @world;
+  field lib_paid_ok[Basin] : i32 = 0 @world;
+  field lib_glyph_word[Basin] : i32 = 0 @world;
+
+  // Conserved Study 64-Square 3D Chessboard + 32 Carved Pieces + Capture Tray (@world).
+  // ZERO hardcoded chess move-legality engine!
+  field piece_on_board[ChessPiece] : i32 = 1 @world;
+  field piece_in_tray[ChessPiece] : i32 = 0 @world;
+  field piece_square[ChessPiece] : i32 = 0 @world;
+  field piece_kind[ChessPiece] : i32 = 0 @world;
+  field pending_piece_capture[ChessPiece] : i32 = 0 @world;
+  field pending_piece_restore[ChessPiece] : i32 = 0 @world;
+  field chess_sq_pid[ChessSq] : i32 = -1 @world;
+  field chess_sq_piece[ChessSq] : i32 = 0 @world;
+  field chess_op_active[Basin] : i32 = 0 @world;
+  field chess_src_sq[Basin] : i32 = 0 @world;
+  field chess_dst_sq[Basin] : i32 = 0 @world;
+  field chess_actor[Basin] : i32 = 0 @world;
+  field chess_src_pid[Basin] : i32 = -1 @world;
+  field chess_src_kind[Basin] : i32 = 0 @world;
+  field chess_dst_pid[Basin] : i32 = -1 @world;
+  field chess_dst_kind[Basin] : i32 = 0 @world;
+  field chess_precond_ok[Basin] : i32 = 0 @world;
+  field chess_human_ok[Basin] : i32 = 0 @world;
+  field chess_exec_ok[Basin] : i32 = 0 @world;
+  field chess_board_digest[Basin] : i32 = 0 @world;
+  field chess_tray_count[Basin] : i32 = 0 @world;
+  field chess_last_move_pack[Basin] : i32 = 0 @world;
+  field chess_moves_applied[Basin] : i32 = 0 @world;
+
+  // Conserved Human Visitor Energy Ledger (`human_energy_closed == 20000`).
+  field human_energy_mj[Basin] : i32 = 20000 @world;
+  field human_reserve_mj[Basin] : i32 = 0 @world;
+  field human_heat_mj[Basin] : i32 = 0 @world;
+  field human_acoustic_mj[Basin] : i32 = 0 @world;
+  field pending_h_hold[Basin] : i32 = 0 @world;
+  field pending_h_spent[Basin] : i32 = 0 @world;
+  field pending_h_rad[Basin] : i32 = 0 @world;
+
+  // Conserved Fold Valley River-Reach Water Ledger (`water_closed == 320`):
+  //   reach_water_0 -> cell (2,3) idx 26 (upstream pool above weir!)
+  //   reach_water_1 -> cell (3,3) idx 27 (Site 1 Weir & Dam Reach!)
+  //   reach_water_2 -> cell (4,3) idx 28 (Northlight +Z glass-wall vista bend)
+  //   reach_water_3 -> cell (5,3) idx 29 (downstream terrace & counter wheel)
+  //   reach_water_4 -> cell (6,3) idx 30 (lower outflow reach)
+  field reach_water_0[Basin] : i32 = 96 @world;
+  field reach_water_1[Basin] : i32 = 48 @world;
+  field reach_water_2[Basin] : i32 = 48 @world;
+  field reach_water_3[Basin] : i32 = 24 @world;
+  field reach_water_4[Basin] : i32 = 24 @world;
+  field basin_vapour[Basin] : i32 = 48 @world;
+  field basin_pore[Basin] : i32 = 32 @world;
+  field pending_q01[Basin] : i32 = 0 @world;
+  field pending_q12[Basin] : i32 = 0 @world;
+  field pending_q23[Basin] : i32 = 0 @world;
+  field pending_q34[Basin] : i32 = 0 @world;
+  field pending_rain[Basin] : i32 = 0 @world;
+  field pending_evap[Basin] : i32 = 0 @world;
+
+  // --- 2D grid2d(8, 8) Fold Valley + Northlight Basin Columns (@world) ---
+  // Anchored to Northlight Q8 world coordinates (`cell_world_x_q8`, `cell_world_z_q8`).
+  // Conserved 2D sheet-moisture (`sheet_moisture_closed == 1024`) & soil (`soil_closed == 12288`).
+  field sheet_water[Cell] : i32 = at(26, 1024) @world;
+  field soil[Cell] : i32 = 192 @world;
+  field wrack_load[Cell] : i32 = 0 @world;
+  field pending_scour[Cell] : i32 = 0 @world;
+  field pending_settle[Cell] : i32 = 0 @world;
+  field cell_water[Cell] : i32 = 0 @world;
+  field cell_inflow[Cell] : i32 = 0 @world;
+  field cell_outflow[Cell] : i32 = 0 @world;
+  field flow_speed[Cell] : i32 = 0 @world;
+  field stagnation_ticks[Cell] : i32 = 0 @world;
+  field dissolved_tannin[Cell] : i32 = 0 @world;
+  field conifer_duff[Cell] : i32 = 16 @world;
+  field cell_alder[Cell] : i32 = 0 @world;
+  field cell_fir[Cell] : i32 = 0 @world;
+  field cell_biomass[Cell] : i32 = 0 @world;
+  field cell_litter[Cell] : i32 = 0 @world;
+  field weir_height[Cell] : i32 = 0 @world;
+  field tree_felled_mask[Cell] : i32 = 0 @world;
+
+  // --- 16 Outdoor Craft / Kiln / Bloomery / Mine / Weir Sites (`Site = fin(16)`) ---
+  // Mapped to outdoor cells sx in 2..5, sz in 3..6 (`st = (sz - 3) * 4 + (sx - 2)`):
+  //   Site 1 = (3,3) River Weir & Dam Site
+  //   Site 5 = (3,4) Charcoal Kiln / Bloomery / Mine Adit directly outside Northlight +Z glass wall
+  // Conserved Matter & Thermal Ledgers (all 4 statically proved `--require-integer`):
+  //   carbon_closed       : sum(site_alder + site_fir + wood + coke + gas + alloy) == 320 (exact C atoms)
+  //   iron_closed         : sum(crust_fe + oxide_fe + iron) == 256 (exact Fe atoms; 1 Fe2O3 = 2 Fe)
+  //   ceramic_si_closed   : sum(rock + weir_stone + clay_si + ceramic_si) == 384 (exact Si atoms; 1 clay = 2 Si)
+  //   kiln_thermal_closed : sum(heat_mj + firebox_mj + ambient_sink_mj + chem_form_mj) == 3369600 mJ
+  //                         where chem_form_mj tracks exact Matter__extended_formation + standing timber!
+  field site_alder[Site] : i32 = 8 @world;
+  field site_fir[Site] : i32 = 8 @world;
+  field site_felled[Site] : i32 = 0 @world;
+  field wood[Site] : i32 = 4 @world;
+  field coke[Site] : i32 = 0 @world;
+  field gas[Site] : i32 = 0 @world;
+  field alloy[Site] : i32 = 0 @world;
+  field crust_fe[Site] : i32 = 16 @world;
+  field oxide_fe[Site] : i32 = 0 @world;
+  field iron[Site] : i32 = 0 @world;
+  field rock[Site] : i32 = 8 @world;
+  field weir_stone[Site] : i32 = 0 @world;
+  field clay_si[Site] : i32 = 16 @world;
+  field ceramic_si[Site] : i32 = 0 @world;
+  field heat_mj[Site] : i32 = 9000 @world;
+  field firebox_mj[Site] : i32 = 200000 @world;
+  field ambient_sink_mj[Site] : i32 = 0 @world;
+  field chem_form_mj[Site] : i32 = 1600 @world;
+  field air_damper[Site] : i32 = 0 @world;
+  field temp_k[Site] : i32 = 300 @world;
+  field mine_depth[Site] : i32 = 0 @world;
+  field extracted_ore[Site] : i32 = 0 @world;
+  field asm_weir_gate[Site] : i32 = 0 @world;
+  field asm_counter_a[Site] : i32 = 0 @world;
+  field asm_counter_b[Site] : i32 = 0 @world;
+  field asm_counter_pc[Site] : i32 = 0 @world;
+  field asm_counter_halt[Site] : i32 = 0 @world;
+
+  // Staged per-site transfers consumed by dedicated statically proved `account_*` passes:
+  field pending_chop_fir[Site] : i32 = 0 @world;
+  field pending_chop_alder[Site] : i32 = 0 @world;
+  field pending_stoke_mj[Site] : i32 = 0 @world;
+  field pending_cool_mj[Site] : i32 = 0 @world;
+  field pending_oxidize[Site] : i32 = 0 @world;
+  field pending_pyrolyze[Site] : i32 = 0 @world;
+  field pending_exo_mj[Site] : i32 = 0 @world;
+  field pending_endo_mj[Site] : i32 = 0 @world;
+  field pending_mine_fe[Site] : i32 = 0 @world;
+  field pending_smelt_c[Site] : i32 = 0 @world;
+  field pending_smelt_fe[Site] : i32 = 0 @world;
+  field pending_steel[Site] : i32 = 0 @world;
+  field pending_ceramic_si[Site] : i32 = 0 @world;
+  field pending_weir_rock[Site] : i32 = 0 @world;
+
+  // --- 3 Embodied `Body21` Residents (`residents_energy_closed == 60000`) ---
+  field res_energy_mj[Agent] : i32 = 20000 @world;
+  field res_reserve_mj[Agent] : i32 = 0 @world;
+  field res_heat_mj[Agent] : i32 = 0 @world;
+  field res_acoustic_mj[Agent] : i32 = 0 @world;
+  field pending_r_hold[Agent] : i32 = 0 @world;
+  field pending_r_spent[Agent] : i32 = 0 @world;
+  field pending_r_rad[Agent] : i32 = 0 @world;
+
+  field agent_init[Agent] : i32 = 0 @world;
+  field agent_x[Agent] : i32 = 0 @world;
+  field agent_z[Agent] : i32 = 0 @world;
+  field agent_cell[Agent] : idx<Cell> = 0 @world;
+  field agent_site_id[Agent] : i32 = -1 @world;
+  field agent_paid_cmd[Agent] : i32 = 0 @world;
+  field agent_spoke_ok[Agent] : i32 = 0 @world;
+  field agent_scroll_wr_ok[Agent] : i32 = 0 @world;
+  field agent_scroll_rd_ok[Agent] : i32 = 0 @world;
+  field res_chess_ok[Agent] : i32 = 0 @world;
+  field res_eye[Agent] : vec3<fix16> = 0 @world;
+  field luma_open[Agent] : fiber8<i16> = 0 @world;
+  field luma_walled[Agent] : fiber8<i16> = 0 @world;
+  field peer_sees_spk[Agent] : i32 = 0 @world;
+  field peer_recv_uj[Agent] : i32 = 0 @world;
+  field peer_wall_trans[Agent] : i32 = 1000 @world;
+  field peer_heard_tok[Agent] : i32 = 0 @world;
+
+  // --- Strictly Permitted BlanketScope Observation Boundary (@sensorium) ---
+  field obs_cell_x[Agent] : i32 = 0 @sensorium;
+  field obs_cell_z[Agent] : i32 = 0 @sensorium;
+  field obs_world_x_q8[Agent] : i32 = 0 @sensorium;
+  field obs_world_z_q8[Agent] : i32 = 0 @sensorium;
+  field obs_local_water[Agent] : i32 = 0 @sensorium;
+  field obs_local_flow[Agent] : i32 = 0 @sensorium;
+  field obs_local_stagnation[Agent] : i32 = 0 @sensorium;
+  field obs_local_tannin[Agent] : i32 = 0 @sensorium;
+  field obs_local_duff[Agent] : i32 = 16 @sensorium;
+  field obs_local_weir[Agent] : i32 = 0 @sensorium;
+  field obs_local_felled[Agent] : i32 = 0 @sensorium;
+  field obs_site_wood[Agent] : i32 = 0 @sensorium;
+  field obs_site_coke[Agent] : i32 = 0 @sensorium;
+  field obs_site_iron[Agent] : i32 = 0 @sensorium;
+  field obs_site_alloy[Agent] : i32 = 0 @sensorium;
+  field obs_site_ceramic[Agent] : i32 = 0 @sensorium;
+  field obs_site_temp_k[Agent] : i32 = 0 @sensorium;
+  field obs_site_mine_depth[Agent] : i32 = 0 @sensorium;
+  field obs_peer_tok[Agent] : i32 = 0 @sensorium;
+  field obs_peer_recv_uj[Agent] : i32 = 0 @sensorium;
+  field obs_peer_sees_spk[Agent] : i32 = 0 @sensorium;
+  field obs_scroll_out[Agent] : i32 = 0 @sensorium;
+  field obs_library_glyph[Agent] : i32 = 0 @sensorium;
+  field obs_library_zone[Agent] : i32 = -1 @sensorium;
+  field obs_chess_board_digest[Agent] : i32 = 0 @sensorium;
+  field obs_chess_tray_count[Agent] : i32 = 0 @sensorium;
+  field obs_self_energy_mj[Agent] : i32 = 20000 @sensorium;
+  field obs_tick[Agent] : i32 = 0 @sensorium;
+
+  // --- Private Resident Cognitive State (@mind + @actuator, strictly inside blanket(a)) ---
+  field mind_world_digest[Agent] : i32 = 0 @mind;
+  field mind_craft_digest[Agent] : i32 = 0 @mind;
+  field mind_social_digest[Agent] : i32 = 0 @mind;
+  field mind_ssm_state[Agent] : i32 = 0 @mind;
+  field mind_eprop_elig[Agent] : i32 = 0 @mind;
+  field mind_ostensive_bind[Agent] : i32 = 0 @mind;
+  field mind_socratic_chord[Agent] : i32 = 0 @mind;
+  field mind_shelf_outcome[Agent] : i32 = 0 @mind;
+  field mind_moral_gate[Agent] : i32 = 0 @mind;
+  field mind_ticks_seen[Agent] : i32 = 0 @mind;
+  field mind_intent_cmd[Agent] : i32 = 0 @actuator;
+
+  // Physical SDF geometry (units = decimetres, 1 cell = 40 dm = 4 m):
+  // Study Library Alcove sits at x <= 1 (x <= 40 dm), z <= 1 (z <= 40 dm).
+  // Stone Alcove partition (`wall_present == 1`) sits along x = 60 dm (+/-5 dm), z in [-20, 75] dm,
+  // physically occluding Library Alcove Agent 2 at (0,0) from Study Hearth (3,1) & Fold Valley!
+  shape northlight_open(p: vec3<fix16>) -> fix16 {
+    let north_rim = box(240, 160, 16) @ move(140, 80, -40);
+    let south_rim = box(240, 160, 16) @ move(140, 80, 340);
+    let west_rim = box(16, 160, 220) @ move(-60, 80, 150);
+    let east_rim = box(16, 160, 220) @ move(340, 80, 150);
+    eval(north_rim | south_rim | west_rim | east_rim, p);
+  }
+
+  shape northlight_walled(p: vec3<fix16>) -> fix16 {
+    let north_rim = box(240, 160, 16) @ move(140, 80, -40);
+    let south_rim = box(240, 160, 16) @ move(140, 80, 340);
+    let west_rim = box(16, 160, 220) @ move(-60, 80, 150);
+    let east_rim = box(16, 160, 220) @ move(340, 80, 150);
+    let alcove_stone = box(6, 160, 65) @ move(60, 80, 25);
+    let south_alcove = box(65, 160, 6) @ move(0, 80, 60);
+    eval(north_rim | south_rim | west_rim | east_rim | alcove_stone | south_alcove, p);
+  }
+
+  // Northlight Q8 world-coordinate anchors (256 Q8 = 1.0 m, 1 cell = 4.0 m = 1024 Q8):
+  //   cx = 3 -> x = 0.0 m; cz = 2 -> Northlight +Z glass wall at z = +2.0 m (+512 Q8).
+  step cell_world_x_q8(cx: i32) -> i32 { (cx - 3) * 1024 }
+  step cell_world_z_q8(cz: i32) -> i32 { (cz - 2) * 1024 + 512 }
+
+  // Map outdoor cell (cx in 2..5, cz in 3..6) -> Site index 0..15, else -1 (Study/non-site).
+  step cell_to_site_id(cx: i32, cz: i32) -> i32 {
+    if cx >= 2 && cx <= 5 && cz >= 3 && cz <= 6 {
+      (cz - 3) * 4 + (cx - 2)
+    } else { -1 }
+  }
+
+  step isqrt_dm(n: i32) -> i32 {
+    if n <= 1 {
+      max(0, n)
+    } else {
+      let g0 = if n > 4096 { 96 } else { if n > 256 { 32 } else { 8 } };
+      let g1 = (g0 + n / max(1, g0)) >> 1;
+      let g2 = (g1 + n / max(1, g1)) >> 1;
+      let g3 = (g2 + n / max(1, g2)) >> 1;
+      let g4 = (g3 + n / max(1, g3)) >> 1;
+      max(1, (g4 + n / max(1, g4)) >> 1)
+    }
+  }
+
+  step chess_sq_hash(sq: i32, kind: i32) -> i32 {
+    if kind <= 0 { 0 } else { (((sq + 1) * 977) ^ (kind * 65537)) & 2147483647 }
+  }
+
+  step chess_init_digest() -> i32 {
+    let w_back = chess_sq_hash(0, 4) ^ chess_sq_hash(1, 2) ^ chess_sq_hash(2, 3) ^ chess_sq_hash(3, 5)
+      ^ chess_sq_hash(4, 6) ^ chess_sq_hash(5, 3) ^ chess_sq_hash(6, 2) ^ chess_sq_hash(7, 4);
+    let w_pawn = chess_sq_hash(8, 1) ^ chess_sq_hash(9, 1) ^ chess_sq_hash(10, 1) ^ chess_sq_hash(11, 1)
+      ^ chess_sq_hash(12, 1) ^ chess_sq_hash(13, 1) ^ chess_sq_hash(14, 1) ^ chess_sq_hash(15, 1);
+    let b_pawn = chess_sq_hash(48, 9) ^ chess_sq_hash(49, 9) ^ chess_sq_hash(50, 9) ^ chess_sq_hash(51, 9)
+      ^ chess_sq_hash(52, 9) ^ chess_sq_hash(53, 9) ^ chess_sq_hash(54, 9) ^ chess_sq_hash(55, 9);
+    let b_back = chess_sq_hash(56, 12) ^ chess_sq_hash(57, 10) ^ chess_sq_hash(58, 11) ^ chess_sq_hash(59, 13)
+      ^ chess_sq_hash(60, 14) ^ chess_sq_hash(61, 11) ^ chess_sq_hash(62, 10) ^ chess_sq_hash(63, 12);
+    (w_back ^ w_pawn ^ b_pawn ^ b_back) & 2147483647
+  }
+
+  // 1a. Pure input consumer: latch all 7 channels into Basin.
+  dynamics ingest_inputs @fast (locality: 0, rewind: none) {
+    pop cfg = valley_cfg;
+    pop c0 = agent_cmd0;
+    pop c1 = agent_cmd1;
+    pop c2 = agent_cmd2;
+    pop pay = shared_payload;
+    pop ccmd = chess_cmd;
+    pop lcmd = library_cmd;
+    for b: Basin {
+      store cfg_latched[b] = cfg;
+      store cmd0_latched[b] = c0;
+      store cmd1_latched[b] = c1;
+      store cmd2_latched[b] = c2;
+      store payload_latched[b] = pay;
+      store chess_cmd_latched[b] = ccmd;
+      store library_cmd_latched[b] = lcmd;
+    }
+  }
+
+  // 1a-ii. Initialize the 32 carved Study chess pieces on tick 0.
+  dynamics init_chess_pieces @fast (locality: 0, rewind: none) {
+    for p: ChessPiece {
+      let b = piece_basin[p];
+      let pid = to_i32(p);
+      let is_init = world_tick[b] == 0;
+      store piece_square[p] = if is_init { Games3D__chess_initial_square(pid) } else { piece_square[p] };
+      store piece_kind[p] = if is_init { Games3D__chess_initial_kind(pid) } else { piece_kind[p] };
+    }
+  }
+
+  // 1a-iii. Initialize the 64 physical Study chessboard squares on tick 0.
+  dynamics init_chess_squares @fast (locality: 0, rewind: none) {
+    for sq: ChessSq {
+      let b = sq_basin[sq];
+      let sq_i = to_i32(sq);
+      let is_init = world_tick[b] == 0;
+      let init_pid = if sq_i < 16 { sq_i } else { if sq_i >= 48 { sq_i - 32 } else { -1 } };
+      let init_kind = if init_pid >= 0 { Games3D__chess_initial_kind(init_pid) } else { 0 };
+      store chess_sq_pid[sq] = if is_init { init_pid } else { chess_sq_pid[sq] };
+      store chess_sq_piece[sq] = if is_init { init_kind } else { chess_sq_piece[sq] };
+    }
+  }
+
+  // 1b. Conserved 2D neighbor sheet-moisture diffusion (`sheet_moisture_closed == 1024`).
+  dynamics diffuse_sheet @fast (locality: 1, rewind: landauer) {
+    for (u, v): Edge {
+      flux sheet_water[u -> v] = Physics__diffuse_3d(prev sheet_water[u], prev sheet_water[v]);
+    }
+  }
+
+  // 1c. Stage Study Library3D / Chess preconditions & Human Visitor paid energy tariffs.
+  dynamics stage_study_ops @fast (locality: 0, rewind: none) {
+    for b: Basin {
+      let start = world_tick[b] == 0;
+      let cfg = cfg_latched[b];
+      let wp = cfg & 1;
+      let sp = (cfg >> 1) & 1;
+      let e_ovr = (cfg >> 2) & 4095;
+      let h_held = if start && e_ovr > 0 {
+        clamp(human_energy_mj[b] - (e_ovr - 1), 0, human_energy_mj[b])
+      } else { 0 };
+      let h_cur = human_energy_mj[b] - h_held;
+
+      let lcmd = library_cmd_latched[b];
+      let l_op = lcmd & 3;
+      let l_vol = (lcmd >> 2) & 16383;
+      let l_page = (lcmd >> 16) & 7;
+      let l_lic = (lcmd >> 19) & 1;
+      let l_eval = (lcmd >> 20) & 1;
+      let l_req = if l_op == 1 || l_op == 2 { 2 } else { 0 };
+      let l_paid = l_req > 0 && h_cur >= l_req;
+      let l_spent = if l_paid { l_req } else { 0 };
+      let l_glyph = if l_op == 2 { Games3D__chess_rulebook_glyph(l_page) } else { payload_latched[b] };
+
+      let ccmd = chess_cmd_latched[b];
+      let c_op = ccmd & 3;
+      let c_src_sq = (ccmd >> 2) & 63;
+      let c_dst_sq = (ccmd >> 8) & 63;
+      let c_actor = (ccmd >> 14) & 3;
+      let sq0 = sq_anchor[b];
+      let p0 = piece_anchor[b];
+      let s_pid = chess_sq_pid[index_at(sq0, c_src_sq)];
+      let s_kind = chess_sq_piece[index_at(sq0, c_src_sq)];
+      let d_pid = chess_sq_pid[index_at(sq0, c_dst_sq)];
+      let d_kind = chess_sq_piece[index_at(sq0, c_dst_sq)];
+      let tray_pid = c_src_sq & 31;
+      let tray_in = piece_in_tray[index_at(p0, tray_pid)];
+      let tray_kind = piece_kind[index_at(p0, tray_pid)];
+      let pre_ok = if c_op == 1 {
+        Games3D__chess_can_grasp_place(if s_pid >= 0 { 1 } else { 0 }, c_src_sq, c_dst_sq, 2, 1)
+      } else {
+        if c_op == 2 {
+          1
+        } else {
+          if c_op == 3 && tray_in == 1 && d_pid < 0 { 1 } else { 0 }
+        }
+      };
+      let h_rem = h_cur - l_spent;
+      let h_c_ok = if c_op != 0 && c_actor == 0 && pre_ok == 1 && h_rem >= 2 { 1 } else { 0 };
+      let h_c_spent = if h_c_ok == 1 { 2 } else { 0 };
+
+      store wall_present[b] = wp;
+      store soundproof_wall[b] = sp;
+      store lib_op_active[b] = l_op;
+      store lib_vol_id[b] = l_vol;
+      store lib_page_idx[b] = l_page;
+      store lib_license_ok[b] = l_lic;
+      store lib_eval_unlocked[b] = l_eval;
+      store lib_paid_ok[b] = if l_paid { 1 } else { 0 };
+      store lib_glyph_word[b] = l_glyph;
+      store chess_op_active[b] = c_op;
+      store chess_src_sq[b] = c_src_sq;
+      store chess_dst_sq[b] = c_dst_sq;
+      store chess_actor[b] = c_actor;
+      store chess_src_pid[b] = if c_op == 3 { tray_pid } else { s_pid };
+      store chess_src_kind[b] = if c_op == 3 { tray_kind } else { s_kind };
+      store chess_dst_pid[b] = d_pid;
+      store chess_dst_kind[b] = d_kind;
+      store chess_precond_ok[b] = pre_ok;
+      store chess_human_ok[b] = h_c_ok;
+      store chess_board_digest[b] = if start { chess_init_digest() } else { chess_board_digest[b] };
+      store pending_h_hold[b] = h_held;
+      store pending_h_spent[b] = l_spent + h_c_spent;
+      store pending_h_rad[b] = 0;
+    }
+  }
+
+  // 1d. Statically proved conserved Human Visitor Energy Ledger (`human_energy_closed == 20000`).
+  dynamics account_human_energy @fast (locality: 0, rewind: none) {
+    for b: Basin {
+      let held = clamp(pending_h_hold[b], 0, human_energy_mj[b]);
+      store human_energy_mj[b] = human_energy_mj[b] - held;
+      store human_reserve_mj[b] = human_reserve_mj[b] + held;
+      let spent = clamp(pending_h_spent[b], 0, human_energy_mj[b]);
+      store human_energy_mj[b] = human_energy_mj[b] - spent;
+      store human_heat_mj[b] = human_heat_mj[b] + spent;
+      let rad = clamp(pending_h_rad[b], 0, human_heat_mj[b]);
+      store human_heat_mj[b] = human_heat_mj[b] - rad;
+      store human_acoustic_mj[b] = human_acoustic_mj[b] + rad;
+    }
+  }
+
+  // 2a. Embodied Resident movement, Body21 tariffs, Study chess reach, and Outdoor site commands.
+  dynamics step_residents @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let b = agent_basin[a];
+      let id = to_i32(a);
+      let start = agent_init[a] == 0;
+      // Starting poses: Agent 0 Hearth at Study (3,1), Agent 1 Terrace at (4,2), Agent 2 Alcove at (0,0).
+      let x0 = if start { if id == 0 { 3 } else { if id == 1 { 4 } else { 0 } } } else { agent_x[a] };
+      let z0 = if start { if id == 0 { 1 } else { if id == 1 { 2 } else { 0 } } } else { agent_z[a] };
+      let cmd = if id == 0 { cmd0_latched[b] } else { if id == 1 { cmd1_latched[b] } else { cmd2_latched[b] } };
+
+      let cfg = cfg_latched[b];
+      let e_ovr = (cfg >> 2) & 4095;
+      let r_held = if start && e_ovr > 0 {
+        clamp(res_energy_mj[a] - (e_ovr - 1), 0, res_energy_mj[a])
+      } else { 0 };
+      let r_cur = res_energy_mj[a] - r_held;
+
+      let req = if cmd == 0 {
+        Body__tariff(0, 1)
+      } else {
+        if cmd >= 1 && cmd <= 4 {
+          Body__tariff(1, 1)
+        } else {
+          if cmd == 5 || cmd == 7 || cmd == 9 || cmd == 13 || cmd == 14 {
+            Body__tariff(18, 1)
+          } else {
+            if cmd == 6 {
+              Body__tariff(20, 1) + 4
+            } else {
+              if cmd == 8 || cmd == 11 || cmd == 12 {
+                4
+              } else {
+                if cmd == 10 { 6 } else { if cmd == 15 { 2 } else { if cmd == 16 { 3 } else { 0 } } }
+              }
+            }
+          }
+        }
+      };
+
+      // Layer A non-overridable survival energy floor (`Moral__layer_a_floor`) + paid check.
+      let safe_cmd = Moral__layer_a_floor(cmd, r_cur);
+      let can_pay = req > 0 && r_cur >= req && (cmd == 0 || safe_cmd != 0);
+      let act_spent = if can_pay { req } else { 0 };
+      let rad = if can_pay && cmd == 6 { 4 } else { 0 };
+
+      let dx = if can_pay && cmd == 2 { 1 } else { if can_pay && cmd == 4 { -1 } else { 0 } };
+      let dz = if can_pay && cmd == 3 { 1 } else { if can_pay && cmd == 1 { -1 } else { 0 } };
+      let nx = clamp(x0 + dx, 0, 7);
+      let nz = clamp(z0 + dz, 0, 7);
+      let cell_i = nz * 8 + nx;
+      let sid = cell_to_site_id(nx, nz);
+
+      // Study 3D chess move requires physical presence in Open Study (x >= 2, z <= 2) & 2 mJ!
+      let is_c_act = chess_op_active[b] != 0 && chess_actor[b] == (id + 1);
+      let in_study_reach = nx >= 2 && nz <= 2;
+      let r_rem = r_cur - act_spent;
+      let c_ok = if is_c_act && chess_precond_ok[b] == 1 && in_study_reach && r_rem >= 2 { 1 } else { 0 };
+      let c_spent = if c_ok == 1 { 2 } else { 0 };
+
+      let spoke_ok = if can_pay && cmd == 6 { 1 } else { 0 };
+      let sc_wr_ok = if can_pay && cmd == 14 && nz <= 1 { 1 } else { 0 };
+      let sc_rd_ok = if can_pay && cmd == 15 { 1 } else { 0 };
+
+      store agent_init[a] = 1;
+      store agent_x[a] = nx;
+      store agent_z[a] = nz;
+      store agent_cell[a] = index_at(agent_cell[a], cell_i);
+      store agent_site[a] = index_at(agent_site[a], max(0, sid));
+      store agent_site_id[a] = sid;
+      store Body__action[a] = if can_pay { cmd } else { 0 };
+      store agent_paid_cmd[a] = if can_pay { cmd } else { 0 };
+      store agent_spoke_ok[a] = spoke_ok;
+      store agent_scroll_wr_ok[a] = sc_wr_ok;
+      store agent_scroll_rd_ok[a] = sc_rd_ok;
+      store res_chess_ok[a] = c_ok;
+      store pending_r_hold[a] = r_held;
+      store pending_r_spent[a] = act_spent + c_spent;
+      store pending_r_rad[a] = rad;
+      store res_eye[a] = vec3(to_fix16(nx * 40), to_fix16(80), to_fix16(nz * 40));
+    }
+  }
+
+  // 2b. Statically proved conserved Multi-Resident Energy Ledger (`residents_energy_closed == 60000`).
+  dynamics account_resident_energy @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let held = clamp(pending_r_hold[a], 0, res_energy_mj[a]);
+      store res_energy_mj[a] = res_energy_mj[a] - held;
+      store res_reserve_mj[a] = res_reserve_mj[a] + held;
+      let spent = clamp(pending_r_spent[a], 0, res_energy_mj[a]);
+      store res_energy_mj[a] = res_energy_mj[a] - spent;
+      store res_heat_mj[a] = res_heat_mj[a] + spent;
+      let rad = clamp(pending_r_rad[a], 0, res_heat_mj[a]);
+      store res_heat_mj[a] = res_heat_mj[a] - rad;
+      store res_acoustic_mj[a] = res_acoustic_mj[a] + rad;
+    }
+  }
+
+  // 2c. Commit Study 3D Chessboard move & conserve 32 carved pieces (`chess_pieces_closed == 32`).
+  dynamics commit_chess_basin @fast (locality: 0, rewind: none) {
+    for b: Basin {
+      let c_op = chess_op_active[b];
+      let c_actor = chess_actor[b];
+      let a0 = agent_anchor[b];
+      let ok = if c_op == 0 {
+        0
+      } else {
+        if c_actor == 0 {
+          chess_human_ok[b]
+        } else {
+          if c_actor == 1 {
+            res_chess_ok[index_at(a0, 0)]
+          } else {
+            if c_actor == 2 {
+              res_chess_ok[index_at(a0, 1)]
+            } else {
+              res_chess_ok[index_at(a0, 2)]
+            }
+          }
+        }
+      };
+      let s_sq = chess_src_sq[b];
+      let d_sq = chess_dst_sq[b];
+      let s_kind = chess_src_kind[b];
+      let d_kind = chess_dst_kind[b];
+      let d_pid = chess_dst_pid[b];
+      let cur_dig = chess_board_digest[b];
+      let cur_tray = chess_tray_count[b];
+      let next_dig = if ok == 0 {
+        cur_dig
+      } else {
+        if c_op == 1 {
+          (cur_dig ^ chess_sq_hash(s_sq, s_kind) ^ chess_sq_hash(d_sq, d_kind) ^ chess_sq_hash(d_sq, s_kind)) & 2147483647
+        } else {
+          if c_op == 2 {
+            chess_init_digest()
+          } else {
+            (cur_dig ^ chess_sq_hash(d_sq, s_kind)) & 2147483647
+          }
+        }
+      };
+      let next_tray = if ok == 0 {
+        cur_tray
+      } else {
+        if c_op == 1 {
+          if d_pid >= 0 { cur_tray + 1 } else { cur_tray }
+        } else {
+          if c_op == 2 { 0 } else { max(0, cur_tray - 1) }
+        }
+      };
+      let mv_pack = if ok == 1 {
+        (s_sq & 63) | ((d_sq & 63) << 6) | ((s_kind & 15) << 12) | ((d_kind & 15) << 16) | (1 << 20) | ((c_op & 3) << 21)
+      } else { 0 };
+      store chess_exec_ok[b] = ok;
+      store chess_board_digest[b] = next_dig;
+      store chess_tray_count[b] = next_tray;
+      store chess_last_move_pack[b] = mv_pack;
+      store chess_moves_applied[b] = chess_moves_applied[b] + ok;
+    }
+  }
+
+  dynamics stage_chess_pieces @fast (locality: 0, rewind: none) {
+    for p: ChessPiece {
+      let b = piece_basin[p];
+      let pid = to_i32(p);
+      let ok = chess_exec_ok[b] == 1;
+      let c_op = chess_op_active[b];
+      let s_pid = chess_src_pid[b];
+      let d_pid = chess_dst_pid[b];
+      let d_sq = chess_dst_sq[b];
+      let next_sq = if !ok {
+        piece_square[p]
+      } else {
+        if c_op == 2 {
+          Games3D__chess_initial_square(pid)
+        } else {
+          if pid == s_pid { d_sq } else { piece_square[p] }
+        }
+      };
+      let cap_req = if ok && c_op == 1 && d_pid >= 0 && pid == d_pid { 1 } else { 0 };
+      let rst_req = if ok && c_op == 2 {
+        piece_in_tray[p]
+      } else {
+        if ok && c_op == 3 && pid == s_pid { 1 } else { 0 }
+      };
+      store piece_square[p] = next_sq;
+      store pending_piece_capture[p] = cap_req;
+      store pending_piece_restore[p] = rst_req;
+    }
+  }
+
+  dynamics account_chess_pieces @fast (locality: 0, rewind: none) {
+    for p: ChessPiece {
+      let cap_mv = clamp(pending_piece_capture[p], 0, piece_on_board[p]);
+      store piece_on_board[p] = piece_on_board[p] - cap_mv;
+      store piece_in_tray[p] = piece_in_tray[p] + cap_mv;
+      let rst_mv = clamp(pending_piece_restore[p], 0, piece_in_tray[p]);
+      store piece_in_tray[p] = piece_in_tray[p] - rst_mv;
+      store piece_on_board[p] = piece_on_board[p] + rst_mv;
+    }
+  }
+
+  dynamics update_chess_squares @fast (locality: 0, rewind: none) {
+    for sq: ChessSq {
+      let b = sq_basin[sq];
+      let sq_i = to_i32(sq);
+      let ok = chess_exec_ok[b] == 1;
+      let c_op = chess_op_active[b];
+      let s_sq = chess_src_sq[b];
+      let d_sq = chess_dst_sq[b];
+      let s_pid = chess_src_pid[b];
+      let s_kind = chess_src_kind[b];
+      let init_pid = if sq_i < 16 { sq_i } else { if sq_i >= 48 { sq_i - 32 } else { -1 } };
+      let init_kind = if init_pid >= 0 { Games3D__chess_initial_kind(init_pid) } else { 0 };
+      let next_pid = if !ok {
+        chess_sq_pid[sq]
+      } else {
+        if c_op == 1 {
+          if sq_i == s_sq { -1 } else { if sq_i == d_sq { s_pid } else { chess_sq_pid[sq] } }
+        } else {
+          if c_op == 2 { init_pid } else { if sq_i == d_sq { s_pid } else { chess_sq_pid[sq] } }
+        }
+      };
+      let next_kind = if !ok {
+        chess_sq_piece[sq]
+      } else {
+        if c_op == 1 {
+          if sq_i == s_sq { 0 } else { if sq_i == d_sq { s_kind } else { chess_sq_piece[sq] } }
+        } else {
+          if c_op == 2 { init_kind } else { if sq_i == d_sq { s_kind } else { chess_sq_piece[sq] } }
+        }
+      };
+      store chess_sq_pid[sq] = next_pid;
+      store chess_sq_piece[sq] = next_kind;
+    }
+  }
+
+  // 3a. Stage conserved Outdoor Craft/Kiln/Bloomery/Mine/Weir Site reactions from co-located residents.
+  dynamics step_sites @fast (locality: 0, rewind: none) {
+    for st: Site {
+      let b = site_basin[st];
+      let sid = to_i32(st);
+      let pay = payload_latched[b];
+
+      // Find any resident physically co-located at Site `st` with a paid outdoor craft command.
+      let cmd_here = fold(a: Agent, acc = 0) {
+        if agent_site_id[a] == sid && agent_paid_cmd[a] >= 5 { agent_paid_cmd[a] } else { acc }
+      };
+
+      // Air damper: cmd 7 sets damper (`pay & 1`: 0=sealed reducing, 1=open air) AND stokes bellows.
+      let damper = if cmd_here == 7 { pay & 1 } else { air_damper[st] };
+      let air_eff = if damper == 1 { 4 } else { 0 };
+      let ox_units = oxide_fe[st] >> 1;
+      let clay_units = clay_si[st] >> 1;
+      let cer_units = ceramic_si[st] >> 1;
+      let hcap = Matter__heat_capacity(
+        12, wood[st], coke[st], air_eff, gas[st], 0, ox_units, iron[st], alloy[st]);
+      let tk = Matter__kelvin(heat_mj[st], hcap, 0, iron[st]);
+
+      // Conserved physical reactions (all gated by exact `std/matter.Wrela` & `std/assemblies.Wrela` laws):
+      let do_chop_fir = if cmd_here == 5 && site_fir[st] > 0 { 1 } else { 0 };
+      let do_chop_alder = if cmd_here == 5 && site_fir[st] == 0 && site_alder[st] > 0 { 1 } else { 0 };
+      let do_stoke = if cmd_here == 7 { clamp(24000, 0, firebox_mj[st]) } else { 0 };
+      let do_cool = if cmd_here != 7 && tk > 320 && heat_mj[st] > 9000 {
+        clamp(120, 0, heat_mj[st] - 9000)
+      } else { 0 };
+      let do_ox = if cmd_here == 16 {
+        Matter__oxidize(tk, wood[st], air_eff, gas[st], 0)
+      } else { 0 };
+      let do_pyro = if cmd_here == 8 {
+        Matter__pyrolyze(tk, wood[st], air_eff, coke[st], 0)
+      } else { 0 };
+      let do_mine = if cmd_here == 9 && crust_fe[st] >= 2 { 1 } else { 0 };
+      let do_smelt = if cmd_here == 10 {
+        Matter__reduce_oxide(tk, heat_mj[st], ox_units, coke[st], air_eff, gas[st], iron[st])
+      } else { 0 };
+      let do_steel = if cmd_here == 11 {
+        Matter__bind_carbon(tk, coke[st], iron[st], alloy[st])
+      } else { 0 };
+      let do_cer = if cmd_here == 12 {
+        Matter__kiln_fire(tk, heat_mj[st], clay_units, cer_units, 0)
+      } else { 0 };
+      let do_weir = if cmd_here == 13 && rock[st] > 0 { 1 } else { 0 };
+
+      // Open-ended Assemblies: weir valve gate (`Asm__valve_open`) + pin-drum mechanical counter (`Asm__counter_*`).
+      let next_ws = weir_stone[st] + do_weir;
+      let w_gate = Asm__valve_open(next_ws, 1, 1, 1, 1);
+      // Pin-drum program: slot0=INC_A(1), slot1=ADD_B_A(2), slot2=ROUTE_EVEN(4), slot3=BR_LT(3) -> 0x3421 = 13345.
+      let drum = if pay > 1 { pay & 65535 } else { 13345 };
+      let c_act = Asm__counter_can_step(if cmd_here == 13 { 5 } else { 0 }, 2, 1, asm_counter_halt[st]);
+      let c_op = Asm__counter_op(drum, asm_counter_pc[st]);
+      let next_ca = Asm__counter_next_a(asm_counter_a[st], c_op, c_act);
+      let next_cb = Asm__counter_next_b(asm_counter_a[st], asm_counter_b[st], c_op, c_act);
+      let next_pc = Asm__counter_next_pc(asm_counter_pc[st], asm_counter_a[st], 8, c_op, c_act);
+      let next_hl = Asm__counter_next_halt(asm_counter_halt[st], c_op, c_act);
+
+      store air_damper[st] = damper;
+      store temp_k[st] = tk;
+      store site_felled[st] = if site_felled[st] == 1 || do_chop_fir == 1 || do_chop_alder == 1 { 1 } else { 0 };
+      store mine_depth[st] = mine_depth[st] + do_mine;
+      store extracted_ore[st] = extracted_ore[st] + do_mine;
+      store asm_weir_gate[st] = w_gate;
+      store asm_counter_a[st] = next_ca;
+      store asm_counter_b[st] = next_cb;
+      store asm_counter_pc[st] = next_pc;
+      store asm_counter_halt[st] = next_hl;
+      store pending_chop_fir[st] = do_chop_fir;
+      store pending_chop_alder[st] = do_chop_alder;
+      store pending_stoke_mj[st] = do_stoke;
+      store pending_cool_mj[st] = do_cool;
+      store pending_oxidize[st] = do_ox;
+      store pending_pyrolyze[st] = do_pyro;
+      store pending_exo_mj[st] = 80 * do_ox + 20 * do_pyro;
+      store pending_endo_mj[st] = 47820 * do_smelt + 500 * do_cer;
+      store pending_mine_fe[st] = 2 * do_mine;
+      store pending_smelt_c[st] = 3 * do_smelt;
+      store pending_smelt_fe[st] = 4 * do_smelt;
+      store pending_steel[st] = do_steel;
+      store pending_ceramic_si[st] = 2 * do_cer;
+      store pending_weir_rock[st] = do_weir;
+    }
+  }
+
+  // 3b-i. Statically proved conserved Carbon Ledger (`carbon_closed == 320`, exact C atoms).
+  dynamics account_carbon @fast (locality: 0, rewind: none) {
+    for st: Site {
+      let cf = clamp(pending_chop_fir[st], 0, site_fir[st]);
+      store site_fir[st] = site_fir[st] - cf;
+      store wood[st] = wood[st] + cf;
+      let ca = clamp(pending_chop_alder[st], 0, site_alder[st]);
+      store site_alder[st] = site_alder[st] - ca;
+      store wood[st] = wood[st] + ca;
+      let ox = clamp(pending_oxidize[st], 0, wood[st]);
+      store wood[st] = wood[st] - ox;
+      store gas[st] = gas[st] + ox;
+      let py = clamp(pending_pyrolyze[st], 0, wood[st]);
+      store wood[st] = wood[st] - py;
+      store coke[st] = coke[st] + py;
+      let sm_c = clamp(pending_smelt_c[st], 0, coke[st]);
+      store coke[st] = coke[st] - sm_c;
+      store gas[st] = gas[st] + sm_c;
+      let stl = clamp(pending_steel[st], 0, coke[st]);
+      store coke[st] = coke[st] - stl;
+      store alloy[st] = alloy[st] + stl;
+    }
+  }
+
+  // 3b-ii. Statically proved conserved Iron Ledger (`iron_closed == 256`, exact Fe atoms).
+  dynamics account_iron @fast (locality: 0, rewind: none) {
+    for st: Site {
+      let mn_fe = clamp(pending_mine_fe[st], 0, crust_fe[st]);
+      store crust_fe[st] = crust_fe[st] - mn_fe;
+      store oxide_fe[st] = oxide_fe[st] + mn_fe;
+      let sm_fe = clamp(pending_smelt_fe[st], 0, oxide_fe[st]);
+      store oxide_fe[st] = oxide_fe[st] - sm_fe;
+      store iron[st] = iron[st] + sm_fe;
+    }
+  }
+
+  // 3b-iii. Statically proved conserved Ceramic & Silicate Ledger (`ceramic_si_closed == 384`, exact Si atoms).
+  dynamics account_ceramic_si @fast (locality: 0, rewind: none) {
+    for st: Site {
+      let cr_si = clamp(pending_ceramic_si[st], 0, clay_si[st]);
+      store clay_si[st] = clay_si[st] - cr_si;
+      store ceramic_si[st] = ceramic_si[st] + cr_si;
+      let wr = clamp(pending_weir_rock[st], 0, rock[st]);
+      store rock[st] = rock[st] - wr;
+      store weir_stone[st] = weir_stone[st] + wr;
+    }
+  }
+
+  // 3b-iv. Statically proved conserved Kiln & Formation Thermal Ledger (`kiln_thermal_closed == 3369600`).
+  dynamics account_kiln_thermal @fast (locality: 0, rewind: none) {
+    for st: Site {
+      let stk = clamp(pending_stoke_mj[st], 0, firebox_mj[st]);
+      store firebox_mj[st] = firebox_mj[st] - stk;
+      store heat_mj[st] = heat_mj[st] + stk;
+      let cool = clamp(pending_cool_mj[st], 0, heat_mj[st]);
+      store heat_mj[st] = heat_mj[st] - cool;
+      store ambient_sink_mj[st] = ambient_sink_mj[st] + cool;
+      let exo = clamp(pending_exo_mj[st], 0, chem_form_mj[st]);
+      store chem_form_mj[st] = chem_form_mj[st] - exo;
+      store heat_mj[st] = heat_mj[st] + exo;
+      let endo = clamp(pending_endo_mj[st], 0, heat_mj[st]);
+      store heat_mj[st] = heat_mj[st] - endo;
+      store chem_form_mj[st] = chem_form_mj[st] + endo;
+    }
+  }
+
+  // 4a. Update Basin Scroll persistence, felled-tree bitmask, Weir-coupled river discharge, & tick.
+  dynamics step_basin @fast (locality: 0, rewind: none) {
+    for b: Basin {
+      let any_wr = fold(a: Agent, acc = 0) { if agent_scroll_wr_ok[a] == 1 { 1 } else { acc } };
+      let scroll_next = if any_wr == 1 { payload_latched[b] } else { scroll_word[b] };
+      let scroll_kept = Know__passive_persist_glyph(scroll_next, 0, scroll_intact[b]);
+
+      // 16-bit felled-tree bitmask ready for Track 4B O(1) WBVH2 TLAS ext_inst_mask!
+      let felled_bits = fold(st: Site, acc = 0) {
+        if site_felled[st] != 0 { acc | (1 << to_i32(st)) } else { acc }
+      };
+
+      // Site 1 `(3,3)` stone weir directly throttles river flow `reach_water_0 -> reach_water_1`!
+      // Higher `weir_stone[1]` impedes outflow across the weir, physically raising upstream depth `reach_water_0`!
+      let s0 = site_anchor[b];
+      let w_lvl = weir_stone[index_at(s0, 1)];
+      let shift_weir = 1 + clamp(w_lvl, 0, 3);
+      let fl01 = clamp(reach_water_0[b] >> shift_weir, 0, reach_water_0[b]);
+      let fl12 = clamp(reach_water_1[b] >> 1, 0, reach_water_1[b]);
+      let fl23 = clamp(reach_water_2[b] >> 1, 0, reach_water_2[b]);
+      let fl34 = clamp(reach_water_3[b] >> 1, 0, reach_water_3[b]);
+      // Closed hydrologic rainfall/evaporation loop keeps the river continuously flowing!
+      let rn = clamp(min(24, basin_vapour[b]), 0, basin_vapour[b]);
+      let ev = clamp(min(24, reach_water_4[b] >> 1), 0, reach_water_4[b]);
+
+      let max_stag = fold(c: Cell, acc = 0) { max(acc, stagnation_ticks[c]) };
+      let e5_flags = Moral__e5_pause_markers(max_stag, 0, 16384);
+
+      store scroll_word[b] = scroll_kept;
+      store valley_tree_felled_bits[b] = felled_bits;
+      store river_weir_level[b] = w_lvl;
+      store e5_welfare_flags[b] = e5_flags;
+      store pending_q01[b] = fl01;
+      store pending_q12[b] = fl12;
+      store pending_q23[b] = fl23;
+      store pending_q34[b] = fl34;
+      store pending_rain[b] = rn;
+      store pending_evap[b] = ev;
+      store world_tick[b] = (world_tick[b] + 1) & 1073741823;
+    }
+  }
+
+  // 4b. Statically proved conserved Fold Valley River-Reach Water Ledger (`water_closed == 320`).
+  dynamics account_water @fast (locality: 0, rewind: none) {
+    for b: Basin {
+      let ev = clamp(pending_evap[b], 0, reach_water_4[b]);
+      store reach_water_4[b] = reach_water_4[b] - ev;
+      store basin_vapour[b] = basin_vapour[b] + ev;
+      let fl34 = clamp(pending_q34[b], 0, reach_water_3[b]);
+      store reach_water_3[b] = reach_water_3[b] - fl34;
+      store reach_water_4[b] = reach_water_4[b] + fl34;
+      let fl23 = clamp(pending_q23[b], 0, reach_water_2[b]);
+      store reach_water_2[b] = reach_water_2[b] - fl23;
+      store reach_water_3[b] = reach_water_3[b] + fl23;
+      let fl12 = clamp(pending_q12[b], 0, reach_water_1[b]);
+      store reach_water_1[b] = reach_water_1[b] - fl12;
+      store reach_water_2[b] = reach_water_2[b] + fl12;
+      let fl01 = clamp(pending_q01[b], 0, reach_water_0[b]);
+      store reach_water_0[b] = reach_water_0[b] - fl01;
+      store reach_water_1[b] = reach_water_1[b] + fl01;
+      let rn = clamp(pending_rain[b], 0, basin_vapour[b]);
+      store basin_vapour[b] = basin_vapour[b] - rn;
+      store reach_water_0[b] = reach_water_0[b] + rn;
+    }
+  }
+
+  // 5a. Project committed river reaches + outdoor site timber/weirs/felling onto all 64 2D Cells.
+  dynamics step_cells @fast (locality: 0, rewind: none) {
+    for c: Cell {
+      let b = cell_basin[c];
+      let id = to_i32(c);
+      let cx = id & 7;
+      let cz = id >> 3;
+      let sid = cell_to_site_id(cx, cz);
+      let s_idx = index_at(cell_site[c], max(0, sid));
+      let s_ald = if sid >= 0 { site_alder[s_idx] } else { 0 };
+      let s_fir = if sid >= 0 { site_fir[s_idx] } else { 0 };
+      let s_fel = if sid >= 0 { site_felled[s_idx] } else { 0 };
+      let s_wr = if sid >= 0 { weir_stone[s_idx] } else { 0 };
+
+      let w_before = cell_water[c];
+      let w_after = if id == 26 {
+        reach_water_0[b]
+      } else {
+        if id == 27 {
+          reach_water_1[b]
+        } else {
+          if id == 28 {
+            reach_water_2[b]
+          } else {
+            if id == 29 {
+              reach_water_3[b]
+            } else {
+              if id == 30 { reach_water_4[b] } else { 0 }
+            }
+          }
+        }
+      };
+      let q_in = if id == 26 {
+        pending_rain[b]
+      } else {
+        if id == 27 {
+          pending_q01[b]
+        } else {
+          if id == 28 {
+            pending_q12[b]
+          } else {
+            if id == 29 {
+              pending_q23[b]
+            } else {
+              if id == 30 { pending_q34[b] } else { 0 }
+            }
+          }
+        }
+      };
+      let q_out = if id == 26 {
+        pending_q01[b]
+      } else {
+        if id == 27 {
+          pending_q12[b]
+        } else {
+          if id == 28 {
+            pending_q23[b]
+          } else {
+            if id == 29 {
+              pending_q34[b]
+            } else {
+              if id == 30 { pending_evap[b] } else { 0 }
+            }
+          }
+        }
+      };
+
+      let east_disp = Hydro__displacement(q_out, 0, q_in, 0, w_before, w_after);
+      let c_word = Hydro__velocity_word(east_disp, 0);
+      let spd = if w_before == 0 && w_after == 0 { 0 } else { Hydro__flow_speed(c_word, q_in, q_out) };
+      let stag = Hydro__next_stagnation_exchange(stagnation_ticks[c], w_after, q_in, q_out);
+      let duff = Plants__next_conifer_duff(conifer_duff[c], s_fir, 2, cell_litter[c], spd, w_after);
+      let tan = Hydro__next_tannin(dissolved_tannin[c], w_after, spd, stag, s_ald, duff, 1);
+
+      let room = clamp((q_in + q_out) >> 1, 0, w_after);
+      let scour = clamp(clamp(room - wrack_load[c], 0, 8), 0, soil[c]);
+      let settle = clamp(wrack_load[c] - room, 0, wrack_load[c]);
+
+      store cell_water[c] = w_after;
+      store cell_inflow[c] = q_in;
+      store cell_outflow[c] = q_out;
+      store flow_speed[c] = spd;
+      store stagnation_ticks[c] = stag;
+      store conifer_duff[c] = duff;
+      store dissolved_tannin[c] = tan;
+      store cell_alder[c] = s_ald;
+      store cell_fir[c] = s_fir;
+      store cell_biomass[c] = s_ald + s_fir;
+      store cell_litter[c] = if s_fel != 0 { cell_litter[c] + 1 } else { cell_litter[c] };
+      store weir_height[c] = s_wr;
+      store tree_felled_mask[c] = s_fel;
+      store pending_scour[c] = scour;
+      store pending_settle[c] = settle;
+    }
+  }
+
+  // 5b. Statically proved conserved 2D Soil + Wrack Ledger (`soil_closed == 12288`).
+  dynamics account_soil @fast (locality: 0, rewind: none) {
+    for c: Cell {
+      let sc = clamp(pending_scour[c], 0, soil[c]);
+      store soil[c] = soil[c] - sc;
+      store wrack_load[c] = wrack_load[c] + sc;
+      let dp = clamp(pending_settle[c], 0, wrack_load[c]);
+      store wrack_load[c] = wrack_load[c] - dp;
+      store soil[c] = soil[c] + dp;
+    }
+  }
+
+  // 6a. Peer 1/r^2 acoustic propagation + SDF stone Alcove partition raymarch.
+  dynamics step_peer_acoustics @fast (locality: 1, rewind: none) {
+    for a: Agent {
+      let b = agent_basin[a];
+      let id = to_i32(a);
+      let wp = wall_present[b];
+      let sp = soundproof_wall[b];
+
+      let spk0 = agent_spoke_ok[index_at(a, 0)] == 1;
+      let spk1 = agent_spoke_ok[index_at(a, 1)] == 1;
+      let spk2 = agent_spoke_ok[index_at(a, 2)] == 1;
+      let has_spk = spk0 || spk1 || spk2;
+      let spk_id = if spk0 { 0 } else { if spk1 { 1 } else { 2 } };
+      let is_self = has_spk && id == spk_id;
+
+      let sx = if spk0 { agent_x[index_at(a, 0)] * 40 } else {
+        if spk1 { agent_x[index_at(a, 1)] * 40 } else { agent_x[index_at(a, 2)] * 40 }
+      };
+      let sz = if spk0 { agent_z[index_at(a, 0)] * 40 } else {
+        if spk1 { agent_z[index_at(a, 1)] * 40 } else { agent_z[index_at(a, 2)] * 40 }
+      };
+      let ax = agent_x[a] * 40;
+      let az = agent_z[a] * 40;
+      let dx = sx - ax;
+      let dz = sz - az;
+      let d2 = dx * dx + dz * dz;
+      let dist = isqrt_dm(max(1, d2));
+      let ux = if d2 > 0 { (dx * 256) / dist } else { 0 };
+      let uz = if d2 > 0 { (dz * 256) / dist } else { 256 };
+
+      let h_open = sdf_raymarch(northlight_open, vec3(to_fix16(ax), to_fix16(80), to_fix16(az)),
+        vec3(clamp(to_fix16(ux), -256, 256), 0, clamp(to_fix16(uz), -256, 256)), 32);
+      let h_wall = sdf_raymarch(northlight_walled, vec3(to_fix16(ax), to_fix16(80), to_fix16(az)),
+        vec3(clamp(to_fix16(ux), -256, 256), 0, clamp(to_fix16(uz), -256, 256)), 32);
+      let h_use = if wp == 0 { h_open } else { h_wall };
+      let ok_los = if !has_spk || is_self {
+        0
+      } else {
+        if d2 == 0 || to_i32(h_use) >= max(1, dist - 8) { 1 } else { 0 }
+      };
+      let trans = if wp == 0 || ok_los == 1 { 1000 } else { if sp != 0 { 0 } else { 800 } };
+      let open_uj = 1600000 / max(100, d2);
+      let recv_uj = if has_spk && !is_self { (open_uj * trans) / 1000 } else { 0 };
+      let heard = if recv_uj >= 40 { payload_latched[b] } else { 0 };
+
+      store peer_sees_spk[a] = ok_los;
+      store peer_wall_trans[a] = trans;
+      store peer_recv_uj[a] = recv_uj;
+      store peer_heard_tok[a] = heard;
+    }
+  }
+
+  // 6b. Dedicated SDF optical luma passes from each resident's eye.
+  dynamics optics_open @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      store luma_open[a] = sdf_luma8(northlight_open, res_eye[a], vec3(0, 0, 256), 0);
+    }
+  }
+
+  dynamics optics_walled @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      store luma_walled[a] = sdf_luma8(northlight_walled, res_eye[a], vec3(0, 0, 256), 0);
+    }
+  }
+
+  // 7. Deliver strictly local 2D cell + local Site + Study Chess/Library observations into @sensorium.
+  //    Zero telepathy: Library Alcove (x <= 1, z <= 1) behind stone partition receives ZERO Study chess
+  //    and ZERO outdoor craft/hydrology leakage!
+  dynamics deliver @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let b = agent_basin[a];
+      let c = agent_cell[a];
+      let wp = wall_present[b];
+      let ax = agent_x[a];
+      let az = agent_z[a];
+      let sid = agent_site_id[a];
+      let s_idx = agent_site[a];
+      let in_alcove = ax <= 1 && az <= 1;
+      let lu = if wp == 0 { luma_open[a] } else { luma_walled[a] };
+
+      // Local outdoor site observables (strictly zero when indoors or not on an outdoor site!).
+      let s_wood = if sid >= 0 { wood[s_idx] } else { 0 };
+      let s_coke = if sid >= 0 { coke[s_idx] } else { 0 };
+      let s_iron = if sid >= 0 { iron[s_idx] } else { 0 };
+      let s_alloy = if sid >= 0 { alloy[s_idx] } else { 0 };
+      let s_cer = if sid >= 0 { ceramic_si[s_idx] >> 1 } else { 0 };
+      let s_tk = if sid >= 0 { temp_k[s_idx] } else { 0 };
+      let s_md = if sid >= 0 { mine_depth[s_idx] } else { 0 };
+
+      // Physical Library3D WaveScroll & ShelfBrick optical read (strict Zone 15 E4 seal!).
+      let shelf_occ = if in_alcove || wp == 0 { 0 } else { 1 };
+      let sc_out = Lib3D__shelf_brick_read_8d(
+        scroll_word[b], 0, 1, 0, agent_scroll_rd_ok[a], 0, 0, 0, shelf_occ);
+      let lib_zoom = if (lib_op_active[b] == 1 || lib_op_active[b] == 2) && lib_paid_ok[b] == 1 { 1 } else { 0 };
+      let lib_emitted = Lib3D__shelf_brick_read_8d(
+        lib_glyph_word[b], lib_vol_id[b], lib_license_ok[b], lib_eval_unlocked[b], lib_zoom, 0, 0, 0, shelf_occ);
+      let lib_z = if lib_emitted != 0 { Lib3D__volume_zone(lib_vol_id[b]) } else { -1 };
+
+      // Study 3D Chess table optical visibility: visible in Open Study (x >= 2, z <= 2), occluded in Alcove!
+      let sees_chess = (!in_alcove && az <= 2) || wp == 0;
+      let c_dig = if sees_chess { chess_board_digest[b] } else { 0 };
+      let c_tray = if sees_chess { chess_tray_count[b] } else { 0 };
+
+      store Sense__luma[a] = lu;
+      store Sense__sensorium[a] = pack24(
+        lo16(lane8(lu, 0)), lo16(lane8(lu, 1)), lo16(lane8(lu, 2)), lo16(lane8(lu, 3)),
+        lo16(lane8(lu, 4)), lo16(lane8(lu, 5)), lo16(lane8(lu, 6)), lo16(lane8(lu, 7)),
+        Sense__gate(true, ax), Sense__gate(true, az),
+        Sense__gate(true, cell_water[c]), Sense__gate(true, flow_speed[c]),
+        Sense__gate(true, stagnation_ticks[c]), Sense__gate(true, weir_height[c]),
+        Sense__gate(true, tree_felled_mask[c]), Sense__gate(true, s_wood),
+        Sense__gate(true, s_coke), Sense__gate(true, s_iron + s_alloy * 16),
+        Sense__gate(true, s_tk), Sense__gate(true, peer_heard_tok[a] & 32767),
+        Sense__gate(true, peer_recv_uj[a]), Sense__gate(true, sc_out & 32767),
+        Sense__gate(true, lib_emitted & 32767), Sense__gate(true, res_energy_mj[a]));
+
+      store obs_cell_x[a] = ax;
+      store obs_cell_z[a] = az;
+      store obs_world_x_q8[a] = cell_world_x_q8(ax);
+      store obs_world_z_q8[a] = cell_world_z_q8(az);
+      store obs_local_water[a] = cell_water[c];
+      store obs_local_flow[a] = flow_speed[c];
+      store obs_local_stagnation[a] = stagnation_ticks[c];
+      store obs_local_tannin[a] = dissolved_tannin[c];
+      store obs_local_duff[a] = conifer_duff[c];
+      store obs_local_weir[a] = weir_height[c];
+      store obs_local_felled[a] = tree_felled_mask[c];
+      store obs_site_wood[a] = s_wood;
+      store obs_site_coke[a] = s_coke;
+      store obs_site_iron[a] = s_iron;
+      store obs_site_alloy[a] = s_alloy;
+      store obs_site_ceramic[a] = s_cer;
+      store obs_site_temp_k[a] = s_tk;
+      store obs_site_mine_depth[a] = s_md;
+      store obs_peer_tok[a] = peer_heard_tok[a];
+      store obs_peer_recv_uj[a] = peer_recv_uj[a];
+      store obs_peer_sees_spk[a] = peer_sees_spk[a];
+      store obs_scroll_out[a] = sc_out;
+      store obs_library_glyph[a] = lib_emitted;
+      store obs_library_zone[a] = lib_z;
+      store obs_chess_board_digest[a] = c_dig;
+      store obs_chess_tray_count[a] = c_tray;
+      store obs_self_energy_mj[a] = res_energy_mj[a];
+      store obs_tick[a] = world_tick[b];
+    }
+  }
+
+  // 8. Strictly isolated BlanketScope policy across all 3 residents (reads ONLY @sensorium + @mind).
+  dynamics policy @fast blanket(a) (locality: 0, rewind: none) {
+    for a: Agent {
+      let pkt = Sense__sensorium[a];
+      let w_mix = (lane24(pkt, 10) + lane24(pkt, 11) + lane24(pkt, 13) + obs_local_tannin[a]) & 2147483647;
+      let c_mix = (obs_site_wood[a] + (obs_site_coke[a] << 4) + (obs_site_iron[a] << 8)
+        + (obs_site_alloy[a] << 12) + (obs_site_ceramic[a] << 16) + obs_site_mine_depth[a]) & 2147483647;
+      let s_mix = ((obs_peer_tok[a] * 31) ^ obs_scroll_out[a] ^ obs_library_glyph[a] ^ obs_chess_board_digest[a]) & 2147483647;
+
+      let ssm_a = Moral__godel_clamp_param(0, 28672);
+      let ssm_next = Lang__ssm_step_q15(mind_ssm_state[a], (w_mix ^ c_mix) & 4095, ssm_a, 8192);
+      let elig_next = Lang__eprop_trace(mind_eprop_elig[a], (obs_peer_tok[a] + obs_site_temp_k[a]) & 4095);
+      let route = Lang__moe_top2_route(ssm_next, elig_next, obs_local_weir[a] * 64, obs_site_iron[a] * 32);
+      let moe_out = Lang__moe_dispatch4(route, ssm_next, elig_next, c_mix & 2047, s_mix & 2047);
+
+      let heard_ok = obs_peer_recv_uj[a] >= 40;
+      let los_ok = obs_peer_sees_spk[a] == 1;
+      let ref_sig = obs_local_water[a] + obs_site_iron[a] + obs_chess_board_digest[a];
+      let obind = Socratic__ostensive_bind(obs_peer_tok[a], ref_sig, heard_ok, los_ok);
+      let cert = Moral__apophatic_cap(if mind_ostensive_bind[a] != 0 { 26000 } else { 12000 });
+      let sh_out = Socratic__shelf_lookup_outcome(
+        mind_ostensive_bind[a] != 0, cert, obs_self_energy_mj[a], obs_cell_z[a] <= 1);
+      let contra = Socratic__elder_contradiction(
+        obs_local_water[a] + obs_site_iron[a], obs_peer_tok[a], obs_local_water[a] > 0 || obs_site_wood[a] > 0, heard_ok);
+      let chord = Socratic__socratic_question_chord(contra, true, obs_cell_x[a]);
+
+      let eye_evid = if los_ok && heard_ok { 28000 } else { 4000 };
+      let prestige = Moral__unverified_claim_prestige(obs_peer_tok[a], eye_evid);
+      let mob_ok = Moral__recursive_antimob_allow(2, eye_evid, false);
+      let emp = Moral__vicarious_empathy(63, obs_local_stagnation[a] * 16, heard_ok, los_ok);
+      let harv_cap = Moral__commons_harvest_cap(63, obs_local_water[a] + obs_site_wood[a], 16);
+      let m_gate = (prestige & 1) | ((mob_ok & 1) << 1) | ((harv_cap & 255) << 4) | ((emp & 255) << 12);
+
+      let raw_cmd = if obs_site_temp_k[a] >= 1450 && obs_site_coke[a] >= 3 {
+        10
+      } else {
+        if obs_local_water[a] > 0 && obs_local_weir[a] == 0 { 13 } else { if sh_out == 2 { 15 } else { 0 } }
+      };
+      let safe_intent = Moral__layer_a_floor(raw_cmd, obs_self_energy_mj[a]);
+
+      store mind_world_digest[a] = ((mind_world_digest[a] * 17) ^ w_mix ^ moe_out) & 2147483647;
+      store mind_craft_digest[a] = ((mind_craft_digest[a] * 17) ^ c_mix) & 2147483647;
+      store mind_social_digest[a] = ((mind_social_digest[a] * 17) ^ s_mix) & 2147483647;
+      store mind_ssm_state[a] = ssm_next;
+      store mind_eprop_elig[a] = elig_next;
+      store mind_ostensive_bind[a] = if obind != 0 { obind } else { mind_ostensive_bind[a] };
+      store mind_socratic_chord[a] = chord;
+      store mind_shelf_outcome[a] = sh_out;
+      store mind_moral_gate[a] = m_gate;
+      store mind_ticks_seen[a] = mind_ticks_seen[a] + 1;
+      store mind_intent_cmd[a] = safe_intent;
+    }
+  }
+
+  // --- 10 Statically Proved Nonnegative Integer Conservation Laws (`--require-integer`) ---
+  law water_closed {
+    reduce(+, 0, for b: Basin =>
+      reach_water_0[b] + reach_water_1[b] + reach_water_2[b] + reach_water_3[b] +
+      reach_water_4[b] + basin_vapour[b] + basin_pore[b]) == 320;
+  }
+
+  law sheet_moisture_closed {
+    reduce(+, 0, for c: Cell => sheet_water[c]) == 1024;
+  }
+
+  law soil_closed {
+    reduce(+, 0, for c: Cell => soil[c] + wrack_load[c]) == 12288;
+  }
+
+  law carbon_closed {
+    reduce(+, 0, for st: Site =>
+      site_alder[st] + site_fir[st] + wood[st] + coke[st] + gas[st] + alloy[st]) == 320;
+  }
+
+  law iron_closed {
+    reduce(+, 0, for st: Site =>
+      crust_fe[st] + oxide_fe[st] + iron[st]) == 256;
+  }
+
+  law ceramic_si_closed {
+    reduce(+, 0, for st: Site =>
+      rock[st] + weir_stone[st] + clay_si[st] + ceramic_si[st]) == 384;
+  }
+
+  law kiln_thermal_closed {
+    reduce(+, 0, for st: Site =>
+      heat_mj[st] + firebox_mj[st] + ambient_sink_mj[st] + chem_form_mj[st]) == 3369600;
+  }
+
+  law chess_pieces_closed {
+    reduce(+, 0, for p: ChessPiece => piece_on_board[p] + piece_in_tray[p]) == 32;
+  }
+
+  law human_energy_closed {
+    reduce(+, 0, for b: Basin =>
+      human_energy_mj[b] + human_reserve_mj[b] + human_heat_mj[b] + human_acoustic_mj[b]) == 20000;
+  }
+
+  law residents_energy_closed {
+    reduce(+, 0, for a: Agent =>
+      res_energy_mj[a] + res_reserve_mj[a] + res_heat_mj[a] + res_acoustic_mj[a]) == 60000;
+  }
+
+  probe total_iron @fast { reduce(+, 0, for st: Site => iron[st]); }
+  probe total_steel_alloy @fast { reduce(+, 0, for st: Site => alloy[st]); }
+  probe total_weir_stone @fast { reduce(+, 0, for st: Site => weir_stone[st]); }
+  probe total_felled_sites @fast { reduce(+, 0, for st: Site => site_felled[st]); }
+}
