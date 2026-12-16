@@ -11,12 +11,13 @@ use std::path::PathBuf;
 use wrela_cli::spatial_runtime::{
     measure_wrela_page_hashlife_dedup, run_live_wrela_parareal, verify_live_wasm_parir_parity,
     CompiledWrelaWorld, LiveWrelaArchipelago, LiveWrelaPararealSystem, LiveWrelaSpatialSession,
-    SpatialRuntimeError, WrelaCoarsePredictor, WrelaFirstStopRule, WrelaTickInput,
+    SpatialRuntimeError, WrelaCanonicalState, WrelaCoarsePredictor, WrelaDetectorState,
+    WrelaFirstStopRule, WrelaTickInput,
 };
 use wrela_host::archipelago::ArchipelagoError;
 use wrela_host::fnv1a_64;
 use wrela_host::hashlife_dag::DEFAULT_DAG_MAX_BYTES;
-use wrela_host::parareal_sched::PararealConfig;
+use wrela_host::parareal_sched::{run_serial, run_serial_windowed, HistoryCursor, PararealConfig};
 use wrela_host::spatial_os::SpatialOsError;
 use wrela_host::time_schedule::Tick64;
 use wrela_tune::oracle::{OracleClient, OracleWorker};
@@ -899,14 +900,14 @@ fn phase44_parareal_live_wrela_convergence_mid_horizon_shock_and_collision_contr
     assert_eq!(rep_warm_256.cold_jit_compiles, 1);
     assert_eq!(rep_warm_256.runtime_jit_compiles, 0);
 
-    // 6b. Longer horizon warm steady-state sweep (1,024 ticks = 8 x 128-tick windows across 4 threads)
-    //     to measure multi-core scaling past thread-dispatch overhead on real FrontierWorld.Wrela!
+    // 6b. Longer horizon warm steady-state sweeps on `FrontierWorld.Wrela` (1,024 ticks: 4T & 8T)
     let day_1024 = make_inputs(1024, None);
     let warm_1024 =
         LiveWrelaPararealSystem::record_warm_baseline(&fw, &day_1024, 1_000_000_000).unwrap();
-    let sys_warm_1024 =
-        LiveWrelaPararealSystem::new_with_workers(fw.clone(), 4, 1_000_000_000, warm_1024).unwrap();
-    let cfg_1024 = PararealConfig {
+    let sys_warm_1024_4t =
+        LiveWrelaPararealSystem::new_with_workers(fw.clone(), 4, 1_000_000_000, warm_1024.clone())
+            .unwrap();
+    let cfg_1024_4t = PararealConfig {
         window_size: 128,
         max_windows: 8,
         max_iterations: 8,
@@ -915,33 +916,83 @@ fn phase44_parareal_live_wrela_convergence_mid_horizon_shock_and_collision_contr
         disable_serial_fallback: true,
         force_hash_collision: false,
     };
-    let rep_warm_1024 = run_live_wrela_parareal(&sys_warm_1024, &day_1024, cfg_1024).unwrap();
-    assert!(rep_warm_1024.bit_exact_state && rep_warm_1024.bit_exact_events && rep_warm_1024.bit_exact_stop);
-    assert_eq!(rep_warm_1024.metrics.iterations, 1);
-    assert_eq!(rep_warm_1024.metrics.speculative_windows_accepted, 7);
-    assert_eq!(rep_warm_1024.metrics.speculative_windows_rolled_back, 0);
-    assert_eq!(rep_warm_1024.cold_jit_compiles, 1);
-    assert_eq!(rep_warm_1024.runtime_jit_compiles, 0);
+    let rep_warm_1024_4t =
+        run_live_wrela_parareal(&sys_warm_1024_4t, &day_1024, cfg_1024_4t).unwrap();
+    assert!(rep_warm_1024_4t.bit_exact_state && rep_warm_1024_4t.bit_exact_events && rep_warm_1024_4t.bit_exact_stop);
+    assert_eq!(rep_warm_1024_4t.metrics.iterations, 1);
+    assert_eq!(rep_warm_1024_4t.metrics.speculative_windows_accepted, 7);
+    assert_eq!(rep_warm_1024_4t.metrics.speculative_windows_rolled_back, 0);
+    assert_eq!(rep_warm_1024_4t.cold_jit_compiles, 1);
+    assert_eq!(rep_warm_1024_4t.runtime_jit_compiles, 0);
+    assert_eq!(rep_warm_1024_4t.per_tick_state_allocs, 0);
 
-    // 7. Real compiled 64x64 `phase40_watershed.Wrela` (1,835,008 B state!):
-    //    Persistent 4-worker pre-compiled pool (1 single Cranelift compile total, 0 runtime JIT),
-    //    64 ticks = 8 x 8-tick windows across 4 threads (warm steady-state + forced hash-collision
-    //    structural-Eq control on 1.83 MB watershed states!).
+    let sys_warm_1024_8t =
+        LiveWrelaPararealSystem::new_with_workers(fw.clone(), 8, 1_000_000_000, warm_1024).unwrap();
+    let cfg_1024_8t = PararealConfig {
+        window_size: 64,
+        max_windows: 16,
+        max_iterations: 8,
+        num_threads: 8,
+        adaptive_backoff: false,
+        disable_serial_fallback: true,
+        force_hash_collision: false,
+    };
+    let rep_warm_1024_8t =
+        run_live_wrela_parareal(&sys_warm_1024_8t, &day_1024, cfg_1024_8t).unwrap();
+    assert!(rep_warm_1024_8t.bit_exact_state && rep_warm_1024_8t.bit_exact_events && rep_warm_1024_8t.bit_exact_stop);
+    assert_eq!(rep_warm_1024_8t.metrics.iterations, 1);
+    assert_eq!(rep_warm_1024_8t.metrics.speculative_windows_accepted, 15);
+    assert_eq!(rep_warm_1024_8t.metrics.speculative_windows_rolled_back, 0);
+    assert_eq!(rep_warm_1024_8t.cold_jit_compiles, 2);
+    assert_eq!(rep_warm_1024_8t.runtime_jit_compiles, 0);
+    assert_eq!(rep_warm_1024_8t.per_tick_state_allocs, 0);
+    assert_eq!(rep_warm_1024_8t.final_state_hash, rep_warm_1024_4t.final_state_hash);
+
+    // Explicit `fine_window == tick-by-tick run_serial` equivalence check (including FirstStop!):
+    let fw_init_cur = HistoryCursor::new(
+        WrelaCanonicalState::from_vec(fw.init_state_bytes.clone()),
+        WrelaDetectorState::default(),
+    );
+    let fw_tick_ref = run_serial(&sys_stop, fw_init_cur.clone(), &day_64);
+    let fw_win_ref = run_serial_windowed(&sys_stop, fw_init_cur, &day_64);
+    assert_eq!(
+        fw_win_ref, fw_tick_ref,
+        "zero-alloc fine_window must match tick-by-tick run_serial bit-exact (incl. FirstStop)"
+    );
+
+    // 7. Real compiled 64x64 `phase40_watershed.Wrela` (1,835,008 B = 1.75 MiB state!):
+    //    Zero-alloc `fine_window` eliminates per-tick 1.83 MB glibc mmap TLB shootdowns!
+    //    Measured across BOTH 4 workers (jit=1/0) AND 8 workers (jit=2/0) over 256 ticks,
+    //    plus forced hash-collision negative control and `fine_window == run_serial` parity!
     let ws_path = repo_root().join("cartridges/bench_v2/phase40_watershed.Wrela");
     let ws = CompiledWrelaWorld::compile_from_file(&mut worker, &ws_path)
         .expect("compile phase40_watershed.Wrela");
-    let ws_inputs: Vec<WrelaTickInput> = (0..64)
+    let ws_inputs_256: Vec<WrelaTickInput> = (0..256)
         .map(|t| WrelaTickInput {
             tick_index: t,
             channel_push: None,
         })
         .collect();
-    let ws_warm =
-        LiveWrelaPararealSystem::record_warm_baseline(&ws, &ws_inputs, 1_000_000_000).unwrap();
-    let sys_ws_warm =
-        LiveWrelaPararealSystem::new_with_workers(ws.clone(), 4, 1_000_000_000, ws_warm).unwrap();
-    let cfg_ws = PararealConfig {
-        window_size: 8,
+    let ws_warm_256 =
+        LiveWrelaPararealSystem::record_warm_baseline(&ws, &ws_inputs_256, 1_000_000_000).unwrap();
+
+    // Explicit `fine_window == tick-by-tick run_serial` equivalence on 1.83 MB watershed (4 ticks):
+    let sys_ws_4t =
+        LiveWrelaPararealSystem::new_with_workers(ws.clone(), 4, 1_000_000_000, ws_warm_256.clone())
+            .unwrap();
+    let ws_init_cur = HistoryCursor::new(
+        WrelaCanonicalState::from_vec(ws.init_state_bytes.clone()),
+        WrelaDetectorState::default(),
+    );
+    let ws_tick_ref = run_serial(&sys_ws_4t, ws_init_cur.clone(), &ws_inputs_256[..4]);
+    let ws_win_ref = run_serial_windowed(&sys_ws_4t, ws_init_cur, &ws_inputs_256[..4]);
+    assert_eq!(
+        ws_win_ref, ws_tick_ref,
+        "1.83 MB watershed fine_window must match tick-by-tick run_serial bit-exact"
+    );
+
+    let cfg_ws_256_4t = PararealConfig {
+        window_size: 32,
         max_windows: 8,
         max_iterations: 8,
         num_threads: 4,
@@ -949,13 +1000,38 @@ fn phase44_parareal_live_wrela_convergence_mid_horizon_shock_and_collision_contr
         disable_serial_fallback: true,
         force_hash_collision: false,
     };
-    let rep_ws_warm = run_live_wrela_parareal(&sys_ws_warm, &ws_inputs, cfg_ws).unwrap();
-    assert!(rep_ws_warm.bit_exact_state && rep_ws_warm.bit_exact_events && rep_ws_warm.bit_exact_stop);
-    assert_eq!(rep_ws_warm.metrics.iterations, 1);
-    assert_eq!(rep_ws_warm.metrics.speculative_windows_accepted, 7);
-    assert_eq!(rep_ws_warm.metrics.speculative_windows_rolled_back, 0);
-    assert_eq!(rep_ws_warm.cold_jit_compiles, 1);
-    assert_eq!(rep_ws_warm.runtime_jit_compiles, 0);
+    let rep_ws_256_4t =
+        run_live_wrela_parareal(&sys_ws_4t, &ws_inputs_256, cfg_ws_256_4t).unwrap();
+    assert!(rep_ws_256_4t.bit_exact_state && rep_ws_256_4t.bit_exact_events && rep_ws_256_4t.bit_exact_stop);
+    assert_eq!(rep_ws_256_4t.metrics.iterations, 1);
+    assert_eq!(rep_ws_256_4t.metrics.speculative_windows_accepted, 7);
+    assert_eq!(rep_ws_256_4t.metrics.speculative_windows_rolled_back, 0);
+    assert_eq!(rep_ws_256_4t.cold_jit_compiles, 1);
+    assert_eq!(rep_ws_256_4t.runtime_jit_compiles, 0);
+    assert_eq!(rep_ws_256_4t.per_tick_state_allocs, 0);
+
+    let sys_ws_8t =
+        LiveWrelaPararealSystem::new_with_workers(ws.clone(), 8, 1_000_000_000, ws_warm_256)
+            .unwrap();
+    let cfg_ws_256_8t = PararealConfig {
+        window_size: 32,
+        max_windows: 8,
+        max_iterations: 8,
+        num_threads: 8,
+        adaptive_backoff: false,
+        disable_serial_fallback: true,
+        force_hash_collision: false,
+    };
+    let rep_ws_256_8t =
+        run_live_wrela_parareal(&sys_ws_8t, &ws_inputs_256, cfg_ws_256_8t).unwrap();
+    assert!(rep_ws_256_8t.bit_exact_state && rep_ws_256_8t.bit_exact_events && rep_ws_256_8t.bit_exact_stop);
+    assert_eq!(rep_ws_256_8t.metrics.iterations, 1);
+    assert_eq!(rep_ws_256_8t.metrics.speculative_windows_accepted, 7);
+    assert_eq!(rep_ws_256_8t.metrics.speculative_windows_rolled_back, 0);
+    assert_eq!(rep_ws_256_8t.cold_jit_compiles, 2);
+    assert_eq!(rep_ws_256_8t.runtime_jit_compiles, 0);
+    assert_eq!(rep_ws_256_8t.per_tick_state_allocs, 0);
+    assert_eq!(rep_ws_256_8t.final_state_hash, rep_ws_256_4t.final_state_hash);
 
     // Forced hash-collision negative control on 8 ticks of 1.83 MB `phase40_watershed.Wrela`:
     let sys_ws_coll = LiveWrelaPararealSystem::new_with_workers(
@@ -974,9 +1050,11 @@ fn phase44_parareal_live_wrela_convergence_mid_horizon_shock_and_collision_contr
         disable_serial_fallback: true,
         force_hash_collision: true,
     };
-    let rep_ws_coll = run_live_wrela_parareal(&sys_ws_coll, &ws_inputs[..8], cfg_ws_coll).unwrap();
+    let rep_ws_coll =
+        run_live_wrela_parareal(&sys_ws_coll, &ws_inputs_256[..8], cfg_ws_coll).unwrap();
     assert!(rep_ws_coll.bit_exact_state && rep_ws_coll.bit_exact_events && rep_ws_coll.bit_exact_stop);
     assert_eq!(rep_ws_coll.runtime_jit_compiles, 0);
+    assert_eq!(rep_ws_coll.per_tick_state_allocs, 0);
     assert!(
         rep_ws_coll.metrics.hash_collisions_caught > 0,
         "forced hash collision control must catch real structural mismatches on 1.83 MB watershed"
@@ -989,16 +1067,26 @@ fn phase44_parareal_live_wrela_convergence_mid_horizon_shock_and_collision_contr
         ("Frontier/ForcedHashCollision(64t,W=8,4T)", &rep_coll),
         ("Frontier/FirstStop_wood>=8(64t,W=8,4T)", &rep_stop),
         ("Frontier/WarmSteadyState(256t,W=32,4T)", &rep_warm_256),
-        ("Frontier/WarmSteadyState(1024t,W=128,4T)", &rep_warm_1024),
-        ("Watershed/WarmSteadyState(64t,W=8,4T)", &rep_ws_warm),
+        ("Frontier/WarmSteadyState(1024t,W=128,4T)", &rep_warm_1024_4t),
+        ("Frontier/WarmSteadyState(1024t,W=64,8T)", &rep_warm_1024_8t),
+        ("Watershed/WarmSteadyState(256t,W=32,4T)", &rep_ws_256_4t),
+        ("Watershed/WarmSteadyState(256t,W=32,8T)", &rep_ws_256_8t),
         ("Watershed/ForcedHashCollision(8t,W=4,2T)", &rep_ws_coll),
     ] {
         assert_eq!(
             rep.runtime_jit_compiles, 0,
             "{label}: persistent pre-compiled pool must perform 0 runtime JIT compiles!"
         );
+        assert_eq!(
+            rep.per_tick_state_allocs, 0,
+            "{label}: zero-alloc fine_window must perform 0 per-tick state Vec allocations!"
+        );
+        assert!(
+            rep.window_executions > 0,
+            "{label}: expected fine_window executions > 0"
+        );
         println!(
-            "[PHASE44-LIVE-PARAREAL] {} iters={} fine={} acc={} rb={} coll={} stop={} jit={}/{} | cold_pool_us={} cold_ser_us={} | raw_us={} ser_us={} par_us={} | warm={:.2}x warm_vs_raw={:.2}x cold={:.2}x cold_vs_raw={:.2}x | bit_exact={} hash={:#x}",
+            "[PHASE44-LIVE-PARAREAL] {} iters={} fine={} acc={} rb={} coll={} stop={} jit={}/{} wins={} allocs={} | cold_pool_us={} cold_ser_us={} | raw_us={} ser_us={} par_us={} | warm={:.2}x warm_vs_raw={:.2}x cold={:.2}x cold_vs_raw={:.2}x | bit_exact={} hash={:#x}",
             label,
             rep.metrics.iterations,
             rep.metrics.fine_steps_executed,
@@ -1008,6 +1096,8 @@ fn phase44_parareal_live_wrela_convergence_mid_horizon_shock_and_collision_contr
             rep.metrics.early_stop_rollbacks,
             rep.cold_jit_compiles,
             rep.runtime_jit_compiles,
+            rep.window_executions,
+            rep.per_tick_state_allocs,
             rep.cold_pool_init_us,
             rep.cold_serial_compile_us,
             rep.raw_wasm_serial_us,
