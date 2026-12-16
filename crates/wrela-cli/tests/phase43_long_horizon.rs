@@ -14,10 +14,16 @@
 //!      ceramic stays bit-identical!) + Layer A/B moral ablations.
 //!   5. Physical optical/acoustic channel isolation control (honestly scoped 4-tick live
 //!      channel & zero-telepathy test, NOT multigenerational transfer) + read-only modal audio.
-//!   6. Genuine cohort-turnover WaveScroll transfer (Cohort 0 inscribes physical WaveScroll
-//!      and permanently retires/deactivates; fresh Cohort 1 arrives with Cohort 0 gone and
-//!      autonomously focuses optical zoom to read the physical scroll, contrasted against
-//!      stone-wall occluded, out-of-range, and unseeded Cohort 1 controls).
+//!   6. Delayed physical-artifact WaveScroll transfer across the same active agent slots
+//!      (honestly scoped as delayed artifact transfer, NOT cohort replacement).
+//!   7. Actual cohort-replacement WaveScroll transfer: after Cohort-0 writer inscribes a
+//!      physical WaveScroll and is removed, a brand-new cold-started Cohort-1 WrelaInstance
+//!      is initialized with ZERO inherited private history (all Mind__/Sense__/Body__ fields
+//!      verified bit-identical to factory tick-0 init_bytes, carrying over ONLY physical Patch
+//!      world fields + scroll_ink), autonomously focuses optical zoom to read the physical
+//!      scroll (distinguishing Pattern A vs B), contrasted against stone-wall occluded,
+//!      out-of-range, and erased-scroll (`scroll_ink` cleared to 0 on the exact same physical
+//!      snapshot -> newly initialized reader acquires 0) controls.
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use wrela_cli::inspect::WatchPrograms;
@@ -995,26 +1001,17 @@ fn phase43_physical_optical_acoustic_channel_isolation_control_cpu_gpu() {
 }
 
 #[test]
-fn phase43_cohort_turnover_wavescroll_transfer_and_controls() {
-    // Genuine asynchronous Cohort-Turnover Transfer (#133 Blocker 1d):
-    //   - Ticks 1..6  (Cohort 0 active): Agent 0 works/inscribes physical WaveScroll (`scroll_ink[0]`)
-    //     on Patch 0 with distinct pattern A vs B (or remains silent in the unseeded control).
-    //     Cohort 1 (Agents 1, 2, 3) are absent far out of range (`y = 2048`), receiving ZERO
-    //     live audio or optical contact with Cohort 0!
-    //   - Tick 7      (Cohort 0 permanently retires): Agent 0 departs to `(2048, 2048, 2048)` and
-    //     never emits or touches Patch 0 again (`Body__emission[0] == 0` forever).
-    //   - Ticks 8..16 (Fresh Cohort 1 arrives with Cohort 0 GONE):
-    //     - Agent 1 (Unoccluded Cohort 1 at `(0, 64, 0)`): starts unzoomed (`Body__spacing == 2`),
-    //       autonomously selects raw `cmd == 14` (optical zoom -> `Body__spacing == 1`), then
-    //       reads `scroll_sight[1] == scroll_ink[0]` strictly via LOS+zoom with `Mind__heard[1] == 0`,
-    //       acquiring `Mind__vocab_binding[1] != 0` and distinguishing Pattern A vs Pattern B!
-    //     - Agent 2 (Stone-wall occluded Cohort 1 at `(256, 0, 0)` behind divider wall `x=128`):
-    //       ZERO scroll sight, ZERO vocab binding, full owner_row bit-identical across A vs B vs unseeded!
-    //     - Agent 3 (Out-of-range Cohort 1 at `(0, 1025, 0)`):
-    //       ZERO scroll sight, ZERO vocab binding, full owner_row bit-identical across A vs B vs unseeded!
-    //     - Unseeded Control (`inscribe = 0`, `scroll_ink[0] == 0`):
-    //       Fresh Unoccluded Agent 1 still zooms in (`Body__spacing == 1`), sees `scroll_sight == 0`,
-    //       and keeps `Mind__vocab_binding[1] == 0`!
+fn phase43_delayed_artifact_wavescroll_transfer_and_controls() {
+    // Honestly scoped delayed physical-artifact transfer across the same 4 active agent slots
+    // (NOT true cohort replacement with zeroed private history; see
+    // `phase43_actual_cohort_replacement_zero_inherited_mind_and_erased_scroll_control` below):
+    //   - Ticks 1..6: Writer slot (Agent 0) inscribes physical WaveScroll (`scroll_ink[0]`)
+    //     on Patch 0 with Pattern A vs B (or silent unseeded control) while slots 1..3 are far
+    //     out of range (`y = 2048`), receiving ZERO live audio or optical contact.
+    //   - Tick 7+: Writer slot departs to `(2048, 2048, 2048)` (`Body__emission[0] == 0`);
+    //     reader slots arrive, unoccluded Agent 1 autonomously focuses optical zoom (`cmd == 14`),
+    //     reads `scroll_sight[1] == scroll_ink[0]` with `Mind__heard[1] == 0`, and distinguishes
+    //     Pattern A vs B vs Unseeded, while occluded Agent 2 and out-of-range Agent 3 leak 0 bytes.
     let mut w = worker();
     let mut programs = WatchPrograms::default();
     let mut gpu: Option<GpuContext> = None;
@@ -1167,6 +1164,275 @@ fn phase43_cohort_turnover_wavescroll_transfer_and_controls() {
             assert_eq!(pat_a[t].bindings[a], 0, "control owner {a} leaked binding at tick {t}");
             assert_eq!(pat_a[t].rows[a], pat_b[t].rows[a], "control owner {a} leaked A vs B at tick {t}");
             assert_eq!(pat_a[t].rows[a], unseeded[t].rows[a], "control owner {a} leaked seeded vs unseeded at tick {t}");
+        }
+    }
+}
+
+#[test]
+fn phase43_actual_cohort_replacement_zero_inherited_mind_and_erased_scroll_control() {
+    // True Cohort Replacement (#150 item 2):
+    //   1. Cohort-0 writer runs in its own WrelaInstance for 6 ticks, inscribing a physical
+    //      WaveScroll (`scroll_ink[0]`) with Pattern A (0x35) or Pattern B (0x6B) on Patch 0.
+    //   2. Cohort 0 is completely removed/destroyed. A brand-new cold-started Cohort-1
+    //      WrelaInstance is instantiated with ZERO inherited private history — EVERY single
+    //      byte of `Mind__*`, `Sense__*`, and `Body__*` for all 4 slots is verified bit-identical
+    //      to factory tick-0 `init_bytes` before Cohort 1 runs! Only physical Patch-level world
+    //      fields (terrain, hydrology, botany, kiln, radiance) + `scroll_ink` are carried over.
+    //   3. Cohort 1 runs its OWN unmodified BlanketScope `policy` (ZERO injected commands on
+    //      Cohort-1 readers!): newly initialized unoccluded Agent 1 autonomously focuses optical
+    //      zoom (`cmd == 14`), reads `scroll_ink[0]` via LOS+zoom with `Mind__heard[1] == 0` and
+    //      Cohort 0 gone, acquires `Mind__vocab_binding[1] != 0`, and distinguishes Pattern A vs B.
+    //   4. Erased-scroll control: on the EXACT SAME Pattern-A physical world snapshot with ONLY
+    //      `scroll_ink` cleared to 0, the freshly initialized unoccluded reader still focuses
+    //      optical zoom (`spacing == 1`), sees `scroll_sight == 0`, and acquires `vocab_binding == 0`!
+    //   5. Newly initialized stone-wall occluded (Agent 2) and out-of-range (Agent 3) readers
+    //      stay `scroll_sight == 0`, `vocab_binding == 0`, and bit-identical across A, B, and erased.
+    let mut w = worker();
+
+    let writer_world = |sig_word: i32| -> String {
+        FRONTIER_WORLD
+            .replace(
+                "dynamics sense",
+                r#"field w_tick[Agent] : i32 = 0 @world;
+                dynamics mount_cohort0 @fast (locality: 0, rewind: none) {
+                  for a: Agent {
+                    let away = to_i32(a) != 0;
+                    let c = if away { 2048 } else { 0 };
+                    store pos[a] = vec3(to_fix16(c), to_fix16(c), to_fix16(c));
+                  }
+                }
+                dynamics sense"#,
+            )
+            .replace(
+                "dynamics settle",
+                &format!(
+                    r#"dynamics cohort0_write @fast (locality: 0, rewind: none) {{
+                      for a: Agent {{
+                        let write_now = to_i32(a) == 0 && w_tick[a] == 2;
+                        store Mind__command[a] = if write_now {{ 20 }} else {{ 0 }};
+                        store Mind__voice[a] = if write_now {{ {sig_word} }} else {{ 0 }};
+                        store Mind__distance[a] = 0;
+                        shear w_tick[a] += 1;
+                      }}
+                    }}
+                    dynamics settle"#
+                ),
+            )
+    };
+
+    // Cohort-1 world: Agent 0 slot is permanently absent/silent at (2048, 2048, 2048);
+    // fresh Cohort-1 readers (Agents 1, 2, 3) run unmodified BlanketScope `policy` (ZERO command overrides!).
+    let reader_world = FRONTIER_WORLD
+        .replace(
+            "dynamics sense",
+            r#"dynamics mount_cohort1 @fast (locality: 0, rewind: none) {
+              for a: Agent {
+                let id = to_i32(a);
+                let x = if id == 0 { 2048 } else { if id == 2 { 256 } else { 0 } };
+                let y = if id == 0 { 2048 } else { if id == 1 { 64 } else { if id == 3 { 1025 } else { 0 } } };
+                let z = if id == 0 { 2048 } else { 0 };
+                store pos[a] = vec3(to_fix16(x), to_fix16(y), to_fix16(z));
+              }
+            }
+            dynamics sense"#,
+        )
+        .replace(
+            "dynamics settle",
+            r#"dynamics silence_absent_slot0 @fast (locality: 0, rewind: none) {
+              for a: Agent {
+                store Mind__command[a] = if to_i32(a) == 0 { 0 } else { Mind__command[a] };
+                store Mind__voice[a] = if to_i32(a) == 0 { 0 } else { Mind__voice[a] };
+              }
+            }
+            dynamics settle"#,
+        );
+
+    let run_cohort0_snapshot = |w: &mut OracleWorker, sig_word: i32| -> (Vec<u8>, serde_json::Value, i32) {
+        let src = writer_world(sig_word);
+        let linked = link_world(w, &src);
+        let abi = w.request(Operation::Inspect, &linked, "abi").unwrap();
+        assert!(abi.accepted, "{}", abi.metadata);
+        let (mut vm, _) = instantiate_wasm(w, &src);
+        for _ in 0..6 {
+            vm.step_v2(100_000_000).unwrap();
+            assert_five_conservation_laws_vm(&vm);
+        }
+        let ink: i32 = vm.read_field("scroll_ink", 0).unwrap();
+        (vm.state().to_vec(), abi.metadata, ink)
+    };
+
+    let (snap_a, _abi_a, ink_a) = run_cohort0_snapshot(&mut w, 0x13572435);
+    let (snap_b, _abi_b, ink_b) = run_cohort0_snapshot(&mut w, 0x7654326B);
+    assert_eq!(ink_a, 0x35, "Cohort 0 failed to inscribe physical WaveScroll Pattern A");
+    assert_eq!(ink_b, 0x6B, "Cohort 0 failed to inscribe physical WaveScroll Pattern B");
+    assert_ne!(ink_a, ink_b);
+
+    // Pre-compile Cohort-1 reader ABI once and launch brand-new cold-started WrelaInstances for each arm.
+    let reader_linked = link_world(&mut w, &reader_world);
+    let reader_abi = w.request(Operation::Inspect, &reader_linked, "abi").unwrap();
+    assert!(reader_abi.accepted, "{}", reader_abi.metadata);
+    let reader_manifest = CartridgeManifest::parse(&reader_abi.metadata).unwrap();
+    let writer_linked_ref = link_world(&mut w, &writer_world(0x13572435));
+    let writer_abi_ref = w.request(Operation::Inspect, &writer_linked_ref, "abi").unwrap();
+    assert!(writer_abi_ref.accepted);
+
+    #[derive(Clone)]
+    struct ReplTick {
+        rows: [Row; 4],
+        bindings: [i32; 4],
+        heard: [i32; 4],
+        spacing: [i32; 4],
+        scroll_sight: [i32; 4],
+        emission0: i32,
+        scroll_ink0: i32,
+    }
+
+    let copy_from_writer_to_reader = |dst: &mut [u8], src: &[u8], include_scroll_ink: bool| {
+        const PHYSICAL_PATCH_FIELDS: &[&str] = &[
+            "field.terrain_h",
+            "field.bed_stratum",
+            "field.sky_vapor",
+            "field.surface_water",
+            "field.soil_pore",
+            "field.air_carbon",
+            "field.soil_mineral",
+            "field.plant_wood",
+            "field.canopy_cm",
+            "field.kiln_clay",
+            "field.kiln_ceramic",
+            "field.kiln_heat",
+            "field.chem_energy",
+            "field.patch_rad",
+            "field.seep_delta",
+        ];
+        let src_cols = writer_abi_ref.metadata["columns"].as_array().unwrap();
+        let dst_cols = reader_abi.metadata["columns"].as_array().unwrap();
+        let mut copied = 0usize;
+        for dc in dst_cols {
+            let name = dc["name"].as_str().unwrap_or("");
+            if dc["seg"].as_str() != Some("state") {
+                continue;
+            }
+            let wanted = PHYSICAL_PATCH_FIELDS.contains(&name)
+                || (include_scroll_ink && name == "field.scroll_ink");
+            if wanted {
+                let sc = src_cols
+                    .iter()
+                    .find(|c| c["name"].as_str() == Some(name) && c["seg"].as_str() == Some("state"))
+                    .unwrap_or_else(|| panic!("missing source column {name}"));
+                let s_off = sc["off"].as_u64().unwrap() as usize;
+                let s_len = sc["bytes"].as_u64().unwrap() as usize;
+                let d_off = dc["off"].as_u64().unwrap() as usize;
+                let d_len = dc["bytes"].as_u64().unwrap() as usize;
+                assert_eq!(s_len, d_len, "column width mismatch for {name}");
+                dst[d_off..d_off + d_len].copy_from_slice(&src[s_off..s_off + s_len]);
+                copied += 1;
+            }
+        }
+        let expected = PHYSICAL_PATCH_FIELDS.len() + usize::from(include_scroll_ink);
+        assert_eq!(copied, expected);
+    };
+
+    let run_fresh_cohort1 =
+        |w: &mut OracleWorker, physical_snap: &[u8], include_scroll_ink: bool| -> Vec<ReplTick> {
+            let (mut vm, fresh_init) = instantiate_wasm(w, &reader_world);
+            copy_from_writer_to_reader(vm.state_mut(), physical_snap, include_scroll_ink);
+
+            // ZERO inherited private history check: BEFORE tick 1 of Cohort 1 runs, EVERY single
+            // Mind__, Sense__, and Body__ byte for ALL 4 slots MUST match factory tick-0 init_bytes!
+            for a in 0..4 {
+                for prefix in ["Mind__", "Sense__", "Body__"] {
+                    assert_eq!(
+                        reader_manifest.field_row(vm.state(), prefix, a).unwrap(),
+                        reader_manifest.field_row(&fresh_init, prefix, a).unwrap(),
+                        "Cohort 1 slot {a} inherited non-zero {prefix} state from Cohort 0!"
+                    );
+                }
+            }
+
+            let mut hist = Vec::new();
+            let capture = |vm: &WrelaInstance| -> ReplTick {
+                let rows = std::array::from_fn(|a| {
+                    let mut r = reader_manifest.field_row(vm.state(), "Mind__", a).unwrap();
+                    r.extend(
+                        reader_manifest
+                            .field_row(vm.state(), "Sense__sensorium", a)
+                            .unwrap(),
+                    );
+                    r.extend(reader_manifest.field_row(vm.state(), "Body__", a).unwrap());
+                    r
+                });
+                ReplTick {
+                    rows,
+                    bindings: std::array::from_fn(|a| vm.read_field("Mind__vocab_binding", a).unwrap()),
+                    heard: std::array::from_fn(|a| vm.read_field("Mind__heard", a).unwrap()),
+                    spacing: std::array::from_fn(|a| vm.read_field("Body__spacing", a).unwrap()),
+                    scroll_sight: std::array::from_fn(|a| vm.read_field("scroll_sight", a).unwrap()),
+                    emission0: vm.read_field("Body__emission", 0).unwrap(),
+                    scroll_ink0: vm.read_field("scroll_ink", 0).unwrap(),
+                }
+            };
+            hist.push(capture(&vm));
+            for _ in 1..=8 {
+                vm.step_v2(100_000_000).unwrap();
+                assert_five_conservation_laws_vm(&vm);
+                hist.push(capture(&vm));
+            }
+            hist
+        };
+
+    let c1_a = run_fresh_cohort1(&mut w, &snap_a, true);
+    let c1_b = run_fresh_cohort1(&mut w, &snap_b, true);
+    // Erased-scroll control on the EXACT SAME physical snapshot `snap_a` with ONLY `scroll_ink` cleared to 0!
+    let c1_erased = run_fresh_cohort1(&mut w, &snap_a, false);
+
+    // At t=0 (fresh cold start): zero inherited binding, unzoomed (spacing==2), scroll_ink matches arm.
+    assert_eq!(c1_a[0].scroll_ink0, 0x35);
+    assert_eq!(c1_b[0].scroll_ink0, 0x6B);
+    assert_eq!(c1_erased[0].scroll_ink0, 0);
+    assert_eq!(c1_a[0].spacing[1], 2, "fresh Cohort 1 Agent 1 must start unzoomed");
+    assert_eq!(c1_a[0].bindings[1], 0, "fresh Cohort 1 Agent 1 must start with 0 vocab_binding");
+    assert_eq!(c1_a[0].rows[1], c1_b[0].rows[1], "fresh Cohort 1 Agent 1 starts bit-identical across A vs B");
+    assert_eq!(c1_a[0].rows[1], c1_erased[0].rows[1], "fresh Cohort 1 Agent 1 starts bit-identical across A vs erased");
+
+    // Tick 1: unzoomed during `sense` -> scroll_sight == 0; Agent 1 autonomously focuses zoom (`cmd == 14`) -> spacing == 1!
+    assert_eq!(c1_a[1].scroll_sight[1], 0, "unzoomed fresh Cohort 1 Agent 1 must not read scroll on tick 1");
+    assert_eq!(c1_a[1].spacing[1], 1, "fresh Cohort 1 Agent 1 must autonomously focus optical zoom (cmd 14)");
+    assert_eq!(c1_erased[1].spacing[1], 1, "erased-scroll fresh Agent 1 must also autonomously focus optical zoom");
+
+    // Ticks 2..=8: Cohort 0 is completely absent (`emission0 == 0`, `heard[1] == 0`); newly initialized
+    // unoccluded Agent 1 reads physical `scroll_ink[0]` via LOS+zoom, binds it, and distinguishes A vs B!
+    for t in 1..=8 {
+        assert_eq!(c1_a[t].emission0, 0, "absent Cohort 0 emitted at tick {t}");
+        assert_eq!(c1_b[t].emission0, 0, "absent Cohort 0 emitted at tick {t}");
+        assert_eq!(c1_a[t].heard[1], 0, "fresh Cohort 1 Agent 1 (A) heard audio at tick {t}");
+        assert_eq!(c1_b[t].heard[1], 0, "fresh Cohort 1 Agent 1 (B) heard audio at tick {t}");
+    }
+    assert_eq!(c1_a[8].scroll_sight[1], 0x35);
+    assert_eq!(c1_b[8].scroll_sight[1], 0x6B);
+    assert_ne!(c1_a[8].bindings[1], 0, "fresh Cohort 1 Agent 1 failed to acquire Pattern A from physical scroll");
+    assert_ne!(c1_b[8].bindings[1], 0, "fresh Cohort 1 Agent 1 failed to acquire Pattern B from physical scroll");
+    assert_ne!(
+        c1_a[8].bindings[1], c1_b[8].bindings[1],
+        "fresh Cohort 1 Agent 1 failed to distinguish Pattern A vs Pattern B!"
+    );
+    assert_ne!(c1_a[8].rows[1], c1_b[8].rows[1]);
+
+    // Erased-scroll control: exact same physical snapshot with scroll_ink cleared to 0 -> 0 binding!
+    assert_eq!(c1_erased[8].scroll_sight[1], 0);
+    assert_eq!(
+        c1_erased[8].bindings[1], 0,
+        "erased-scroll control acquired spurious vocab_binding despite scroll_ink == 0!"
+    );
+
+    // Stone-wall occluded (Agent 2) and Out-of-Range (Agent 3) fresh Cohort-1 controls:
+    // ZERO scroll sight, ZERO binding, BIT-IDENTICAL across Pattern A, Pattern B, and Erased-Scroll!
+    for t in 0..=8 {
+        for a in [2usize, 3usize] {
+            assert_eq!(c1_a[t].scroll_sight[a], 0, "fresh control owner {a} saw scroll at tick {t}");
+            assert_eq!(c1_a[t].bindings[a], 0, "fresh control owner {a} leaked binding at tick {t}");
+            assert_eq!(c1_a[t].rows[a], c1_b[t].rows[a], "fresh control owner {a} leaked A vs B at tick {t}");
+            assert_eq!(c1_a[t].rows[a], c1_erased[t].rows[a], "fresh control owner {a} leaked A vs erased at tick {t}");
         }
     }
 }
