@@ -12,3 +12,6 @@ import WrelaBackends.ObserveWasm
 import WrelaBackends.LineTile
 import WrelaBackends.TileArgs
 import WrelaBackends.FilmModular
+import WrelaBackends.WasmMulti
+import WrelaBackends.BvhCode
+import WrelaBackends.MultiPassFilm
