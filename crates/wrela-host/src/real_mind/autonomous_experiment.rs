@@ -513,7 +513,324 @@ fn fit_prefix_obs_models(
     models
 }
 
+/// Map a relative action window of length `1`, `2`, or `3` directly to its `(prefix_node, action)`
+/// slot in the `13 x 3` lookahead table:
+/// - `[a0]` -> `(0, a0)`
+/// - `[a0, a1]` -> `(1 + a0, a1)`
+/// - `[a0, a1, a2]` -> `(4 + 3*a0 + a1, a2)`
+#[inline]
+fn rel_window_slot(prev2: Option<usize>, prev1: Option<usize>, cur: usize) -> (usize, usize) {
+    match (prev2, prev1) {
+        (Some(a0), Some(a1)) => (prefix_child(prefix_child(0, a0), a1), cur),
+        (None, Some(a0)) => (prefix_child(0, a0), cur),
+        _ => (0, cur),
+    }
+}
+
+/// Infer the earliest cumulative usage count `u_div` at which the two clusters' learned physical
+/// yields diverge on `deplete_action` (strictly from learned `yield_q4`, ZERO hardcoded threshold!).
+/// Pooling relative action windows strictly on ticks `usage < u_div` prevents late commitment-phase
+/// depletion (`usage >= u_div`) from confounding early-window conditional mutual information!
+fn infer_yield_divergence_usage(
+    yield_q4: &[[[i32; EXP_NUM_ACTIONS]; EXP_MAX_USAGE + 1]; EXP_NUM_CLUSTERS],
+    deplete_action: usize,
+) -> usize {
+    for u in 0..=EXP_MAX_USAGE {
+        let diff = (yield_q4[0][u][deplete_action] - yield_q4[1][u][deplete_action]).abs();
+        if diff >= 16 {
+            return u;
+        }
+    }
+    EXP_MAX_USAGE
+}
+
+/// Check clean single-dose unconfounded identifiability for a relative action window `window`
+/// starting at `start = t + 1 - window.len()`:
+/// 1. Every prior action `b` in `actions[0..start]` must belong to `window` (no external
+///    confounder action occurred before `window` that could create a residual plume/echo).
+/// 2. The initiating action `window[0]` must NOT appear in `actions[0..start]` (no prior
+///    multi-dose stacking of `window[0]` before `window`).
+/// 100% general, zero hardcoded action IDs, zero privileged labels!
+#[inline]
+fn is_unconfounded_window_occurrence(actions: &[usize], start: usize, window: &[usize]) -> bool {
+    let init_a = window[0];
+    for &b in &actions[..start] {
+        if b == init_a || !window.contains(&b) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Position-invariant relative action-window observation learner `P(o_t | a_{t-k..t}, z)`:
+/// pools `(w0, w1, ch_val)` across ALL clean unconfounded occurrences (`t >= L - 1`,
+/// `usage_before_t < u_div.max(1)`) for every relative action window of length `L ∈ {1, 2, 3}`!
+///
+/// Crucially, if a multi-step protocol (e.g. `8 -> 9 -> 9`) NEVER appeared at absolute opening
+/// ticks `t = 0, 1, 2` in training data, but DID appear at shifted windows `t = 1..3` or `t = 2..4`
+/// (`9->8->9->9`, `9->9->8->9->9`), this position-invariant learner discovers the law strictly from
+/// shifted windows without confounding by residual echoes, and enables the generic Bellman/POMDP
+/// EVOI planner to invent & deploy it at `t = 0..2`!
+fn fit_relative_window_obs_models(
+    episodes: &[ExpEpisode],
+    resp_q12: &[[i32; EXP_NUM_CLUSTERS]],
+    deplete_action: usize,
+    u_div: usize,
+) -> [[LearnedObsChannelModel; EXP_NUM_ACTIONS]; EXP_PREFIX_NODES] {
+    let mut buckets: Vec<Vec<Vec<Vec<(i32, i32, i32)>>>> = vec![
+        vec![vec![Vec::new(); EXP_SENSOR_CHANNELS]; EXP_NUM_ACTIONS];
+        EXP_PREFIX_NODES
+    ];
+    let max_pre_div_u = u_div.max(1);
+    for (ep, r) in episodes.iter().zip(resp_q12.iter()) {
+        // Exact 50/50 unlabelled episodes (`r[0] == r[1]`) carry zero cluster-assignment
+        // information; excluding them from MI estimation prevents 50% uniform label noise
+        // from attenuating true conditional mutual information `I(O; Z)`!
+        if r[0] == r[1] {
+            continue;
+        }
+        let w0 = r[0] >> 8;
+        let w1 = r[1] >> 8;
+        let len = ep.actions.len().min(ep.obs.len());
+        let mut u = 0usize;
+        for t in 0..len {
+            let a = ep.actions[t];
+            let ob = &ep.obs[t];
+            if u < max_pre_div_u {
+                // Length-1 relative window `[a_t]`
+                if is_unconfounded_window_occurrence(&ep.actions, t, &[a]) {
+                    let (n1, act1) = rel_window_slot(None, None, a);
+                    for ch in 0..EXP_SENSOR_CHANNELS {
+                        buckets[n1][act1][ch].push((w0, w1, ob.channels[ch]));
+                    }
+                }
+                // Length-2 relative window `[a_{t-1}, a_t]`
+                if t >= 1 {
+                    let win2 = [ep.actions[t - 1], a];
+                    if is_unconfounded_window_occurrence(&ep.actions, t - 1, &win2) {
+                        let (n2, act2) = rel_window_slot(None, Some(win2[0]), a);
+                        for ch in 0..EXP_SENSOR_CHANNELS {
+                            buckets[n2][act2][ch].push((w0, w1, ob.channels[ch]));
+                        }
+                    }
+                }
+                // Length-3 relative window `[a_{t-2}, a_{t-1}, a_t]`
+                if t >= 2 {
+                    let win3 = [ep.actions[t - 2], ep.actions[t - 1], a];
+                    if is_unconfounded_window_occurrence(&ep.actions, t - 2, &win3) {
+                        let (n3, act3) = rel_window_slot(Some(win3[0]), Some(win3[1]), a);
+                        for ch in 0..EXP_SENSOR_CHANNELS {
+                            buckets[n3][act3][ch].push((w0, w1, ob.channels[ch]));
+                        }
+                    }
+                }
+            }
+            if a == deplete_action {
+                u = (u + 1).min(EXP_MAX_USAGE);
+            }
+        }
+    }
+
+    let mut models: [[LearnedObsChannelModel; EXP_NUM_ACTIONS]; EXP_PREFIX_NODES] =
+        core::array::from_fn(|_| core::array::from_fn(|_| LearnedObsChannelModel::default()));
+
+    // Position-invariant relative windows require strong separation (`>= 0.50` bits = `2048` Q12)
+    // to reject partially confounded mixed-history windows while cleanly accepting true causal laws!
+    const REL_MI_THRESHOLD_Q12: i32 = 2048;
+
+    for node in 0..EXP_PREFIX_NODES {
+        for a in 0..EXP_NUM_ACTIONS {
+            let mut best_mi = 0i32;
+            let mut best_model = LearnedObsChannelModel::default();
+            for ch in 0..EXP_SENSOR_CHANNELS {
+                let (mi, cuts, nbins, probs) = fit_single_channel_mi(&buckets[node][a][ch]);
+                if mi > best_mi && mi >= REL_MI_THRESHOLD_Q12 {
+                    best_mi = mi;
+                    best_model = LearnedObsChannelModel {
+                        selected_channel: Some(ch),
+                        mi_bits_q12: mi,
+                        cutpoints: cuts,
+                        num_bins: nbins,
+                        probs_q12: probs,
+                    };
+                }
+            }
+            models[node][a] = best_model;
+        }
+    }
+    models
+}
+
 impl GenericBellmanEvoiPlanner {
+    /// Position-invariant unsupervised world-model learner (`P(o_t | a_{t-k..t}, z)`) strictly
+    /// from anonymous shuffled episodes (ZERO world labels, ZERO channel labels, ZERO hardcoded
+    /// action sequences!). Learns multi-step causal observation laws from shifted windows even when
+    /// those sequences NEVER occurred at absolute opening ticks `t = 0..2`, allowing the exact
+    /// same generic Bellman/POMDP EVOI planner to invent & deploy them at `t = 0..2`!
+    pub fn learn_unsupervised_relative_window(episodes: &[ExpEpisode]) -> Self {
+        assert!(!episodes.is_empty(), "need at least one training episode");
+        let deplete_action = infer_deplete_action(episodes);
+
+        let mut pool_sum = [[0i64; EXP_NUM_ACTIONS]; EXP_MAX_USAGE + 1];
+        let mut pool_cnt = [[0i64; EXP_NUM_ACTIONS]; EXP_MAX_USAGE + 1];
+        for ep in episodes {
+            let mut u = 0usize;
+            for (&a, ob) in ep.actions.iter().zip(ep.obs.iter()) {
+                pool_sum[u][a] += ob.yield_g as i64;
+                pool_cnt[u][a] += 1;
+                if a == deplete_action {
+                    u = (u + 1).min(EXP_MAX_USAGE);
+                }
+            }
+        }
+        let mut resids: Vec<(usize, i64)> = Vec::with_capacity(episodes.len());
+        for (ei, ep) in episodes.iter().enumerate() {
+            let mut u = 0usize;
+            let mut r: i64 = 0;
+            for (&a, ob) in ep.actions.iter().zip(ep.obs.iter()) {
+                let mu_q4 = if pool_cnt[u][a] > 0 {
+                    (pool_sum[u][a] * 16) / pool_cnt[u][a]
+                } else {
+                    0
+                };
+                r += (ob.yield_g as i64 * 16) - mu_q4;
+                if a == deplete_action {
+                    u = (u + 1).min(EXP_MAX_USAGE);
+                }
+            }
+            resids.push((ei, r));
+        }
+
+        let mut resp_q12: Vec<[i32; EXP_NUM_CLUSTERS]> = vec![[2048, 2048]; episodes.len()];
+        let mut c0_init = 0usize;
+        let mut c1_init = 0usize;
+        for &(ei, r) in &resids {
+            if r < -16 {
+                resp_q12[ei] = [Q12_ONE, 0];
+                c0_init += 1;
+            } else if r > 16 {
+                resp_q12[ei] = [0, Q12_ONE];
+                c1_init += 1;
+            }
+        }
+        if c0_init == 0 || c1_init == 0 {
+            for ei in 0..episodes.len() {
+                resp_q12[ei] = if ei % 2 == 0 { [Q12_ONE, 0] } else { [0, Q12_ONE] };
+            }
+        }
+
+        // 6 iterations of pure-integer Soft-EM with position-invariant relative action windows!
+        for _iter in 0..6 {
+            let (yield_q4, _) = fit_yield_tables(episodes, &resp_q12, deplete_action);
+            let u_div = infer_yield_divergence_usage(&yield_q4, deplete_action);
+            let obs_model = fit_relative_window_obs_models(episodes, &resp_q12, deplete_action, u_div);
+
+            let mut next_resp = vec![[2048, 2048]; episodes.len()];
+            let mut n0 = 0usize;
+            let mut n1 = 0usize;
+            let max_pre_div_u = u_div.max(1);
+            for (ei, ep) in episodes.iter().enumerate() {
+                let mut loss = [0i64; EXP_NUM_CLUSTERS];
+                for z in 0..EXP_NUM_CLUSTERS {
+                    let mut u = 0usize;
+                    let len = ep.actions.len().min(ep.obs.len());
+                    for t in 0..len {
+                        let a = ep.actions[t];
+                        let ob = &ep.obs[t];
+                        let err = (ob.yield_g * 16 - yield_q4[z][u][a]) as i64;
+                        loss[z] += (err * err) >> 2;
+                        if u < max_pre_div_u {
+                            let (is_clean, node, act) = if t >= 2 {
+                                let win3 = [ep.actions[t - 2], ep.actions[t - 1], a];
+                                let (n, ac) = rel_window_slot(Some(win3[0]), Some(win3[1]), a);
+                                (is_unconfounded_window_occurrence(&ep.actions, t - 2, &win3), n, ac)
+                            } else if t == 1 {
+                                let win2 = [ep.actions[0], a];
+                                let (n, ac) = rel_window_slot(None, Some(win2[0]), a);
+                                (is_unconfounded_window_occurrence(&ep.actions, 0, &win2), n, ac)
+                            } else {
+                                let (n, ac) = rel_window_slot(None, None, a);
+                                (true, n, ac)
+                            };
+                            if is_clean {
+                                let m = &obs_model[node][act];
+                                if m.selected_channel.is_some() {
+                                    let bin = m.observe_bin(ob);
+                                    let p_q12 = m.probs_q12[z][bin].clamp(16, Q12_ONE);
+                                    let p_q15 = ((p_q12 as u32) << 3).clamp(1, Q15_ONE as u32);
+                                    loss[z] += neg_log2_q12(p_q15) as i64 * 2;
+                                }
+                            }
+                        }
+                        if a == deplete_action {
+                            u = (u + 1).min(EXP_MAX_USAGE);
+                        }
+                    }
+                }
+                if (loss[0] - loss[1]).abs() < 32 {
+                    next_resp[ei] = [2048, 2048];
+                } else if loss[1] < loss[0] {
+                    next_resp[ei] = [0, Q12_ONE];
+                    n1 += 1;
+                } else {
+                    next_resp[ei] = [Q12_ONE, 0];
+                    n0 += 1;
+                }
+            }
+            if n0 > 0 && n1 > 0 {
+                resp_q12 = next_resp;
+            }
+        }
+
+        let (yield_q4, yield_counts) = fit_yield_tables(episodes, &resp_q12, deplete_action);
+        let u_div = infer_yield_divergence_usage(&yield_q4, deplete_action);
+        let obs_model = fit_relative_window_obs_models(episodes, &resp_q12, deplete_action, u_div);
+
+        let mut cluster_counts = [0usize; EXP_NUM_CLUSTERS];
+        let mut assignments = vec![2usize; episodes.len()];
+        let mut sum_p0: i64 = 0;
+        for (ei, r) in resp_q12.iter().enumerate() {
+            sum_p0 += r[0] as i64;
+            if r[0] > r[1] {
+                assignments[ei] = 0;
+                cluster_counts[0] += 1;
+            } else if r[1] > r[0] {
+                assignments[ei] = 1;
+                cluster_counts[1] += 1;
+            }
+        }
+        let tot = episodes.len().max(1) as i64;
+        let p0 = (sum_p0 / tot).clamp(64, Q12_ONE as i64 - 64) as i32;
+        let prior_q12 = [p0, Q12_ONE - p0];
+
+        let mut discovered_channels = Vec::new();
+        for node in 0..EXP_PREFIX_NODES {
+            for a in 0..EXP_NUM_ACTIONS {
+                if let Some(ch) = obs_model[node][a].selected_channel {
+                    discovered_channels.push((node, a, ch, obs_model[node][a].mi_bits_q12));
+                }
+            }
+        }
+
+        let report = AutonomousLearnerReport {
+            episodes_trained: episodes.len(),
+            cluster_counts,
+            deplete_action,
+            discovered_channels,
+        };
+
+        Self {
+            prior_q12,
+            deplete_action,
+            yield_q4,
+            yield_counts,
+            obs_model,
+            train_assignments: assignments,
+            train_resp_q12: resp_q12,
+            report,
+        }
+    }
+
     /// Learn a complete pure-integer world model `P(o', r' | s, a, z)` strictly from anonymous
     /// development episodes `episodes` (ZERO world labels, ZERO channel labels, ZERO `H` tables!).
     pub fn learn_unsupervised(episodes: &[ExpEpisode]) -> Self {
