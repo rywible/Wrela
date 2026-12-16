@@ -482,6 +482,29 @@ pub fn reservoir_run_serial(
     }
 }
 
+/// Zero-allocation summary-only serial reservoir execution for strictly matched
+/// summary-vs-summary `EventSkip` benchmarking (no asymmetric `Vec` allocation).
+pub fn reservoir_run_serial_summary(
+    mut st: ReservoirState,
+    requests: &[u64],
+    stop_threshold: Option<u64>,
+) -> (ReservoirState, u64, Option<u64>) {
+    let mut committed_ticks = 0u64;
+    let mut stopped_at_tick = None;
+    for &req in requests {
+        let (next, _) = reservoir_step(st, req);
+        st = next;
+        committed_ticks += 1;
+        if let Some(limit) = stop_threshold {
+            if st.level >= limit {
+                stopped_at_tick = Some(committed_ticks);
+                break;
+            }
+        }
+    }
+    (st, committed_ticks, stopped_at_tick)
+}
+
 /// Verified S10 public jump operator mined from public reservoir physics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MinedJumpOp {
