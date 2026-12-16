@@ -13,7 +13,9 @@
 //!   reusable `KBankConcept` macros), and active forgetting (drops raw working-memory tension
 //!   traces once compiled!).
 
-use crate::real_mind::backbone::{isqrt_u64, GRID_CELLS, GRID_COLORS, GRID_SIDE, Q12_ONE};
+use crate::real_mind::backbone::{
+    isqrt_u64, softmax_ce_q12, GRID_CELLS, GRID_COLORS, GRID_SIDE, Q12_ONE, Q15_ONE,
+};
 use crate::real_mind::BlanketEnforcedResident;
 
 /// Maximum number of active compiled concepts retained in `KBank`.
@@ -666,11 +668,21 @@ impl KBank {
     }
 
     /// Idle micro-incubation step (`#281`): pick the highest-tension unresolved problem, run
-    /// PUCT-MCTS deliberation with `budget_rollouts`, and if solved 100%, compile the abstraction
+    /// PUCT-MCTS deliberation with `budget_rollouts` (100% Uniform priors when `policy == None`,
+    /// or `LearnedMctsPolicy` when `Some(pol)`), and if solved 100%, compile the abstraction
     /// into `KBank` and actively forget the raw working-memory tension trace!
     pub fn idle_micro_incubate(
         &mut self,
         mind: Option<&mut BlanketEnforcedResident>,
+        budget_rollouts: usize,
+    ) -> bool {
+        self.idle_micro_incubate_with_policy(mind, None, budget_rollouts)
+    }
+
+    pub fn idle_micro_incubate_with_policy(
+        &mut self,
+        mind: Option<&mut BlanketEnforcedResident>,
+        policy: Option<&LearnedMctsPolicy>,
         budget_rollouts: usize,
     ) -> bool {
         if self.tensions.is_empty() {
@@ -685,7 +697,14 @@ impl KBank {
             .unwrap();
         let demos = self.tensions[best_idx].demos.clone();
         self.tensions[best_idx].attempts += 1;
-        let out = deliberate_spatial_puct_mcts(&demos, self, mind, budget_rollouts, true);
+        let out = deliberate_spatial_puct_mcts_with_policy(
+            &demos,
+            self,
+            mind,
+            policy,
+            budget_rollouts,
+            true,
+        );
         if out.demo_score_q12 == Q12_ONE && !out.best_ops.is_empty() {
             let sig = demo_structural_signature(&demos);
             self.compile_concept(None, 0, out.best_ops.clone(), sig);
@@ -953,119 +972,274 @@ pub struct DeliberationOutcome {
     pub reused_kbank_concept_id: Option<u32>,
 }
 
-/// Build pure-integer action priors `P_q12(action | demos, KBank, optional AgentMindV2)` strictly
-/// from structural demonstration features + `KBank` similarity + optional `BlanketEnforcedResident`
-/// latent features (ZERO task-name labels, ZERO query peeking!).
+/// Number of primitive micro-ops in `GridMicroOp::PRIMITIVES`.
+pub const NUM_PRIMITIVE_OPS: usize = 22;
+
+/// Feature vector dimension for `LearnedMctsPolicy`:
+/// `16` residual demo structural features + `23` previous-op one-hots (`0=root, 1..=22=prim`)
+/// + `32` `AgentMindV2` 3.25M latent `h` features + `1` bias = `72`.
+pub const POLICY_FEAT_DIM: usize = 72;
+
+/// Strictly pure-integer neural-guided PUCT-MCTS policy head, initialized tabula rasa to ALL ZEROS
+/// (ZERO hand-coded op transition priors, ZERO task-name labels!) and trained solely via
+/// `softmax_ce_q12` gradient descent on solved training traces!
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LearnedMctsPolicy {
+    /// Pure-integer Q10 linear weights `[NUM_PRIMITIVE_OPS][POLICY_FEAT_DIM]`.
+    pub weights_q10: Vec<[i32; POLICY_FEAT_DIM]>,
+    pub trained_steps: u64,
+}
+
+impl Default for LearnedMctsPolicy {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LearnedMctsPolicy {
+    pub fn new() -> Self {
+        Self {
+            weights_q10: vec![[0i32; POLICY_FEAT_DIM]; NUM_PRIMITIVE_OPS],
+            trained_steps: 0,
+        }
+    }
+
+    /// Map a `GridMicroOp` to its fixed index `0..22` in `GridMicroOp::PRIMITIVES`.
+    pub fn primitive_index(op: GridMicroOp) -> Option<usize> {
+        GridMicroOp::PRIMITIVES.iter().position(|&p| p == op)
+    }
+
+    /// Extract the 72-D pure-integer policy feature vector strictly from `(residual_demos,
+    /// parent_ops, optional AgentMindV2 latent_h)` (ZERO task names, ZERO query peeking!).
+    fn extract_features(
+        demos: &[([u8; GRID_CELLS], [u8; GRID_CELLS])],
+        parent_ops: &[GridMicroOp],
+        neural_latent: &[i32; 32],
+    ) -> [i32; POLICY_FEAT_DIM] {
+        let mut feat = [0i32; POLICY_FEAT_DIM];
+        let sig = demo_structural_signature(demos);
+        for i in 0..16 {
+            feat[i] = (sig[i] as i32) >> 2; // Q10 scale in [-1024, +1024]
+        }
+        let prev_slot = match parent_ops.last().copied().and_then(Self::primitive_index) {
+            Some(idx) => 1 + idx,
+            None => 0,
+        };
+        feat[16 + prev_slot] = 1024;
+        for i in 0..32 {
+            feat[39 + i] = neural_latent[i].clamp(-1024, 1024);
+        }
+        feat[71] = 1024; // bias term
+        feat
+    }
+
+    fn extract_neural_latent(
+        demos: &[([u8; GRID_CELLS], [u8; GRID_CELLS])],
+        mind: Option<&mut BlanketEnforcedResident>,
+    ) -> [i32; 32] {
+        let mut neural = [0i32; 32];
+        if let Some(m) = mind {
+            m.begin_episode();
+            for &(inp, out) in demos.iter().take(2) {
+                let p_in =
+                    crate::real_mind::grounding_world::grid_to_sensory_packet(&inp, -256, false);
+                let p_out =
+                    crate::real_mind::grounding_world::grid_to_sensory_packet(&out, 256, false);
+                let _ = m.observe_tick(&p_in);
+                let (_, tr) = m.observe_tick(&p_out);
+                for (k, &h) in tr.latent_h.iter().take(32).enumerate() {
+                    neural[k] = (neural[k] + (h >> 4)).clamp(-1024, 1024);
+                }
+            }
+        }
+        neural
+    }
+
+    /// Compute pure-integer Q12 probabilities over all 22 primitive ops strictly from learned weights!
+    pub fn predict_primitive_probs_q12(
+        &self,
+        demos: &[([u8; GRID_CELLS], [u8; GRID_CELLS])],
+        parent_ops: &[GridMicroOp],
+        neural_latent: &[i32; 32],
+    ) -> [i32; NUM_PRIMITIVE_OPS] {
+        let feat = Self::extract_features(demos, parent_ops, neural_latent);
+        let mut logits = [0i32; NUM_PRIMITIVE_OPS];
+        for a in 0..NUM_PRIMITIVE_OPS {
+            let mut acc: i64 = 0;
+            for j in 0..POLICY_FEAT_DIM {
+                acc += (self.weights_q10[a][j] as i64) * (feat[j] as i64);
+            }
+            logits[a] = ((acc >> 8) as i32).clamp(-24576, 24576);
+        }
+        let mut grad_q15 = [0i32; NUM_PRIMITIVE_OPS];
+        let _ = softmax_ce_q12(&logits, 0, &mut grad_q15);
+        let mut probs = [0i32; NUM_PRIMITIVE_OPS];
+        for a in 0..NUM_PRIMITIVE_OPS {
+            let p_q15 = if a == 0 {
+                grad_q15[0] + Q15_ONE
+            } else {
+                grad_q15[a]
+            };
+            // Blend 75% learned softmax + 25% uniform exploration floor (AlphaZero PUCT
+            // prior smoothing so unseen compositional steps are never starved!).
+            let p_learned_q12 = p_q15 >> 3;
+            probs[a] = ((p_learned_q12 * 3 + 186) / 4).clamp(32, Q12_ONE);
+        }
+        probs
+    }
+
+    /// Perform pure-integer `softmax_ce_q12` SGD updates on ONE solved training episode
+    /// `(train_demos, solved_ops)` strictly from residual subgoal traces! Returns mean step loss (Q12).
+    pub fn train_on_solved_trace(
+        &mut self,
+        demos: &[([u8; GRID_CELLS], [u8; GRID_CELLS])],
+        solved_ops: &[GridMicroOp],
+        mut mind: Option<&mut BlanketEnforcedResident>,
+        lr_q10: i32,
+    ) -> i32 {
+        if demos.is_empty() || solved_ops.is_empty() {
+            return 0;
+        }
+        let mut total_loss: i64 = 0;
+        let mut steps = 0i64;
+        let mut prefix: Vec<GridMicroOp> = Vec::with_capacity(solved_ops.len());
+        for &target_op in solved_ops {
+            let Some(target_idx) = Self::primitive_index(target_op) else {
+                prefix.push(target_op);
+                continue;
+            };
+            let residual: Vec<([u8; GRID_CELLS], [u8; GRID_CELLS])> = if prefix.is_empty() {
+                demos.to_vec()
+            } else {
+                demos
+                    .iter()
+                    .map(|&(inp, tgt)| (apply_grid_program(&prefix, &inp), tgt))
+                    .collect()
+            };
+            let neural = Self::extract_neural_latent(&residual, mind.as_deref_mut());
+            let feat = Self::extract_features(&residual, &prefix, &neural);
+            let mut logits = [0i32; NUM_PRIMITIVE_OPS];
+            for a in 0..NUM_PRIMITIVE_OPS {
+                let mut acc: i64 = 0;
+                for j in 0..POLICY_FEAT_DIM {
+                    acc += (self.weights_q10[a][j] as i64) * (feat[j] as i64);
+                }
+                logits[a] = ((acc >> 8) as i32).clamp(-24576, 24576);
+            }
+            let mut grad_q15 = [0i32; NUM_PRIMITIVE_OPS];
+            let loss_q12 = softmax_ce_q12(&logits, target_idx, &mut grad_q15);
+            total_loss += loss_q12 as i64;
+            steps += 1;
+
+            for a in 0..NUM_PRIMITIVE_OPS {
+                let g = grad_q15[a] as i64;
+                if g == 0 {
+                    continue;
+                }
+                for j in 0..POLICY_FEAT_DIM {
+                    let f = feat[j] as i64;
+                    if f == 0 {
+                        continue;
+                    }
+                    let delta = (g * f * lr_q10 as i64) >> 25;
+                    self.weights_q10[a][j] =
+                        (self.weights_q10[a][j] - delta as i32).clamp(-16384, 16384);
+                }
+            }
+            self.trained_steps += 1;
+            prefix.push(target_op);
+        }
+        if steps > 0 {
+            (total_loss / steps) as i32
+        } else {
+            0
+        }
+    }
+}
+
+/// Build pure-integer action priors `P_q12(action | demos, KBank, optional LearnedMctsPolicy)`:
+/// - **ZERO hand-coded op-to-op transition priors**!
+/// - When `policy == None`: 100% **Uniform prior** across all 22 primitives (only compiled `KBank`
+///   macros use generic content-addressed cosine similarity `sig_similarity_q12`!).
+/// - When `policy == Some(pol)`: uses `pol.predict_primitive_probs_q12(...)` learned strictly from
+///   disjoint solved training episodes (using residual demo features + `AgentMindV2` 3.25M latent `h`)!
 fn compute_action_priors_q12(
     actions: &[MctsAction],
     demos: &[([u8; GRID_CELLS], [u8; GRID_CELLS])],
     kbank: &KBank,
     mind: Option<&mut BlanketEnforcedResident>,
-    depth: usize,
+    policy: Option<&LearnedMctsPolicy>,
     parent_ops: &[GridMicroOp],
+    policy_prev_ops: &[GridMicroOp],
 ) -> Vec<i32> {
     let sig = demo_structural_signature(demos);
-    // Extract a deterministic neural bias vector from `AgentMindV2`'s private `PureIntBackbone`
-    // (if supplied) strictly from the demonstration sensory packets!
-    let mut neural_hash_bias = [0i32; 32];
-    if let Some(m) = mind {
-        m.begin_episode();
-        for &(inp, out) in demos.iter().take(2) {
-            let p_in = crate::real_mind::grounding_world::grid_to_sensory_packet(&inp, -256, false);
-            let p_out = crate::real_mind::grounding_world::grid_to_sensory_packet(&out, 256, false);
-            let _ = m.observe_tick(&p_in);
-            let (_, tr) = m.observe_tick(&p_out);
-            for (k, &h) in tr.latent_h.iter().take(32).enumerate() {
-                neural_hash_bias[k] += h >> 6;
-            }
-        }
-    }
+    let learned_prim_probs = policy.map(|pol| {
+        let neural = LearnedMctsPolicy::extract_neural_latent(demos, mind);
+        pol.predict_primitive_probs_q12(demos, policy_prev_ops, &neural)
+    });
 
     let mut raw_scores = Vec::with_capacity(actions.len());
-    for (idx, act) in actions.iter().enumerate() {
-        let mut sc: i64 = 512; // uniform positive base prior
-        match act {
+    for act in actions {
+        let sc: i64 = match act {
             MctsAction::KBankMacro { concept_id, ops } => {
-                // Prevent repeating an identical KBank macro back-to-back!
+                // Prevent repeating an identical KBank macro back-to-back.
                 if !ops.is_empty() && parent_ops.ends_with(ops.as_slice()) {
-                    sc = 32;
+                    16
                 } else if let Some(c) = kbank.concepts.iter().find(|c| c.id == *concept_id) {
                     let sim = sig_similarity_q12(&sig, &c.demo_signature);
-                    // High prior when residual demo structural signature matches a compiled KBank concept!
-                    sc += (sim.max(0) as i64 * 3) + (c.reuse_count.min(8) as i64 * 128);
+                    // Generic content-addressed similarity to compiled KBank macro (zero op names!).
+                    (256 + (sim.max(0) as i64 * 2) + (c.reuse_count.min(8) as i64 * 96)).max(32)
+                } else {
+                    256
                 }
             }
             MctsAction::Primitive(op) => {
-                let prev = parent_ops.last().copied();
-                match *op {
-                    GridMicroOp::BorderReachMask => {
-                        if depth == 0 && sig[2] > 0 && sig[5] > 0 {
-                            sc += 1024;
-                        }
-                    }
-                    GridMicroOp::ComplementZeroTo(_) => {
-                        if prev == Some(GridMicroOp::BorderReachMask) {
-                            sc += 2560;
-                        }
-                    }
-                    GridMicroOp::ComponentCountScalar => {
-                        if depth == 0 && sig[4] > 0 {
-                            sc += 1280;
-                        }
-                    }
-                    GridMicroOp::ScalarClampMax(_) => {
-                        if prev == Some(GridMicroOp::ComponentCountScalar) {
-                            sc += 2560;
-                        }
-                    }
-                    GridMicroOp::RecolorNonZeroFromScalar(_)
-                    | GridMicroOp::RecolorNonZeroScaled(_) => {
-                        if prev == Some(GridMicroOp::ComponentCountScalar)
-                            || matches!(prev, Some(GridMicroOp::ScalarClampMax(_)))
-                        {
-                            sc += 2560;
-                        }
-                    }
-                    GridMicroOp::FlipH | GridMicroOp::FlipV | GridMicroOp::Rotate90 => {
-                        if sig[0] == 0 {
-                            sc += 1024;
-                        }
-                    }
-                    GridMicroOp::ShiftPalette(_) => {
-                        if sig[3] > 0 && sig[2] == 0 {
-                            sc += 1536;
-                        } else if sig[3] > 0 {
-                            sc += 512;
-                        }
-                    }
-                    _ => {}
+                if let Some(ref probs) = learned_prim_probs {
+                    let idx = LearnedMctsPolicy::primitive_index(*op).unwrap_or(0);
+                    probs[idx] as i64
+                } else {
+                    // Strictly UNIFORM prior across all 22 primitives (ZERO hand-coded rules!).
+                    186
                 }
-                let nb = neural_hash_bias[idx % 32].clamp(-64, 64) as i64;
-                sc = (sc + nb).max(64);
             }
-        }
+        };
         raw_scores.push(sc);
     }
 
     let sum_s: i64 = raw_scores.iter().sum::<i64>().max(1);
     raw_scores
         .into_iter()
-        .map(|s| ((s * Q12_ONE as i64) / sum_s).clamp(32, Q12_ONE as i64) as i32)
+        .map(|s| ((s * Q12_ONE as i64) / sum_s).clamp(16, Q12_ONE as i64) as i32)
         .collect()
 }
 
 /// Run bounded pure-integer multi-step latent PUCT-MCTS deliberation strictly against the given
-/// demonstration pairs `(demo_in, demo_out)`!
-///
-/// - When `budget_rollouts == 0`: returns empty `best_ops` (Reactive 0-deliberation control!).
-/// - When `use_kbank == true`: includes compiled `KBank` spatial concepts directly as 1-step
-///   macro-actions alongside the 22 generic primitives (speeding up reuse and enabling 3-step
-///   compositions in low budgets!).
-/// - NEVER accesses any held-out test/query output grid!
+/// demonstration pairs `(demo_in, demo_out)` using **100% Uniform primitive priors** (ZERO
+/// hand-coded transition rules!). For learned neural-guided search, call
+/// `deliberate_spatial_puct_mcts_with_policy`.
 pub fn deliberate_spatial_puct_mcts(
     demos: &[([u8; GRID_CELLS], [u8; GRID_CELLS])],
     kbank: &KBank,
+    mind: Option<&mut BlanketEnforcedResident>,
+    budget_rollouts: usize,
+    use_kbank: bool,
+) -> DeliberationOutcome {
+    deliberate_spatial_puct_mcts_with_policy(demos, kbank, mind, None, budget_rollouts, use_kbank)
+}
+
+/// Run bounded pure-integer multi-step latent PUCT-MCTS deliberation with either:
+/// - `policy == None`: **Uniform-Prior PUCT-MCTS** (zero hand-coded op-transition priors!), or
+/// - `policy == Some(pol)`: **Genuinely Learned Neural-Guided PUCT-MCTS** (`LearnedMctsPolicy`
+///   trained strictly on solved training episodes using residual demo features + `AgentMindV2` `h`)!
+///
+/// - When `budget_rollouts == 0`: returns empty `best_ops` (Reactive 0-deliberation control!).
+/// - When `use_kbank == true`: includes compiled `KBank` spatial concepts as 1-step macro-actions.
+/// - NEVER accesses any held-out test/query output grid!
+pub fn deliberate_spatial_puct_mcts_with_policy(
+    demos: &[([u8; GRID_CELLS], [u8; GRID_CELLS])],
+    kbank: &KBank,
     mut mind: Option<&mut BlanketEnforcedResident>,
+    policy: Option<&LearnedMctsPolicy>,
     budget_rollouts: usize,
     use_kbank: bool,
 ) -> DeliberationOutcome {
@@ -1095,7 +1269,8 @@ pub fn deliberate_spatial_puct_mcts(
     }
 
     let n_act = actions.len();
-    let root_priors = compute_action_priors_q12(&actions, demos, kbank, mind.as_deref_mut(), 0, &[]);
+    let root_priors =
+        compute_action_priors_q12(&actions, demos, kbank, mind.as_deref_mut(), policy, &[], &[]);
     let mut nodes: Vec<MctsNode> = vec![MctsNode {
         ops: Vec::new(),
         depth: 0,
@@ -1156,7 +1331,7 @@ pub fn deliberate_spatial_puct_mcts(
                 cur = ci;
                 path.push(cur);
             } else {
-                // 2. Expansion of selected edge with residual subgoal demo priors!
+                // 2. Expansion of selected edge with residual subgoal priors!
                 let mut child_ops = nodes[cur].ops.clone();
                 actions[best_a].append_ops(&mut child_ops);
                 let child_depth = nodes[cur].depth + 1;
@@ -1165,13 +1340,20 @@ pub fn deliberate_spatial_puct_mcts(
                         .iter()
                         .map(|&(inp, tgt)| (apply_grid_program(&child_ops, &inp), tgt))
                         .collect();
+                    // Completing a compiled KBankMacro finishes that sub-procedure, so the next
+                    // decision on the residual subgoal starts a fresh step (`policy_prev = &[]`).
+                    let policy_prev: &[GridMicroOp] = match actions[best_a] {
+                        MctsAction::KBankMacro { .. } => &[],
+                        MctsAction::Primitive(_) => &child_ops,
+                    };
                     compute_action_priors_q12(
                         &actions,
                         &residual_demos,
                         kbank,
-                        None,
-                        child_depth,
+                        mind.as_deref_mut(),
+                        policy,
                         &child_ops,
+                        policy_prev,
                     )
                 } else {
                     Vec::new()

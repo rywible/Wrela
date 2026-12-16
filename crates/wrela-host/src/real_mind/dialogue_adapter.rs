@@ -426,7 +426,7 @@ impl DialogueResident for RealMindDialogueResident {
             total_replayed += rep.episodes_replayed;
         }
         if !self.kbank.tensions.is_empty() {
-            let _ = self.kbank.idle_micro_incubate(Some(&mut self.mind), 64);
+            let _ = self.kbank.idle_micro_incubate(Some(&mut self.mind), 360);
         }
         self.sleep_cycles += 1;
         self.episodes_consolidated += total_replayed;
