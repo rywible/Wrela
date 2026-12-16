@@ -1545,19 +1545,33 @@ impl DialogueResident for VillageMindResident {
     }
 
     fn sleep_consolidate(&mut self, ticks: u32) -> SleepConsolidationReport {
+        const INTERACTIVE_CIRCADIAN_MAX_EPISODES: usize = 8;
         let _sleep_guard = self.gpu_in_sleep.as_ref().map(|flag| {
             flag.store(true, Ordering::Release);
             VillageSleepGuard(flag)
         });
         let mut report = self.inner.sleep_consolidate(ticks);
         if self.has_byte_latent() && !self.inner.mind.life_journal.episodes.is_empty() {
-            if let Ok(day_rep) = run_circadian_sleep_day(
-                &mut self.inner.mind,
-                ticks.clamp(1, 4) as usize,
-                384,
-                8,
-                1_400,
-            ) {
+            // Bound interactive `/api/sleep` circadian replay to top-8 salient journal episodes
+            // (1 epoch) per HTTP call so 256-episode `scale_medium`/`scale_large` WMIND03
+            // villages complete rapidly without HTTP timeout while preserving the full journal!
+            let all_episodes = std::mem::take(&mut self.inner.mind.life_journal.episodes);
+            let mut ranked_idx: Vec<usize> = (0..all_episodes.len()).collect();
+            ranked_idx.sort_by(|&a, &b| {
+                all_episodes[b]
+                    .salience_q12
+                    .cmp(&all_episodes[a].salience_q12)
+                    .then_with(|| all_episodes[b].recorded_tick.cmp(&all_episodes[a].recorded_tick))
+            });
+            self.inner.mind.life_journal.episodes = ranked_idx
+                .into_iter()
+                .take(INTERACTIVE_CIRCADIAN_MAX_EPISODES)
+                .map(|i| all_episodes[i].clone())
+                .collect();
+            let day_res = run_circadian_sleep_day(&mut self.inner.mind, 1, 384, 8, 1_400);
+            // Unconditionally restore the resident's full private journal before inspecting result!
+            self.inner.mind.life_journal.episodes = all_episodes;
+            if let Ok(day_rep) = day_res {
                 report.episodes_replayed = report
                     .episodes_replayed
                     .saturating_add(day_rep.journal_episodes_replayed);
