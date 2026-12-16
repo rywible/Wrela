@@ -1037,6 +1037,260 @@ impl BotanicalRayOracle {
                     hydration: hyd_u8,
                 });
             }
+        } else if cfg.species == BotanicalSpecies::Spruce {
+            // Organic Pacific Northwest mountain spruce / Douglas-fir architecture:
+            // sinuous tapering trunk with bare lower root flare & broken deadwood stubs,
+            // 11 non-uniformly spaced asymmetric whorl tiers with variable gaps, drooping
+            // primary boughs curving gently upward at sunlit tips, 3D lateral sub-boughs,
+            // and 204,800 layered needle-spray plumes (zero stacked horizontal plates!).
+            let trunk_segs = 12usize;
+            let trunk_y0 = -2780.0f64;
+            let trunk_y1 = 2660.0f64;
+            let lean_x = f64::from(cfg.light_grad_x).clamp(-512.0, 512.0) * 0.28;
+            let lean_z = f64::from(cfg.light_grad_z).clamp(-512.0, 512.0) * 0.28;
+            let trunk_pt = |t: f64| -> [i32; 3] {
+                let s = t.clamp(0.0, 1.0);
+                let sway_x = lean_x * s * s + (s * 4.7 + (cfg.seed as f64) * 0.11).sin() * 68.0 * s;
+                let sway_z = lean_z * s * s + (s * 3.9 - (cfg.seed as f64) * 0.07).cos() * 64.0 * s;
+                let y = trunk_y0 + (trunk_y1 - trunk_y0) * s;
+                [
+                    sway_x.round().clamp(-2700.0, 2700.0) as i32,
+                    y.round().clamp(-2820.0, 2720.0) as i32,
+                    sway_z.round().clamp(-2700.0, 2700.0) as i32,
+                ]
+            };
+            let mut prev_t = trunk_pt(0.0);
+            for k in 1..=trunk_segs {
+                let t0 = (k - 1) as f64 / (trunk_segs as f64);
+                let t1 = (k as f64) / (trunk_segs as f64);
+                let cur_t = trunk_pt(t1);
+                let r0 = (224.0 * (1.0 - 0.86 * t0).powf(1.15) + if k == 1 { 42.0 } else { 0.0 })
+                    .round()
+                    .clamp(18.0, 268.0) as i16;
+                let r1 = (224.0 * (1.0 - 0.86 * t1).powf(1.15))
+                    .round()
+                    .clamp(16.0, 240.0) as i16;
+                wood_segments.push(WoodSegment {
+                    p0: [prev_t[0] as i16, prev_t[1] as i16, prev_t[2] as i16],
+                    p1: [cur_t[0] as i16, cur_t[1] as i16, cur_t[2] as i16],
+                    r0,
+                    r1,
+                    bark_rgb: bark_base,
+                    order: 0,
+                });
+                prev_t = cur_t;
+            }
+
+            // 4 bare weathered deadwood lower stubs on the lower trunk (classic PNW conifer).
+            for st in 0..4usize {
+                let ts = 0.09 + (st as f64) * 0.036;
+                let base = trunk_pt(ts);
+                let az = (st as f64) * 1.97 + ((cfg.seed & 63) as f64) * 0.13;
+                let len = 340.0 + ((lcg_next(&mut rng) & 255) as f64);
+                let tip = [
+                    (base[0] as f64 + az.cos() * len).clamp(-2650.0, 2650.0) as i32,
+                    (base[1] as f64 - 110.0 - ((lcg_next(&mut rng) & 127) as f64)).clamp(-2750.0, 2650.0) as i32,
+                    (base[2] as f64 + az.sin() * len).clamp(-2650.0, 2650.0) as i32,
+                ];
+                wood_segments.push(WoodSegment {
+                    p0: [base[0] as i16, base[1] as i16, base[2] as i16],
+                    p1: [tip[0] as i16, tip[1] as i16, tip[2] as i16],
+                    r0: 42,
+                    r1: 14,
+                    bark_rgb: [
+                        bark_base[0].saturating_sub(10),
+                        bark_base[1].saturating_sub(10),
+                        bark_base[2].saturating_sub(8),
+                    ],
+                    order: 1,
+                });
+            }
+
+            struct SprucePlumeAnchor {
+                p0: [i32; 3],
+                p1: [i32; 3],
+                spread_q4: i32,
+                sun_exposure: i32,
+                droop_bias: i32,
+            }
+            let mut plume_anchors = Vec::with_capacity(240);
+
+            // 11 irregular non-uniform vertical whorl clusters (explicitly uneven spacing & gaps
+            // + per-bough height/azimuth/reach asymmetry so silhouette never forms stacked plates!).
+            let tier_heights: [f64; 11] = [
+                0.20, 0.27, 0.36, 0.43, 0.52, 0.60, 0.68, 0.75, 0.83, 0.90, 0.96,
+            ];
+            let mut global_bough_idx = 0usize;
+            for (ti, &base_t) in tier_heights.iter().enumerate() {
+                let n_boughs = match ti {
+                    0..=3 => 5usize,
+                    4..=7 => 4usize,
+                    _ => 3usize,
+                };
+                // Irregular conical envelope with wind-sculpted fullness in lower-mid crown.
+                let crown_frac = ((base_t - 0.18) / 0.80).clamp(0.0, 1.0);
+                let tier_reach = (2480.0 * (1.0 - crown_frac).powf(0.84) + 260.0).clamp(320.0, 2620.0);
+                for _bi in 0..n_boughs {
+                    global_bough_idx += 1;
+                    // Asymmetric vertical offset per bough breaks every flat horizontal layer!
+                    let y_jitter = (((lcg_next(&mut rng) & 255) as f64) / 255.0 - 0.5) * 0.068;
+                    let bt = (base_t + y_jitter).clamp(0.18, 0.97);
+                    let base = trunk_pt(bt);
+
+                    let az_jitter = (((lcg_next(&mut rng) & 255) as f64) / 255.0 - 0.5) * 0.52;
+                    let az = (global_bough_idx as f64) * 2.399963229728653
+                        + az_jitter
+                        + ((cfg.seed & 255) as f64) * 0.05;
+                    let ca = az.cos();
+                    let sa = az.sin();
+                    // Asymmetric windward/leeward limb length variation (0.72x .. 1.18x).
+                    let len_var = 0.72 + ((lcg_next(&mut rng) & 255) as f64 / 255.0) * 0.46;
+                    let reach = (tier_reach * len_var).clamp(260.0, 2720.0);
+
+                    // Lower & mid boughs droop gracefully mid-span then curve gently upward at tip;
+                    // upper spire boughs sweep diagonally upward into an organic feathered apex!
+                    let mid_sag = if crown_frac < 0.72 {
+                        -380.0 * (1.0 - crown_frac) - ((lcg_next(&mut rng) & 127) as f64)
+                    } else {
+                        160.0 + ((lcg_next(&mut rng) & 127) as f64)
+                    };
+                    let tip_lift = if crown_frac < 0.72 {
+                        mid_sag * 0.58 + 185.0 + ((lcg_next(&mut rng) & 95) as f64)
+                    } else {
+                        mid_sag + 220.0
+                    };
+                    let mid_p = [
+                        (base[0] as f64 + ca * reach * 0.54).clamp(-2760.0, 2760.0) as i32,
+                        (base[1] as f64 + mid_sag).clamp(-2720.0, 2680.0) as i32,
+                        (base[2] as f64 + sa * reach * 0.54).clamp(-2760.0, 2760.0) as i32,
+                    ];
+                    let tip_p = [
+                        (base[0] as f64 + ca * reach).clamp(-2780.0, 2780.0) as i32,
+                        (base[1] as f64 + tip_lift).clamp(-2720.0, 2740.0) as i32,
+                        (base[2] as f64 + sa * reach).clamp(-2780.0, 2780.0) as i32,
+                    ];
+                    let r_base = (52.0 * (1.0 - 0.65 * crown_frac) + 14.0).clamp(14.0, 68.0) as i16;
+                    let r_mid = (r_base as i32 * 3 / 5).max(10) as i16;
+                    let tone = ((lcg_next(&mut rng) & 23) as i32) - 12;
+                    let seg_rgb = [
+                        (i32::from(bark_base[0]) + tone).clamp(24, 195) as u8,
+                        (i32::from(bark_base[1]) + tone).clamp(20, 175) as u8,
+                        (i32::from(bark_base[2]) + tone).clamp(16, 155) as u8,
+                    ];
+                    wood_segments.push(WoodSegment {
+                        p0: [base[0] as i16, base[1] as i16, base[2] as i16],
+                        p1: [mid_p[0] as i16, mid_p[1] as i16, mid_p[2] as i16],
+                        r0: r_base,
+                        r1: r_mid,
+                        bark_rgb: seg_rgb,
+                        order: 1,
+                    });
+                    wood_segments.push(WoodSegment {
+                        p0: [mid_p[0] as i16, mid_p[1] as i16, mid_p[2] as i16],
+                        p1: [tip_p[0] as i16, tip_p[1] as i16, tip_p[2] as i16],
+                        r0: r_mid,
+                        r1: 8,
+                        bark_rgb: seg_rgb,
+                        order: 2,
+                    });
+                    let sun_exp = (145.0 + 85.0 * crown_frac) as i32;
+                    let sp_main = (260.0 + 180.0 * (1.0 - crown_frac)).clamp(160.0, 440.0) as i32;
+                    plume_anchors.push(SprucePlumeAnchor {
+                        p0: base,
+                        p1: mid_p,
+                        spread_q4: sp_main,
+                        sun_exposure: sun_exp - 18,
+                        droop_bias: -80,
+                    });
+                    plume_anchors.push(SprucePlumeAnchor {
+                        p0: mid_p,
+                        p1: tip_p,
+                        spread_q4: (sp_main * 85) / 100,
+                        sun_exposure: sun_exp + 14,
+                        droop_bias: -35,
+                    });
+
+                    // 2-3 asymmetric lateral hanging sub-boughs per primary bough for lush 3D volume.
+                    let n_sub = if crown_frac < 0.70 { 3usize } else { 2usize };
+                    for sb in 0..n_sub {
+                        let frac = 0.34 + (sb as f64) * 0.24;
+                        let anchor = [
+                            (base[0] as f64 + (tip_p[0] - base[0]) as f64 * frac) as i32,
+                            (base[1] as f64 + (tip_p[1] - base[1]) as f64 * frac) as i32,
+                            (base[2] as f64 + (tip_p[2] - base[2]) as f64 * frac) as i32,
+                        ];
+                        let side_sgn = if (sb & 1) == 0 { 1.0 } else { -1.0 };
+                        let sub_az = az + side_sgn * (0.62 + ((lcg_next(&mut rng) & 63) as f64) * 0.008);
+                        let sub_len = (reach * (0.44 - 0.08 * (sb as f64))).clamp(180.0, 1080.0);
+                        let sub_drop = -155.0 * (1.0 - crown_frac) + (((lcg_next(&mut rng) & 127) as f64) - 64.0);
+                        let sub_tip = [
+                            (anchor[0] as f64 + sub_az.cos() * sub_len).clamp(-2800.0, 2800.0) as i32,
+                            (anchor[1] as f64 + sub_drop).clamp(-2760.0, 2740.0) as i32,
+                            (anchor[2] as f64 + sub_az.sin() * sub_len).clamp(-2800.0, 2800.0) as i32,
+                        ];
+                        wood_segments.push(WoodSegment {
+                            p0: [anchor[0] as i16, anchor[1] as i16, anchor[2] as i16],
+                            p1: [sub_tip[0] as i16, sub_tip[1] as i16, sub_tip[2] as i16],
+                            r0: 14,
+                            r1: 7,
+                            bark_rgb: seg_rgb,
+                            order: 3,
+                        });
+                        plume_anchors.push(SprucePlumeAnchor {
+                            p0: anchor,
+                            p1: sub_tip,
+                            spread_q4: (sp_main * 78) / 100,
+                            sun_exposure: sun_exp + 6,
+                            droop_bias: -105,
+                        });
+                    }
+                }
+            }
+
+            // Populate 204,800 layered, organically oriented spruce needle-spray cards across all boughs!
+            let anchor_count = plume_anchors.len().max(1);
+            for idx in 0..cfg.target_leaf_count {
+                let pa = &plume_anchors[idx % anchor_count];
+                let t_q8 = (lcg_next(&mut rng) & 255) as i32;
+                let sp = pa.spread_q4;
+                let ox = (((lcg_next(&mut rng) & 511) as i32 - 256) * sp) >> 8;
+                let oy = ((((lcg_next(&mut rng) & 511) as i32 - 256) * (sp * 3 / 4)) >> 8) + pa.droop_bias;
+                let oz = (((lcg_next(&mut rng) & 511) as i32 - 256) * sp) >> 8;
+                let cx = (pa.p0[0] + (((pa.p1[0] - pa.p0[0]) * t_q8) >> 8) + ox).clamp(-2960, 2960);
+                let cy = (pa.p0[1] + (((pa.p1[1] - pa.p0[1]) * t_q8) >> 8) + oy).clamp(-2960, 2960);
+                let cz = (pa.p0[2] + (((pa.p1[2] - pa.p0[2]) * t_q8) >> 8) + oz).clamp(-2960, 2960);
+
+                // Smooth outward + slightly skyward spray normals (natural volumetric bough shading!).
+                let nx_raw = i64::from(cx / 3) + i64::from(((lcg_next(&mut rng) & 255) as i32) - 128) * 3;
+                let ny_raw = i64::from(cy / 4 + 340) + i64::from(((lcg_next(&mut rng) & 255) as i32) - 128) * 2;
+                let nz_raw = i64::from(cz / 3) + i64::from(((lcg_next(&mut rng) & 255) as i32) - 128) * 3;
+                let normal = normalize_q7([nx_raw, ny_raw, nz_raw]);
+                let up_ref = if normal[1].abs() < 110 {
+                    [0i64, 127, 0]
+                } else {
+                    [127i64, 0, 0]
+                };
+                let tangent = normalize_q7(cross_i64(
+                    up_ref,
+                    [i64::from(normal[0]), i64::from(normal[1]), i64::from(normal[2])],
+                ));
+
+                // Rich overlapping spruce needle-spray clusters (thick lush boughs, zero comb gaps!).
+                let half_len = (34 + (lcg_next(&mut rng) & 15) as u8).min(52);
+                let half_wid = (14 + (lcg_next(&mut rng) & 7) as u8).min(24);
+                let ch_var = ((lcg_next(&mut rng) & 47) as i32) - 24;
+                let chlorophyll = (pa.sun_exposure + (cy >> 6) + ch_var).clamp(88, 248) as u8;
+                let hyd_u8 = (204 + (ch_var >> 1)).clamp(128, 248) as u8;
+                leaves.push(LeafCard {
+                    center: [cx as i16, cy as i16, cz as i16],
+                    normal,
+                    tangent,
+                    half_len,
+                    half_wid,
+                    chlorophyll,
+                    hydration: hyd_u8,
+                });
+            }
         } else {
         // Map Palubicki skeleton coordinates cleanly into [-2600, +2600] Q4 integer space.
         let mut lo = [i32::MAX; 3];
@@ -1334,6 +1588,8 @@ impl BotanicalRayOracle {
         hasher.update(b"botanical-oracle-200k-v1");
         if cfg.species == BotanicalSpecies::Fern {
             hasher.update(b":fern-rosette");
+        } else if cfg.species == BotanicalSpecies::Spruce {
+            hasher.update(b":pnw-spruce-v2");
         }
         hasher.update(cfg.seed.to_le_bytes());
         hasher.update((leaves.len() as u64).to_le_bytes());
@@ -1859,6 +2115,42 @@ mod tests {
             let u = botany_law::WatershedCrownDna::unpack(w);
             assert_eq!((u.photo_x, u.photo_z), (px, pz));
         }
+    }
+
+    #[test]
+    fn spruce_200k_organic_boughs_avoid_stacked_plates_and_conserve_biology() {
+        let mut spruce = BotanicalRayOracle::build(BotanicalConfig::spruce_200k(4203), None).unwrap();
+        assert!(spruce.leaf_count() >= 200_000);
+        assert!(spruce.wood_segment_count() >= 180);
+        assert_eq!(spruce.skeleton.pipe_violations, 0);
+        assert_eq!(spruce.skeleton.water_residual, 0);
+        assert_eq!(spruce.skeleton.carbon_residual, 0);
+        // Verify rich organic bough coverage across both left/right crown & lower bare bark.
+        let mut foliage_hits = 0usize;
+        let mut bark_hits = 0usize;
+        let mut left_hits = 0usize;
+        let mut right_hits = 0usize;
+        for v in 2..28 {
+            for u in 4..28 {
+                let s = spruce.sample([u, v, 15, 15, 22, 22]).unwrap();
+                assert!(s[7] < 255);
+                if s[3] > 0 {
+                    if s[7] >= 64 {
+                        foliage_hits += 1;
+                        if u < 15 {
+                            left_hits += 1;
+                        } else {
+                            right_hits += 1;
+                        }
+                    } else if s[7] >= 1 {
+                        bark_hits += 1;
+                    }
+                }
+            }
+        }
+        assert!(foliage_hits >= 100, "expected lush irregular Pacific NW spruce canopy hits, got {foliage_hits}");
+        assert!(bark_hits >= 2, "expected visible lower trunk / deadwood bark hits, got {bark_hits}");
+        assert!(left_hits >= 30 && right_hits >= 30, "expected full 3D crown spread (L={left_hits}, R={right_hits})");
     }
 
     #[test]

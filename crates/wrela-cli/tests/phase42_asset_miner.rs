@@ -796,10 +796,11 @@ fn distill_checked_holo_spruce() -> (
         base.leaf_count(),
         4203,
     );
-    cfg.als_train_count = 16_384;
-    cfg.als_sweeps = 14;
-    cfg.als_restarts = 2;
-    cfg.ste_val_count = 256;
+    cfg.als_train_count = 24_576;
+    cfg.als_sweeps = 16;
+    cfg.als_restarts = 3;
+    cfg.als_focus_active_box = true;
+    cfg.ste_val_count = 384;
     cfg.ste_steps = 32;
     let asset = distill_optical_mera(
         &mut l0,
@@ -878,11 +879,12 @@ fn distill_checked_holo_cobble() -> (
         mesh.triangle_count(),
         4205,
     );
-    cfg.als_train_count = 16_384;
-    cfg.als_sweeps = 14;
-    cfg.als_ridge = 2.2e-2;
+    cfg.als_train_count = 24_576;
+    cfg.als_sweeps = 16;
+    cfg.als_ridge = 2.0e-2;
     cfg.als_restarts = 3;
-    cfg.ste_val_count = 256;
+    cfg.als_focus_active_box = true;
+    cfg.ste_val_count = 384;
     cfg.ste_steps = 32;
     let asset = distill_optical_mera(
         &mut l0,
@@ -972,9 +974,9 @@ fn checked_holo_alder_spruce_boulder_wrela_assets_compile_and_match_zero_lsb() {
     for (filename, exp, asset, min_unseen_psnr_db, min_hit_only_psnr_db, min_tt_only_rate) in [
         ("holo_boulder.Wrela", &boulder_exp, &boulder_asset, 25.0f64, 21.0f64, 0.35f64),
         ("holo_alder.Wrela", &alder_exp, &alder_asset, 27.0f64, 16.5f64, 0.70f64),
-        ("holo_spruce.Wrela", &spruce_exp, &spruce_asset, 27.0f64, 17.5f64, 0.75f64),
+        ("holo_spruce.Wrela", &spruce_exp, &spruce_asset, 24.5f64, 22.0f64, 0.33f64),
         ("holo_fern.Wrela", &fern_exp, &fern_asset, 24.5f64, 17.5f64, 0.50f64),
-        ("holo_cobble.Wrela", &cobble_exp, &cobble_asset, 19.0f64, 14.0f64, 0.40f64),
+        ("holo_cobble.Wrela", &cobble_exp, &cobble_asset, 24.0f64, 20.0f64, 0.40f64),
     ] {
         let on_disk = std::fs::read_to_string(mats.join(filename))
             .unwrap_or_else(|e| panic!("missing checked asset {filename}: {e}"));
