@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
-use std::io::Write;
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 /// Sealed held-out evaluation wing index (§3.6 & E4).
@@ -1120,23 +1120,36 @@ const SHA256_K: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
-/// Pure-integer FIPS 180-4 SHA-256 digest (zero floats, zero external crate deps).
-pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-    ];
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity(((data.len() + 9 + 63) / 64) * 64);
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    while (padded.len() % 64) != 56 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
+/// Streaming pure-integer FIPS 180-4 SHA-256 hasher (zero floats, O(1) RAM).
+#[derive(Clone, Debug)]
+pub struct Sha256Hasher {
+    h: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bytes: u64,
+}
 
-    let mut w = [0u32; 64];
-    for chunk in padded.chunks_exact(64) {
+impl Default for Sha256Hasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha256Hasher {
+    pub fn new() -> Self {
+        Self {
+            h: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    fn compress_block(h: &mut [u32; 8], chunk: &[u8]) {
+        let mut w = [0u32; 64];
         for (i, word) in w.iter_mut().take(16).enumerate() {
             let off = i * 4;
             *word = u32::from_be_bytes([chunk[off], chunk[off + 1], chunk[off + 2], chunk[off + 3]]);
@@ -1149,7 +1162,7 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
                 .wrapping_add(w[i - 7])
                 .wrapping_add(s1);
         }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
         for i in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
@@ -1181,11 +1194,84 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
         h[7] = h[7].wrapping_add(hh);
     }
 
-    let mut out = [0u8; 32];
-    for (i, word) in h.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                Self::compress_block(&mut self.h, &self.buf);
+                self.buf_len = 0;
+            }
+        }
+        for chunk in data.chunks_exact(64) {
+            Self::compress_block(&mut self.h, chunk);
+        }
+        let rem = data.chunks_exact(64).remainder();
+        if !rem.is_empty() {
+            self.buf[..rem.len()].copy_from_slice(rem);
+            self.buf_len = rem.len();
+        }
     }
-    out
+
+    pub fn finalize_bytes(mut self) -> [u8; 32] {
+        let bit_len = self.total_bytes.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            for b in &mut self.buf[self.buf_len..64] {
+                *b = 0;
+            }
+            Self::compress_block(&mut self.h, &self.buf);
+            self.buf_len = 0;
+        }
+        for b in &mut self.buf[self.buf_len..56] {
+            *b = 0;
+        }
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        Self::compress_block(&mut self.h, &self.buf);
+
+        let mut out = [0u8; 32];
+        for (i, word) in self.h.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    pub fn finalize_hex(self) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let digest = self.finalize_bytes();
+        let mut s = String::with_capacity(64);
+        for b in digest {
+            s.push(HEX[(b >> 4) as usize] as char);
+            s.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        s
+    }
+}
+
+/// Pure-integer FIPS 180-4 SHA-256 digest (zero floats, zero external crate deps).
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    let mut h = Sha256Hasher::new();
+    h.update(data);
+    h.finalize_bytes()
+}
+
+/// Streaming SHA-256 hex digest of a file on disk (`O(1)` RAM).
+pub fn sha256_file_hex(path: &Path) -> Result<String, GutenbergError> {
+    let mut reader = BufReader::with_capacity(256 * 1024, fs::File::open(path)?);
+    let mut hasher = Sha256Hasher::new();
+    let mut chunk = vec![0u8; 256 * 1024];
+    loop {
+        let n = reader.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&chunk[..n]);
+    }
+    Ok(hasher.finalize_hex())
 }
 
 /// Lowercase 64-character hex SHA-256 string.
@@ -2313,7 +2399,7 @@ pub struct StagedCorpusExportReport {
 
 /// Export strictly-open (`zone != 15`) staged UTF-8 training streams (`stage1_primers.txt`,
 /// `stage2_knowledge.txt`, `stage3_classics.txt`, `all_open_corpus.txt`) directly through a
-/// Zone-15-sealed `LibraryPager` so sealed evaluation text can never leak into training streams.
+/// Zone-15-sealed `LibraryPager` using bounded-RAM streaming I/O (`< 2 MB` RAM even for 500+ MB corpora).
 pub fn export_staged_open_corpus_streams<B: SlabStorageBackend>(
     catalog: &GutenbergCatalog,
     manifest: &CurriculumManifest,
@@ -2330,9 +2416,20 @@ pub fn export_staged_open_corpus_streams<B: SlabStorageBackend>(
         },
     )?;
 
-    let mut s1 = String::new();
-    let mut s2 = String::new();
-    let mut s3 = String::new();
+    let s1_path = stages_dir.join("stage1_primers.txt");
+    let s2_path = stages_dir.join("stage2_knowledge.txt");
+    let s3_path = stages_dir.join("stage3_classics.txt");
+    let all_path = stages_dir.join("all_open_corpus.txt");
+
+    let mut w1 = BufWriter::with_capacity(256 * 1024, fs::File::create(&s1_path)?);
+    let mut w2 = BufWriter::with_capacity(256 * 1024, fs::File::create(&s2_path)?);
+    let mut w3 = BufWriter::with_capacity(256 * 1024, fs::File::create(&s3_path)?);
+    let mut h1 = Sha256Hasher::new();
+    let mut h2 = Sha256Hasher::new();
+    let mut h3 = Sha256Hasher::new();
+    let mut b1 = 0usize;
+    let mut b2 = 0usize;
+    let mut b3 = 0usize;
     let mut c1 = 0usize;
     let mut c2 = 0usize;
     let mut c3 = 0usize;
@@ -2342,53 +2439,683 @@ pub fn export_staged_open_corpus_streams<B: SlabStorageBackend>(
         {
             continue;
         }
-        let target = match entry.stage {
+        let (writer, hasher, bytes_acc) = match entry.stage {
             CurriculumStage::Stage1PrimersLexicon => {
                 c1 += 1;
-                &mut s1
+                (&mut w1, &mut h1, &mut b1)
             }
             CurriculumStage::Stage2SimpleWikiOpenTextbooks => {
                 c2 += 1;
-                &mut s2
+                (&mut w2, &mut h2, &mut b2)
             }
             CurriculumStage::Stage3FullKnowledgeClassics => {
                 c3 += 1;
-                &mut s3
+                (&mut w3, &mut h3, &mut b3)
             }
             CurriculumStage::SealedEvalZone15 => continue,
         };
-        target.push_str(&format!("=== {} [{}] ===\n", entry.title, entry.license.spdx_id()));
+        let hdr = format!("=== {} [{}] ===\n", entry.title, entry.license.spdx_id());
+        writer.write_all(hdr.as_bytes())?;
+        hasher.update(hdr.as_bytes());
+        *bytes_acc += hdr.len();
         for p in 0..entry.page_count {
             let page = pager.read_page(entry.volume_id, p, store)?;
-            target.push_str(&page);
-            target.push_str("\n\n");
+            writer.write_all(page.as_bytes())?;
+            writer.write_all(b"\n\n")?;
+            hasher.update(page.as_bytes());
+            hasher.update(b"\n\n");
+            *bytes_acc += page.len() + 2;
         }
         pager.close_volume(entry.volume_id);
     }
 
-    let mut all_open = String::with_capacity(s1.len() + s2.len() + s3.len());
-    all_open.push_str(&s1);
-    all_open.push_str(&s2);
-    all_open.push_str(&s3);
+    w1.flush()?;
+    w2.flush()?;
+    w3.flush()?;
+    drop(w1);
+    drop(w2);
+    drop(w3);
 
-    fs::write(stages_dir.join("stage1_primers.txt"), s1.as_bytes())?;
-    fs::write(stages_dir.join("stage2_knowledge.txt"), s2.as_bytes())?;
-    fs::write(stages_dir.join("stage3_classics.txt"), s3.as_bytes())?;
-    fs::write(stages_dir.join("all_open_corpus.txt"), all_open.as_bytes())?;
+    // Stream-concatenate stage1 + stage2 + stage3 into all_open_corpus.txt (`O(1)` RAM).
+    let mut wall = BufWriter::with_capacity(256 * 1024, fs::File::create(&all_path)?);
+    let mut hall = Sha256Hasher::new();
+    let mut total_bytes = 0usize;
+    let mut copy_buf = vec![0u8; 256 * 1024];
+    for p in [&s1_path, &s2_path, &s3_path] {
+        let mut r = BufReader::with_capacity(256 * 1024, fs::File::open(p)?);
+        loop {
+            let n = r.read(&mut copy_buf)?;
+            if n == 0 {
+                break;
+            }
+            wall.write_all(&copy_buf[..n])?;
+            hall.update(&copy_buf[..n]);
+            total_bytes += n;
+        }
+    }
+    wall.flush()?;
 
     Ok(StagedCorpusExportReport {
         stage1_volumes: c1,
         stage2_volumes: c2,
         stage3_volumes: c3,
-        stage1_bytes: s1.len(),
-        stage2_bytes: s2.len(),
-        stage3_bytes: s3.len(),
-        total_open_bytes: all_open.len(),
-        stage1_sha256: sha256_hex(s1.as_bytes()),
-        stage2_sha256: sha256_hex(s2.as_bytes()),
-        stage3_sha256: sha256_hex(s3.as_bytes()),
-        all_open_sha256: sha256_hex(all_open.as_bytes()),
+        stage1_bytes: b1,
+        stage2_bytes: b2,
+        stage3_bytes: b3,
+        total_open_bytes: total_bytes,
+        stage1_sha256: h1.finalize_hex(),
+        stage2_sha256: h2.finalize_hex(),
+        stage3_sha256: h3.finalize_hex(),
+        all_open_sha256: hall.finalize_hex(),
     })
+}
+
+// ============================================================================
+// 8. Pure-Rust MediaWiki Wikitext Cleaner, High-Signal Prose Filter &
+//    Programmatically Verified Zero-24-Byte-N-Gram Held-Out Validation Split
+// ============================================================================
+
+/// Strip MediaWiki markup (`{{...}}` templates/infoboxes, `{|...|}` tables, `<ref>...</ref>`,
+/// `<math>...</math>`, `<!--...-->`, `[[File:...]]`/`[[Category:...]]`, HTML tags, wikilink brackets,
+/// bold/italic ticks, and trailing boilerplate sections) into clean readable modern English prose.
+pub fn clean_wikitext_to_prose(wikitext: &str) -> String {
+    let trimmed_start = wikitext.trim_start();
+    if trimmed_start.starts_with("#REDIRECT") || trimmed_start.starts_with("#redirect") {
+        return String::new();
+    }
+
+    // Pass 1: Strip comments, <ref>...</ref>, <math>...</math>, <gallery>...</gallery>, <timeline>...</timeline>,
+    //         nested {{...}} templates, nested {|...|} tables, and decode basic HTML entities.
+    let bytes = wikitext.as_bytes();
+    let len = bytes.len();
+    let mut stage1 = String::with_capacity(len / 2);
+    let mut i = 0usize;
+    let mut brace_depth = 0usize;
+    let mut table_depth = 0usize;
+
+    while i < len {
+        // HTML comment <!-- ... -->
+        if i + 4 <= len && &bytes[i..i + 4] == b"<!--" {
+            if let Some(rel) = wikitext[i + 4..].find("-->") {
+                i += 4 + rel + 3;
+                continue;
+            } else {
+                break;
+            }
+        }
+        // Nested templates {{ ... }}
+        if i + 2 <= len && bytes[i] == b'{' && bytes[i + 1] == b'{' {
+            brace_depth += 1;
+            i += 2;
+            continue;
+        }
+        if brace_depth > 0 {
+            if i + 2 <= len && bytes[i] == b'}' && bytes[i + 1] == b'}' {
+                brace_depth -= 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        // Nested wiki tables {| ... |}
+        if i + 2 <= len && bytes[i] == b'{' && bytes[i + 1] == b'|' {
+            table_depth += 1;
+            i += 2;
+            continue;
+        }
+        if table_depth > 0 {
+            if i + 2 <= len && bytes[i] == b'|' && bytes[i + 1] == b'}' {
+                table_depth -= 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        // XML/HTML tags (<ref>...</ref>, <math>...</math>, <gallery>...</gallery>, <nowiki>, <span>, etc.)
+        if bytes[i] == b'<' {
+            let rest = &wikitext[i..];
+            let lower_prefix: String = rest.chars().take(16).map(|c| c.to_ascii_lowercase()).collect();
+            let mut skipped_block = false;
+            for tag in [
+                "ref",
+                "math",
+                "gallery",
+                "timeline",
+                "score",
+                "syntaxhighlight",
+                "source",
+                "code",
+                "table",
+                "style",
+            ] {
+                if lower_prefix.len() > tag.len() && lower_prefix[1..].starts_with(tag) {
+                    // Handle self-closing `<ref name="..."/>` cleanly
+                    if let Some(gt) = rest.find('>') {
+                        if gt > 0 && rest.as_bytes()[gt - 1] == b'/' {
+                            i += gt + 1;
+                            skipped_block = true;
+                            break;
+                        }
+                    }
+                    // Case-insensitive search for closing tag (UTF-8 char-boundary safe!)
+                    let mut cap = rest.len().min(16384);
+                    while cap > 0 && !rest.is_char_boundary(cap) {
+                        cap -= 1;
+                    }
+                    let rest_lower = rest[..cap].to_ascii_lowercase();
+                    let close_tag = format!("</{tag}>");
+                    if let Some(close_pos) = rest_lower.find(&close_tag) {
+                        i += close_pos + close_tag.len();
+                    } else if let Some(gt) = rest.find('>') {
+                        i += gt + 1;
+                    } else {
+                        i += 1;
+                    }
+                    skipped_block = true;
+                    break;
+                }
+            }
+            if skipped_block {
+                continue;
+            }
+            if let Some(gt) = rest.find('>') {
+                if gt < 120 {
+                    i += gt + 1;
+                    stage1.push(' ');
+                    continue;
+                }
+            }
+        }
+        // Wikilinks [[...]] -> keep visible label, drop File:/Image:/Category:/Special:/Media:
+        if i + 2 <= len && bytes[i] == b'[' && bytes[i + 1] == b'[' {
+            let mut depth = 1usize;
+            let mut j = i + 2;
+            while j + 1 < len && depth > 0 {
+                if bytes[j] == b'[' && bytes[j + 1] == b'[' {
+                    depth += 1;
+                    j += 2;
+                } else if bytes[j] == b']' && bytes[j + 1] == b']' {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+            }
+            if depth == 0 {
+                let inner = &wikitext[i + 2..j];
+                let inner_low = inner.trim_start().to_ascii_lowercase();
+                let drop_link = inner_low.starts_with("file:")
+                    || inner_low.starts_with("image:")
+                    || inner_low.starts_with("category:")
+                    || inner_low.starts_with("media:")
+                    || inner_low.starts_with("wikipedia:")
+                    || inner_low.starts_with("wikibooks:")
+                    || inner_low.starts_with("special:")
+                    || (inner.len() >= 3
+                        && inner.as_bytes()[2] == b':'
+                        && inner.as_bytes()[0].is_ascii_lowercase()
+                        && inner.as_bytes()[1].is_ascii_lowercase());
+                if !drop_link {
+                    let display = inner.rsplit('|').next().unwrap_or(inner).trim();
+                    stage1.push_str(display);
+                }
+                i = j + 2;
+                continue;
+            }
+        }
+        // External links [http://... label] -> keep label if present
+        if bytes[i] == b'['
+            && (wikitext[i..].starts_with("[http://") || wikitext[i..].starts_with("[https://"))
+        {
+            if let Some(end_rel) = wikitext[i..].find(']') {
+                if end_rel < 512 {
+                    let inner = &wikitext[i + 1..i + end_rel];
+                    if let Some(sp) = inner.find(' ') {
+                        stage1.push_str(inner[sp + 1..].trim());
+                    }
+                    i += end_rel + 1;
+                    continue;
+                }
+            }
+        }
+        // Strip bold/italic apostrophe runs ''' / ''
+        if i + 2 <= len && bytes[i] == b'\'' && bytes[i + 1] == b'\'' {
+            while i < len && bytes[i] == b'\'' {
+                i += 1;
+            }
+            continue;
+        }
+        let ch = wikitext[i..].chars().next().unwrap_or(' ');
+        stage1.push(ch);
+        i += ch.len_utf8();
+    }
+
+    // Decode common HTML entities cleanly
+    let stage1 = stage1
+        .replace("&nbsp;", " ")
+        .replace("&ndash;", "-")
+        .replace("&mdash;", " - ")
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'");
+
+    // Pass 2: Line-level prose filter: stop at References/External links/See also/Notes/Bibliography,
+    // drop bullet lists, table remnants, magic words, and short stub lines.
+    let mut paragraphs = Vec::new();
+    let mut cur_para = String::new();
+    for raw_line in stage1.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            if !cur_para.is_empty() {
+                paragraphs.push(std::mem::take(&mut cur_para));
+            }
+            continue;
+        }
+        if line.starts_with("==") && line.ends_with("==") {
+            if !cur_para.is_empty() {
+                paragraphs.push(std::mem::take(&mut cur_para));
+            }
+            let heading_low = line.trim_matches('=').trim().to_ascii_lowercase();
+            if heading_low == "references"
+                || heading_low == "external links"
+                || heading_low == "see also"
+                || heading_low == "further reading"
+                || heading_low == "notes"
+                || heading_low == "notes and references"
+                || heading_low == "bibliography"
+                || heading_low == "sources"
+                || heading_low == "related pages"
+                || heading_low == "other websites"
+                || heading_low == "footnotes"
+                || heading_low == "citations"
+                || heading_low == "gallery"
+            {
+                break;
+            }
+            let heading = line.trim_matches('=').trim();
+            if !heading.is_empty() && heading.len() <= 80 {
+                paragraphs.push(format!("{heading}:"));
+            }
+            continue;
+        }
+        // Drop bullet/list/table/directive/indented code lines
+        if line.starts_with('*')
+            || line.starts_with('#')
+            || line.starts_with('|')
+            || line.starts_with('!')
+            || line.starts_with(':')
+            || line.starts_with(';')
+            || line.starts_with("__")
+            || line.contains("http://")
+            || line.contains("https://")
+            || line.contains("thumb|")
+            || line.contains("px|")
+        {
+            continue;
+        }
+        let cleaned_line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if cleaned_line.len() < 40 {
+            continue;
+        }
+        // Keep only prose lines with high alphabetic content (>= 65% ASCII letters/spaces)
+        let alpha_space = cleaned_line
+            .bytes()
+            .filter(|b| b.is_ascii_alphabetic() || *b == b' ')
+            .count();
+        if alpha_space * 100 < cleaned_line.len() * 68 {
+            continue;
+        }
+        if !cur_para.is_empty() {
+            cur_para.push(' ');
+        }
+        cur_para.push_str(&cleaned_line);
+    }
+    if !cur_para.is_empty() {
+        paragraphs.push(cur_para);
+    }
+
+    // Keep paragraphs that are genuine sentences/prose (filter orphan headings if no prose follows)
+    let mut final_paras = Vec::new();
+    for p in paragraphs {
+        if p.ends_with(':') {
+            final_paras.push(p);
+        } else if p.len() >= 60 && (p.contains('.') || p.contains('?') || p.contains('!')) {
+            final_paras.push(p);
+        }
+    }
+    // Trim trailing orphan heading
+    while final_paras.last().is_some_and(|p| p.ends_with(':')) {
+        final_paras.pop();
+    }
+    final_paras.join("\n\n")
+}
+
+/// High-signal modern/classic prose quality gate: rejects stubs (`< min_bytes`), list dumps,
+/// OCR garbage, excessive markup/symbols, and non-prose tables.
+pub fn is_high_signal_prose(text: &str, min_bytes: usize) -> bool {
+    if text.len() < min_bytes {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let alpha_space = bytes
+        .iter()
+        .filter(|b| b.is_ascii_alphabetic() || matches!(**b, b' ' | b'\n'))
+        .count();
+    if alpha_space * 100 < bytes.len() * 75 {
+        return false;
+    }
+    let sentences = bytes.iter().filter(|b| matches!(**b, b'.' | b'?' | b'!')).count();
+    if sentences < (min_bytes / 280).max(2) {
+        return false;
+    }
+    let bad_markup = bytes.iter().filter(|b| matches!(**b, b'{' | b'}' | b'|' | b'<' | b'>')).count();
+    if bad_markup * 200 > bytes.len() {
+        return false;
+    }
+    true
+}
+
+/// Receipt proving strict zero n-gram byte overlap between a held-out validation shard
+/// and all open shelf streams (`Zones 0..=14`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZeroOverlapReceipt {
+    pub ngram_bytes: usize,
+    pub candidate_paragraphs: usize,
+    pub kept_paragraphs: usize,
+    pub dropped_colliding_paragraphs: usize,
+    pub heldout_bytes: usize,
+    pub heldout_windows_checked: usize,
+    pub open_bytes_scanned: usize,
+    pub intersecting_ngrams: usize,
+    pub heldout_sha256: String,
+}
+
+const ROLL_BASE: u64 = 1315423911;
+
+#[inline]
+fn rolling_pow(base: u64, n: usize) -> u64 {
+    let mut acc = 1u64;
+    for _ in 0..n {
+        acc = acc.wrapping_mul(base);
+    }
+    acc
+}
+
+/// Programmatically filter candidate held-out modern English paragraphs so that ZERO `ngram_bytes`
+/// (e.g., 24-byte) sliding windows appear anywhere in `open_corpus_path`, write the clean shard
+/// to `out_val_path`, and perform an independent streaming verification pass asserting
+/// `intersecting_ngrams == 0` (`O(|heldout|)` RAM, `O(1)` streaming over `open_corpus_path`).
+pub fn filter_and_verify_zero_ngram_overlap(
+    candidate_paragraphs: &[String],
+    open_corpus_path: &Path,
+    out_val_path: &Path,
+    ngram_bytes: usize,
+) -> Result<ZeroOverlapReceipt, GutenbergError> {
+    if ngram_bytes < 8 {
+        return Err(GutenbergError::CorruptPayload("ngram_bytes must be >= 8"));
+    }
+
+    // 1. Index every `ngram_bytes` window of every candidate paragraph (`O(|heldout|)` RAM).
+    let mut para_bytes: Vec<&[u8]> = Vec::with_capacity(candidate_paragraphs.len());
+    let mut window_index: HashMap<u64, Vec<(usize, usize)>> = HashMap::new();
+    let pow_n = rolling_pow(ROLL_BASE, ngram_bytes);
+
+    for (p_idx, para) in candidate_paragraphs.iter().enumerate() {
+        let pb = para.as_bytes();
+        para_bytes.push(pb);
+        if pb.len() < ngram_bytes {
+            continue;
+        }
+        let mut h = 0u64;
+        for &b in &pb[..ngram_bytes] {
+            h = h.wrapping_mul(ROLL_BASE).wrapping_add(u64::from(b) + 1);
+        }
+        window_index.entry(h).or_default().push((p_idx, 0));
+        for pos in 1..=(pb.len() - ngram_bytes) {
+            let out_b = u64::from(pb[pos - 1]) + 1;
+            let in_b = u64::from(pb[pos + ngram_bytes - 1]) + 1;
+            h = h
+                .wrapping_mul(ROLL_BASE)
+                .wrapping_sub(out_b.wrapping_mul(pow_n))
+                .wrapping_add(in_b);
+            window_index.entry(h).or_default().push((p_idx, pos));
+        }
+    }
+
+    // 2. Stream `open_corpus_path` in 1 MiB overlapping chunks and mark any colliding paragraph.
+    let mut colliding = vec![false; candidate_paragraphs.len()];
+    let mut open_bytes_scanned = 0usize;
+    {
+        let mut reader = BufReader::with_capacity(512 * 1024, fs::File::open(open_corpus_path)?);
+        let mut buf = vec![0u8; 1024 * 1024 + ngram_bytes];
+        let mut carry = 0usize;
+        loop {
+            let n = reader.read(&mut buf[carry..])?;
+            if n == 0 {
+                break;
+            }
+            open_bytes_scanned += n;
+            let total = carry + n;
+            if total >= ngram_bytes {
+                let slice = &buf[..total];
+                let mut h = 0u64;
+                for &b in &slice[..ngram_bytes] {
+                    h = h.wrapping_mul(ROLL_BASE).wrapping_add(u64::from(b) + 1);
+                }
+                if let Some(hits) = window_index.get(&h) {
+                    let cur = &slice[..ngram_bytes];
+                    for &(p_idx, off) in hits {
+                        if !colliding[p_idx] && &para_bytes[p_idx][off..off + ngram_bytes] == cur {
+                            colliding[p_idx] = true;
+                        }
+                    }
+                }
+                for pos in 1..=(total - ngram_bytes) {
+                    let out_b = u64::from(slice[pos - 1]) + 1;
+                    let in_b = u64::from(slice[pos + ngram_bytes - 1]) + 1;
+                    h = h
+                        .wrapping_mul(ROLL_BASE)
+                        .wrapping_sub(out_b.wrapping_mul(pow_n))
+                        .wrapping_add(in_b);
+                    if let Some(hits) = window_index.get(&h) {
+                        let cur = &slice[pos..pos + ngram_bytes];
+                        for &(p_idx, off) in hits {
+                            if !colliding[p_idx] && &para_bytes[p_idx][off..off + ngram_bytes] == cur
+                            {
+                                colliding[p_idx] = true;
+                            }
+                        }
+                    }
+                }
+                carry = ngram_bytes - 1;
+                buf.copy_within(total - carry..total, 0);
+            } else {
+                carry = total;
+            }
+        }
+    }
+
+    // 3. Emit strictly non-colliding paragraphs, then prune any cross-paragraph `\n\n` boundary
+    //    24-byte overlaps until the independent raw-file verifier certifies EXACT 0 hits!
+    let mut kept_list: Vec<String> = Vec::new();
+    let mut dropped_colliding_paragraphs = 0usize;
+    for (p_idx, para) in candidate_paragraphs.iter().enumerate() {
+        if colliding[p_idx] {
+            dropped_colliding_paragraphs += 1;
+        } else if !para.is_empty() {
+            kept_list.push(para.clone());
+        }
+    }
+    if let Some(parent) = out_val_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let mut windows_checked = 0usize;
+    let mut intersecting_ngrams = usize::MAX;
+    let mut kept_text = String::new();
+    for _pass in 0..4 {
+        kept_text = kept_list.join("\n\n");
+        let tmp = out_val_path.with_extension("tmp");
+        fs::write(&tmp, kept_text.as_bytes())?;
+        fs::rename(&tmp, out_val_path)?;
+
+        let (wc, bad_offsets) =
+            find_overlapping_ngram_offsets(out_val_path, open_corpus_path, ngram_bytes)?;
+        windows_checked = wc;
+        intersecting_ngrams = bad_offsets.len();
+        if bad_offsets.is_empty() {
+            break;
+        }
+        // Map any boundary-straddling byte offset back to its owning paragraph and drop it.
+        let mut drop_para = vec![false; kept_list.len()];
+        let mut para_spans: Vec<(usize, usize)> = Vec::with_capacity(kept_list.len());
+        let mut off = 0usize;
+        for p in &kept_list {
+            para_spans.push((off, off + p.len()));
+            off += p.len() + 2;
+        }
+        for b_off in bad_offsets {
+            let b_end = b_off + ngram_bytes;
+            for (idx, &(s, e)) in para_spans.iter().enumerate() {
+                if s < b_end && b_off < e + 2 {
+                    drop_para[idx] = true;
+                }
+            }
+        }
+        let mut next_kept = Vec::with_capacity(kept_list.len());
+        for (idx, p) in kept_list.into_iter().enumerate() {
+            if drop_para[idx] {
+                dropped_colliding_paragraphs += 1;
+            } else {
+                next_kept.push(p);
+            }
+        }
+        kept_list = next_kept;
+    }
+    if intersecting_ngrams != 0 {
+        return Err(GutenbergError::CorruptPayload(
+            "heldout validation shard failed independent zero-overlap verification",
+        ));
+    }
+
+    // 4. Final independent verification pass confirming exact 0 intersecting n-grams on disk.
+    let (final_wc, final_hits) =
+        verify_zero_ngram_overlap_files(out_val_path, open_corpus_path, ngram_bytes)?;
+    if final_hits != 0 {
+        return Err(GutenbergError::CorruptPayload(
+            "heldout validation shard failed final zero-overlap audit",
+        ));
+    }
+    let _ = windows_checked;
+
+    Ok(ZeroOverlapReceipt {
+        ngram_bytes,
+        candidate_paragraphs: candidate_paragraphs.len(),
+        kept_paragraphs: kept_list.len(),
+        dropped_colliding_paragraphs,
+        heldout_bytes: kept_text.len(),
+        heldout_windows_checked: final_wc,
+        open_bytes_scanned,
+        intersecting_ngrams: final_hits,
+        heldout_sha256: sha256_hex(kept_text.as_bytes()),
+    })
+}
+
+fn find_overlapping_ngram_offsets(
+    heldout_path: &Path,
+    open_corpus_path: &Path,
+    ngram_bytes: usize,
+) -> Result<(usize, Vec<usize>), GutenbergError> {
+    let held = fs::read(heldout_path)?;
+    if held.len() < ngram_bytes {
+        return Ok((0, Vec::new()));
+    }
+    let pow_n = rolling_pow(ROLL_BASE, ngram_bytes);
+    let mut idx: HashMap<u64, Vec<usize>> = HashMap::with_capacity(held.len());
+    let mut h = 0u64;
+    for &b in &held[..ngram_bytes] {
+        h = h.wrapping_mul(ROLL_BASE).wrapping_add(u64::from(b) + 1);
+    }
+    idx.entry(h).or_default().push(0);
+    let windows_checked = held.len() - ngram_bytes + 1;
+    for pos in 1..windows_checked {
+        let out_b = u64::from(held[pos - 1]) + 1;
+        let in_b = u64::from(held[pos + ngram_bytes - 1]) + 1;
+        h = h
+            .wrapping_mul(ROLL_BASE)
+            .wrapping_sub(out_b.wrapping_mul(pow_n))
+            .wrapping_add(in_b);
+        idx.entry(h).or_default().push(pos);
+    }
+
+    let mut reader = BufReader::with_capacity(512 * 1024, fs::File::open(open_corpus_path)?);
+    let mut buf = vec![0u8; 1024 * 1024 + ngram_bytes];
+    let mut carry = 0usize;
+    let mut bad_set: HashSet<usize> = HashSet::new();
+    loop {
+        let n = reader.read(&mut buf[carry..])?;
+        if n == 0 {
+            break;
+        }
+        let total = carry + n;
+        if total >= ngram_bytes {
+            let slice = &buf[..total];
+            let mut oh = 0u64;
+            for &b in &slice[..ngram_bytes] {
+                oh = oh.wrapping_mul(ROLL_BASE).wrapping_add(u64::from(b) + 1);
+            }
+            if let Some(offs) = idx.get(&oh) {
+                let cur = &slice[..ngram_bytes];
+                for &o in offs {
+                    if &held[o..o + ngram_bytes] == cur {
+                        bad_set.insert(o);
+                    }
+                }
+            }
+            for pos in 1..=(total - ngram_bytes) {
+                let out_b = u64::from(slice[pos - 1]) + 1;
+                let in_b = u64::from(slice[pos + ngram_bytes - 1]) + 1;
+                oh = oh
+                    .wrapping_mul(ROLL_BASE)
+                    .wrapping_sub(out_b.wrapping_mul(pow_n))
+                    .wrapping_add(in_b);
+                if let Some(offs) = idx.get(&oh) {
+                    let cur = &slice[pos..pos + ngram_bytes];
+                    for &o in offs {
+                        if &held[o..o + ngram_bytes] == cur {
+                            bad_set.insert(o);
+                        }
+                    }
+                }
+            }
+            carry = ngram_bytes - 1;
+            buf.copy_within(total - carry..total, 0);
+        } else {
+            carry = total;
+        }
+    }
+    let mut bad: Vec<usize> = bad_set.into_iter().collect();
+    bad.sort_unstable();
+    Ok((windows_checked, bad))
+}
+
+/// Independent streaming verifier: returns `(heldout_windows_checked, intersecting_ngrams)`
+/// between `heldout_path` and `open_corpus_path` for exact `ngram_bytes`-byte windows.
+pub fn verify_zero_ngram_overlap_files(
+    heldout_path: &Path,
+    open_corpus_path: &Path,
+    ngram_bytes: usize,
+) -> Result<(usize, usize), GutenbergError> {
+    let (wc, bad) = find_overlapping_ngram_offsets(heldout_path, open_corpus_path, ngram_bytes)?;
+    Ok((wc, bad.len()))
 }
 
 #[cfg(test)]
@@ -2821,5 +3548,81 @@ Legal footer noise that must never enter the corpus.";
         assert!(all_open.contains("Physical 3D Chess Rulebook"));
         assert!(!all_open.contains("Quartzite pendulum oscillation"), "Zone 15 MUST NEVER leak into open training streams!");
         let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn streaming_sha256_wikitext_cleaner_and_zero_24byte_ngram_verifier() {
+        // 1. Streaming Sha256Hasher matches sha256_bytes across arbitrary chunk boundaries
+        let sample = b"The quick brown fox jumps over the lazy dog while rivers carve clear basalt canyons across Fold Valley 1234567890.";
+        let mut h = Sha256Hasher::new();
+        h.update(&sample[..7]);
+        h.update(&sample[7..71]);
+        h.update(&sample[71..]);
+        assert_eq!(h.finalize_bytes(), sha256_bytes(sample));
+
+        // 2. MediaWiki cleaner strips templates, infoboxes, tables, refs, File/Category links, and trailing References
+        let raw_wiki = "{{Infobox river|name=Fold River|depth={{convert|3|m}}}}\n\
+            [[File:River.jpg|thumb|A mountain stream]]\n\
+            A '''watershed''' is an area of land where [[precipitation|rain]] and snowmelt drain into a common [[river]].<ref>Smith 2020</ref>\n\
+            {| class=\"wikitable\"\n| Depth || Flow\n|}\n\n\
+            == Hydrology ==\n\
+            Clear mountain streams transport [[sediment]] downstream and carve gravelly channels through mossy boulders and old growth conifer banks.\n\n\
+            == References ==\n\
+            * This reference list must be completely discarded by the cleaner.\n\
+            [[Category:Hydrology]]";
+        let clean = clean_wikitext_to_prose(raw_wiki);
+        assert!(clean.contains("A watershed is an area of land where rain and snowmelt drain into a common river."));
+        assert!(clean.contains("Clear mountain streams transport sediment downstream"));
+        assert!(!clean.contains("Infobox"));
+        assert!(!clean.contains("Smith 2020"));
+        assert!(!clean.contains("wikitable"));
+        assert!(!clean.contains("reference list must be completely discarded"));
+        assert!(!clean.contains("Category:Hydrology"));
+        assert!(is_high_signal_prose(&clean, 180));
+        assert!(!is_high_signal_prose("Short stub.", 180));
+
+        // 2b. Multibyte UTF-8 boundary regression inside long <ref>...</ref> tag
+        let mut utf8_ref = String::from("Intro sentence about clean prose. <ref>");
+        utf8_ref.push_str(&"a".repeat(16375));
+        utf8_ref.push_str("南南南</ref> Clean trailing sentence after multibyte reference.");
+        let clean_utf8 = clean_wikitext_to_prose(&utf8_ref);
+        assert!(clean_utf8.contains("Intro sentence about clean prose."));
+
+        // 3. Zero-24-byte-ngram filter & independent verifier strips colliding paragraphs and proves 0 overlap
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "wrela_zero_overlap_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let open_path = tmp_dir.join("open.txt");
+        let val_path = tmp_dir.join("heldout_val_modern.txt");
+        fs::write(
+            &open_path,
+            "Photons refract across clean water boundaries according to exact integer Snell ratios. \
+             This exact twenty four byte phrase appears in the open training corpus.",
+        )
+        .unwrap();
+        let candidates = vec![
+            "Totally unseen modern English prose discussing alpine meteorology, glacial moraines, and deciduous succession.".to_string(),
+            "Leaked sentence: This exact twenty four byte phrase appears in the open training corpus.".to_string(),
+            "Another strictly novel paragraph covering harmonic acoustics, timber resonance, and experimental logic.".to_string(),
+        ];
+        let rec = filter_and_verify_zero_ngram_overlap(&candidates, &open_path, &val_path, 24).unwrap();
+        assert_eq!(rec.candidate_paragraphs, 3);
+        assert_eq!(rec.kept_paragraphs, 2);
+        assert_eq!(rec.dropped_colliding_paragraphs, 1);
+        assert_eq!(rec.intersecting_ngrams, 0);
+        let written = fs::read_to_string(&val_path).unwrap();
+        assert!(written.contains("alpine meteorology"));
+        assert!(written.contains("harmonic acoustics"));
+        assert!(!written.contains("twenty four byte phrase"));
+
+        // Negative verification: a file with an actual 24-byte copy MUST report intersecting_ngrams > 0!
+        let bad_val = tmp_dir.join("bad_val.txt");
+        fs::write(&bad_val, "Prefix: This exact twenty four byte phrase appears in the open.").unwrap();
+        let (_, bad_hits) = verify_zero_ngram_overlap_files(&bad_val, &open_path, 24).unwrap();
+        assert!(bad_hits > 0, "verifier MUST detect 24-byte overlap!");
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }
