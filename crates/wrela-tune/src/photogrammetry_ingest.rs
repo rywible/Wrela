@@ -3179,7 +3179,7 @@ pub fn decode_polyhaven_pbr_surface(
     dir: &Path,
     out_side: usize,
 ) -> Result<MeasuredPbrSurface> {
-    if !out_side.is_power_of_two() || out_side < 16 || out_side > 256 {
+    if !out_side.is_power_of_two() || out_side < 16 || out_side > 1024 {
         return Err(format!("unsupported PBR atlas side {out_side}"));
     }
     let (dw, dh, diff_rgb, diffuse_sha256) =
@@ -3294,6 +3294,200 @@ pub fn decode_polyhaven_pbr_surface(
             (sum_b / n_px) as u8,
         ],
         mean_roughness: (sum_rough / n_px) as u8,
+        base_words,
+        detail_words,
+    })
+}
+
+/// Decoded physically measured `v7` CC0-1.0 PBR material surface targeting locked `WPBR1` (`#447`):
+/// - `base_words`: `r8 | (g8<<8) | (b8<<16) | (rough8<<24)`
+/// - `detail_words`: `((tnx+128)&255) | (((tny+128)&255)<<8) | (ao8<<16) | (height8<<24)`
+#[derive(Debug, Clone, Serialize)]
+pub struct MeasuredPbrSurfaceV7 {
+    pub slot_name: String,
+    pub asset: String,
+    pub license: String,
+    pub source_url: String,
+    pub side: usize,
+    pub diffuse_sha256: String,
+    pub normal_sha256: String,
+    pub rough_sha256: String,
+    pub ao_sha256: String,
+    pub disp_sha256: String,
+    pub mean_rgb: [u8; 3],
+    pub mean_roughness: u8,
+    pub mean_ao: u8,
+    #[serde(skip_serializing)]
+    pub base_words: Vec<u32>,
+    #[serde(skip_serializing)]
+    pub detail_words: Vec<u32>,
+}
+
+/// Decode a real Poly Haven 1K CC0-1.0 PBR texture directory (with `slot_manifest.json` or
+/// `{asset}_{Diffuse,nor_gl,Rough,AO,Displacement}_1k.jpg`) into a physically box-filtered
+/// `out_side × out_side` (`512×512`) `MeasuredPbrSurfaceV7` matching locked `WPBR1` (`#447`).
+pub fn decode_polyhaven_pbr_surface_v7(
+    slot_name: &str,
+    dir: &Path,
+    out_side: usize,
+) -> Result<MeasuredPbrSurfaceV7> {
+    if !out_side.is_power_of_two() || out_side < 16 || out_side > 1024 {
+        return Err(format!("unsupported WPBR1 tile_side {out_side}"));
+    }
+    let manifest_path = dir.join("slot_manifest.json");
+    let (asset, source_url, diff_file, norm_file, rough_file, ao_file, disp_file) =
+        if manifest_path.exists() {
+            let txt = fs::read_to_string(&manifest_path)
+                .map_err(|e| format!("read {}: {e}", manifest_path.display()))?;
+            let m: Value = serde_json::from_str(&txt)
+                .map_err(|e| format!("parse {}: {e}", manifest_path.display()))?;
+            let license = m["license"].as_str().unwrap_or("");
+            if license != "CC0-1.0" {
+                return Err(format!("non-CC0 license '{license}' in {}", manifest_path.display()));
+            }
+            let asset = m["asset"].as_str().unwrap_or(slot_name).to_string();
+            let source_url = m["sourceUrl"]
+                .as_str()
+                .map(String::from)
+                .unwrap_or_else(|| format!("https://polyhaven.com/a/{asset}"));
+            let f = &m["files"];
+            let get_f = |k: &str, fallback: String| -> String {
+                f[k].as_str().map(String::from).unwrap_or(fallback)
+            };
+            (
+                asset.clone(),
+                source_url,
+                get_f("Diffuse", format!("{asset}_Diffuse_1k.jpg")),
+                get_f("nor_gl", format!("{asset}_nor_gl_1k.jpg")),
+                get_f("Rough", format!("{asset}_Rough_1k.jpg")),
+                get_f("AO", format!("{asset}_AO_1k.jpg")),
+                get_f("Displacement", format!("{asset}_Displacement_1k.jpg")),
+            )
+        } else {
+            (
+                slot_name.to_string(),
+                format!("https://polyhaven.com/a/{slot_name}"),
+                format!("{slot_name}_Diffuse_1k.jpg"),
+                format!("{slot_name}_nor_gl_1k.jpg"),
+                format!("{slot_name}_Rough_1k.jpg"),
+                format!("{slot_name}_AO_1k.jpg"),
+                format!("{slot_name}_Displacement_1k.jpg"),
+            )
+        };
+
+    let (dw, dh, diff_rgb, diffuse_sha256) = decode_jpeg_rgb(&dir.join(&diff_file))?;
+    let (nw, nh, norm_rgb, normal_sha256) = decode_jpeg_rgb(&dir.join(&norm_file))?;
+    let (rw, rh, rough_rgb, rough_sha256) = decode_jpeg_rgb(&dir.join(&rough_file))?;
+    let (aw, ah, ao_rgb, ao_sha256) = decode_jpeg_rgb(&dir.join(&ao_file))?;
+    let (hw, hh, disp_rgb, disp_sha256) = decode_jpeg_rgb(&dir.join(&disp_file))?;
+
+    let mut base_words = Vec::with_capacity(out_side * out_side);
+    let mut detail_words = Vec::with_capacity(out_side * out_side);
+    let mut sum_r = 0u64;
+    let mut sum_g = 0u64;
+    let mut sum_b = 0u64;
+    let mut sum_rough = 0u64;
+    let mut sum_ao = 0u64;
+
+    for ty in 0..out_side {
+        for tx in 0..out_side {
+            // Linear-light box filter for albedo RGB.
+            let x0 = (tx * dw) / out_side;
+            let x1 = (((tx + 1) * dw) / out_side).max(x0 + 1).min(dw);
+            let y0 = (ty * dh) / out_side;
+            let y1 = (((ty + 1) * dh) / out_side).max(y0 + 1).min(dh);
+            let mut lr = 0.0;
+            let mut lg = 0.0;
+            let mut lb = 0.0;
+            let mut cnt = 0.0;
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    let o = (sy * dw + sx) * 3;
+                    lr += srgb_u8_to_lin_f64(diff_rgb[o]);
+                    lg += srgb_u8_to_lin_f64(diff_rgb[o + 1]);
+                    lb += srgb_u8_to_lin_f64(diff_rgb[o + 2]);
+                    cnt += 1.0;
+                }
+            }
+            let r8 = lin_f64_to_srgb_u8(lr / cnt);
+            let g8 = lin_f64_to_srgb_u8(lg / cnt);
+            let b8 = lin_f64_to_srgb_u8(lb / cnt);
+
+            // Box-filter & renormalize tangent-space normal -> signed [-127, 127] offset by +128!
+            let nx0 = (tx * nw) / out_side;
+            let nx1 = (((tx + 1) * nw) / out_side).max(nx0 + 1).min(nw);
+            let ny0 = (ty * nh) / out_side;
+            let ny1 = (((ty + 1) * nh) / out_side).max(ny0 + 1).min(nh);
+            let mut nv = [0.0f64; 3];
+            for sy in ny0..ny1 {
+                for sx in nx0..nx1 {
+                    let o = (sy * nw + sx) * 3;
+                    nv[0] += (f64::from(norm_rgb[o]) / 255.0) * 2.0 - 1.0;
+                    nv[1] += (f64::from(norm_rgb[o + 1]) / 255.0) * 2.0 - 1.0;
+                    nv[2] += (f64::from(norm_rgb[o + 2]) / 255.0) * 2.0 - 1.0;
+                }
+            }
+            let nn = normalize3(nv);
+            let nx8 = ((nn[0] * 127.0).round() as i32 + 128).clamp(0, 255) as u8;
+            let ny8 = ((nn[1] * 127.0).round() as i32 + 128).clamp(0, 255) as u8;
+
+            let sample_avg_r = |buf: &[u8], w: usize, h: usize| -> u8 {
+                let ax0 = (tx * w) / out_side;
+                let ax1 = (((tx + 1) * w) / out_side).max(ax0 + 1).min(w);
+                let ay0 = (ty * h) / out_side;
+                let ay1 = (((ty + 1) * h) / out_side).max(ay0 + 1).min(h);
+                let mut acc = 0u64;
+                let mut n = 0u64;
+                for sy in ay0..ay1 {
+                    for sx in ax0..ax1 {
+                        acc += u64::from(buf[(sy * w + sx) * 3]);
+                        n += 1;
+                    }
+                }
+                (acc / n.max(1)).min(255) as u8
+            };
+            let rough8 = sample_avg_r(&rough_rgb, rw, rh);
+            let ao8 = sample_avg_r(&ao_rgb, aw, ah);
+            let height8 = sample_avg_r(&disp_rgb, hw, hh);
+
+            sum_r += u64::from(r8);
+            sum_g += u64::from(g8);
+            sum_b += u64::from(b8);
+            sum_rough += u64::from(rough8);
+            sum_ao += u64::from(ao8);
+
+            let base_w = u32::from(r8)
+                | (u32::from(g8) << 8)
+                | (u32::from(b8) << 16)
+                | (u32::from(rough8) << 24);
+            let detail_w = u32::from(nx8)
+                | (u32::from(ny8) << 8)
+                | (u32::from(ao8) << 16)
+                | (u32::from(height8) << 24);
+            base_words.push(base_w);
+            detail_words.push(detail_w);
+        }
+    }
+
+    let n_px = (out_side * out_side) as u64;
+    Ok(MeasuredPbrSurfaceV7 {
+        slot_name: slot_name.to_string(),
+        asset,
+        license: "CC0-1.0".to_string(),
+        source_url,
+        side: out_side,
+        diffuse_sha256,
+        normal_sha256,
+        rough_sha256,
+        ao_sha256,
+        disp_sha256,
+        mean_rgb: [
+            (sum_r / n_px) as u8,
+            (sum_g / n_px) as u8,
+            (sum_b / n_px) as u8,
+        ],
+        mean_roughness: (sum_rough / n_px) as u8,
+        mean_ao: (sum_ao / n_px) as u8,
         base_words,
         detail_words,
     })
