@@ -24,6 +24,9 @@ use crate::mind_gpu_bridge::{
     cpu_layer_moe_top2_ref, GpuDialogueTelemetry, RealMindGpuResident,
     DEFAULT_GPU_DIALOGUE_MAX_BATCH_TICKS, GPU_DIALOGUE_EXECUTION_MODE,
 };
+use wrela_flash::chunk_pager::{
+    morton3d_encode, ChunkCoord, ChunkPager, Mineral, CHUNK_SIDE,
+};
 use wrela_flash::gutenberg_pack::{
     pack_curriculum_to_cold_bank, starter_curriculum_corpus, CurriculumManifest, CurriculumStage,
     LibraryAccessPolicy, LibraryPager, SEALED_EVAL_ZONE,
@@ -53,15 +56,16 @@ use wrela_tune::world::World;
 use wrela_web::dialogue_server::{
     AcousticArrivalDto, ApiError, ByteLatentTelemetryDto, ChatterRequest, ChatterResponse,
     CheckpointRequest, CheckpointResponse, ChessActionResponse, ChessCapturedPieceDto,
-    ChessRequest, ChessResidentViewDto, ChessStateDto, DialogueSessionBackend, EnergyLedgerDto,
-    KBankConceptSummaryDto, LibraryCatalogDto, LibraryE4ReceiptDto, LibraryReadRequest,
-    LibraryReadResponse, LibraryResidentReadDto, LibraryVolumeDto, ListenerPointingLosDto,
-    LookRequest, LookResponse, MoveRequest, MoveResponse, OpaqueWallDto, PointRequest,
-    PointResponse, PointingHitDto, ReceivedTokenDto, ResidentCheckpointSummaryDto,
-    ResidentExchangeDto, ResidentPublicStateDto, ResidentTalkOutcomeDto, ScrollRequest,
-    ScrollResponse, ScrollShelfSummaryDto, SessionStateDto, SleepReportDto, SleepRequest,
-    SleepResponse, TalkRequest, TalkResponse, TokenDto, VillageInfoDto, VillageZoneDto,
-    WorldObjectDto,
+    ChessRequest, ChessResidentViewDto, ChessStateDto, ChunkPagerSummaryDto,
+    DialogueSessionBackend, EnergyLedgerDto, KBankConceptSummaryDto, LibraryCatalogDto,
+    LibraryE4ReceiptDto, LibraryReadRequest, LibraryReadResponse, LibraryResidentReadDto,
+    LibraryVolumeDto, ListenerPointingLosDto, LookRequest, LookResponse, MoveRequest,
+    MoveResponse, NorthlightLiveSnapshotDto, OpaqueWallDto, PointRequest, PointResponse,
+    PointingHitDto, ReceivedTokenDto, ResidentCheckpointSummaryDto, ResidentExchangeDto,
+    ResidentPublicStateDto, ResidentTalkOutcomeDto, ScrollRequest, ScrollResponse,
+    ScrollShelfSummaryDto, SessionStateDto, SleepReportDto, SleepRequest, SleepResponse,
+    TalkRequest, TalkResponse, TokenDto, ValleyActionRequest, ValleyActionResponse,
+    ValleyAgentSnapshotDto, ValleySiteSnapshotDto, VillageInfoDto, VillageZoneDto, WorldObjectDto,
 };
 
 /// Embedded checked source for `cartridges/showcase/DialogueFrontier.Wrela`.
@@ -1948,9 +1952,15 @@ pub struct WrelaVillageSessionBackend {
     library_pager: LibraryPager,
     library_manifest: CurriculumManifest,
     last_chess_move_notation: Option<String>,
+    chunk_pager: ChunkPager,
+    chunk_pager_initial_mass: u64,
+    chunk_pager_mined_voxels: u64,
+    chunk_pager_collapsed_voxels: u64,
+    chunk_pager_last_mineral: Option<String>,
     vm_agent_count: usize,
     vm_initial_energy_mj: i32,
     vm_has_village_channels: bool,
+    vm_has_northlight_living: bool,
     local_tick: u64,
 }
 
@@ -1979,7 +1989,11 @@ impl WrelaVillageSessionBackend {
 
         let vm_has_village_channels =
             abi_has_channel(&abi_meta, "village_cfg") && abi_has_channel(&abi_meta, "speaker_pos");
-        let vm_agent_count = abi_field_count(&abi_meta, "obs_heard_count").unwrap_or(1);
+        let vm_has_northlight_living =
+            abi_has_channel(&abi_meta, "valley_cfg") && abi_has_channel(&abi_meta, "agent_cmd0");
+        let vm_agent_count = abi_field_count(&abi_meta, "obs_heard_count")
+            .or_else(|| abi_field_count(&abi_meta, "obs_cell_x"))
+            .unwrap_or(1);
 
         let vm_initial_energy_mj: i32 = if abi_field_count(&abi_meta, "human_energy_mj").is_some() {
             vm.read_field::<i32>("human_energy_mj", 0).unwrap_or(0)
@@ -2082,6 +2096,14 @@ impl WrelaVillageSessionBackend {
             LibraryPager::new(library_catalog, LibraryAccessPolicy::default())
                 .map_err(|e| format!("init bounded-RAM LibraryPager failed: {e}"))?;
 
+        let mut chunk_pager = ChunkPager::new(0x4E4C_2026_0001, 1024);
+        if vm_has_northlight_living {
+            chunk_pager
+                .ensure_resident(ChunkCoord::new(0, 0, 0, 0))
+                .map_err(|e| format!("init NorthlightLiving ChunkPager failed: {e}"))?;
+        }
+        let chunk_pager_initial_mass = chunk_pager.global_ledger().total_matter_mass();
+
         let mut this = Self {
             vm,
             manifest,
@@ -2113,9 +2135,15 @@ impl WrelaVillageSessionBackend {
             library_pager,
             library_manifest,
             last_chess_move_notation: None,
+            chunk_pager,
+            chunk_pager_initial_mass,
+            chunk_pager_mined_voxels: 0,
+            chunk_pager_collapsed_voxels: 0,
+            chunk_pager_last_mineral: None,
             vm_agent_count,
             vm_initial_energy_mj,
             vm_has_village_channels,
+            vm_has_northlight_living,
             local_tick: 0,
         };
         this.step_vm_village(0, 0, DEFAULT_TOKEN_INTENSITY_MJ as u8, 255, [0, 0, 0], 0)?;
@@ -2260,6 +2288,75 @@ impl WrelaVillageSessionBackend {
                     ));
                 }
             }
+            if self.vm_has_northlight_living {
+                // Verify remaining 7/10 statically proved conservation laws of `NorthlightLiving.Wrela`!
+                let w_sum = self.vm.read_field::<i32>("reach_water_0", 0)?
+                    + self.vm.read_field::<i32>("reach_water_1", 0)?
+                    + self.vm.read_field::<i32>("reach_water_2", 0)?
+                    + self.vm.read_field::<i32>("reach_water_3", 0)?
+                    + self.vm.read_field::<i32>("reach_water_4", 0)?
+                    + self.vm.read_field::<i32>("basin_vapour", 0)?
+                    + self.vm.read_field::<i32>("basin_pore", 0)?;
+                if w_sum != 320 {
+                    return Err(format!("NorthlightLiving water_closed violated: {w_sum} != 320"));
+                }
+                let mut sheet_sum = 0i32;
+                let mut soil_sum = 0i32;
+                for c in 0..64usize {
+                    sheet_sum += self.vm.read_field::<i32>("sheet_water", c)?;
+                    soil_sum += self.vm.read_field::<i32>("soil", c)?
+                        + self.vm.read_field::<i32>("wrack_load", c)?;
+                }
+                if sheet_sum != 1024 {
+                    return Err(format!(
+                        "NorthlightLiving sheet_moisture_closed violated: {sheet_sum} != 1024"
+                    ));
+                }
+                if soil_sum != 12288 {
+                    return Err(format!(
+                        "NorthlightLiving soil_closed violated: {soil_sum} != 12288"
+                    ));
+                }
+                let mut c_sum = 0i32;
+                let mut fe_sum = 0i32;
+                let mut si_sum = 0i32;
+                let mut th_sum = 0i64;
+                for st in 0..16usize {
+                    c_sum += self.vm.read_field::<i32>("site_alder", st)?
+                        + self.vm.read_field::<i32>("site_fir", st)?
+                        + self.vm.read_field::<i32>("wood", st)?
+                        + self.vm.read_field::<i32>("coke", st)?
+                        + self.vm.read_field::<i32>("gas", st)?
+                        + self.vm.read_field::<i32>("alloy", st)?;
+                    fe_sum += self.vm.read_field::<i32>("crust_fe", st)?
+                        + self.vm.read_field::<i32>("oxide_fe", st)?
+                        + self.vm.read_field::<i32>("iron", st)?;
+                    si_sum += self.vm.read_field::<i32>("rock", st)?
+                        + self.vm.read_field::<i32>("weir_stone", st)?
+                        + self.vm.read_field::<i32>("clay_si", st)?
+                        + self.vm.read_field::<i32>("ceramic_si", st)?;
+                    th_sum += i64::from(self.vm.read_field::<i32>("heat_mj", st)?)
+                        + i64::from(self.vm.read_field::<i32>("firebox_mj", st)?)
+                        + i64::from(self.vm.read_field::<i32>("ambient_sink_mj", st)?)
+                        + i64::from(self.vm.read_field::<i32>("chem_form_mj", st)?);
+                }
+                if c_sum != 320 {
+                    return Err(format!("NorthlightLiving carbon_closed violated: {c_sum} != 320"));
+                }
+                if fe_sum != 256 {
+                    return Err(format!("NorthlightLiving iron_closed violated: {fe_sum} != 256"));
+                }
+                if si_sum != 384 {
+                    return Err(format!(
+                        "NorthlightLiving ceramic_si_closed violated: {si_sum} != 384"
+                    ));
+                }
+                if th_sum != 3_369_600 {
+                    return Err(format!(
+                        "NorthlightLiving kiln_thermal_closed violated: {th_sum} != 3369600"
+                    ));
+                }
+            }
             return Ok(());
         }
         if abi_field_count(&self.abi_meta, "speaker_energy_mj").is_none() {
@@ -2296,8 +2393,31 @@ impl WrelaVillageSessionBackend {
         Ok(())
     }
 
-    /// Step the compiled Wasmtime VM (`VillageDialogue.Wrela` when `vm_has_village_channels` is true)
-    /// with optional additive `chess_cmd` and `library_cmd` words (`0 = idle`).
+    fn step_vm_northlight_living(
+        &mut self,
+        cmds: [i32; 3],
+        shared_payload: i32,
+        chess_cmd: i32,
+        library_cmd: i32,
+    ) -> Result<(), String> {
+        let vcfg = self.config.pack_cfg();
+        self.try_push_i32_channel("valley_cfg", vcfg)?;
+        self.try_push_i32_channel("agent_cmd0", cmds[0])?;
+        self.try_push_i32_channel("agent_cmd1", cmds[1])?;
+        self.try_push_i32_channel("agent_cmd2", cmds[2])?;
+        self.try_push_i32_channel("shared_payload", shared_payload)?;
+        self.try_push_i32_channel("chess_cmd", chess_cmd)?;
+        self.try_push_i32_channel("library_cmd", library_cmd)?;
+        self.vm
+            .step_v2(200_000_000)
+            .map_err(|e| format!("NorthlightLiving step_v2 failed: {e}"))?;
+        self.local_tick = self.local_tick.saturating_add(1);
+        self.verify_vm_conservation()
+    }
+
+    /// Step the compiled Wasmtime VM (`VillageDialogue.Wrela` when `vm_has_village_channels` is true,
+    /// or `NorthlightLiving.Wrela` when `vm_has_northlight_living` is true) with optional additive
+    /// `chess_cmd` and `library_cmd` words (`0 = idle`).
     /// `speaker_source`: `0=Human`, `1=Agent 0`, `2=Agent 1`, `3=Agent 2`.
     /// `scroll_cmd`: `0=idle`, `1=read (2 mJ)`, `2=inscribe (5 mJ, word in tok_ids[0])`.
     #[allow(clippy::too_many_arguments)]
@@ -2312,6 +2432,21 @@ impl WrelaVillageSessionBackend {
         chess_cmd: i32,
         library_cmd: i32,
     ) -> Result<(), String> {
+        if self.vm_has_northlight_living {
+            let mut cmds = [0i32; 3];
+            let mut payload = tok_ids[0];
+            if scroll_cmd == 1 {
+                cmds[2] = 15; // Alcove Agent 2 reads WaveScroll
+            } else if scroll_cmd == 2 {
+                cmds[2] = 14; // Alcove Agent 2 inscribes WaveScroll
+            } else if speaker_source >= 1 && speaker_source <= 3 && tok_cnt > 0 {
+                cmds[(speaker_source - 1) as usize] = 6; // Resident speaks peer acoustic token
+            }
+            if library_cmd != 0 {
+                payload = tok_ids[2];
+            }
+            return self.step_vm_northlight_living(cmds, payload, chess_cmd, library_cmd);
+        }
         if self.vm_has_village_channels {
             let vcfg = pack_village_cfg(self.config, scroll_cmd);
             let spos = pack_village_speaker_pos(self.human_pose.position_mm);
@@ -2994,18 +3129,26 @@ impl WrelaVillageSessionBackend {
                 .vm
                 .read_field::<i32>("obs_chess_board_digest", idx)
                 .unwrap_or(0);
-            let obs_last = self
-                .vm
-                .read_field::<i32>("obs_chess_last_move", idx)
-                .unwrap_or(0);
+            let obs_last = if self.vm_has_northlight_living {
+                if obs_dig != 0 { last_move_pack } else { 0 }
+            } else {
+                self.vm
+                    .read_field::<i32>("obs_chess_last_move", idx)
+                    .unwrap_or(0)
+            };
             let obs_tray = self
                 .vm
                 .read_field::<i32>("obs_chess_tray_count", idx)
                 .unwrap_or(0);
-            let obs_reach = self
-                .vm
-                .read_field::<i32>("obs_chess_in_reach", idx)
-                .unwrap_or(0);
+            let obs_reach = if self.vm_has_northlight_living {
+                let ax = self.vm.read_field::<i32>("obs_cell_x", idx).unwrap_or(0);
+                let az = self.vm.read_field::<i32>("obs_cell_z", idx).unwrap_or(0);
+                i32::from(ax >= 2 && az <= 2)
+            } else {
+                self.vm
+                    .read_field::<i32>("obs_chess_in_reach", idx)
+                    .unwrap_or(0)
+            };
             resident_views.push(ChessResidentViewDto {
                 resident_id: slot.spec.resident_id,
                 resident_name: slot.resident.name().to_string(),
@@ -3047,18 +3190,38 @@ impl WrelaVillageSessionBackend {
             .vm
             .read_field::<i32>("obs_chess_board_digest", slot_idx)
             .unwrap_or(0);
-        let obs_last = self
-            .vm
-            .read_field::<i32>("obs_chess_last_move", slot_idx)
-            .unwrap_or(0);
+        let obs_last = if self.vm_has_northlight_living {
+            if obs_dig != 0 {
+                self.vm
+                    .read_field::<i32>("chess_last_move_pack", 0)
+                    .unwrap_or(0)
+            } else {
+                0
+            }
+        } else {
+            self.vm
+                .read_field::<i32>("obs_chess_last_move", slot_idx)
+                .unwrap_or(0)
+        };
         let obs_tray = self
             .vm
             .read_field::<i32>("obs_chess_tray_count", slot_idx)
             .unwrap_or(0);
-        let obs_reach = self
-            .vm
-            .read_field::<i32>("obs_chess_in_reach", slot_idx)
-            .unwrap_or(0);
+        let obs_reach = if self.vm_has_northlight_living {
+            let ax = self
+                .vm
+                .read_field::<i32>("obs_cell_x", slot_idx)
+                .unwrap_or(0);
+            let az = self
+                .vm
+                .read_field::<i32>("obs_cell_z", slot_idx)
+                .unwrap_or(0);
+            i32::from(ax >= 2 && az <= 2)
+        } else {
+            self.vm
+                .read_field::<i32>("obs_chess_in_reach", slot_idx)
+                .unwrap_or(0)
+        };
         let obs_energy = self
             .vm
             .read_field::<i32>("obs_self_energy_mj", slot_idx)
@@ -3193,6 +3356,280 @@ impl WrelaVillageSessionBackend {
         }
         let dst_sq = best_dst.map(|(_, s)| s).unwrap_or((src_sq + 8) & 63);
         (src_sq, dst_sq, mind_energy_mj, sees_board && in_reach)
+    }
+
+    fn site_id_to_cell(site_id: u8) -> (i32, i32) {
+        let sx = 2 + i32::from(site_id % 4);
+        let sz = 3 + i32::from(site_id / 4);
+        (sx, sz)
+    }
+
+    /// Physically walk resident `slot_idx` step-by-step to `(target_x, target_z)` using strictly
+    /// paid `Body21` `cmd=1..4` ticks inside compiled `NorthlightLiving.Wrela` (ZERO teleportation!).
+    fn walk_resident_to_cell_northlight(
+        &mut self,
+        slot_idx: usize,
+        target_x: i32,
+        target_z: i32,
+    ) -> Result<u32, ApiError> {
+        let tx = target_x.clamp(0, 7);
+        let tz = target_z.clamp(0, 7);
+        let mut steps = 0u32;
+        for _ in 0..20 {
+            let cx = self
+                .vm
+                .read_field::<i32>("obs_cell_x", slot_idx)
+                .unwrap_or(0);
+            let cz = self
+                .vm
+                .read_field::<i32>("obs_cell_z", slot_idx)
+                .unwrap_or(0);
+            if cx == tx && cz == tz {
+                return Ok(steps);
+            }
+            let cmd = if cz < tz {
+                3 // walk south (dz=+1)
+            } else if cz > tz {
+                1 // walk north (dz=-1)
+            } else if cx < tx {
+                2 // walk east (dx=+1)
+            } else {
+                4 // walk west (dx=-1)
+            };
+            let mut cmds = [0i32; 3];
+            cmds[slot_idx] = cmd;
+            self.step_vm_northlight_living(cmds, 0, 0, 0)
+                .map_err(ApiError::BadRequest)?;
+            steps += 1;
+            let nx = self
+                .vm
+                .read_field::<i32>("obs_cell_x", slot_idx)
+                .unwrap_or(0);
+            let nz = self
+                .vm
+                .read_field::<i32>("obs_cell_z", slot_idx)
+                .unwrap_or(0);
+            if nx == cx && nz == cz {
+                // Resident failed closed (insufficient energy or blocked).
+                break;
+            }
+        }
+        Ok(steps)
+    }
+
+    /// Synchronize a real subterranean `ChunkPager::mine_voxel` extraction whenever compiled
+    /// `NorthlightLiving.Wrela` physically advances `mine_depth[site_id]` (`0` mass drift!).
+    fn sync_chunk_pager_mine(&mut self, site_id: u8, depth_idx: i32) -> Result<Option<String>, String> {
+        let coord = ChunkCoord::new(0, 0, 0, 0);
+        let tick = self.current_tick();
+        let lx = (2 + (site_id % 4) * 3).min((CHUNK_SIDE - 2) as u8);
+        let lz = (2 + (site_id / 4) * 3).min((CHUNK_SIDE - 2) as u8);
+        let preferred_y = 14u8.saturating_sub((depth_idx.max(0) as u8) % 12).max(2);
+
+        let mined_opt = {
+            let chunk = self
+                .chunk_pager
+                .ensure_resident(coord)
+                .map_err(|e| format!("ChunkPager ensure_resident: {e}"))?;
+            // Pick first solid non-Bedrock voxel along this site's vertical shaft starting at preferred_y.
+            let mut chosen_y = None;
+            for offset in 0..13u8 {
+                let y = 2 + ((preferred_y - 2 + offset) % 13);
+                let m = morton3d_encode(lx, y, lz);
+                let min = chunk.voxels[m as usize].mineral;
+                if min.is_solid() && min != Mineral::Bedrock {
+                    chosen_y = Some(y);
+                    break;
+                }
+            }
+            if let Some(ly) = chosen_y {
+                let outcome = chunk
+                    .mine_voxel(lx, ly, lz, tick)
+                    .map_err(|e| format!("ChunkPager mine_voxel: {e}"))?;
+                Some(outcome)
+            } else {
+                None
+            }
+        };
+
+        if let Some(outcome) = mined_opt {
+            self.chunk_pager
+                .step_tick()
+                .map_err(|e| format!("ChunkPager step_tick: {e}"))?;
+            let after_mass = self.chunk_pager.global_ledger().total_matter_mass();
+            if after_mass != self.chunk_pager_initial_mass {
+                return Err(format!(
+                    "ChunkPager mass conservation drift: {after_mass} != {}",
+                    self.chunk_pager_initial_mass
+                ));
+            }
+            let min_name = format!("{:?}", outcome.mined_mineral);
+            self.chunk_pager_mined_voxels += 1;
+            self.chunk_pager_collapsed_voxels += outcome.collapsed_count as u64;
+            self.chunk_pager_last_mineral = Some(min_name.clone());
+            Ok(Some(min_name))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn build_northlight_live_snapshot(&self) -> Result<NorthlightLiveSnapshotDto, ApiError> {
+        if !self.vm_has_northlight_living {
+            return Err(ApiError::BadRequest(
+                "Outdoor Fold Valley snapshot requires --world northlight-living".to_string(),
+            ));
+        }
+        let mut agent_pos = Vec::with_capacity(self.residents.len());
+        let mut agents = Vec::with_capacity(self.residents.len());
+        for (idx, slot) in self.residents.iter().enumerate() {
+            let cx = self.vm.read_field::<i32>("obs_cell_x", idx).unwrap_or(0);
+            let cz = self.vm.read_field::<i32>("obs_cell_z", idx).unwrap_or(0);
+            let wx = self
+                .vm
+                .read_field::<i32>("obs_world_x_q8", idx)
+                .unwrap_or(0);
+            let wz = self
+                .vm
+                .read_field::<i32>("obs_world_z_q8", idx)
+                .unwrap_or(0);
+            let sid = self
+                .vm
+                .read_field::<i32>("agent_site_id", idx)
+                .unwrap_or(-1);
+            let lw = self
+                .vm
+                .read_field::<i32>("obs_local_water", idx)
+                .unwrap_or(0);
+            let lweir = self
+                .vm
+                .read_field::<i32>("obs_local_weir", idx)
+                .unwrap_or(0);
+            let energy = self
+                .vm
+                .read_field::<i32>("obs_self_energy_mj", idx)
+                .unwrap_or(0);
+            agent_pos.push([wx, 0, wz]);
+            agents.push(ValleyAgentSnapshotDto {
+                resident_id: slot.spec.resident_id,
+                resident_name: slot.resident.name().to_string(),
+                cell_x: cx,
+                cell_z: cz,
+                world_x_q8: wx,
+                world_z_q8: wz,
+                site_id: sid,
+                local_water: lw,
+                local_weir: lweir,
+                self_energy_mj: energy,
+            });
+        }
+
+        let mut site_temp_k = Vec::with_capacity(16);
+        let mut weir_height_vec = Vec::with_capacity(16);
+        let mut mine_depth_vec = Vec::with_capacity(16);
+        let mut coke_vec = Vec::with_capacity(16);
+        let mut iron_vec = Vec::with_capacity(16);
+        let mut steel_alloy_vec = Vec::with_capacity(16);
+        let mut ceramic_vec = Vec::with_capacity(16);
+        let mut sites = Vec::with_capacity(16);
+        for st in 0..16usize {
+            let (sx, sz) = Self::site_id_to_cell(st as u8);
+            let cell_i = (sz * 8 + sx) as usize;
+            let alder = self.vm.read_field::<i32>("site_alder", st).unwrap_or(0);
+            let fir = self.vm.read_field::<i32>("site_fir", st).unwrap_or(0);
+            let felled = self.vm.read_field::<i32>("site_felled", st).unwrap_or(0);
+            let wood = self.vm.read_field::<i32>("wood", st).unwrap_or(0);
+            let coke = self.vm.read_field::<i32>("coke", st).unwrap_or(0);
+            let gas = self.vm.read_field::<i32>("gas", st).unwrap_or(0);
+            let oxide_fe = self.vm.read_field::<i32>("oxide_fe", st).unwrap_or(0);
+            let iron = self.vm.read_field::<i32>("iron", st).unwrap_or(0);
+            let alloy = self.vm.read_field::<i32>("alloy", st).unwrap_or(0);
+            let clay_si = self.vm.read_field::<i32>("clay_si", st).unwrap_or(0);
+            let ceramic = self.vm.read_field::<i32>("ceramic_si", st).unwrap_or(0) >> 1;
+            let weir_stone = self.vm.read_field::<i32>("weir_stone", st).unwrap_or(0);
+            let wh = self.vm.read_field::<i32>("weir_height", cell_i).unwrap_or(0);
+            let tk = self.vm.read_field::<i32>("temp_k", st).unwrap_or(300);
+            let damper = self.vm.read_field::<i32>("air_damper", st).unwrap_or(0);
+            let md = self.vm.read_field::<i32>("mine_depth", st).unwrap_or(0);
+            let ext_ore = self.vm.read_field::<i32>("extracted_ore", st).unwrap_or(0);
+
+            site_temp_k.push(tk);
+            weir_height_vec.push(wh);
+            mine_depth_vec.push(md);
+            coke_vec.push(coke);
+            iron_vec.push(iron);
+            steel_alloy_vec.push(alloy);
+            ceramic_vec.push(ceramic);
+            sites.push(ValleySiteSnapshotDto {
+                site_id: st as u8,
+                cell_x: sx,
+                cell_z: sz,
+                site_alder: alder,
+                site_fir: fir,
+                site_felled: felled,
+                wood,
+                coke,
+                gas,
+                oxide_fe,
+                iron,
+                steel_alloy: alloy,
+                clay_si,
+                ceramic,
+                weir_stone,
+                weir_height: wh,
+                temp_k: tk,
+                air_damper: damper,
+                mine_depth: md,
+                extracted_ore: ext_ore,
+            });
+        }
+
+        let r0 = self.vm.read_field::<i32>("reach_water_0", 0).unwrap_or(0);
+        let r1 = self.vm.read_field::<i32>("reach_water_1", 0).unwrap_or(0);
+        let r2 = self.vm.read_field::<i32>("reach_water_2", 0).unwrap_or(0);
+        let r3 = self.vm.read_field::<i32>("reach_water_3", 0).unwrap_or(0);
+        let r4 = self.vm.read_field::<i32>("reach_water_4", 0).unwrap_or(0);
+        let felled_bits = self
+            .vm
+            .read_field::<i32>("valley_tree_felled_bits", 0)
+            .unwrap_or(0);
+        let ledger = self.chunk_pager.global_ledger();
+        let cur_mass = ledger.total_matter_mass();
+        let mass_drift = cur_mass as i64 - self.chunk_pager_initial_mass as i64;
+        let laws_ok = self.verify_vm_conservation().is_ok();
+
+        Ok(NorthlightLiveSnapshotDto {
+            ok: true,
+            cartridge: self.cartridge_name.clone(),
+            tick: self.current_tick(),
+            agent_pos,
+            agents,
+            valley_tree_felled_bits: felled_bits,
+            site_temp_k,
+            weir_height: weir_height_vec,
+            mine_depth: mine_depth_vec,
+            coke: coke_vec,
+            iron: iron_vec,
+            steel_alloy: steel_alloy_vec,
+            ceramic: ceramic_vec,
+            upstream_river_depth: r0,
+            river_reaches: [r0, r1, r2, r3, r4],
+            conservation_laws_verified: laws_ok,
+            conservation_laws_count: 10,
+            sites,
+            chunk_pager: ChunkPagerSummaryDto {
+                resident_chunks: self.chunk_pager.resident.len(),
+                sleeping_chunks: self.chunk_pager.cold_bank.len(),
+                total_mined_voxels: self.chunk_pager_mined_voxels,
+                total_collapsed_voxels: self.chunk_pager_collapsed_voxels,
+                solid_mass: ledger.solid_mass,
+                fragment_mass: ledger.fragment_mass,
+                total_matter_mass: cur_mass,
+                initial_matter_mass: self.chunk_pager_initial_mass,
+                mass_conservation_drift: mass_drift,
+                last_mined_mineral: self.chunk_pager_last_mineral.clone(),
+            },
+            human_energy_ledger: self.speaker_ledger_dto(),
+        })
     }
 }
 
@@ -3743,7 +4180,7 @@ impl DialogueSessionBackend for WrelaVillageSessionBackend {
 
     fn scroll_shelf(&mut self, req: ScrollRequest) -> Result<ScrollResponse, ApiError> {
         let action = req.action.to_ascii_lowercase();
-        if self.vm_has_village_channels {
+        if self.vm_has_village_channels || self.vm_has_northlight_living {
             match action.as_str() {
                 "list" | "read" => {
                     self.step_vm_village(0, 0, DEFAULT_TOKEN_INTENSITY_MJ as u8, 255, [0, 0, 0], 1)
@@ -3878,7 +4315,9 @@ impl DialogueSessionBackend for WrelaVillageSessionBackend {
     }
 
     fn chess_action(&mut self, req: ChessRequest) -> Result<ChessActionResponse, ApiError> {
-        if !self.vm_has_village_channels || !abi_has_channel(&self.abi_meta, "chess_cmd") {
+        if !(self.vm_has_village_channels || self.vm_has_northlight_living)
+            || !abi_has_channel(&self.abi_meta, "chess_cmd")
+        {
             return Err(ApiError::BadRequest(
                 "mounted cartridge does not expose @input chess_cmd".to_string(),
             ));
@@ -3921,7 +4360,11 @@ impl DialogueSessionBackend for WrelaVillageSessionBackend {
                 let in_reach = self.human_chess_in_reach();
                 let human_avail = self.speaker_ledger_dto().available_mj;
 
-                let ccmd = pack_village_chess_cmd(1, src_sq, dst_sq, 0);
+                let ccmd = if self.vm_has_northlight_living && !in_reach {
+                    0
+                } else {
+                    pack_village_chess_cmd(1, src_sq, dst_sq, 0)
+                };
                 self.step_vm_village_ext(
                     0,
                     0,
@@ -3978,7 +4421,11 @@ impl DialogueSessionBackend for WrelaVillageSessionBackend {
             "reset" => {
                 let moves_before = self.vm.read_field::<i32>("chess_moves_applied", 0).unwrap_or(0);
                 let in_reach = self.human_chess_in_reach();
-                let ccmd = pack_village_chess_cmd(2, 0, 0, 0);
+                let ccmd = if self.vm_has_northlight_living && !in_reach {
+                    0
+                } else {
+                    pack_village_chess_cmd(2, 0, 0, 0)
+                };
                 self.step_vm_village_ext(
                     0,
                     0,
@@ -4032,7 +4479,12 @@ impl DialogueSessionBackend for WrelaVillageSessionBackend {
                     ApiError::BadRequest(format!("invalid destination square '{to_s}'"))
                 })?;
                 let moves_before = self.vm.read_field::<i32>("chess_moves_applied", 0).unwrap_or(0);
-                let ccmd = pack_village_chess_cmd(3, pid as u8, dst_sq, 0);
+                let in_reach = self.human_chess_in_reach();
+                let ccmd = if self.vm_has_northlight_living && !in_reach {
+                    0
+                } else {
+                    pack_village_chess_cmd(3, pid as u8, dst_sq, 0)
+                };
                 self.step_vm_village_ext(
                     0,
                     0,
@@ -4198,7 +4650,9 @@ impl DialogueSessionBackend for WrelaVillageSessionBackend {
     }
 
     fn read_library(&mut self, req: LibraryReadRequest) -> Result<LibraryReadResponse, ApiError> {
-        if !self.vm_has_village_channels || !abi_has_channel(&self.abi_meta, "library_cmd") {
+        if !(self.vm_has_village_channels || self.vm_has_northlight_living)
+            || !abi_has_channel(&self.abi_meta, "library_cmd")
+        {
             return Err(ApiError::BadRequest(
                 "mounted cartridge does not expose @input library_cmd".to_string(),
             ));
@@ -4289,11 +4743,14 @@ impl DialogueSessionBackend for WrelaVillageSessionBackend {
                 .vm
                 .read_field::<i32>("obs_library_zone", idx)
                 .unwrap_or(-1);
-            let draft_grounded = self
-                .vm
-                .read_field::<i32>("mind_draft_grounded", idx)
-                .unwrap_or(0)
-                != 0;
+            let draft_grounded = if self.vm_has_northlight_living {
+                obs_glyph != 0
+            } else {
+                self.vm
+                    .read_field::<i32>("mind_draft_grounded", idx)
+                    .unwrap_or(0)
+                    != 0
+            };
             let socratic_chord = self
                 .vm
                 .read_field::<i32>("mind_socratic_chord", idx)
@@ -4397,6 +4854,399 @@ impl DialogueSessionBackend for WrelaVillageSessionBackend {
             tokens_read_aloud,
             resident_reads,
             human_energy_ledger: self.speaker_ledger_dto(),
+        })
+    }
+
+    fn get_valley_snapshot(&self) -> Result<NorthlightLiveSnapshotDto, ApiError> {
+        self.build_northlight_live_snapshot()
+    }
+
+    fn valley_action(&mut self, req: ValleyActionRequest) -> Result<ValleyActionResponse, ApiError> {
+        if !self.vm_has_northlight_living {
+            return Err(ApiError::BadRequest(
+                "Outdoor Fold Valley actions require --world northlight-living".to_string(),
+            ));
+        }
+        let res_id = req.resident_id.unwrap_or(0);
+        let idx = self
+            .residents
+            .iter()
+            .position(|r| r.spec.resident_id == res_id)
+            .ok_or_else(|| ApiError::BadRequest(format!("unknown resident_id {res_id}")))?;
+        let res_name = self.residents[idx].resident.name().to_string();
+        let action = req.action.trim().to_ascii_lowercase().replace('-', "_");
+        let repeat_count = req.count.unwrap_or(1).clamp(1, 8);
+        let auto_stoke = req.auto_stoke.unwrap_or(false);
+
+        if action.is_empty() || action == "state" || action == "snapshot" {
+            let snapshot = self.build_northlight_live_snapshot()?;
+            return Ok(ValleyActionResponse {
+                ok: true,
+                executed: false,
+                action: "state".to_string(),
+                resident_id: res_id,
+                resident_name: res_name,
+                site_id: None,
+                steps_taken: 0,
+                reason: None,
+                mined_mineral: None,
+                snapshot,
+            });
+        }
+
+        if action == "walk" || action == "walk_valley" {
+            let tx = req.target_x.ok_or_else(|| {
+                ApiError::BadRequest("walk requires target_x (0..7)".to_string())
+            })?;
+            let tz = req.target_z.ok_or_else(|| {
+                ApiError::BadRequest("walk requires target_z (0..7)".to_string())
+            })?;
+            if !(0..=7).contains(&tx) || !(0..=7).contains(&tz) {
+                return Err(ApiError::BadRequest(format!(
+                    "valley coordinates ({tx}, {tz}) out of bounds (expected 0..=7)"
+                )));
+            }
+            let steps = self.walk_resident_to_cell_northlight(idx, tx, tz)?;
+            let cx = self.vm.read_field::<i32>("obs_cell_x", idx).unwrap_or(-1);
+            let cz = self.vm.read_field::<i32>("obs_cell_z", idx).unwrap_or(-1);
+            let arrived = cx == tx && cz == tz;
+            let sid = self
+                .vm
+                .read_field::<i32>("agent_site_id", idx)
+                .unwrap_or(-1);
+            let snapshot = self.build_northlight_live_snapshot()?;
+            return Ok(ValleyActionResponse {
+                ok: true,
+                executed: arrived,
+                action: "walk".to_string(),
+                resident_id: res_id,
+                resident_name: res_name,
+                site_id: u8::try_from(sid).ok().filter(|&s| s < 16),
+                steps_taken: steps,
+                reason: if arrived {
+                    None
+                } else {
+                    Some("walk_blocked_or_insufficient_energy".to_string())
+                },
+                mined_mineral: None,
+                snapshot,
+            });
+        }
+
+        // Site-scoped physical actions: optionally walk resident step-by-step via paid Body21
+        // commands to the requested outdoor site (`0..15`), NEVER teleporting!
+        let mut steps_taken = 0u32;
+        if let Some(site_id) = req.site_id {
+            if site_id >= 16 {
+                return Err(ApiError::BadRequest(format!(
+                    "site_id {site_id} out of bounds (expected 0..=15)"
+                )));
+            }
+            let (sx, sz) = Self::site_id_to_cell(site_id);
+            steps_taken += self.walk_resident_to_cell_northlight(idx, sx, sz)?;
+        }
+
+        let cur_sid = self
+            .vm
+            .read_field::<i32>("agent_site_id", idx)
+            .unwrap_or(-1);
+        let cur_site_opt = u8::try_from(cur_sid).ok().filter(|&s| s < 16);
+
+        let mut executed = false;
+        let mut mined_mineral: Option<String> = None;
+        let mut reason: Option<String> = None;
+
+        for _ in 0..repeat_count {
+            let st_usize = cur_site_opt.map(usize::from);
+            match action.as_str() {
+                "chop" => {
+                    let before = st_usize
+                        .map(|s| self.vm.read_field::<i32>("site_felled", s).unwrap_or(0))
+                        .unwrap_or(0);
+                    let mut cmds = [0i32; 3];
+                    cmds[idx] = 5;
+                    self.step_vm_northlight_living(cmds, 0, 0, 0)
+                        .map_err(ApiError::BadRequest)?;
+                    steps_taken += 1;
+                    let after = st_usize
+                        .map(|s| self.vm.read_field::<i32>("site_felled", s).unwrap_or(0))
+                        .unwrap_or(0);
+                    if after > before {
+                        executed = true;
+                    } else if cur_site_opt.is_none() {
+                        reason = Some("indoor_chop_denied_must_walk_outside".to_string());
+                    } else {
+                        reason = Some("no_standing_timber_or_insufficient_energy".to_string());
+                    }
+                }
+                "mine" => {
+                    let before = st_usize
+                        .map(|s| self.vm.read_field::<i32>("mine_depth", s).unwrap_or(0))
+                        .unwrap_or(0);
+                    let mut cmds = [0i32; 3];
+                    cmds[idx] = 9;
+                    self.step_vm_northlight_living(cmds, 0, 0, 0)
+                        .map_err(ApiError::BadRequest)?;
+                    steps_taken += 1;
+                    let after = st_usize
+                        .map(|s| self.vm.read_field::<i32>("mine_depth", s).unwrap_or(0))
+                        .unwrap_or(0);
+                    if after > before {
+                        executed = true;
+                        if let Some(site_id) = cur_site_opt {
+                            mined_mineral = self
+                                .sync_chunk_pager_mine(site_id, before)
+                                .map_err(ApiError::BadRequest)?;
+                        }
+                    } else if cur_site_opt.is_none() {
+                        reason = Some("indoor_mine_denied_must_walk_outside".to_string());
+                    } else {
+                        reason = Some("crust_ore_depleted_or_insufficient_energy".to_string());
+                    }
+                }
+                "stoke" => {
+                    let damper = i32::from(req.damper_open.unwrap_or(false));
+                    let before_t = st_usize
+                        .map(|s| self.vm.read_field::<i32>("temp_k", s).unwrap_or(300))
+                        .unwrap_or(300);
+                    let mut cmds = [0i32; 3];
+                    cmds[idx] = 7;
+                    self.step_vm_northlight_living(cmds, damper, 0, 0)
+                        .map_err(ApiError::BadRequest)?;
+                    steps_taken += 1;
+                    let after_t = st_usize
+                        .map(|s| self.vm.read_field::<i32>("temp_k", s).unwrap_or(300))
+                        .unwrap_or(300);
+                    if after_t >= before_t && st_usize.is_some() {
+                        executed = true;
+                    } else {
+                        reason = Some("must_stand_on_outdoor_site_to_stoke".to_string());
+                    }
+                }
+                "kindle" => {
+                    if let Some(s) = st_usize {
+                        if auto_stoke {
+                            for _ in 0..2 {
+                                let tk = self.vm.read_field::<i32>("temp_k", s).unwrap_or(300);
+                                let dm = self.vm.read_field::<i32>("air_damper", s).unwrap_or(0);
+                                if tk >= 573 && dm == 1 {
+                                    break;
+                                }
+                                let mut sc = [0i32; 3];
+                                sc[idx] = 7;
+                                self.step_vm_northlight_living(sc, 1, 0, 0)
+                                    .map_err(ApiError::BadRequest)?;
+                                steps_taken += 1;
+                            }
+                        }
+                    }
+                    let before_gas = st_usize
+                        .map(|s| self.vm.read_field::<i32>("gas", s).unwrap_or(0))
+                        .unwrap_or(0);
+                    let mut cmds = [0i32; 3];
+                    cmds[idx] = 16;
+                    self.step_vm_northlight_living(cmds, 0, 0, 0)
+                        .map_err(ApiError::BadRequest)?;
+                    steps_taken += 1;
+                    let after_gas = st_usize
+                        .map(|s| self.vm.read_field::<i32>("gas", s).unwrap_or(0))
+                        .unwrap_or(0);
+                    if after_gas > before_gas {
+                        executed = true;
+                    } else {
+                        reason = Some(
+                            "kindle_failed_requires_outdoor_open_damper_temp_573K_and_wood"
+                                .to_string(),
+                        );
+                    }
+                }
+                "kiln" | "pyrolyze" => {
+                    if let Some(s) = st_usize {
+                        if auto_stoke {
+                            for _ in 0..3 {
+                                let tk = self.vm.read_field::<i32>("temp_k", s).unwrap_or(300);
+                                let dm = self.vm.read_field::<i32>("air_damper", s).unwrap_or(0);
+                                if tk >= 623 && dm == 0 {
+                                    break;
+                                }
+                                let mut sc = [0i32; 3];
+                                sc[idx] = 7;
+                                self.step_vm_northlight_living(sc, 0, 0, 0)
+                                    .map_err(ApiError::BadRequest)?;
+                                steps_taken += 1;
+                            }
+                        }
+                    }
+                    let before_coke = st_usize
+                        .map(|s| self.vm.read_field::<i32>("coke", s).unwrap_or(0))
+                        .unwrap_or(0);
+                    let mut cmds = [0i32; 3];
+                    cmds[idx] = 8;
+                    self.step_vm_northlight_living(cmds, 0, 0, 0)
+                        .map_err(ApiError::BadRequest)?;
+                    steps_taken += 1;
+                    let after_coke = st_usize
+                        .map(|s| self.vm.read_field::<i32>("coke", s).unwrap_or(0))
+                        .unwrap_or(0);
+                    if after_coke > before_coke {
+                        executed = true;
+                    } else {
+                        reason = Some(
+                            "kiln_pyrolyze_failed_requires_sealed_damper_temp_623K_and_wood"
+                                .to_string(),
+                        );
+                    }
+                }
+                "smelt" => {
+                    if let Some(s) = st_usize {
+                        if auto_stoke {
+                            for _ in 0..4 {
+                                let tk = self.vm.read_field::<i32>("temp_k", s).unwrap_or(300);
+                                let h = self.vm.read_field::<i32>("heat_mj", s).unwrap_or(0);
+                                let dm = self.vm.read_field::<i32>("air_damper", s).unwrap_or(0);
+                                if tk >= 1450 && h >= 47_820 && dm == 0 {
+                                    break;
+                                }
+                                let mut sc = [0i32; 3];
+                                sc[idx] = 7;
+                                self.step_vm_northlight_living(sc, 0, 0, 0)
+                                    .map_err(ApiError::BadRequest)?;
+                                steps_taken += 1;
+                            }
+                        }
+                    }
+                    let before_fe = st_usize
+                        .map(|s| self.vm.read_field::<i32>("iron", s).unwrap_or(0))
+                        .unwrap_or(0);
+                    let mut cmds = [0i32; 3];
+                    cmds[idx] = 10;
+                    self.step_vm_northlight_living(cmds, 0, 0, 0)
+                        .map_err(ApiError::BadRequest)?;
+                    steps_taken += 1;
+                    let after_fe = st_usize
+                        .map(|s| self.vm.read_field::<i32>("iron", s).unwrap_or(0))
+                        .unwrap_or(0);
+                    if after_fe > before_fe {
+                        executed = true;
+                    } else {
+                        reason = Some(
+                            "smelt_failed_requires_sealed_1450K_47820mJ_4oxideFe_and_3coke"
+                                .to_string(),
+                        );
+                    }
+                }
+                "carburize" | "steel" => {
+                    if let Some(s) = st_usize {
+                        if auto_stoke {
+                            for _ in 0..2 {
+                                let tk = self.vm.read_field::<i32>("temp_k", s).unwrap_or(300);
+                                if tk >= 1100 {
+                                    break;
+                                }
+                                let mut sc = [0i32; 3];
+                                sc[idx] = 7;
+                                self.step_vm_northlight_living(sc, 0, 0, 0)
+                                    .map_err(ApiError::BadRequest)?;
+                                steps_taken += 1;
+                            }
+                        }
+                    }
+                    let before_al = st_usize
+                        .map(|s| self.vm.read_field::<i32>("alloy", s).unwrap_or(0))
+                        .unwrap_or(0);
+                    let mut cmds = [0i32; 3];
+                    cmds[idx] = 11;
+                    self.step_vm_northlight_living(cmds, 0, 0, 0)
+                        .map_err(ApiError::BadRequest)?;
+                    steps_taken += 1;
+                    let after_al = st_usize
+                        .map(|s| self.vm.read_field::<i32>("alloy", s).unwrap_or(0))
+                        .unwrap_or(0);
+                    if after_al > before_al {
+                        executed = true;
+                    } else {
+                        reason = Some(
+                            "carburize_failed_requires_1100K_coke_and_8_iron_per_alloy"
+                                .to_string(),
+                        );
+                    }
+                }
+                "fire_clay" | "ceramic" => {
+                    if let Some(s) = st_usize {
+                        if auto_stoke {
+                            for _ in 0..3 {
+                                let tk = self.vm.read_field::<i32>("temp_k", s).unwrap_or(300);
+                                let h = self.vm.read_field::<i32>("heat_mj", s).unwrap_or(0);
+                                if tk >= 1300 && h >= 500 {
+                                    break;
+                                }
+                                let mut sc = [0i32; 3];
+                                sc[idx] = 7;
+                                self.step_vm_northlight_living(sc, 0, 0, 0)
+                                    .map_err(ApiError::BadRequest)?;
+                                steps_taken += 1;
+                            }
+                        }
+                    }
+                    let before_cer = st_usize
+                        .map(|s| self.vm.read_field::<i32>("ceramic_si", s).unwrap_or(0))
+                        .unwrap_or(0);
+                    let mut cmds = [0i32; 3];
+                    cmds[idx] = 12;
+                    self.step_vm_northlight_living(cmds, 0, 0, 0)
+                        .map_err(ApiError::BadRequest)?;
+                    steps_taken += 1;
+                    let after_cer = st_usize
+                        .map(|s| self.vm.read_field::<i32>("ceramic_si", s).unwrap_or(0))
+                        .unwrap_or(0);
+                    if after_cer > before_cer {
+                        executed = true;
+                    } else {
+                        reason = Some(
+                            "fire_clay_failed_requires_1300K_500mJ_and_clay".to_string(),
+                        );
+                    }
+                }
+                "build_weir" | "weir" => {
+                    let before_ws = st_usize
+                        .map(|s| self.vm.read_field::<i32>("weir_stone", s).unwrap_or(0))
+                        .unwrap_or(0);
+                    let mut cmds = [0i32; 3];
+                    cmds[idx] = 13;
+                    self.step_vm_northlight_living(cmds, 0, 0, 0)
+                        .map_err(ApiError::BadRequest)?;
+                    steps_taken += 1;
+                    let after_ws = st_usize
+                        .map(|s| self.vm.read_field::<i32>("weir_stone", s).unwrap_or(0))
+                        .unwrap_or(0);
+                    if after_ws > before_ws {
+                        executed = true;
+                    } else {
+                        reason = Some(
+                            "build_weir_failed_requires_outdoor_site_rock_and_energy".to_string(),
+                        );
+                    }
+                }
+                other => {
+                    return Err(ApiError::BadRequest(format!(
+                        "unknown valley action '{other}' (expected state|walk|chop|mine|stoke|kindle|kiln|smelt|carburize|fire_clay|build_weir)"
+                    )));
+                }
+            }
+        }
+
+        let snapshot = self.build_northlight_live_snapshot()?;
+        Ok(ValleyActionResponse {
+            ok: true,
+            executed,
+            action,
+            resident_id: res_id,
+            resident_name: res_name,
+            site_id: cur_site_opt,
+            steps_taken,
+            reason: if executed { None } else { reason },
+            mined_mineral,
+            snapshot,
         })
     }
 }

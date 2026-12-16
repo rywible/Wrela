@@ -2040,3 +2040,334 @@ fn village_wmind03_byte_latent_http_metal_0lsb_and_cold_reload_e2e() {
     );
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn northlight_living_unified_valley_chunk_pager_http_metal_0lsb_e2e() {
+    use std::path::Path;
+    use wrela_cli::wrela_dialogue_world::{
+        default_village_resident_specs, gallery_object_center_mm, CompiledVillageDialogue,
+        VillageMindResident, WrelaDialogueConfig, WrelaVillageSessionBackend,
+    };
+    use wrela_gpu::mind_gpu::MindGpuEngine;
+    use wrela_gpu::GpuContext;
+    use wrela_host::real_mind::backbone::MindConfig;
+    use wrela_host::real_mind::{
+        ingest_sensorium_event, run_circadian_sleep_day, ByteLatentConfig, EmbodiedSensoriumEvent,
+    };
+    use wrela_tune::oracle::OracleClient;
+    use wrela_web::dialogue_server::{
+        ChessActionResponse, NorthlightLiveSnapshotDto, ValleyActionResponse,
+    };
+
+    let oracle_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/.lake/build/bin/wrela-oracle");
+    let client = OracleClient::discover(None)
+        .or_else(|_| OracleClient::discover(Some(&oracle_path)))
+        .expect("discover wrela-oracle");
+    let mut worker = client.spawn_worker().expect("spawn oracle worker");
+    let nl_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../cartridges/showcase/NorthlightLiving.Wrela");
+    let compiled = CompiledVillageDialogue::compile_path(&mut worker, &nl_path)
+        .expect("compile NorthlightLiving.Wrela");
+
+    let specs = default_village_resident_specs();
+    let obj0_sig: [i16; 8] = [920, 160, 150, 910, 160, 170, 910, 180];
+    let build_trio = |attach_gpu: bool| -> (Vec<VillageMindResident>, bool) {
+        let mut residents = Vec::with_capacity(3);
+        for (idx, spec) in specs.iter().enumerate() {
+            let mut r = VillageMindResident::new(
+                spec.resident_id,
+                &spec.name,
+                MindConfig::default_verified(0x4C00 + idx as u64),
+            );
+            r.inner
+                .mind
+                .enable_byte_latent(ByteLatentConfig::default_verified(0x5C00 + idx as u64));
+            if idx < 2 {
+                for _ in 0..3 {
+                    ingest_sensorium_event(
+                        &mut r.inner.mind,
+                        &EmbodiedSensoriumEvent::OstensiveTutorPointing {
+                            surface_signature: obj0_sig,
+                            target_relative_mm: [0, 100, 1800],
+                            speaker_distance_mm: 2200,
+                            vis_occluded: false,
+                            prompt_bytes: b"what do you see".to_vec(),
+                            utterance_bytes: b"warm cedar stone".to_vec(),
+                        },
+                        640,
+                    )
+                    .unwrap();
+                }
+                run_circadian_sleep_day(&mut r.inner.mind, 2, 512, 10, 1400).unwrap();
+            }
+            residents.push(r);
+        }
+        let mut gpu_attached = false;
+        if attach_gpu {
+            if let Ok(ctx) = GpuContext::acquire() {
+                if let Ok(engine) = MindGpuEngine::new(ctx) {
+                    let eng = Arc::new(engine);
+                    for r in &mut residents {
+                        r.attach_gpu_engine(Arc::clone(&eng))
+                            .expect("NorthlightLiving resident must pass 0-LSB GPU certification");
+                    }
+                    gpu_attached = true;
+                }
+            }
+        }
+        (residents, gpu_attached)
+    };
+
+    let cfg = WrelaDialogueConfig {
+        wall_present: true,
+        soundproof_wall: false,
+        energy_override_mj: None,
+    };
+
+    let (cpu_res, _) = build_trio(false);
+    let (gpu_res, gpu_attached) = build_trio(true);
+    let (ctrl_res, _) = build_trio(false);
+
+    let srv_cpu = DialogueSessionServer::start(
+        "127.0.0.1:0",
+        Box::new(
+            WrelaVillageSessionBackend::new(&compiled, cfg, cpu_res, None).expect("cpu nl backend"),
+        ),
+    )
+    .expect("cpu nl server");
+    let srv_gpu = DialogueSessionServer::start(
+        "127.0.0.1:0",
+        Box::new(
+            WrelaVillageSessionBackend::new(&compiled, cfg, gpu_res, None).expect("gpu nl backend"),
+        ),
+    )
+    .expect("gpu nl server");
+    let srv_no_weir = DialogueSessionServer::start(
+        "127.0.0.1:0",
+        Box::new(
+            WrelaVillageSessionBackend::new(&compiled, cfg, ctrl_res, None)
+                .expect("no_weir nl backend"),
+        ),
+    )
+    .expect("no_weir nl server");
+
+    // Helper: fire identical POST /api/valley on BOTH GPU and CPU servers and assert 0-LSB parity!
+    let post_valley_both = |req_json: &str| -> ValleyActionResponse {
+        let (sc, bc) = http_call(srv_cpu.local_addr(), "POST", "/api/valley", Some(req_json));
+        let (sg, bg) = http_call(srv_gpu.local_addr(), "POST", "/api/valley", Some(req_json));
+        assert_eq!(sc, 200, "cpu /api/valley failed: {bc}");
+        assert_eq!(sg, 200, "gpu /api/valley failed: {bg}");
+        let rc: ValleyActionResponse = serde_json::from_str(&bc).unwrap();
+        let rg: ValleyActionResponse = serde_json::from_str(&bg).unwrap();
+        assert_eq!(rg, rc, "NorthlightLiving GPU == CPU 0-LSB mismatch for {req_json}");
+        assert!(rg.snapshot.conservation_laws_verified);
+        assert_eq!(rg.snapshot.conservation_laws_count, 10);
+        assert_eq!(rg.snapshot.chunk_pager.mass_conservation_drift, 0);
+        rg
+    };
+
+    // 1. Initial GET /api/valley snapshot: 10/10 laws verified, ChunkPager live, zero private leaks!
+    let (st0, raw0) = http_call(srv_gpu.local_addr(), "GET", "/api/valley", None);
+    assert_eq!(st0, 200, "GET /api/valley failed: {raw0}");
+    assert!(!raw0.contains("w_byte_head"));
+    assert!(!raw0.contains("w_lm_head"));
+    let snap0: NorthlightLiveSnapshotDto = serde_json::from_str(&raw0).unwrap();
+    assert!(snap0.conservation_laws_verified);
+    assert_eq!(snap0.conservation_laws_count, 10);
+    assert_eq!(snap0.valley_tree_felled_bits, 0);
+    assert_eq!(snap0.agent_pos.len(), 3);
+    assert_eq!(snap0.site_temp_k.len(), 16);
+    assert_eq!(snap0.chunk_pager.resident_chunks, 1);
+    assert_eq!(snap0.chunk_pager.mass_conservation_drift, 0);
+
+    // 2. Negative controls: indoor chop fails closed, Zone 15 fails closed (403), Study 3D chess works,
+    //    and non-echo gibberish query has 0% echo + behind-wall Alcove silence!
+    let indoor_chop = post_valley_both(r#"{"action":"chop","resident_id":0}"#);
+    assert!(!indoor_chop.executed, "indoor chop at Study (3,1) must fail closed");
+    assert_eq!(indoor_chop.snapshot.valley_tree_felled_bits, 0);
+
+    let (st_z15_c, _) = http_call(
+        srv_cpu.local_addr(),
+        "POST",
+        "/api/library/read",
+        Some(r#"{"volume_id":1500,"page":0}"#),
+    );
+    let (st_z15_g, _) = http_call(
+        srv_gpu.local_addr(),
+        "POST",
+        "/api/library/read",
+        Some(r#"{"volume_id":1500,"page":0}"#),
+    );
+    assert_eq!(st_z15_c, 403, "Zone 15 must fail closed on CPU NorthlightLiving");
+    assert_eq!(st_z15_g, 403, "Zone 15 must fail closed on GPU NorthlightLiving");
+
+    let (st_ch, raw_ch) = http_call(
+        srv_gpu.local_addr(),
+        "POST",
+        "/api/chess",
+        Some(r#"{"action":"move","from":"e2","to":"e4"}"#),
+    );
+    assert_eq!(st_ch, 200);
+    let ch: ChessActionResponse = serde_json::from_str(&raw_ch).unwrap();
+    assert!(ch.executed);
+    assert_eq!(ch.state.pieces_closed_total, 32);
+    assert_eq!(ch.state.pieces_conservation_drift, 0);
+    // Keep CPU server tick-aligned on chess too.
+    let (st_ch_c, _) = http_call(
+        srv_cpu.local_addr(),
+        "POST",
+        "/api/chess",
+        Some(r#"{"action":"move","from":"e2","to":"e4"}"#),
+    );
+    assert_eq!(st_ch_c, 200);
+
+    let obj0 = gallery_object_center_mm(0);
+    let q_gib = serde_json::json!({
+        "text": "?what is zxqv blorf snarkle",
+        "point_target_mm": obj0
+    })
+    .to_string();
+    let (st_tc, raw_tc) = http_call(srv_cpu.local_addr(), "POST", "/api/talk", Some(&q_gib));
+    let (st_tg, raw_tg) = http_call(srv_gpu.local_addr(), "POST", "/api/talk", Some(&q_gib));
+    assert_eq!(st_tc, 200);
+    assert_eq!(st_tg, 200);
+    let tc: TalkResponse = serde_json::from_str(&raw_tc).unwrap();
+    let tg: TalkResponse = serde_json::from_str(&raw_tg).unwrap();
+    assert_eq!(
+        tg.resident_outcomes[0].response_transcript,
+        tc.resident_outcomes[0].response_transcript
+    );
+    assert!(!tg.resident_outcomes[0].response_transcript.is_empty());
+    let low0 = tg.resident_outcomes[0]
+        .response_transcript
+        .to_ascii_lowercase();
+    assert!(!low0.contains("zxqv") && !low0.contains("blorf") && !low0.contains("snarkle"));
+    assert_eq!(
+        tg.resident_outcomes[2].response_transcript, "",
+        "Alcove (2) behind stone partition must stay strictly silent on NorthlightLiving"
+    );
+
+    // 3. Walk resident 0 outside Northlight +Z glass wall to Site 1 (3,3) and chop live tree!
+    let w1 = post_valley_both(r#"{"action":"walk","resident_id":0,"target_x":3,"target_z":3}"#);
+    assert!(w1.executed);
+    assert_eq!(w1.steps_taken, 2);
+    assert_eq!(w1.site_id, Some(1));
+
+    let chop1 = post_valley_both(r#"{"action":"chop","resident_id":0,"site_id":1}"#);
+    assert!(chop1.executed);
+    assert_ne!(chop1.snapshot.valley_tree_felled_bits & (1 << 1), 0);
+
+    // 4. Cold-kiln negative control at Site 5 (3,4) MUST fail closed!
+    let cold_kiln = post_valley_both(
+        r#"{"action":"kiln","resident_id":0,"site_id":5,"auto_stoke":false}"#,
+    );
+    assert!(!cold_kiln.executed, "cold kiln pyrolysis must fail closed");
+    assert_eq!(cold_kiln.snapshot.coke[5], 0);
+
+    // 5. Full outdoor crafting & subterranean ChunkPager causal chain at Site 5:
+    //    mine 4 ore (NorthlightLiving + ChunkPager::mine_voxel!) -> chop 4 trees ->
+    //    open-air kindle (1 wood burned) -> sealed kiln (7 charcoal) ->
+    //    smelt 2x (8 iron) -> carburize (1 steel alloy) -> fire_clay (1 ceramic)!
+    let mined = post_valley_both(r#"{"action":"mine","resident_id":0,"site_id":5,"count":4}"#);
+    assert!(mined.executed);
+    assert_eq!(mined.snapshot.mine_depth[5], 4);
+    assert_eq!(mined.snapshot.chunk_pager.total_mined_voxels, 4);
+    assert_eq!(mined.snapshot.chunk_pager.mass_conservation_drift, 0);
+    assert!(mined.mined_mineral.is_some());
+
+    let chop5 = post_valley_both(r#"{"action":"chop","resident_id":0,"site_id":5,"count":4}"#);
+    assert!(chop5.executed);
+    assert_ne!(chop5.snapshot.valley_tree_felled_bits & (1 << 5), 0);
+
+    let kindled = post_valley_both(
+        r#"{"action":"kindle","resident_id":0,"site_id":5,"auto_stoke":true}"#,
+    );
+    assert!(kindled.executed);
+    assert_eq!(kindled.snapshot.sites[5].gas, 1);
+
+    let kilned = post_valley_both(
+        r#"{"action":"kiln","resident_id":0,"site_id":5,"auto_stoke":true,"count":7}"#,
+    );
+    assert!(kilned.executed);
+    assert_eq!(kilned.snapshot.coke[5], 7);
+
+    let smelted = post_valley_both(
+        r#"{"action":"smelt","resident_id":0,"site_id":5,"auto_stoke":true,"count":2}"#,
+    );
+    assert!(smelted.executed);
+    assert_eq!(smelted.snapshot.iron[5], 8);
+
+    let steel = post_valley_both(
+        r#"{"action":"carburize","resident_id":0,"site_id":5,"auto_stoke":true}"#,
+    );
+    assert!(steel.executed);
+    assert_eq!(steel.snapshot.steel_alloy[5], 1);
+
+    let cer = post_valley_both(
+        r#"{"action":"fire_clay","resident_id":0,"site_id":5,"auto_stoke":true}"#,
+    );
+    assert!(cer.executed);
+    assert_eq!(cer.snapshot.ceramic[5], 1);
+
+    // 6. Resident 1 (terrace) builds stone weir at River Site 1 (3,3) (3x) ->
+    //    physically raises upstream river depth vs twin no-weir control!
+    let weir_res = post_valley_both(
+        r#"{"action":"build_weir","resident_id":1,"site_id":1,"count":3}"#,
+    );
+    assert!(weir_res.executed);
+    assert_eq!(weir_res.snapshot.weir_height[1], 3);
+    // Step 8 full hydrology ticks on weir world, then match exact tick count on twin no-weir control:
+    for step in 0..8 {
+        let tz = if step % 2 == 0 { 5 } else { 4 };
+        let req = serde_json::json!({"action":"walk","resident_id":0,"target_x":3,"target_z":tz}).to_string();
+        let _ = post_valley_both(&req);
+    }
+    let (st_f, raw_f) = http_call(srv_gpu.local_addr(), "GET", "/api/valley", None);
+    assert_eq!(st_f, 200);
+    let snap_weir: NorthlightLiveSnapshotDto = serde_json::from_str(&raw_f).unwrap();
+    let mut ctrl_step = 0usize;
+    loop {
+        let (st_nw, raw_nw) = http_call(srv_no_weir.local_addr(), "GET", "/api/valley", None);
+        assert_eq!(st_nw, 200);
+        let cur: NorthlightLiveSnapshotDto = serde_json::from_str(&raw_nw).unwrap();
+        if cur.tick >= snap_weir.tick {
+            break;
+        }
+        let tz_c = if ctrl_step % 2 == 0 { 2 } else { 1 };
+        let req_c = serde_json::json!({"action":"walk","resident_id":0,"target_x":3,"target_z":tz_c}).to_string();
+        let (st_c, _) = http_call(srv_no_weir.local_addr(), "POST", "/api/valley", Some(&req_c));
+        assert_eq!(st_c, 200);
+        ctrl_step += 1;
+    }
+
+    let (st_nw, raw_nw) = http_call(srv_no_weir.local_addr(), "GET", "/api/valley", None);
+    assert_eq!(st_nw, 200);
+    let snap_no_weir: NorthlightLiveSnapshotDto = serde_json::from_str(&raw_nw).unwrap();
+    assert_eq!(snap_weir.tick, snap_no_weir.tick, "weir and no-weir control must be tick-matched");
+    assert_eq!(snap_no_weir.weir_height[1], 0);
+    assert!(
+        snap_weir.upstream_river_depth > snap_no_weir.upstream_river_depth,
+        "built stone weir MUST raise upstream river depth ({}) above tick-matched no-weir control ({})",
+        snap_weir.upstream_river_depth,
+        snap_no_weir.upstream_river_depth
+    );
+
+    eprintln!(
+        "[M17 NORTHLIGHT LIVING E2E PASS] gpu_attached={gpu_attached} | laws=10/10 | felled_bits={:#06x} | mine_depth={} (ChunkPager mined={}, mineral={:?}, drift=0) | coke={} iron={} steel={} ceramic={} | upstream_river_weir={} vs no_weir={} | alcove_silent=true",
+        snap_weir.valley_tree_felled_bits,
+        snap_weir.mine_depth[5],
+        snap_weir.chunk_pager.total_mined_voxels,
+        snap_weir.chunk_pager.last_mined_mineral,
+        snap_weir.coke[5],
+        snap_weir.iron[5],
+        snap_weir.steel_alloy[5],
+        snap_weir.ceramic[5],
+        snap_weir.upstream_river_depth,
+        snap_no_weir.upstream_river_depth,
+    );
+
+    srv_cpu.shutdown();
+    srv_gpu.shutdown();
+    srv_no_weir.shutdown();
+}
