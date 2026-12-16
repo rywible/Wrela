@@ -1639,3 +1639,378 @@ fn village_wmind02_exact_and_1bit_mixed_scale_and_auto_route_e2e() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn village_wmind03_byte_latent_http_metal_0lsb_and_cold_reload_e2e() {
+    use std::path::{Path, PathBuf};
+    use wrela_cli::wrela_dialogue_world::{
+        default_village_resident_specs, gallery_object_center_mm, should_use_compact_wmind02,
+        CompiledVillageDialogue, VillageMindResident, WrelaDialogueConfig,
+        WrelaVillageSessionBackend,
+    };
+    use wrela_gpu::mind_gpu::MindGpuEngine;
+    use wrela_gpu::GpuContext;
+    use wrela_host::real_mind::backbone::MindConfig;
+    use wrela_host::real_mind::{
+        ingest_sensorium_event, run_circadian_sleep_day, ByteLatentConfig, EmbodiedSensoriumEvent,
+        Wmind02PackMode, WMIND03_MAGIC,
+    };
+    use wrela_tune::oracle::OracleClient;
+    use wrela_web::dialogue_server::{CheckpointResponse, VillageInfoDto};
+
+    let tmp_dir: PathBuf = std::env::temp_dir().join(format!(
+        "wrela_wmind03_village_e2e_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // 1. Build 3 embodied WMIND03 residents with real `@sensorium` episodes + circadian sleep
+    //    (ZERO offline text injection; Hearth & Terrace witness Object 0 + open Library vol 2).
+    let specs = default_village_resident_specs();
+    let obj0_sig: [i16; 8] = [920, 160, 150, 910, 160, 170, 910, 180];
+    let mut seed_residents = Vec::with_capacity(3);
+    for (idx, spec) in specs.iter().enumerate() {
+        let mut r = VillageMindResident::new(
+            spec.resident_id,
+            &spec.name,
+            MindConfig::default_verified(0x3000 + idx as u64),
+        );
+        r.inner
+            .mind
+            .enable_byte_latent(ByteLatentConfig::default_verified(0x4000 + idx as u64));
+        if idx < 2 {
+            let _ = r.inner.kbank_mut().compile_concept(
+                Some("stone".to_string()),
+                1,
+                vec![],
+                [64i16; 16],
+            );
+            for _ in 0..3 {
+                ingest_sensorium_event(
+                    &mut r.inner.mind,
+                    &EmbodiedSensoriumEvent::OstensiveTutorPointing {
+                        surface_signature: obj0_sig,
+                        target_relative_mm: [0, 100, 1800],
+                        speaker_distance_mm: 2200,
+                        vis_occluded: false,
+                        prompt_bytes: b"what do you see".to_vec(),
+                        utterance_bytes: b"warm red stone cube".to_vec(),
+                    },
+                    640,
+                )
+                .expect("ingest ostensive pointing");
+            }
+            ingest_sensorium_event(
+                &mut r.inner.mind,
+                &EmbodiedSensoriumEvent::VoluntaryShelfLookup {
+                    volume_id: 2,
+                    page_idx: 0,
+                    zone_id: 0,
+                    title_bytes: b"Physical 3D Chess Rulebook".to_vec(),
+                    page_bytes: b"Rook glides along open ranks and files while knight leaps."
+                        .to_vec(),
+                },
+                512,
+            )
+            .expect("ingest open shelf lookup");
+            run_circadian_sleep_day(&mut r.inner.mind, 2, 512, 12, 1400)
+                .expect("circadian sleep consolidation");
+        }
+        seed_residents.push(r);
+    }
+
+    // Verify automatic WMIND03 routing on `save_to_file` + compact 1-bit WMIND03 compression!
+    assert!(should_use_compact_wmind02(100_000_000));
+    let compact_w3 = seed_residents[0].encode_checkpoint_wmind03(Wmind02PackMode::PackedE8Shell1Bit);
+    let exact_w3 = seed_residents[0].encode_checkpoint_wmind03(Wmind02PackMode::ExactE8I8);
+    assert_eq!(&compact_w3[0..8], WMIND03_MAGIC);
+    assert!(
+        compact_w3.len() * 2 < exact_w3.len(),
+        "WMIND03 1-bit ({}) must be >2x smaller than exact ({})",
+        compact_w3.len(),
+        exact_w3.len()
+    );
+
+    let mut saved_paths = Vec::with_capacity(3);
+    for (idx, r) in seed_residents.iter_mut().enumerate() {
+        let p = tmp_dir.join(&specs[idx].checkpoint_filename);
+        let written = r.save_to_file(&p).expect("auto-route save_to_file -> WMIND03");
+        assert!(written > 0);
+        assert_eq!(
+            &std::fs::read(&p).unwrap()[0..8],
+            WMIND03_MAGIC,
+            "resident with active ByteLatentBackbone must auto-route save_to_file to WMIND03"
+        );
+        saved_paths.push(p);
+    }
+
+    // 2. Compile VillageDialogue.Wrela and spawn twin CPU + GPU (Apple M4 Metal) live HTTP servers!
+    let oracle_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/.lake/build/bin/wrela-oracle");
+    let client = OracleClient::discover(None)
+        .or_else(|_| OracleClient::discover(Some(&oracle_path)))
+        .expect("discover wrela-oracle");
+    let mut worker = client.spawn_worker().expect("spawn oracle worker");
+    let village_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../cartridges/showcase/VillageDialogue.Wrela");
+    let compiled =
+        CompiledVillageDialogue::compile_path(&mut worker, &village_path).expect("compile village");
+
+    let cfg = WrelaDialogueConfig {
+        wall_present: true,
+        soundproof_wall: false,
+        energy_override_mj: None,
+    };
+
+    let load_trio = |attach_gpu: bool| -> (Vec<VillageMindResident>, bool) {
+        let mut res = Vec::with_capacity(3);
+        for (idx, spec) in specs.iter().enumerate() {
+            res.push(
+                VillageMindResident::from_checkpoint_file(
+                    spec.resident_id,
+                    &spec.name,
+                    &saved_paths[idx],
+                )
+                .expect("load WMIND03 from disk"),
+            );
+        }
+        let mut gpu_attached = false;
+        if attach_gpu {
+            if let Ok(ctx) = GpuContext::acquire() {
+                if let Ok(engine) = MindGpuEngine::new(ctx) {
+                    let eng = Arc::new(engine);
+                    for r in &mut res {
+                        r.attach_gpu_engine(Arc::clone(&eng))
+                            .expect("WMIND03 resident must pass 0-LSB GPU certification");
+                    }
+                    gpu_attached = true;
+                }
+            }
+        }
+        (res, gpu_attached)
+    };
+
+    let (cpu_res, _) = load_trio(false);
+    let (gpu_res, gpu_attached) = load_trio(true);
+
+    let srv_cpu = DialogueSessionServer::start(
+        "127.0.0.1:0",
+        Box::new(
+            WrelaVillageSessionBackend::new(&compiled, cfg, cpu_res, Some(tmp_dir.clone()))
+                .expect("cpu backend"),
+        ),
+    )
+    .expect("cpu server");
+    let srv_gpu = DialogueSessionServer::start(
+        "127.0.0.1:0",
+        Box::new(
+            WrelaVillageSessionBackend::new(&compiled, cfg, gpu_res, Some(tmp_dir.clone()))
+                .expect("gpu backend"),
+        ),
+    )
+    .expect("gpu server");
+
+    // 3. Verify GET /api/village surfaces ByteLatent telemetry without leaking private weights/journal.
+    let (st_c, raw_vc_before) = http_call(srv_cpu.local_addr(), "GET", "/api/village", None);
+    let (st_g, raw_vg_before) = http_call(srv_gpu.local_addr(), "GET", "/api/village", None);
+    assert_eq!(st_c, 200);
+    assert_eq!(st_g, 200);
+    assert!(!raw_vg_before.contains("w_byte_head"));
+    assert!(!raw_vg_before.contains("lived_bytes"));
+    let vc_before: VillageInfoDto = serde_json::from_str(&raw_vc_before).unwrap();
+    let vg_before: VillageInfoDto = serde_json::from_str(&raw_vg_before).unwrap();
+    for idx in 0..3 {
+        assert_eq!(
+            vg_before.checkpoints[idx].state_hash_hex,
+            vc_before.checkpoints[idx].state_hash_hex
+        );
+        let bl = &vg_before.checkpoints[idx].byte_latent;
+        assert!(bl.has_byte_latent);
+        assert_eq!(bl.byte_params, 2_000_024);
+        if idx < 2 {
+            assert!(bl.journal_episodes >= 4);
+            assert_eq!(bl.library_citations, 1);
+            assert!(bl.chunk_compression_q8 >= 256);
+        }
+    }
+
+    // 4. Multi-word raw-byte non-echo query with unseen gibberish while pointing at Object 0:
+    //    - Hearth (0) & Terrace (1) reply 0-LSB identically on GPU == CPU with 0% prompt echo!
+    //    - Occluded Alcove (2) behind stone partition receives 0 tokens & stays strictly silent!
+    let obj0 = gallery_object_center_mm(0);
+    let q_multi = serde_json::json!({
+        "text": "?what is zxqv blorf snarkle on pedestal",
+        "point_target_mm": obj0
+    })
+    .to_string();
+    let (st_qc, raw_qc) = http_call(srv_cpu.local_addr(), "POST", "/api/talk", Some(&q_multi));
+    let (st_qg, raw_qg) = http_call(srv_gpu.local_addr(), "POST", "/api/talk", Some(&q_multi));
+    assert_eq!(st_qc, 200, "cpu multi-word query failed: {raw_qc}");
+    assert_eq!(st_qg, 200, "gpu multi-word query failed: {raw_qg}");
+    let tc: TalkResponse = serde_json::from_str(&raw_qc).unwrap();
+    let tg: TalkResponse = serde_json::from_str(&raw_qg).unwrap();
+    assert_eq!(tc.speaker_energy_ledger.drift_mj, 0);
+    assert_eq!(tg.speaker_energy_ledger.drift_mj, 0);
+    for idx in 0..3 {
+        assert_eq!(
+            tg.resident_outcomes[idx].response_transcript,
+            tc.resident_outcomes[idx].response_transcript,
+            "WMIND03 GPU == CPU 0-LSB reply parity failed on resident {idx}"
+        );
+    }
+    for idx in 0..2 {
+        let tr = &tg.resident_outcomes[idx].response_transcript;
+        assert!(
+            !tr.is_empty(),
+            "trained WMIND03 sighted resident {idx} must emit non-empty raw-byte reply"
+        );
+        let low = tr.to_ascii_lowercase();
+        assert!(
+            !low.contains("zxqv") && !low.contains("blorf") && !low.contains("snarkle"),
+            "WMIND03 query must have 0% prompt echo on resident {idx}: {tr:?}"
+        );
+    }
+    // Behind-wall negative control: Alcove (2) sees no pointing & hears 0 tokens -> strictly silent!
+    assert!(!tg.resident_outcomes[2]
+        .pointing_los
+        .as_ref()
+        .unwrap()
+        .dual_los_clear);
+    assert_eq!(
+        tg.resident_outcomes[2].acoustic_arrival.received_tokens.len(),
+        0
+    );
+    assert_eq!(tg.resident_outcomes[2].response_transcript, "");
+
+    // 5. Verify 0-LSB read-only query invariance + updated Mechanism #1 telemetry on GET /api/village!
+    let (st_va, raw_vg_after) = http_call(srv_gpu.local_addr(), "GET", "/api/village", None);
+    assert_eq!(st_va, 200);
+    let vg_after: VillageInfoDto = serde_json::from_str(&raw_vg_after).unwrap();
+    for idx in 0..3 {
+        assert_eq!(
+            vg_after.checkpoints[idx].state_hash_hex,
+            vg_before.checkpoints[idx].state_hash_hex,
+            "non-echo WMIND03 query must not mutate backbone or ByteLatent weights"
+        );
+        assert_eq!(
+            vg_after.checkpoints[idx].byte_latent.journal_episodes,
+            vg_before.checkpoints[idx].byte_latent.journal_episodes,
+            "non-echo WMIND03 query must not mutate EmbodiedLifeJournal"
+        );
+        assert_eq!(
+            vg_after.checkpoints[idx].kbank_active_concepts,
+            vg_before.checkpoints[idx].kbank_active_concepts
+        );
+    }
+    assert!(vg_after.checkpoints[0].byte_latent.last_epistemic_gap_q12 > 0);
+    assert!(vg_after.checkpoints[0].byte_latent.last_drafts_used >= 1);
+    assert_eq!(vg_after.checkpoints[2].byte_latent.last_drafts_used, 0);
+
+    // 6. Silent pointing behind-wall occlusion control + live /api/checkpoint/save -> cold reload!
+    let q_silent = serde_json::json!({ "text": "", "point_target_mm": obj0 }).to_string();
+    let (st_sc, raw_sc) = http_call(srv_cpu.local_addr(), "POST", "/api/talk", Some(&q_silent));
+    let (st_sg, raw_sg) = http_call(srv_gpu.local_addr(), "POST", "/api/talk", Some(&q_silent));
+    assert_eq!(st_sc, 200);
+    assert_eq!(st_sg, 200);
+    let sc: TalkResponse = serde_json::from_str(&raw_sc).unwrap();
+    let sg: TalkResponse = serde_json::from_str(&raw_sg).unwrap();
+    assert_eq!(
+        sg.resident_outcomes[0].response_transcript,
+        sc.resident_outcomes[0].response_transcript
+    );
+    assert!(!sg.resident_outcomes[0].response_transcript.is_empty());
+    assert_eq!(sg.resident_outcomes[2].response_transcript, "");
+
+    let save_dir = tmp_dir.join("resaved");
+    let save_req = serde_json::json!({ "dir": save_dir.display().to_string() }).to_string();
+    let (st_sv, raw_sv) =
+        http_call(srv_gpu.local_addr(), "POST", "/api/checkpoint/save", Some(&save_req));
+    assert_eq!(st_sv, 200, "resave failed: {raw_sv}");
+    let sv: CheckpointResponse = serde_json::from_str(&raw_sv).unwrap();
+    for spec in &specs {
+        let p = save_dir.join(&spec.checkpoint_filename);
+        assert_eq!(&std::fs::read(&p).unwrap()[0..8], WMIND03_MAGIC);
+    }
+    srv_cpu.shutdown();
+    srv_gpu.shutdown();
+
+    // 7. Cold-start brand-new GPU server from `save_dir` and verify bit-exact continuation!
+    let mut cold_res = Vec::with_capacity(3);
+    for spec in &specs {
+        let p = save_dir.join(&spec.checkpoint_filename);
+        cold_res.push(
+            VillageMindResident::from_checkpoint_file(spec.resident_id, &spec.name, &p)
+                .expect("cold reload WMIND03"),
+        );
+    }
+    if gpu_attached {
+        if let Ok(ctx) = GpuContext::acquire() {
+            if let Ok(engine) = MindGpuEngine::new(ctx) {
+                let eng = Arc::new(engine);
+                for r in &mut cold_res {
+                    r.attach_gpu_engine(Arc::clone(&eng))
+                        .expect("cold-reloaded WMIND03 GPU 0-LSB check");
+                }
+            }
+        }
+    }
+    let srv_cold = DialogueSessionServer::start(
+        "127.0.0.1:0",
+        Box::new(
+            WrelaVillageSessionBackend::new(&compiled, cfg, cold_res, Some(save_dir.clone()))
+                .expect("cold backend"),
+        ),
+    )
+    .expect("cold server");
+
+    let (st_vc, raw_vcold) = http_call(srv_cold.local_addr(), "GET", "/api/village", None);
+    assert_eq!(st_vc, 200);
+    let vcold: VillageInfoDto = serde_json::from_str(&raw_vcold).unwrap();
+    for idx in 0..3 {
+        assert!(vcold.checkpoints[idx].byte_latent.has_byte_latent);
+        assert_eq!(
+            vcold.checkpoints[idx].state_hash_hex,
+            sv.checkpoints[idx].state_hash_hex
+        );
+        assert_eq!(
+            vcold.checkpoints[idx].byte_latent.journal_episodes,
+            sv.checkpoints[idx].byte_latent.journal_episodes
+        );
+    }
+    let (st_qcold, raw_qcold) =
+        http_call(srv_cold.local_addr(), "POST", "/api/talk", Some(&q_multi));
+    assert_eq!(st_qcold, 200);
+    let tcold: TalkResponse = serde_json::from_str(&raw_qcold).unwrap();
+    for idx in 0..3 {
+        assert_eq!(
+            tcold.resident_outcomes[idx].response_transcript,
+            tg.resident_outcomes[idx].response_transcript,
+            "cold-reloaded WMIND03 resident {idx} must reply bit-identically"
+        );
+    }
+    srv_cold.shutdown();
+
+    // 8. Negative control: 1-bit flip on WMIND03 file MUST fail closed on CRC32!
+    let p0 = save_dir.join(&specs[0].checkpoint_filename);
+    let mut tampered = std::fs::read(&p0).unwrap();
+    let mid = tampered.len() / 2;
+    tampered[mid] ^= 0x01;
+    std::fs::write(&p0, &tampered).unwrap();
+    let err = VillageMindResident::from_checkpoint_file(0, &specs[0].name, &p0)
+        .expect_err("1-bit tampered WMIND03 file must fail closed");
+    assert!(
+        err.to_ascii_lowercase().contains("crc"),
+        "expected CRC32 failure on WMIND03 tamper, got: {err}"
+    );
+
+    eprintln!(
+        "[M15 WMIND03 E2E PASS] gpu_attached={gpu_attached} | hearth_reply={:?} | terrace_reply={:?} | alcove_occluded={:?} | gap={} drafts={}",
+        tg.resident_outcomes[0].response_transcript,
+        tg.resident_outcomes[1].response_transcript,
+        tg.resident_outcomes[2].response_transcript,
+        vg_after.checkpoints[0].byte_latent.last_epistemic_gap_q12,
+        vg_after.checkpoints[0].byte_latent.last_drafts_used,
+    );
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

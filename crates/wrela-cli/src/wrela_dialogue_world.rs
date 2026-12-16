@@ -43,15 +43,17 @@ use wrela_host::real_mind::backbone::{
     SENSORY_POINT_DIM, SENSORY_PROPRIO_DIM, SENSORY_RAY_DIM,
 };
 use wrela_host::real_mind::{
-    DialogueTurnMode, RealMindDialogueResident, SensoryPacket, Wmind02PackMode,
+    encode_ostensive_sensory_flat, ingest_sensorium_event, query_embodied_byte_reply,
+    run_circadian_sleep_day, DialogueTurnMode, EmbodiedSensoriumEvent, RealMindDialogueResident,
+    SensoryPacket, Wmind02PackMode,
 };
 use wrela_host::{CartridgeManifest, WrelaHost, WrelaInstance};
 use wrela_tune::oracle::{Operation, OracleWorker};
 use wrela_tune::world::World;
 use wrela_web::dialogue_server::{
-    AcousticArrivalDto, ApiError, ChatterRequest, ChatterResponse, CheckpointRequest,
-    CheckpointResponse, ChessActionResponse, ChessCapturedPieceDto, ChessRequest,
-    ChessResidentViewDto, ChessStateDto, DialogueSessionBackend, EnergyLedgerDto,
+    AcousticArrivalDto, ApiError, ByteLatentTelemetryDto, ChatterRequest, ChatterResponse,
+    CheckpointRequest, CheckpointResponse, ChessActionResponse, ChessCapturedPieceDto,
+    ChessRequest, ChessResidentViewDto, ChessStateDto, DialogueSessionBackend, EnergyLedgerDto,
     KBankConceptSummaryDto, LibraryCatalogDto, LibraryE4ReceiptDto, LibraryReadRequest,
     LibraryReadResponse, LibraryResidentReadDto, LibraryVolumeDto, ListenerPointingLosDto,
     LookRequest, LookResponse, MoveRequest, MoveResponse, OpaqueWallDto, PointRequest,
@@ -904,6 +906,8 @@ pub struct VillageMindResident {
     loaded_from_disk: bool,
     last_checkpoint_path: Option<PathBuf>,
     last_checkpoint_bytes: usize,
+    last_epistemic_gap_q12: i32,
+    last_drafts_used: usize,
     gpu_engine: Option<Arc<MindGpuEngine>>,
     gpu_telemetry: Option<Arc<Mutex<GpuDialogueTelemetry>>>,
     gpu_in_sleep: Option<Arc<AtomicBool>>,
@@ -940,6 +944,8 @@ impl VillageMindResident {
             loaded_from_disk: false,
             last_checkpoint_path: None,
             last_checkpoint_bytes: 0,
+            last_epistemic_gap_q12: 0,
+            last_drafts_used: 0,
             gpu_engine: None,
             gpu_telemetry: None,
             gpu_in_sleep: None,
@@ -954,6 +960,43 @@ impl VillageMindResident {
         self.inner.accounting()
     }
 
+    pub fn has_byte_latent(&self) -> bool {
+        self.inner.mind.byte_latent.is_some()
+    }
+
+    pub fn byte_latent_params(&self) -> usize {
+        self.inner
+            .mind
+            .byte_latent
+            .as_ref()
+            .map(|bl| bl.accounting().total_learned_params)
+            .unwrap_or(0)
+    }
+
+    pub fn byte_latent_telemetry(&self) -> ByteLatentTelemetryDto {
+        let journal = &self.inner.mind.life_journal;
+        if let Some(ref bl) = self.inner.mind.byte_latent {
+            let acc = bl.accounting();
+            let comp_q8 = if bl.total_bytes_seen > 0 && bl.total_chunks_emitted > 0 {
+                ((bl.total_bytes_seen.saturating_mul(256)) / bl.total_chunks_emitted)
+                    .clamp(256, 65_535) as u32
+            } else {
+                0
+            };
+            ByteLatentTelemetryDto {
+                has_byte_latent: true,
+                byte_params: acc.total_learned_params,
+                journal_episodes: journal.episodes.len(),
+                library_citations: journal.verified_citations.len(),
+                chunk_compression_q8: comp_q8,
+                last_epistemic_gap_q12: self.last_epistemic_gap_q12,
+                last_drafts_used: self.last_drafts_used,
+            }
+        } else {
+            ByteLatentTelemetryDto::default()
+        }
+    }
+
     pub fn heard_vocab_size(&self) -> usize {
         self.inner.heard_vocab_size()
     }
@@ -963,7 +1006,11 @@ impl VillageMindResident {
     }
 
     pub fn state_hash(&self) -> u64 {
-        self.inner.mind.backbone.state_hash()
+        let bb_hash = self.inner.mind.backbone.state_hash();
+        match self.inner.mind.byte_latent.as_ref() {
+            Some(bl) => bb_hash ^ bl.weight_hash().rotate_left(17),
+            None => bb_hash,
+        }
     }
 
     pub fn gpu_telemetry(&self) -> Option<GpuDialogueTelemetry> {
@@ -984,12 +1031,166 @@ impl VillageMindResident {
         self.inner.set_turn_mode(mode);
     }
 
+    fn max_affordable_reply_tokens(available_mj: u64) -> usize {
+        if available_mj <= UTTERANCE_INIT_HEAT_MJ {
+            return 0;
+        }
+        let per_tok = TOKEN_ARTICULATION_HEAT_MJ + u64::from(DEFAULT_TOKEN_INTENSITY_MJ);
+        ((available_mj - UTTERANCE_INIT_HEAT_MJ) / per_tok).min(16) as usize
+    }
+
+    /// Strict zero-weight-update, zero-vocab-mutation, zero-journal-mutation non-echo
+    /// conversational query (`#441` / `#524`):
+    /// - For `WMIND03` (`has_byte_latent == true`), runs tokenizer-free multi-rate
+    ///   `ByteLatentBackbone::generate_byte_reply_gated` gated by Mechanism #1 (`epistemic_gap > tau`),
+    ///   multi-draft `SocraticTutor` critique, and `KBank` (preserving `0%` prompt echo & behind-wall silence!).
+    /// - For `WMIND01`/`WMIND02` (`has_byte_latent == false`), delegates 100% unchanged to
+    ///   `RealMindDialogueResident::observe_non_echo_query`.
+    pub fn observe_non_echo_query_with_prompt_bytes(
+        &mut self,
+        sensory_turn: &PhysicalSensoryTurn,
+        raw_prompt_bytes: Option<&[u8]>,
+    ) -> ResidentResponse {
+        if !self.has_byte_latent() {
+            return self.inner.observe_non_echo_query(sensory_turn);
+        }
+
+        let heard = &sensory_turn.acoustic_arrival.received_tokens;
+        let pointing = sensory_turn.perceived_pointing.as_ref();
+
+        // Physically silent & unpointed turn (including behind-wall occlusion) -> strictly silent!
+        if heard.is_empty() && pointing.is_none() {
+            return ResidentResponse::default();
+        }
+
+        let mut point_dir = None;
+        let mut look_dir = None;
+        let (sens_flat, law_id) = if let Some(p) = pointing {
+            let dir = Dir3Q14::from_delta(
+                p.target_relative_mm.x as i64,
+                p.target_relative_mm.y as i64,
+                p.target_relative_mm.z as i64,
+            );
+            point_dir = dir;
+            look_dir = dir;
+            let rel = [
+                clamp_i16(p.target_relative_mm.x.clamp(-32_767, 32_767)),
+                clamp_i16(p.target_relative_mm.y.clamp(-32_767, 32_767)),
+                clamp_i16(p.target_relative_mm.z.clamp(-32_767, 32_767)),
+            ];
+            let spk_dist = clamp_i16((p.speaker_to_target_mm as i32).clamp(0, 32_767));
+            (
+                encode_ostensive_sensory_flat(&p.target_signature, &rel, spk_dist, false),
+                1u32,
+            )
+        } else {
+            // Unpointed conversational turn -> uniform occluded visual rays `-1200` (zero visual telepathy).
+            (
+                encode_ostensive_sensory_flat(&[0i16; 8], &[0i16; 3], 0, true),
+                2u32,
+            )
+        };
+
+        // Only pass spoken prompt bytes if this resident physically heard the acoustic arrival!
+        let prompt_bytes: Vec<u8> = if heard.is_empty() {
+            Vec::new()
+        } else if let Some(raw) = raw_prompt_bytes.filter(|b| !b.is_empty()) {
+            raw.to_vec()
+        } else {
+            sensory_turn.acoustic_arrival.received_transcript().into_bytes()
+        };
+
+        // Gather non-privileged evidence terms strictly from this resident's OWN private KBank.
+        let evidence_owned: Vec<String> = self
+            .inner
+            .kbank()
+            .concept_summaries()
+            .into_iter()
+            .map(|(_, label, _, _)| label)
+            .filter(|l| !l.is_empty())
+            .collect();
+        let evidence_refs: Vec<&str> = evidence_owned.iter().map(String::as_str).collect();
+
+        // Strictly read-only query: empty `contradicted_terms` guarantees ZERO weight, ZERO journal,
+        // and ZERO KBank mutation while preserving Mechanism #1 (`epistemic_gap > tau`) multi-draft critique.
+        let outcome = match query_embodied_byte_reply(
+            &mut self.inner.mind,
+            &prompt_bytes,
+            Some(&sens_flat),
+            law_id,
+            64,
+            &evidence_refs,
+            &[],
+            2_200,
+            6,
+        ) {
+            Ok(out) => out,
+            Err(_) => return ResidentResponse::default(),
+        };
+
+        self.last_epistemic_gap_q12 = outcome.epistemic_gap_q12;
+        self.last_drafts_used = outcome.drafts_evaluated;
+
+        let budget_tokens = Self::max_affordable_reply_tokens(sensory_turn.self_available_mj);
+        if budget_tokens == 0 {
+            return ResidentResponse {
+                utterance_tokens: Vec::new(),
+                point_dir,
+                move_delta_mm: Vec3Mm::default(),
+                look_dir,
+            };
+        }
+
+        let sanitize_words = |txt: &str| -> Vec<String> {
+            txt.chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect::<String>()
+                .split_whitespace()
+                .map(|w| w.to_string())
+                .collect()
+        };
+
+        // Use the primary chosen neural draft when non-empty; if multi-draft escalation selected an
+        // empty ETX/NUL rollout (`score = 0`), fall back to the highest-scoring non-empty neural draft
+        // from `outcome.candidate_drafts` (still strictly silent if all neural drafts are empty).
+        let mut words = sanitize_words(&outcome.generated_text);
+        if words.is_empty() && outcome.candidate_drafts.len() > 1 {
+            if let Some((_, best_words)) = outcome
+                .candidate_drafts
+                .iter()
+                .filter_map(|(txt, sc)| {
+                    let w = sanitize_words(txt);
+                    if w.is_empty() {
+                        None
+                    } else {
+                        Some((*sc, w))
+                    }
+                })
+                .max_by_key(|(sc, _)| *sc)
+            {
+                words = best_words;
+            }
+        }
+        let utterance_tokens: Vec<PhonemeToken> = words
+            .into_iter()
+            .take(budget_tokens)
+            .map(|w| PhonemeToken::from_symbol(w, DEFAULT_TOKEN_INTENSITY_MJ, 0))
+            .collect();
+
+        ResidentResponse {
+            utterance_tokens,
+            point_dir,
+            move_delta_mm: Vec3Mm::default(),
+            look_dir,
+        }
+    }
+
     /// Strict zero-weight-update, zero-vocab-mutation non-echo conversational query (`#441`).
     pub fn observe_non_echo_query(
         &mut self,
         sensory_turn: &PhysicalSensoryTurn,
     ) -> ResidentResponse {
-        self.inner.observe_non_echo_query(sensory_turn)
+        self.observe_non_echo_query_with_prompt_bytes(sensory_turn, None)
     }
 
     pub fn checkpoint_summary(&self, default_path: &Path) -> ResidentCheckpointSummaryDto {
@@ -1024,6 +1225,7 @@ impl VillageMindResident {
             kbank_unresolved_tensions: kb.unresolved_tension_count(),
             kbank_concepts: concepts,
             checkpoint_bytes: self.last_checkpoint_bytes,
+            byte_latent: self.byte_latent_telemetry(),
         }
     }
 
@@ -1122,8 +1324,13 @@ impl VillageMindResident {
         self.inner.save_wmind02_bytes(&self.name, mode)
     }
 
+    /// Encode Wave 3 `WMIND03` bytes (`ByteLatentBackbone` + `EmbodiedLifeJournal` + `WMIND02`).
+    pub fn encode_checkpoint_wmind03(&self, mode: Wmind02PackMode) -> Vec<u8> {
+        self.inner.save_wmind03_bytes(&self.name, mode)
+    }
+
     /// Decode via canonical single-source-of-truth `RealMindDialogueResident::load_wmind_bytes`
-    /// (transparently supports BOTH `WMIND01` and `WMIND02`!).
+    /// (transparently supports `WMIND01`, `WMIND02`, and `WMIND03`!).
     pub fn decode_checkpoint(bytes: &[u8]) -> Result<Self, String> {
         let (inner, name) = RealMindDialogueResident::load_wmind_bytes(bytes)?;
         let resident_id = inner.resident_id();
@@ -1134,14 +1341,16 @@ impl VillageMindResident {
             loaded_from_disk: true,
             last_checkpoint_path: None,
             last_checkpoint_bytes: bytes.len(),
+            last_epistemic_gap_q12: 0,
+            last_drafts_used: 0,
             gpu_engine: None,
             gpu_telemetry: None,
             gpu_in_sleep: None,
         })
     }
 
-    /// Load a resident directly from a `WMIND01` or `WMIND02` checkpoint file without first
-    /// allocating a throwaway backbone — essential for mixed-scale (`500m`/`2b` + `22m`/`3m`)
+    /// Load a resident directly from a `WMIND01`, `WMIND02`, or `WMIND03` checkpoint file without
+    /// first allocating a throwaway backbone — essential for mixed-scale (`500m`/`2b` + `22m`/`3m`)
     /// village checkpoint directories on 16 GB Apple M4 laptops!
     pub fn from_checkpoint_file(
         expected_resident_id: u32,
@@ -1171,6 +1380,8 @@ impl VillageMindResident {
             loaded_from_disk: true,
             last_checkpoint_path: Some(path.to_path_buf()),
             last_checkpoint_bytes: file_bytes,
+            last_epistemic_gap_q12: 0,
+            last_drafts_used: 0,
             gpu_engine: None,
             gpu_telemetry: None,
             gpu_in_sleep: None,
@@ -1192,11 +1403,39 @@ impl VillageMindResident {
         Ok(written_bytes)
     }
 
+    /// Atomically persist canonical `WMIND03` (`ByteLatentBackbone` + `EmbodiedLifeJournal`) to `path`.
+    pub fn save_to_file_wmind03(
+        &mut self,
+        path: &Path,
+        mode: Wmind02PackMode,
+    ) -> Result<usize, String> {
+        self.inner.save_wmind03_file(path, &self.name, mode)?;
+        let written_bytes = fs::metadata(path)
+            .map(|m| m.len() as usize)
+            .unwrap_or(0);
+        self.last_checkpoint_path = Some(path.to_path_buf());
+        self.last_checkpoint_bytes = written_bytes;
+        Ok(written_bytes)
+    }
+
     /// Atomically persist checkpoint bytes to `path` (temp file + rename).
-    /// Automatically routes large residents (`total_learned_params >= 100_000_000`, e.g. `541M`
-    /// and `2.08B`) to compact `1.0 bit/weight` `WMIND02` (`PackedE8Shell1Bit`) while keeping
-    /// `WMIND01` for `3m`/`4m`/`22m` residents for full backwards compatibility.
+    /// - Residents with an active `ByteLatentBackbone` (`has_byte_latent == true`) auto-route
+    ///   to `WMIND03` (`PackedE8Shell1Bit` when combined params `>= 100M`, else `ExactE8I8`).
+    /// - Large non-byte-latent residents (`total_learned_params >= 100M`) auto-route to compact
+    ///   `1.0 bit/weight` `WMIND02` (`PackedE8Shell1Bit`), keeping `WMIND01` for `3m`/`4m`/`22m`.
     pub fn save_to_file(&mut self, path: &Path) -> Result<usize, String> {
+        if self.has_byte_latent() {
+            let total_params = self
+                .accounting()
+                .total_learned_params
+                .saturating_add(self.byte_latent_params());
+            let mode = if should_use_compact_wmind02(total_params) {
+                Wmind02PackMode::PackedE8Shell1Bit
+            } else {
+                Wmind02PackMode::ExactE8I8
+            };
+            return self.save_to_file_wmind03(path, mode);
+        }
         if should_use_compact_wmind02(self.accounting().total_learned_params) {
             return self.save_to_file_wmind02(path, Wmind02PackMode::PackedE8Shell1Bit);
         }
@@ -1219,7 +1458,7 @@ impl VillageMindResident {
         Ok(encoded.len())
     }
 
-    /// Load a canonical `WMIND01` checkpoint via `RealMindDialogueResident::load_wmind_file`,
+    /// Load a canonical `WMIND01`/`WMIND02`/`WMIND03` checkpoint via `RealMindDialogueResident::load_wmind_file`,
     /// failing closed on any corruption, format mismatch, or mismatched `resident_id`, and
     /// re-uploading + 0-LSB certifying isolated GPU VRAM slabs if GPU is attached!
     pub fn load_from_file(&mut self, path: &Path) -> Result<usize, String> {
@@ -1246,6 +1485,8 @@ impl VillageMindResident {
             loaded_from_disk: true,
             last_checkpoint_path: Some(path.to_path_buf()),
             last_checkpoint_bytes: file_bytes,
+            last_epistemic_gap_q12: 0,
+            last_drafts_used: 0,
             gpu_engine: None,
             gpu_telemetry: None,
             gpu_in_sleep: None,
@@ -1268,7 +1509,39 @@ impl DialogueResident for VillageMindResident {
     }
 
     fn observe_and_respond(&mut self, sensory_turn: &PhysicalSensoryTurn) -> ResidentResponse {
-        self.inner.observe_and_respond(sensory_turn)
+        let resp = self.inner.observe_and_respond(sensory_turn);
+        // When an explicit pointed ostensive `/teach` turn arrives on a `WMIND03` resident with
+        // verified dual-LOS and heard acoustic tokens, also ingest strictly through `BlanketScope`
+        // `@sensorium` into the resident's `ByteLatentBackbone` & private `EmbodiedLifeJournal`.
+        if self.has_byte_latent()
+            && self.inner.turn_mode() == DialogueTurnMode::OstensiveTeach
+            && !sensory_turn.acoustic_arrival.received_tokens.is_empty()
+        {
+            if let Some(ref p) = sensory_turn.perceived_pointing {
+                let utt = sensory_turn.acoustic_arrival.received_transcript();
+                if !utt.is_empty() {
+                    let rel = [
+                        clamp_i16(p.target_relative_mm.x.clamp(-32_767, 32_767)),
+                        clamp_i16(p.target_relative_mm.y.clamp(-32_767, 32_767)),
+                        clamp_i16(p.target_relative_mm.z.clamp(-32_767, 32_767)),
+                    ];
+                    let spk_dist = clamp_i16((p.speaker_to_target_mm as i32).clamp(0, 32_767));
+                    let _ = ingest_sensorium_event(
+                        &mut self.inner.mind,
+                        &EmbodiedSensoriumEvent::OstensiveTutorPointing {
+                            surface_signature: p.target_signature,
+                            target_relative_mm: rel,
+                            speaker_distance_mm: spk_dist,
+                            vis_occluded: false,
+                            prompt_bytes: Vec::new(),
+                            utterance_bytes: utt.into_bytes(),
+                        },
+                        512,
+                    );
+                }
+            }
+        }
+        resp
     }
 
     fn sleep_consolidate(&mut self, ticks: u32) -> SleepConsolidationReport {
@@ -1276,7 +1549,20 @@ impl DialogueResident for VillageMindResident {
             flag.store(true, Ordering::Release);
             VillageSleepGuard(flag)
         });
-        let report = self.inner.sleep_consolidate(ticks);
+        let mut report = self.inner.sleep_consolidate(ticks);
+        if self.has_byte_latent() && !self.inner.mind.life_journal.episodes.is_empty() {
+            if let Ok(day_rep) = run_circadian_sleep_day(
+                &mut self.inner.mind,
+                ticks.clamp(1, 4) as usize,
+                384,
+                8,
+                1_400,
+            ) {
+                report.episodes_replayed = report
+                    .episodes_replayed
+                    .saturating_add(day_rep.journal_episodes_replayed);
+            }
+        }
         if let Some(ref tel_arc) = self.gpu_telemetry {
             let mut tel = tel_arc.lock().expect("village gpu telemetry lock");
             tel.gpu_sleep_cycles = tel.gpu_sleep_cycles.saturating_add(1);
@@ -3031,16 +3317,19 @@ impl DialogueSessionBackend for WrelaVillageSessionBackend {
 
     fn talk(&mut self, req: TalkRequest) -> Result<TalkResponse, ApiError> {
         let mut explicit_query = false;
-        let raw_words: Vec<String> = if let Some(toks) = req.tokens {
-            toks.into_iter().filter(|w| !w.trim().is_empty()).collect()
-        } else if let Some(text) = req.text {
-            let trimmed = text.trim();
+        let raw_text_clean: Option<String> = req.text.as_ref().map(|t| {
+            let trimmed = t.trim();
             if let Some(rest) = trimmed.strip_prefix('?') {
                 explicit_query = true;
-                rest.split_whitespace().map(|s| s.to_string()).collect()
+                rest.trim().to_string()
             } else {
-                trimmed.split_whitespace().map(|s| s.to_string()).collect()
+                trimmed.to_string()
             }
+        });
+        let raw_words: Vec<String> = if let Some(toks) = req.tokens {
+            toks.into_iter().filter(|w| !w.trim().is_empty()).collect()
+        } else if let Some(ref text) = raw_text_clean {
+            text.split_whitespace().map(|s| s.to_string()).collect()
         } else {
             Vec::new()
         };
@@ -3055,11 +3344,10 @@ impl DialogueSessionBackend for WrelaVillageSessionBackend {
                 words.push(w);
             }
         }
-        if words.len() > 3 {
-            return Err(ApiError::BadRequest(
-                "VillageDialogue supports up to 3 acoustic tokens per tick".to_string(),
-            ));
-        }
+        let raw_prompt_text = raw_text_clean
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| words.join(" "));
+        let any_byte_latent = self.residents.iter().any(|s| s.resident.has_byte_latent());
         let intensity = req
             .intensity_per_token_mj
             .unwrap_or(DEFAULT_TOKEN_INTENSITY_MJ)
@@ -3099,43 +3387,54 @@ impl DialogueSessionBackend for WrelaVillageSessionBackend {
             (None, PointingHitDto::none())
         };
 
-        // Strict non-echo query gating (`#441` / `#474`):
+        // Strict non-echo query gating (`#441` / `#474` / `#524`):
         // - Explicit `?` query prefix (`/talk`, `/ask`, `/query`, bare REPL text),
         // - Silent pointing (`words.is_empty()`),
         // - Unpointed conversational speech (`obj_id.is_none()`), or
         // - Question tokens (`ask_*` or trailing `?`)
-        // ALL route strictly to `observe_non_echo_query` with ZERO weight/vocab/replay mutation!
-        // Only explicit pointed ostensive teaching (`/teach <id> <words>`) mutates weights.
+        // ALL route strictly to non-echo decoding (`ByteLatentBackbone::generate_byte_reply_gated`
+        // for `WMIND03` residents, or `observe_non_echo_query` for `WMIND01`/`WMIND02`) with ZERO
+        // weight/vocab/journal mutation! Only explicit pointed `/teach` mutates weights.
         let looks_like_question = words
             .iter()
             .any(|w| w.ends_with('?') || w.to_ascii_lowercase().starts_with("ask_"));
         let is_non_echo_query =
             explicit_query || words.is_empty() || obj_id.is_none() || looks_like_question;
 
+        if words.len() > 3 && !(any_byte_latent && is_non_echo_query) {
+            return Err(ApiError::BadRequest(
+                "VillageDialogue supports up to 3 acoustic tokens per tick".to_string(),
+            ));
+        }
+
+        // Physical VM carrier supports up to 3 acoustic token slots per tick (`speaker_tok0..2`).
+        let vm_words_len = words.len().min(3);
         let mut tok_ids = [0i32; 3];
         let mut emitted_phonemes = Vec::with_capacity(words.len());
         for (i, w) in words.iter().enumerate() {
-            tok_ids[i] = self.intern_symbol(w);
+            if i < 3 {
+                tok_ids[i] = self.intern_symbol(w);
+            }
             emitted_phonemes.push(PhonemeToken::from_symbol(w.clone(), intensity, 0));
         }
 
-        let required_mj: u64 = if words.is_empty() {
+        let required_mj: u64 = if vm_words_len == 0 {
             0
         } else {
             UTTERANCE_INIT_HEAT_MJ
-                + (words.len() as u64) * (TOKEN_ARTICULATION_HEAT_MJ + u64::from(intensity))
+                + (vm_words_len as u64) * (TOKEN_ARTICULATION_HEAT_MJ + u64::from(intensity))
         };
         let avail_before = self.speaker_ledger_dto().available_mj;
 
         self.step_vm_human(
-            words.len() as u8,
+            vm_words_len as u8,
             intensity as u8,
             obj_id.unwrap_or(255),
             tok_ids,
         )
         .map_err(ApiError::BadRequest)?;
 
-        if !words.is_empty() && avail_before < required_mj {
+        if vm_words_len > 0 && avail_before < required_mj {
             return Err(ApiError::InsufficientEnergy {
                 tick: self.current_tick(),
                 required_mj,
@@ -3150,7 +3449,7 @@ impl DialogueSessionBackend for WrelaVillageSessionBackend {
             let (turn, los_dto) = self.build_sensory_turn_for_resident(
                 idx,
                 self.human_pose.position_mm,
-                &words,
+                &words[..vm_words_len],
                 intensity,
                 obj_id,
             );
@@ -3174,7 +3473,18 @@ impl DialogueSessionBackend for WrelaVillageSessionBackend {
             };
 
             let resp = if is_non_echo_query {
-                self.residents[idx].resident.observe_non_echo_query(&turn)
+                // Zero-telepathy byte prompt gate: raw UTF-8 prompt bytes cross BlanketScope ONLY
+                // when this resident physically heard the acoustic arrival (`received_tokens` non-empty)!
+                let raw_prompt_opt = if turn.acoustic_arrival.received_tokens.is_empty()
+                    || raw_prompt_text.is_empty()
+                {
+                    None
+                } else {
+                    Some(raw_prompt_text.as_bytes())
+                };
+                self.residents[idx]
+                    .resident
+                    .observe_non_echo_query_with_prompt_bytes(&turn, raw_prompt_opt)
             } else {
                 self.residents[idx].resident.observe_and_respond(&turn)
             };
