@@ -1315,3 +1315,142 @@ fn village_live_3d_chess_and_three_stage_open_library_e2e() {
 
     server.shutdown();
 }
+
+#[test]
+fn village_non_echo_query_gating_and_zero_mutation_e2e() {
+    use std::path::Path;
+    use wrela_cli::wrela_dialogue_world::{
+        default_village_resident_specs, gallery_object_center_mm, CompiledVillageDialogue,
+        VillageMindResident, WrelaDialogueConfig, WrelaVillageSessionBackend,
+    };
+    use wrela_host::real_mind::backbone::MindConfig;
+    use wrela_tune::oracle::OracleClient;
+    use wrela_web::dialogue_server::VillageInfoDto;
+
+    let oracle_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/.lake/build/bin/wrela-oracle");
+    let client = OracleClient::discover(None)
+        .or_else(|_| OracleClient::discover(Some(&oracle_path)))
+        .expect("discover wrela-oracle");
+    let mut worker = client.spawn_worker().expect("spawn oracle worker");
+    let village_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../cartridges/showcase/VillageDialogue.Wrela");
+    let compiled =
+        CompiledVillageDialogue::compile_path(&mut worker, &village_path).expect("compile village");
+
+    let specs = default_village_resident_specs();
+    let residents: Vec<VillageMindResident> = specs
+        .iter()
+        .map(|spec| {
+            VillageMindResident::new(
+                spec.resident_id,
+                &spec.name,
+                MindConfig::default_verified(0xE0C0_0000 + u64::from(spec.resident_id)),
+            )
+        })
+        .collect();
+
+    let cfg = WrelaDialogueConfig {
+        wall_present: true,
+        soundproof_wall: false,
+        energy_override_mj: None,
+    };
+    let backend =
+        WrelaVillageSessionBackend::new(&compiled, cfg, residents, None).expect("village backend");
+    let server =
+        DialogueSessionServer::start("127.0.0.1:0", Box::new(backend)).expect("village server");
+    let addr = server.local_addr();
+
+    let obj0 = gallery_object_center_mm(0);
+
+    // 1. Untrained residents queried via `?` prefix, `ask_*`, `?`-suffix, and unpointed speech
+    //    MUST NOT echo unheard tokens and MUST remain at vocab=0, teaching_turns=0!
+    for req_json in [
+        serde_json::json!({ "text": "?glorp snarkle", "point_target_mm": obj0 }),
+        serde_json::json!({ "text": "ask_attr", "point_target_mm": obj0 }),
+        serde_json::json!({ "text": "color?", "point_target_mm": obj0 }),
+        serde_json::json!({ "text": "hello bliff" }),
+    ] {
+        let (st, raw) = http_call(addr, "POST", "/api/talk", Some(&req_json.to_string()));
+        assert_eq!(st, 200, "query failed: {raw}");
+        let tr: TalkResponse = serde_json::from_str(&raw).unwrap();
+        assert_eq!(tr.speaker_energy_ledger.drift_mj, 0);
+        for out in &tr.resident_outcomes {
+            assert!(
+                out.response_transcript.is_empty(),
+                "untrained resident must stay silent on non-echo query, got {:?}",
+                out.response_transcript
+            );
+        }
+    }
+    let (st, raw_v0) = http_call(addr, "GET", "/api/village", None);
+    assert_eq!(st, 200);
+    let v0: VillageInfoDto = serde_json::from_str(&raw_v0).unwrap();
+    for c in &v0.checkpoints {
+        assert_eq!(c.heard_vocab_size, 0);
+        assert_eq!(c.teaching_turns, 0);
+    }
+
+    // 2. Explicit pointed ostensive teaching (`/teach`) updates ONLY sighted Hearth & Terrace!
+    let teach_req = serde_json::json!({
+        "text": "warm stone hold",
+        "point_target_mm": obj0
+    })
+    .to_string();
+    let (st, _) = http_call(addr, "POST", "/api/talk", Some(&teach_req));
+    assert_eq!(st, 200);
+    let (st, _) = http_call(addr, "POST", "/api/sleep", Some(r#"{"ticks":1}"#));
+    assert_eq!(st, 200);
+
+    let (st, raw_v1) = http_call(addr, "GET", "/api/village", None);
+    assert_eq!(st, 200);
+    let v1: VillageInfoDto = serde_json::from_str(&raw_v1).unwrap();
+    assert_eq!(v1.checkpoints[0].heard_vocab_size, 3);
+    assert_eq!(v1.checkpoints[0].teaching_turns, 1);
+    assert_eq!(v1.checkpoints[1].heard_vocab_size, 3);
+    assert_eq!(v1.checkpoints[1].teaching_turns, 1);
+    assert_eq!(v1.checkpoints[2].heard_vocab_size, 0);
+    assert_eq!(v1.checkpoints[2].teaching_turns, 0);
+
+    // 3. After teaching, non-echo queries (novel distractors + `ask_*` + unpointed chat)
+    //    MUST NOT echo unheard distractors and MUST preserve vocab & teaching_turns bit-exact!
+    for req_json in [
+        serde_json::json!({ "text": "?glorp snarkle bliff", "point_target_mm": obj0 }),
+        serde_json::json!({ "text": "ask_attr", "point_target_mm": obj0 }),
+        serde_json::json!({ "text": "ask_shape", "point_target_mm": obj0 }),
+        serde_json::json!({ "text": "zork quux" }),
+    ] {
+        let (st, raw) = http_call(addr, "POST", "/api/talk", Some(&req_json.to_string()));
+        assert_eq!(st, 200);
+        let tr: TalkResponse = serde_json::from_str(&raw).unwrap();
+        assert_eq!(tr.speaker_energy_ledger.drift_mj, 0);
+        for out in &tr.resident_outcomes {
+            let low = out.response_transcript.to_ascii_lowercase();
+            for banned in ["glorp", "snarkle", "bliff", "zork", "quux", "ask_attr", "ask_shape"] {
+                assert!(
+                    !low.contains(banned),
+                    "non-echo query echoed prompt token '{banned}' in {:?}",
+                    out.response_transcript
+                );
+            }
+        }
+    }
+
+    let (st, raw_v2) = http_call(addr, "GET", "/api/village", None);
+    assert_eq!(st, 200);
+    let v2: VillageInfoDto = serde_json::from_str(&raw_v2).unwrap();
+    for idx in 0..3 {
+        assert_eq!(
+            v2.checkpoints[idx].heard_vocab_size,
+            v1.checkpoints[idx].heard_vocab_size,
+            "non-echo queries must not mutate heard_vocab_size on resident {idx}"
+        );
+        assert_eq!(
+            v2.checkpoints[idx].teaching_turns,
+            v1.checkpoints[idx].teaching_turns,
+            "non-echo queries must not mutate teaching_turns on resident {idx}"
+        );
+    }
+
+    server.shutdown();
+}
