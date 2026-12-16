@@ -1454,3 +1454,188 @@ fn village_non_echo_query_gating_and_zero_mutation_e2e() {
 
     server.shutdown();
 }
+
+#[test]
+fn village_wmind02_exact_and_1bit_mixed_scale_and_auto_route_e2e() {
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use wrela_cli::wrela_dialogue_world::{
+        default_village_resident_specs, gallery_object_center_mm, should_use_compact_wmind02,
+        CompiledVillageDialogue, VillageMindResident, WrelaDialogueConfig,
+        WrelaVillageSessionBackend,
+    };
+    use wrela_gpu::mind_gpu::MindGpuEngine;
+    use wrela_gpu::GpuContext;
+    use wrela_host::real_mind::backbone::MindConfig;
+    use wrela_host::real_mind::{Wmind02PackMode, WMIND02_MAGIC, WMIND_MAGIC};
+    use wrela_tune::oracle::OracleClient;
+    use wrela_web::dialogue_server::{ChessStateDto, VillageInfoDto};
+
+    // 1. Verify >= 100M compact WMIND02 auto-routing policy on zero-alloc presets.
+    assert!(!should_use_compact_wmind02(
+        MindConfig::default_verified(1)
+            .accounting_estimate()
+            .total_learned_params
+    ));
+    assert!(!should_use_compact_wmind02(
+        MindConfig::scale_16m(1)
+            .accounting_estimate()
+            .total_learned_params
+    ));
+    assert!(should_use_compact_wmind02(
+        MindConfig::scale_500m(1)
+            .accounting_estimate()
+            .total_learned_params
+    ));
+    assert!(should_use_compact_wmind02(
+        MindConfig::scale_2b(1)
+            .accounting_estimate()
+            .total_learned_params
+    ));
+
+    // 2. Build a mixed-scale 3-resident checkpoint dir combining:
+    //    - Resident 0 (`scale_4m`, 4.0M) saved as `WMIND02 ExactE8I8` (0-LSB!)
+    //    - Resident 1 (`default_verified`, 3.25M) saved as `WMIND02 PackedE8Shell1Bit` (~1 bit/weight!)
+    //    - Resident 2 (`default_verified`, 3.25M) saved via `save_to_file` (`WMIND01`)
+    let tmp_dir: PathBuf = std::env::temp_dir().join(format!(
+        "wrela_mixed_wmind02_e2e_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let specs = default_village_resident_specs();
+    let mut r0 = VillageMindResident::new(0, &specs[0].name, MindConfig::scale_4m(0xAA01));
+    let mut r1 = VillageMindResident::new(1, &specs[1].name, MindConfig::default_verified(0xAA02));
+    let mut r2 = VillageMindResident::new(2, &specs[2].name, MindConfig::default_verified(0xAA03));
+    let _ = r0.inner.kbank_mut().compile_concept(
+        Some("mixed_elder_4m".to_string()),
+        1,
+        vec![],
+        [42i16; 16],
+    );
+    let _ = r1.inner.kbank_mut().compile_concept(
+        Some("compact_1bit_3m".to_string()),
+        1,
+        vec![],
+        [77i16; 16],
+    );
+
+    let p0 = tmp_dir.join(&specs[0].checkpoint_filename);
+    let p1 = tmp_dir.join(&specs[1].checkpoint_filename);
+    let p2 = tmp_dir.join(&specs[2].checkpoint_filename);
+
+    let r0_hash_pre = r0.state_hash();
+    let r0_w1_len = r0.encode_checkpoint().len();
+    let r0_w2_exact_len = r0
+        .save_to_file_wmind02(&p0, Wmind02PackMode::ExactE8I8)
+        .expect("save WMIND02 ExactE8I8");
+    let r1_w1_len = r1.encode_checkpoint().len();
+    let r1_w2_1bit_len = r1
+        .save_to_file_wmind02(&p1, Wmind02PackMode::PackedE8Shell1Bit)
+        .expect("save WMIND02 PackedE8Shell1Bit");
+    let r2_w1_len = r2.save_to_file(&p2).expect("save WMIND01");
+
+    assert!(
+        r0_w2_exact_len < r0_w1_len,
+        "WMIND02 ExactE8I8 ({r0_w2_exact_len}) must be smaller than WMIND01 ({r0_w1_len})"
+    );
+    assert!(
+        r1_w2_1bit_len * 4 < r1_w1_len,
+        "WMIND02 PackedE8Shell1Bit ({r1_w2_1bit_len}) must be >4x smaller than WMIND01 ({r1_w1_len})"
+    );
+    assert!(r2_w1_len > 0);
+    assert_eq!(&std::fs::read(&p0).unwrap()[0..8], WMIND02_MAGIC);
+    assert_eq!(&std::fs::read(&p1).unwrap()[0..8], WMIND02_MAGIC);
+    assert_eq!(&std::fs::read(&p2).unwrap()[0..8], WMIND_MAGIC);
+
+    // 3. Direct zero-throwaway reload via `from_checkpoint_file` + optional live GPU 0-LSB check!
+    let mut loaded_residents = vec![
+        VillageMindResident::from_checkpoint_file(0, &specs[0].name, &p0).expect("load r0 WMIND02"),
+        VillageMindResident::from_checkpoint_file(1, &specs[1].name, &p1).expect("load r1 WMIND02 1bit"),
+        VillageMindResident::from_checkpoint_file(2, &specs[2].name, &p2).expect("load r2 WMIND01"),
+    ];
+    assert_eq!(
+        loaded_residents[0].state_hash(),
+        r0_hash_pre,
+        "WMIND02 ExactE8I8 must preserve 0-LSB identical state_hash"
+    );
+    assert_eq!(loaded_residents[0].inner.kbank().active_concepts(), 1);
+    assert_eq!(loaded_residents[1].inner.kbank().active_concepts(), 1);
+    assert!(
+        loaded_residents[0].accounting().total_learned_params
+            > loaded_residents[1].accounting().total_learned_params,
+        "mixed-scale resident 0 (4M) must retain larger param count than resident 1 (3.25M)"
+    );
+
+    if let Ok(ctx) = GpuContext::acquire() {
+        if let Ok(engine) = MindGpuEngine::new(ctx) {
+            let eng = Arc::new(engine);
+            for r in &mut loaded_residents {
+                r.attach_gpu_engine(Arc::clone(&eng))
+                    .expect("mixed-scale WMIND01/WMIND02 resident must pass 0-LSB GPU certification");
+            }
+        }
+    }
+
+    // 4. Mount mixed-scale residents directly onto compiled VillageDialogue.Wrela & exercise HTTP!
+    let oracle_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/.lake/build/bin/wrela-oracle");
+    let client = OracleClient::discover(None)
+        .or_else(|_| OracleClient::discover(Some(&oracle_path)))
+        .expect("discover wrela-oracle");
+    let mut worker = client.spawn_worker().expect("spawn oracle worker");
+    let village_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../cartridges/showcase/VillageDialogue.Wrela");
+    let compiled =
+        CompiledVillageDialogue::compile_path(&mut worker, &village_path).expect("compile village");
+
+    let cfg = WrelaDialogueConfig {
+        wall_present: true,
+        soundproof_wall: false,
+        energy_override_mj: None,
+    };
+    let backend =
+        WrelaVillageSessionBackend::new(&compiled, cfg, loaded_residents, Some(tmp_dir.clone()))
+            .expect("mixed-scale village backend");
+    let server =
+        DialogueSessionServer::start("127.0.0.1:0", Box::new(backend)).expect("mixed-scale server");
+    let addr = server.local_addr();
+
+    let (st, v_raw) = http_call(addr, "GET", "/api/village", None);
+    assert_eq!(st, 200);
+    let vinfo: VillageInfoDto = serde_json::from_str(&v_raw).unwrap();
+    assert_eq!(vinfo.checkpoints.len(), 3);
+    assert!(vinfo.checkpoints.iter().all(|c| c.loaded_from_disk));
+    assert!(vinfo.checkpoints[0].learned_params > vinfo.checkpoints[1].learned_params);
+    assert_eq!(vinfo.checkpoints[1].learned_params, vinfo.checkpoints[2].learned_params);
+
+    // Live non-echo query + physical chess check on mixed-scale village:
+    let obj0 = gallery_object_center_mm(0);
+    let q_req = serde_json::json!({ "text": "?ask_attr", "point_target_mm": obj0 }).to_string();
+    let (st, q_raw) = http_call(addr, "POST", "/api/talk", Some(&q_req));
+    assert_eq!(st, 200);
+    let q_resp: TalkResponse = serde_json::from_str(&q_raw).unwrap();
+    assert_eq!(q_resp.speaker_energy_ledger.drift_mj, 0);
+
+    let (st, ch_raw) = http_call(addr, "GET", "/api/chess", None);
+    assert_eq!(st, 200);
+    let ch: ChessStateDto = serde_json::from_str(&ch_raw).unwrap();
+    assert_eq!(ch.pieces_closed_total, 32);
+
+    server.shutdown();
+
+    // 5. Negative control: 1-bit flip on WMIND02 PackedE8Shell1Bit file MUST fail closed on CRC32!
+    let mut bad_w2 = std::fs::read(&p1).unwrap();
+    let mid = bad_w2.len() / 2;
+    bad_w2[mid] ^= 0x01;
+    std::fs::write(&p1, &bad_w2).unwrap();
+    let err = VillageMindResident::from_checkpoint_file(1, &specs[1].name, &p1)
+        .expect_err("1-bit tampered WMIND02 file must fail closed");
+    assert!(
+        err.to_ascii_lowercase().contains("crc"),
+        "expected CRC32 failure on WMIND02 tamper, got: {err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

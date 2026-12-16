@@ -49,6 +49,8 @@ enum MindScalePreset {
     Default3M,
     Scale4M,
     Scale16M,
+    Scale500M,
+    Scale2B,
 }
 
 impl MindScalePreset {
@@ -57,8 +59,10 @@ impl MindScalePreset {
             "3m" | "default" | "default_verified" => Ok(Self::Default3M),
             "4m" | "scale_4m" => Ok(Self::Scale4M),
             "16m" | "22m" | "scale_16m" => Ok(Self::Scale16M),
+            "500m" | "scale_500m" => Ok(Self::Scale500M),
+            "2b" | "scale_2b" => Ok(Self::Scale2B),
             other => Err(format!(
-                "unknown --scale '{other}' (expected 3m, 4m, or 16m)"
+                "unknown --scale '{other}' (expected 3m, 4m, 16m, 22m, 500m, or 2b)"
             )),
         }
     }
@@ -68,6 +72,8 @@ impl MindScalePreset {
             Self::Default3M => MindConfig::default_verified(seed),
             Self::Scale4M => MindConfig::scale_4m(seed),
             Self::Scale16M => MindConfig::scale_16m(seed),
+            Self::Scale500M => MindConfig::scale_500m(seed),
+            Self::Scale2B => MindConfig::scale_2b(seed),
         }
     }
 
@@ -76,6 +82,8 @@ impl MindScalePreset {
             Self::Default3M => "default_verified_3m",
             Self::Scale4M => "scale_4m",
             Self::Scale16M => "scale_16m_22m",
+            Self::Scale500M => "scale_500m",
+            Self::Scale2B => "scale_2b",
         }
     }
 }
@@ -383,9 +391,10 @@ fn run_self_check(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_village_self_check(
     server: DialogueSessionServer,
-    per_resident_acc: MindAccounting,
+    per_resident_params: Vec<usize>,
     use_gpu: bool,
     backend_label: String,
     scale_label: &str,
@@ -844,6 +853,7 @@ fn run_village_self_check(
             }
         }
 
+        let total_learned_params: usize = per_resident_params.iter().sum();
         Ok(serde_json::json!({
             "ok": true,
             "service": "wrela-real-mind-village-dialogue",
@@ -854,8 +864,9 @@ fn run_village_self_check(
             "gpu": use_gpu,
             "backend": backend_label,
             "execution_mode": if use_gpu { GPU_DIALOGUE_EXECUTION_MODE } else { "cpu" },
-            "learned_params_per_resident": per_resident_acc.total_learned_params,
-            "total_learned_params": per_resident_acc.total_learned_params * 3,
+            "learned_params_per_resident": per_resident_params.first().copied().unwrap_or(0),
+            "per_resident_learned_params": per_resident_params,
+            "total_learned_params": total_learned_params,
             "check_passed": true,
             "check_summary": {
                 "courtyard_dual_los": pt_courtyard.resident_los.iter().map(|l| l.dual_los_clear).collect::<Vec<_>>(),
@@ -1706,7 +1717,7 @@ pub fn run_dialogue_cli(args: &[String]) -> ExitCode {
         match args[i].as_str() {
             "-h" | "--help" => {
                 eprintln!(
-                    "usage: wrela dialogue [--village] [--bind 127.0.0.1:8787] [--seed N] [--scale 3m|4m|16m]\n\
+                    "usage: wrela dialogue [--village] [--bind 127.0.0.1:8787] [--seed N] [--scale 3m|4m|16m|22m|500m|2b]\n\
                      \x20                     [--checkpoint-dir DIR] [--repl] [--open] [--soundproof]\n\
                      \x20                     [--check] [--gpu] [--oracle BIN]\n\
                      Launches the live HTTP/JSON + SSE DialogueSessionServer backed by REAL COMPILED\n\
@@ -1740,7 +1751,7 @@ pub fn run_dialogue_cli(args: &[String]) -> ExitCode {
             "--scale" => {
                 i += 1;
                 let Some(v) = args.get(i) else {
-                    eprintln!("error: --scale requires 3m, 4m, or 16m");
+                    eprintln!("error: --scale requires 3m, 4m, 16m, 22m, 500m, or 2b");
                     return ExitCode::from(2);
                 };
                 match MindScalePreset::parse(v) {
@@ -1998,19 +2009,24 @@ fn run_village_dialogue_cli(
     let mut residents = Vec::with_capacity(specs.len());
     for (idx, spec) in specs.iter().enumerate() {
         let r_seed = seed ^ ((idx as u64).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        let mut r = VillageMindResident::new(spec.resident_id, &spec.name, scale.mind_config(r_seed));
-        if let Some(ref dir) = checkpoint_dir {
-            let ckpt_path = dir.join(&spec.checkpoint_filename);
-            if ckpt_path.exists() {
-                if let Err(e) = r.load_from_file(&ckpt_path) {
-                    eprintln!(
-                        "error: failed to load checkpoint {}: {e}",
-                        ckpt_path.display()
-                    );
+        let ckpt_path = checkpoint_dir
+            .as_ref()
+            .map(|dir| dir.join(&spec.checkpoint_filename))
+            .filter(|p| p.exists());
+        // Load directly from WMIND01/WMIND02 when present on disk so mixed-scale checkpoint
+        // directories (e.g. 541M/2.08B flagship elder + 22.57M companions) never allocate a
+        // throwaway backbone before loading!
+        let mut r = if let Some(path) = ckpt_path {
+            match VillageMindResident::from_checkpoint_file(spec.resident_id, &spec.name, &path) {
+                Ok(loaded) => loaded,
+                Err(e) => {
+                    eprintln!("error: failed to load checkpoint {}: {e}", path.display());
                     return ExitCode::from(1);
                 }
             }
-        }
+        } else {
+            VillageMindResident::new(spec.resident_id, &spec.name, scale.mind_config(r_seed))
+        };
         if let Some(ref engine) = gpu_engine {
             if let Err(e) = r.attach_gpu_engine(Arc::clone(engine)) {
                 eprintln!(
@@ -2022,7 +2038,11 @@ fn run_village_dialogue_cli(
         }
         residents.push(r);
     }
-    let acc = residents[0].accounting();
+    let per_resident_params: Vec<usize> = residents
+        .iter()
+        .map(|r| r.accounting().total_learned_params)
+        .collect();
+    let total_learned_params: usize = per_resident_params.iter().sum();
 
     let cfg = WrelaDialogueConfig {
         wall_present,
@@ -2054,7 +2074,7 @@ fn run_village_dialogue_cli(
     if self_check {
         return run_village_self_check(
             server,
-            acc,
+            per_resident_params,
             use_gpu,
             backend_label,
             scale.label(),
@@ -2077,7 +2097,9 @@ fn run_village_dialogue_cli(
             "backend": backend_label,
             "execution_mode": if use_gpu { GPU_DIALOGUE_EXECUTION_MODE } else { "cpu" },
             "adapter": adapter_name,
-            "learned_params_per_resident": acc.total_learned_params,
+            "learned_params_per_resident": per_resident_params.first().copied().unwrap_or(0),
+            "per_resident_learned_params": per_resident_params,
+            "total_learned_params": total_learned_params,
             "checkpoint_dir": checkpoint_dir.as_ref().map(|p| p.display().to_string()),
             "endpoints": [
                 "GET /api/health",

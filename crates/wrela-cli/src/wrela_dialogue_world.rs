@@ -42,7 +42,9 @@ use wrela_host::real_mind::backbone::{
     clamp_i16, MindAccounting, MindConfig, GRID_CELLS, GRID_COLORS, MAX_UTT_LEN, SENSORY_GRID_DIM,
     SENSORY_POINT_DIM, SENSORY_PROPRIO_DIM, SENSORY_RAY_DIM,
 };
-use wrela_host::real_mind::{DialogueTurnMode, RealMindDialogueResident, SensoryPacket};
+use wrela_host::real_mind::{
+    DialogueTurnMode, RealMindDialogueResident, SensoryPacket, Wmind02PackMode,
+};
 use wrela_host::{CartridgeManifest, WrelaHost, WrelaInstance};
 use wrela_tune::oracle::{Operation, OracleWorker};
 use wrela_tune::world::World;
@@ -920,6 +922,15 @@ impl std::fmt::Debug for VillageMindResident {
     }
 }
 
+/// Parameter threshold above which `VillageMindResident::save_to_file` automatically routes
+/// to compact `1.0 bit/weight` `WMIND02` (`PackedE8Shell1Bit`) instead of dense `WMIND01`
+/// so `541M` (`~82 MiB`) and `2.08B` (`~295 MiB`) residents never emit multi-GB checkpoints.
+pub const COMPACT_WMIND02_PARAM_THRESHOLD: usize = 100_000_000;
+
+pub fn should_use_compact_wmind02(total_learned_params: usize) -> bool {
+    total_learned_params >= COMPACT_WMIND02_PARAM_THRESHOLD
+}
+
 impl VillageMindResident {
     pub fn new(resident_id: u32, name: impl Into<String>, cfg: MindConfig) -> Self {
         Self {
@@ -1106,7 +1117,13 @@ impl VillageMindResident {
         self.inner.save_wmind_bytes(&self.name)
     }
 
-    /// Decode via canonical single-source-of-truth `RealMindDialogueResident::load_wmind_bytes`.
+    /// Encode compact `WMIND02` bytes (`ExactE8I8` `0-LSB` or `1.0 bit/weight` `PackedE8Shell1Bit`).
+    pub fn encode_checkpoint_wmind02(&self, mode: Wmind02PackMode) -> Vec<u8> {
+        self.inner.save_wmind02_bytes(&self.name, mode)
+    }
+
+    /// Decode via canonical single-source-of-truth `RealMindDialogueResident::load_wmind_bytes`
+    /// (transparently supports BOTH `WMIND01` and `WMIND02`!).
     pub fn decode_checkpoint(bytes: &[u8]) -> Result<Self, String> {
         let (inner, name) = RealMindDialogueResident::load_wmind_bytes(bytes)?;
         let resident_id = inner.resident_id();
@@ -1123,8 +1140,66 @@ impl VillageMindResident {
         })
     }
 
-    /// Atomically persist canonical `WMIND01` bytes to `path` (temp file + rename).
+    /// Load a resident directly from a `WMIND01` or `WMIND02` checkpoint file without first
+    /// allocating a throwaway backbone — essential for mixed-scale (`500m`/`2b` + `22m`/`3m`)
+    /// village checkpoint directories on 16 GB Apple M4 laptops!
+    pub fn from_checkpoint_file(
+        expected_resident_id: u32,
+        fallback_name: &str,
+        path: &Path,
+    ) -> Result<Self, String> {
+        let file_bytes = fs::metadata(path)
+            .map(|m| m.len() as usize)
+            .unwrap_or(0);
+        let (inner, loaded_name) = RealMindDialogueResident::load_wmind_file(path)?;
+        if inner.resident_id() != expected_resident_id {
+            return Err(format!(
+                "checkpoint {} resident_id {} does not match expected slot {}",
+                path.display(),
+                inner.resident_id(),
+                expected_resident_id
+            ));
+        }
+        Ok(Self {
+            resident_id: expected_resident_id,
+            name: if loaded_name.trim().is_empty() {
+                fallback_name.to_string()
+            } else {
+                loaded_name
+            },
+            inner,
+            loaded_from_disk: true,
+            last_checkpoint_path: Some(path.to_path_buf()),
+            last_checkpoint_bytes: file_bytes,
+            gpu_engine: None,
+            gpu_telemetry: None,
+            gpu_in_sleep: None,
+        })
+    }
+
+    /// Atomically persist canonical `WMIND02` (`ExactE8I8` or `PackedE8Shell1Bit`) to `path`.
+    pub fn save_to_file_wmind02(
+        &mut self,
+        path: &Path,
+        mode: Wmind02PackMode,
+    ) -> Result<usize, String> {
+        self.inner.save_wmind02_file(path, &self.name, mode)?;
+        let written_bytes = fs::metadata(path)
+            .map(|m| m.len() as usize)
+            .unwrap_or(0);
+        self.last_checkpoint_path = Some(path.to_path_buf());
+        self.last_checkpoint_bytes = written_bytes;
+        Ok(written_bytes)
+    }
+
+    /// Atomically persist checkpoint bytes to `path` (temp file + rename).
+    /// Automatically routes large residents (`total_learned_params >= 100_000_000`, e.g. `541M`
+    /// and `2.08B`) to compact `1.0 bit/weight` `WMIND02` (`PackedE8Shell1Bit`) while keeping
+    /// `WMIND01` for `3m`/`4m`/`22m` residents for full backwards compatibility.
     pub fn save_to_file(&mut self, path: &Path) -> Result<usize, String> {
+        if should_use_compact_wmind02(self.accounting().total_learned_params) {
+            return self.save_to_file_wmind02(path, Wmind02PackMode::PackedE8Shell1Bit);
+        }
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)
