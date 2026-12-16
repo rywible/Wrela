@@ -39,15 +39,15 @@ world FrontierWorld {
   field terrain_h[Patch] : i32 = 0 @world;
   field bed_stratum[Patch] : i32 = 0 @world;
   field sky_vapor[Patch] : i32 = 340 @world;
-  field surface_water[Patch] : i32 = 24 @world;
+  field surface_water[Patch] : i32 = 8 @world;
   field soil_pore[Patch] : i32 = 24 @world;
   field air_carbon[Patch] : i32 = 96 @world;
   field soil_mineral[Patch] : i32 = 96 @world;
   field plant_wood[Patch] : i32 = 4 @world;
   field canopy_cm[Patch] : i32 = 0 @world;
-  field kiln_clay[Patch] : i32 = 4 @world;
+  field kiln_clay[Patch] : i32 = 16 @world;
   field kiln_ceramic[Patch] : i32 = 0 @world;
-  field kiln_heat[Patch] : i32 = 4000 @world;
+  field kiln_heat[Patch] : i32 = 12000 @world;
   field chem_energy[Patch] : i32 = 0 @world;
   field scroll_ink[Patch] : i32 = 0 @world;
   field patch_rad[Patch] : i32 = 0 @world;
@@ -128,8 +128,8 @@ world FrontierWorld {
       store sky_vapor[p] = sky_vapor[p] - rain;
       store surface_water[p] = surface_water[p] + rain;
 
-      // Infiltration: surface_water -> soil_pore (bounded by pore headroom 80).
-      let headroom = max(0, 80 - soil_pore[p]);
+      // Infiltration: surface_water -> soil_pore (bounded by pore headroom 128).
+      let headroom = max(0, 128 - soil_pore[p]);
       let infil = clamp(min(surface_water[p] >> 2, headroom), 0, surface_water[p]);
       store surface_water[p] = surface_water[p] - infil;
       store soil_pore[p] = soil_pore[p] + infil;
@@ -205,8 +205,11 @@ world FrontierWorld {
       store env_luma_bias[a] = if unoccluded_site {
         (Flux__green(patch_rad[p]) << 1) + (canopy_cm[p] >> 1) + (kiln_ceramic[p] << 4)
       } else { 0 };
-      // Physical WaveScroll ink visible ONLY when agent has unobstructed proximity to shelf.
-      store scroll_sight[a] = if d >= 0 && d <= 128 && unoccluded_site { scroll_ink[p] } else { 0 };
+      // Physical WaveScroll ink visible ONLY when agent has unobstructed proximity to shelf
+      // AND has physically focused its optical zoom (Body__spacing[a] == 1 via cmd 14).
+      store scroll_sight[a] = if d >= 0 && d <= 128 && unoccluded_site && Body__spacing[a] == 1 {
+        scroll_ink[p]
+      } else { 0 };
     }
   }
 
@@ -278,6 +281,7 @@ world FrontierWorld {
   dynamics policy @fast blanket(a) (locality: 0, rewind: none) {
     for a: Agent {
       let sample = Sense__sensorium[a];
+      let sens_l0 = lane24(sample, 0);
       let flags = lane24(sample, 14);
       let powered = (flags & 1) == 1;
       let audio = lane24(sample, 15) == 1;
@@ -294,13 +298,13 @@ world FrontierWorld {
       let impact_obs = if audio { 0 } else { lane24(sample, 21) };
 
       // Ordered SSM + Newton-Schulz + Awake E-Prop + Top-2 Sparse MoE (PredLang).
-      let residual = (measured + (lane24(sample, 0) >> 4)) - Mind__forecast[a];
+      let residual = (measured + (sens_l0 >> 4)) - Mind__forecast[a];
       let magnitude = abs(residual);
       let decay = Moral__godel_clamp_param(0, Mind__godel_decay[a]);
-      let next_h = if powered { Lang__ssm_step_q15(Mind__ssm_h[a], lane24(sample, 0), decay, 8192) } else { Mind__ssm_h[a] };
+      let next_h = if powered { Lang__ssm_step_q15(Mind__ssm_h[a], sens_l0, decay, 8192) } else { Mind__ssm_h[a] };
       let ns_h = if powered { Lang__newton_schulz_q15(next_h, (next_h * next_h) >> 15) } else { 0 };
       let next_e = if powered { Lang__eprop_trace(Mind__eprop_e[a], residual) } else { Mind__eprop_e[a] };
-      let e0 = (ns_h >> 2) + (lane24(sample, 0) >> 3);
+      let e0 = (ns_h >> 2) + (sens_l0 >> 3);
       let e1 = (next_e >> 2) - (lane24(sample, 1) >> 2);
       let e2 = (residual << 1) + (scroll_obs << 2);
       let e3 = heard_sig - (next_h >> 3);
@@ -319,7 +323,7 @@ world FrontierWorld {
       let key = ((flags & 6) << 4) | ((clamp(measured, 0, 1023) >> 5) & 31);
       let known = ht8_status(bank, key) == 1;
       let witnessed = ht8_get(bank, key);
-      let ref_sig = max(1, (lane24(sample, 0) & 255) | clamp(measured, 0, 255));
+      let ref_sig = max(1, (sens_l0 & 255) | clamp(measured, 0, 255));
       let social_sig = if heard_valid { heard_sig } else { scroll_obs };
       let social_ok = heard_valid || scroll_obs != 0;
       let binding = Tutor__ostensive_bind(social_sig, ref_sig, true, social_ok);
@@ -370,8 +374,8 @@ world FrontierWorld {
       let c_puct = Moral__godel_clamp_param(1, 192);
       let delib_k = Plan__deliberation_budget(cur_energy, clamp(jloss >> 4, 0, 255));
       let parent_n = 4 + Mind__subgoal_timer[a] + delib_k;
-      let b0 = Plan__puct_score_q8(suff + harvest_cap, 128, parent_n, 1, c_puct);
-      let b1 = Plan__puct_score_q8(moe_y >> 3, if reachable { 192 } else { 64 }, parent_n, 1, c_puct);
+      let b0 = Plan__puct_score_q8(suff + harvest_cap + 28, 128, parent_n, 1, c_puct);
+      let b1 = Plan__puct_score_q8(moe_y >> 3, if reachable { 128 } else { 64 }, parent_n, 1, c_puct);
       let b2 = Plan__puct_score_q8(0 - Moral__role_swap_penalty(mask, suff, 0 - emp, heard_valid) - emp_pen, 96, parent_n, 2, c_puct);
       let b3 = Plan__puct_score_q8(next_fwd << 4, 80, parent_n, 1, c_puct);
       let best_b = Plan__select_best4(b0, b1, b2, b3);
@@ -398,12 +402,20 @@ world FrontierWorld {
       let q_chord = Tutor__socratic_question_chord(contra, Mind__vocab_binding[a] != 0, key);
       let shelf_cmd = Tutor__walk_toward_shelf(0, 1, shelf_act);
       let prev_act = Mind__activation[a];
-      // When known & high certainty near shelf/workshop (shelf_act == 1), resident may
-      // strike/work kiln (raw cmd=11) or emit grounded chord (cmd=20) - strictly raw body_21!
+      // When uncertain near shelf with no visible scroll yet, focus optical zoom (raw cmd=14)
+      // to read any physical WaveScroll. When known & high certainty near workshop and the
+      // resident's PUCT planner selects the optical/MoE work branch (best_b == 1), strike/work
+      // the kiln (raw cmd=11). When PUCT selects sufficiency/rest (best_b == 0) below comfort
+      // energy, rest (raw cmd=0) to recharge from Body__reserve; otherwise emit non-strike action!
       let base_cmd = if q_chord != 0 { 20 }
+        else { if shelf_act == 2 && shelf_near && scroll_obs == 0 && cur_energy >= 16 { 14 }
         else { if shelf_cmd != 0 { shelf_cmd }
-        else { if shelf_act == 1 && shelf_near && cur_energy >= 24 { 11 }
-        else { 1 + (((prev_act ^ best_b ^ next_sg) & 255) * 19 >> 8) } } };
+        else { if shelf_act == 1 && shelf_near && cur_energy >= 24 && best_b == 1 { 11 }
+        else { if best_b == 0 && cur_energy < 48 { 0 }
+        else {
+          let alt = 1 + (((prev_act ^ best_b ^ next_sg) & 255) * 19 >> 8);
+          if alt == 11 { 12 } else { alt }
+        } } } } };
       let gated_cmd = if pause == 1 { 0 } else { Moral__layer_a_floor(base_cmd, cur_energy) };
       store Mind__command[a] = gated_cmd;
       store Mind__force[a] = if pause == 1 || next_rest > 0 { 1 } else { 1 + (best_b & 3) };
@@ -476,8 +488,8 @@ world FrontierWorld {
       };
       let mark = fold(a: Agent, sig = 0) {
         let near_shop = abs(to_i32((pos[a]).x)) <= 64 && abs(to_i32((pos[a]).y)) <= 256;
-        if pid == 0 && near_shop && (Body__action[a] == 11 || Body__action[a] == 20) {
-          sig | (Body__modes[a] & 255) | (if Body__action[a] == 11 { 0x55 } else { 0 })
+        if pid == 0 && near_shop && Body__action[a] == 20 {
+          sig | (Body__modes[a] & 255)
         } else { sig }
       };
       store agent_work_pulse[p] = work;
@@ -504,16 +516,16 @@ world FrontierWorld {
     reduce(+, 0, for a: Agent => Body__charge[a] + Body__reserve[a] + Body__heat[a] + Body__acoustic[a]) == 960;
   }
   law water_closed {
-    reduce(+, 0, for p: Patch => sky_vapor[p] + surface_water[p] + soil_pore[p] + plant_wood[p] + 2 * kiln_clay[p]) == 1600;
+    reduce(+, 0, for p: Patch => sky_vapor[p] + surface_water[p] + soil_pore[p] + plant_wood[p] + 2 * kiln_clay[p]) == 1632;
   }
   law carbon_closed {
     reduce(+, 0, for p: Patch => air_carbon[p] + plant_wood[p]) == 400;
   }
   law matter_closed {
-    reduce(+, 0, for p: Patch => kiln_clay[p] + kiln_ceramic[p]) == 16;
+    reduce(+, 0, for p: Patch => kiln_clay[p] + kiln_ceramic[p]) == 64;
   }
   law kiln_energy_closed {
-    reduce(+, 0, for p: Patch => kiln_heat[p] + chem_energy[p]) == 16000;
+    reduce(+, 0, for p: Patch => kiln_heat[p] + chem_energy[p]) == 48000;
   }
 
   // --- Read-Only Evaluator Probes (including Layer D E5 Welfare Pause Markers) ---
