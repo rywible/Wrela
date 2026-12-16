@@ -14,6 +14,7 @@
 //!   full `state`/`output`/`table` segments against `compileDev`.
 
 pub mod bench;
+pub mod botanical_oracle;
 pub mod cost;
 pub mod decl_dispatch;
 pub mod defect_cascade;

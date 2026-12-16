@@ -1,8 +1,11 @@
 //! Offline import of decoded material samples. JPEG decoding, byte layout
 //! and receipts live here. The reduction rule and all use of the samples
 //! belong to Wrela. Nothing in this module links to the display worker.
-use crate::{optical_miner::CompiledOracle, oracle::OracleWorker};
-use serde::Deserialize;
+use crate::{
+    optical_miner::{CompiledOracle, OfflineOracle, Ray, Sample, BINS},
+    oracle::OracleWorker,
+};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fmt::Write as _, fs, path::Path};
@@ -12,8 +15,12 @@ const CATALOG: &[u8] = include_bytes!("../../../cartridges/bench_v2/northlight_m
 const QUADS: usize = 4096;
 type Result<T> = std::result::Result<T, String>;
 
-fn hash(data: &[u8]) -> String {
+pub fn sha256_hex(data: &[u8]) -> String {
     format!("{:x}", Sha256::digest(data))
+}
+
+fn hash(data: &[u8]) -> String {
+    sha256_hex(data)
 }
 
 #[derive(Deserialize)]
@@ -398,6 +405,1937 @@ pub fn fit_integer_sdf_hull(
     })
 }
 
+/// Supported 3D photogrammetry mesh container formats (Phase 42 §5.2.0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MeshFormat {
+    Glb,
+    Obj,
+    Ply,
+}
+
+/// Checked CC0 provenance record for an offline 3D photogrammetry scan.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MeshProvenance {
+    pub asset: String,
+    pub license: String,
+    pub source_url: String,
+    pub dimensions_mm: [f64; 3],
+    pub expected_size: usize,
+    pub expected_sha256: String,
+}
+
+/// Fail-closed CC0 provenance and SHA-256 verification gate for 3D scan bytes.
+pub fn verify_cc0_mesh_provenance(prov: &MeshProvenance, raw_bytes: &[u8]) -> Result<String> {
+    if prov.asset.trim().is_empty() {
+        return Err("missing asset identifier in CC0 provenance".into());
+    }
+    if prov.license != "CC0-1.0" {
+        return Err(format!(
+            "rejected non-CC0 license '{}' for asset '{}' (CC0-1.0 required)",
+            prov.license, prov.asset
+        ));
+    }
+    let allowed_source = prov.source_url.starts_with("https://polyhaven.com/")
+        || prov.source_url.starts_with("https://dl.polyhaven.org/")
+        || prov.source_url.starts_with("https://ambientcg.com/")
+        || prov.source_url.starts_with("https://3d.si.edu/")
+        || prov.source_url.starts_with("procedural://wrela/cc0/");
+    if !allowed_source {
+        return Err(format!(
+            "untrusted CC0 scan source URL '{}' for asset '{}'",
+            prov.source_url, prov.asset
+        ));
+    }
+    if !prov
+        .dimensions_mm
+        .iter()
+        .all(|d| d.is_finite() && *d > 0.0 && *d < 1.0e8)
+    {
+        return Err(format!(
+            "invalid physical dimensions {:?} for asset '{}'",
+            prov.dimensions_mm, prov.asset
+        ));
+    }
+    if raw_bytes.len() != prov.expected_size {
+        return Err(format!(
+            "byte length mismatch for '{}': got {}, expected {}",
+            prov.asset,
+            raw_bytes.len(),
+            prov.expected_size
+        ));
+    }
+    let digest = hash(raw_bytes);
+    if digest != prov.expected_sha256 {
+        return Err(format!(
+            "SHA-256 mismatch for '{}': got {digest}, expected {}",
+            prov.asset, prov.expected_sha256
+        ));
+    }
+    Ok(digest)
+}
+
+/// Validated 3D triangle mesh ingested from `.glb`, `.obj`, or `.ply`.
+#[derive(Debug, Clone, Serialize)]
+pub struct TriMesh3D {
+    pub format: MeshFormat,
+    pub positions: Vec<[f64; 3]>,
+    pub normals: Vec<[f64; 3]>,
+    pub uvs: Vec<[f64; 2]>,
+    pub colors: Vec<[u8; 3]>,
+    pub roughness: Vec<u8>,
+    pub indices: Vec<[u32; 3]>,
+    pub source_sha256: String,
+}
+
+impl TriMesh3D {
+    pub fn vertex_count(&self) -> usize {
+        self.positions.len()
+    }
+    pub fn triangle_count(&self) -> usize {
+        self.indices.len()
+    }
+}
+
+fn normalize3(v: [f64; 3]) -> [f64; 3] {
+    let n2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+    if n2 > 1e-24 && n2.is_finite() {
+        let inv = 1.0 / n2.sqrt();
+        [v[0] * inv, v[1] * inv, v[2] * inv]
+    } else {
+        [0.0, 1.0, 0.0]
+    }
+}
+
+fn compute_smooth_normals(positions: &[[f64; 3]], indices: &[[u32; 3]]) -> Vec<[f64; 3]> {
+    let mut acc = vec![[0.0f64; 3]; positions.len()];
+    for &[i0, i1, i2] in indices {
+        let p0 = positions[i0 as usize];
+        let p1 = positions[i1 as usize];
+        let p2 = positions[i2 as usize];
+        let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+        let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+        let n = [
+            e1[1] * e2[2] - e1[2] * e2[1],
+            e1[2] * e2[0] - e1[0] * e2[2],
+            e1[0] * e2[1] - e1[1] * e2[0],
+        ];
+        for &idx in &[i0, i1, i2] {
+            let slot = &mut acc[idx as usize];
+            slot[0] += n[0];
+            slot[1] += n[1];
+            slot[2] += n[2];
+        }
+    }
+    acc.into_iter().map(normalize3).collect()
+}
+
+fn validate_mesh_arrays(
+    format: MeshFormat,
+    positions: Vec<[f64; 3]>,
+    normals: Option<Vec<[f64; 3]>>,
+    uvs: Option<Vec<[f64; 2]>>,
+    colors: Option<Vec<[u8; 3]>>,
+    roughness: Option<Vec<u8>>,
+    indices: Vec<[u32; 3]>,
+    raw_bytes: &[u8],
+) -> Result<TriMesh3D> {
+    if positions.is_empty() {
+        return Err("3D mesh contains zero vertices".into());
+    }
+    if indices.is_empty() {
+        return Err("3D mesh contains zero triangles".into());
+    }
+    for (vi, p) in positions.iter().enumerate() {
+        if !p.iter().all(|c| c.is_finite()) {
+            return Err(format!("non-finite position at vertex {vi}"));
+        }
+    }
+    let vlen = positions.len();
+    for (ti, &[a, b, c]) in indices.iter().enumerate() {
+        if (a as usize) >= vlen || (b as usize) >= vlen || (c as usize) >= vlen {
+            return Err(format!(
+                "triangle {ti} index ({a}, {b}, {c}) out of bounds for {vlen} vertices"
+            ));
+        }
+    }
+    let normals = match normals {
+        Some(ns) => {
+            if ns.len() != vlen {
+                return Err("normal count does not match vertex count".into());
+            }
+            let mut out = Vec::with_capacity(vlen);
+            for (vi, n) in ns.into_iter().enumerate() {
+                if !n.iter().all(|c| c.is_finite()) {
+                    return Err(format!("non-finite normal at vertex {vi}"));
+                }
+                out.push(normalize3(n));
+            }
+            out
+        }
+        None => compute_smooth_normals(&positions, &indices),
+    };
+    let uvs = match uvs {
+        Some(ts) => {
+            if ts.len() != vlen {
+                return Err("UV count does not match vertex count".into());
+            }
+            for (vi, uv) in ts.iter().enumerate() {
+                if !uv.iter().all(|c| c.is_finite()) {
+                    return Err(format!("non-finite UV at vertex {vi}"));
+                }
+            }
+            ts
+        }
+        None => vec![[0.0, 0.0]; vlen],
+    };
+    let colors = match colors {
+        Some(cs) => {
+            if cs.len() != vlen {
+                return Err("vertex color count does not match vertex count".into());
+            }
+            cs
+        }
+        None => vec![[136, 132, 124]; vlen],
+    };
+    let roughness = match roughness {
+        Some(rs) => {
+            if rs.len() != vlen {
+                return Err("roughness count does not match vertex count".into());
+            }
+            rs
+        }
+        None => vec![200; vlen],
+    };
+    Ok(TriMesh3D {
+        format,
+        positions,
+        normals,
+        uvs,
+        colors,
+        roughness,
+        indices,
+        source_sha256: hash(raw_bytes),
+    })
+}
+
+fn read_u32_le(bytes: &[u8], off: usize) -> Result<u32> {
+    let slice = bytes
+        .get(off..off + 4)
+        .ok_or_else(|| format!("unexpected EOF reading u32 at byte {off}"))?;
+    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_u16_le(bytes: &[u8], off: usize) -> Result<u16> {
+    let slice = bytes
+        .get(off..off + 2)
+        .ok_or_else(|| format!("unexpected EOF reading u16 at byte {off}"))?;
+    Ok(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn read_f32_le(bytes: &[u8], off: usize) -> Result<f32> {
+    let slice = bytes
+        .get(off..off + 4)
+        .ok_or_else(|| format!("unexpected EOF reading f32 at byte {off}"))?;
+    let val = f32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
+    if !val.is_finite() {
+        return Err(format!("non-finite f32 at byte {off}"));
+    }
+    Ok(val)
+}
+
+fn glb_accessor_slice<'a>(
+    gltf: &Value,
+    bin: &'a [u8],
+    acc_idx: usize,
+) -> Result<(&'a [u8], usize, u64, String, usize)> {
+    let acc = gltf["accessors"]
+        .as_array()
+        .and_then(|a| a.get(acc_idx))
+        .ok_or_else(|| format!(".glb missing accessor {acc_idx}"))?;
+    let bv_idx = acc["bufferView"]
+        .as_u64()
+        .ok_or_else(|| format!(".glb accessor {acc_idx} missing bufferView"))?
+        as usize;
+    let bv = gltf["bufferViews"]
+        .as_array()
+        .and_then(|a| a.get(bv_idx))
+        .ok_or_else(|| format!(".glb missing bufferView {bv_idx}"))?;
+    let bv_off = bv.get("byteOffset").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let bv_len = bv["byteLength"]
+        .as_u64()
+        .ok_or_else(|| format!(".glb bufferView {bv_idx} missing byteLength"))?
+        as usize;
+    let acc_off = acc.get("byteOffset").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let count = acc["count"]
+        .as_u64()
+        .ok_or_else(|| format!(".glb accessor {acc_idx} missing count"))? as usize;
+    let comp_ty = acc["componentType"]
+        .as_u64()
+        .ok_or_else(|| format!(".glb accessor {acc_idx} missing componentType"))?;
+    let elem_ty = acc["type"]
+        .as_str()
+        .ok_or_else(|| format!(".glb accessor {acc_idx} missing type"))?
+        .to_string();
+    let comp_bytes = match comp_ty {
+        5120 | 5121 => 1usize,
+        5122 | 5123 => 2usize,
+        5125 | 5126 => 4usize,
+        other => return Err(format!(".glb unsupported componentType {other}")),
+    };
+    let num_comps = match elem_ty.as_str() {
+        "SCALAR" => 1usize,
+        "VEC2" => 2usize,
+        "VEC3" => 3usize,
+        "VEC4" => 4usize,
+        other => return Err(format!(".glb unsupported accessor type '{other}'")),
+    };
+    let elem_size = comp_bytes * num_comps;
+    let stride = bv
+        .get("byteStride")
+        .and_then(Value::as_u64)
+        .map(|s| s as usize)
+        .unwrap_or(elem_size);
+    if stride < elem_size {
+        return Err(format!(
+            ".glb bufferView {bv_idx} byteStride {stride} < element size {elem_size}"
+        ));
+    }
+    let start = bv_off
+        .checked_add(acc_off)
+        .ok_or(".glb buffer offset overflow")?;
+    let bv_end = bv_off
+        .checked_add(bv_len)
+        .ok_or(".glb bufferView end overflow")?;
+    if bv_end > bin.len() {
+        return Err(format!(
+            ".glb bufferView {bv_idx} exceeds BIN chunk ({bv_end} > {})",
+            bin.len()
+        ));
+    }
+    let needed = if count == 0 {
+        0
+    } else {
+        (count - 1)
+            .checked_mul(stride)
+            .and_then(|v| v.checked_add(elem_size))
+            .ok_or(".glb accessor byte span overflow")?
+    };
+    let end = start
+        .checked_add(needed)
+        .ok_or(".glb accessor end overflow")?;
+    if end > bv_end {
+        return Err(format!(
+            ".glb accessor {acc_idx} exceeds bufferView {bv_idx} ({end} > {bv_end})"
+        ));
+    }
+    Ok((&bin[start..end], count, comp_ty, elem_ty, stride))
+}
+
+/// Parse a genuine binary glTF 2.0 (`.glb`) 3D triangle mesh with zero external dependencies.
+/// Rejects malformed magic/version, truncated chunks, non-finite coordinates, and OOB indices.
+pub fn parse_glb_mesh(bytes: &[u8]) -> Result<TriMesh3D> {
+    if bytes.len() < 20 {
+        return Err(".glb too short for glTF 2.0 header".into());
+    }
+    if &bytes[0..4] != b"glTF" {
+        return Err("invalid .glb magic (expected 'glTF')".into());
+    }
+    let version = read_u32_le(bytes, 4)?;
+    if version != 2 {
+        return Err(format!("unsupported .glb version {version} (expected 2)"));
+    }
+    let total_len = read_u32_le(bytes, 8)? as usize;
+    if total_len != bytes.len() {
+        return Err(format!(
+            ".glb declared length {total_len} != actual {} bytes",
+            bytes.len()
+        ));
+    }
+    let mut offset = 12usize;
+    let mut json_chunk: Option<&[u8]> = None;
+    let mut bin_chunk: Option<&[u8]> = None;
+    while offset < total_len {
+        if offset + 8 > total_len {
+            return Err(".glb truncated chunk header".into());
+        }
+        let chunk_len = read_u32_le(bytes, offset)? as usize;
+        let chunk_ty = read_u32_le(bytes, offset + 4)?;
+        offset += 8;
+        if offset + chunk_len > total_len {
+            return Err(format!(
+                ".glb chunk length {chunk_len} exceeds container at offset {offset}"
+            ));
+        }
+        let data = &bytes[offset..offset + chunk_len];
+        offset += chunk_len;
+        match chunk_ty {
+            0x4E4F_534A => {
+                if json_chunk.is_some() {
+                    return Err(".glb contains duplicate JSON chunk".into());
+                }
+                json_chunk = Some(data);
+            }
+            0x004E_4942 => {
+                if bin_chunk.is_some() {
+                    return Err(".glb contains duplicate BIN chunk".into());
+                }
+                bin_chunk = Some(data);
+            }
+            _ => {}
+        }
+    }
+    let json_bytes = json_chunk.ok_or(".glb missing JSON chunk")?;
+    let bin = bin_chunk.ok_or(".glb missing BIN chunk")?;
+    let gltf: Value =
+        serde_json::from_slice(json_bytes).map_err(|e| format!("corrupt .glb JSON chunk: {e}"))?;
+    let meshes = gltf["meshes"]
+        .as_array()
+        .ok_or(".glb JSON missing meshes array")?;
+    if meshes.is_empty() {
+        return Err(".glb declares zero meshes".into());
+    }
+
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut uvs = Vec::new();
+    let mut colors = Vec::new();
+    let mut roughness = Vec::new();
+    let mut indices = Vec::new();
+    let mut has_all_normals = true;
+
+    for mesh in meshes {
+        let prims = mesh["primitives"]
+            .as_array()
+            .ok_or(".glb mesh missing primitives array")?;
+        for prim in prims {
+            let mode = prim.get("mode").and_then(Value::as_u64).unwrap_or(4);
+            if mode != 4 {
+                return Err(format!(
+                    ".glb unsupported primitive topology mode {mode} (only TRIANGLES=4 supported)"
+                ));
+            }
+            let attrs = prim["attributes"]
+                .as_object()
+                .ok_or(".glb primitive missing attributes")?;
+            let pos_acc = attrs
+                .get("POSITION")
+                .and_then(Value::as_u64)
+                .ok_or(".glb primitive missing POSITION attribute")?
+                as usize;
+            let (pos_buf, vcount, comp_ty, elem_ty, stride) =
+                glb_accessor_slice(&gltf, bin, pos_acc)?;
+            if comp_ty != 5126 || elem_ty != "VEC3" || vcount == 0 {
+                return Err(".glb POSITION must be non-empty VEC3 f32".into());
+            }
+            let base_v = positions.len() as u32;
+            for i in 0..vcount {
+                let off = i * stride;
+                positions.push([
+                    f64::from(read_f32_le(pos_buf, off)?),
+                    f64::from(read_f32_le(pos_buf, off + 4)?),
+                    f64::from(read_f32_le(pos_buf, off + 8)?),
+                ]);
+            }
+
+            if let Some(norm_acc) = attrs.get("NORMAL").and_then(Value::as_u64) {
+                let (nbuf, ncount, nty, nkind, nstride) =
+                    glb_accessor_slice(&gltf, bin, norm_acc as usize)?;
+                if nty != 5126 || nkind != "VEC3" || ncount != vcount {
+                    return Err(".glb NORMAL must match POSITION count as VEC3 f32".into());
+                }
+                for i in 0..vcount {
+                    let off = i * nstride;
+                    normals.push(normalize3([
+                        f64::from(read_f32_le(nbuf, off)?),
+                        f64::from(read_f32_le(nbuf, off + 4)?),
+                        f64::from(read_f32_le(nbuf, off + 8)?),
+                    ]));
+                }
+            } else {
+                has_all_normals = false;
+            }
+
+            if let Some(uv_acc) = attrs.get("TEXCOORD_0").and_then(Value::as_u64) {
+                let (tbuf, tcount, tty, tkind, tstride) =
+                    glb_accessor_slice(&gltf, bin, uv_acc as usize)?;
+                if tty != 5126 || tkind != "VEC2" || tcount != vcount {
+                    return Err(".glb TEXCOORD_0 must match POSITION count as VEC2 f32".into());
+                }
+                for i in 0..vcount {
+                    let off = i * tstride;
+                    uvs.push([
+                        f64::from(read_f32_le(tbuf, off)?),
+                        f64::from(read_f32_le(tbuf, off + 4)?),
+                    ]);
+                }
+            } else {
+                uvs.extend(std::iter::repeat([0.0, 0.0]).take(vcount));
+            }
+
+            let (mat_rgb, mat_rough) = prim
+                .get("material")
+                .and_then(Value::as_u64)
+                .and_then(|midx| gltf["materials"].as_array()?.get(midx as usize))
+                .map(|mat| {
+                    let pbr = &mat["pbrMetallicRoughness"];
+                    let rgb = pbr["baseColorFactor"]
+                        .as_array()
+                        .filter(|a| a.len() >= 3)
+                        .map(|a| {
+                            [
+                                (a[0].as_f64().unwrap_or(0.5).clamp(0.0, 1.0) * 255.0).round() as u8,
+                                (a[1].as_f64().unwrap_or(0.5).clamp(0.0, 1.0) * 255.0).round() as u8,
+                                (a[2].as_f64().unwrap_or(0.5).clamp(0.0, 1.0) * 255.0).round() as u8,
+                            ]
+                        })
+                        .unwrap_or([136, 132, 124]);
+                    let rough = (pbr["roughnessFactor"]
+                        .as_f64()
+                        .unwrap_or(0.78)
+                        .clamp(0.0, 1.0)
+                        * 255.0)
+                        .round() as u8;
+                    (rgb, rough)
+                })
+                .unwrap_or(([136, 132, 124], 200));
+
+            if let Some(col_acc) = attrs.get("COLOR_0").and_then(Value::as_u64) {
+                let (cbuf, ccount, cty, ckind, cstride) =
+                    glb_accessor_slice(&gltf, bin, col_acc as usize)?;
+                if ccount != vcount || (ckind != "VEC3" && ckind != "VEC4") {
+                    return Err(".glb COLOR_0 must match POSITION count as VEC3/VEC4".into());
+                }
+                for i in 0..vcount {
+                    let off = i * cstride;
+                    let rgb = match cty {
+                        5121 => [cbuf[off], cbuf[off + 1], cbuf[off + 2]],
+                        5123 => [
+                            (read_u16_le(cbuf, off)? >> 8) as u8,
+                            (read_u16_le(cbuf, off + 2)? >> 8) as u8,
+                            (read_u16_le(cbuf, off + 4)? >> 8) as u8,
+                        ],
+                        5126 => [
+                            (read_f32_le(cbuf, off)?.clamp(0.0, 1.0) * 255.0).round() as u8,
+                            (read_f32_le(cbuf, off + 4)?.clamp(0.0, 1.0) * 255.0).round() as u8,
+                            (read_f32_le(cbuf, off + 8)?.clamp(0.0, 1.0) * 255.0).round() as u8,
+                        ],
+                        other => return Err(format!(".glb unsupported COLOR_0 componentType {other}")),
+                    };
+                    colors.push(rgb);
+                }
+            } else {
+                colors.extend(std::iter::repeat(mat_rgb).take(vcount));
+            }
+            roughness.extend(std::iter::repeat(mat_rough).take(vcount));
+
+            if let Some(idx_acc) = prim.get("indices").and_then(Value::as_u64) {
+                let (ibuf, icount, ity, ikind, istride) =
+                    glb_accessor_slice(&gltf, bin, idx_acc as usize)?;
+                if ikind != "SCALAR" || icount < 3 || icount % 3 != 0 {
+                    return Err(".glb indices must be SCALAR multiple of 3".into());
+                }
+                let mut raw_idx = Vec::with_capacity(icount);
+                for i in 0..icount {
+                    let off = i * istride;
+                    let v = match ity {
+                        5121 => u32::from(ibuf[off]),
+                        5123 => u32::from(read_u16_le(ibuf, off)?),
+                        5125 => read_u32_le(ibuf, off)?,
+                        other => return Err(format!(".glb unsupported index componentType {other}")),
+                    };
+                    if v as usize >= vcount {
+                        return Err(format!(".glb index {v} out of range 0..{vcount}"));
+                    }
+                    raw_idx.push(base_v + v);
+                }
+                for tri in raw_idx.chunks_exact(3) {
+                    indices.push([tri[0], tri[1], tri[2]]);
+                }
+            } else {
+                if vcount % 3 != 0 {
+                    return Err(".glb non-indexed triangle primitive count not divisible by 3".into());
+                }
+                for t in (0..vcount as u32).step_by(3) {
+                    indices.push([base_v + t, base_v + t + 1, base_v + t + 2]);
+                }
+            }
+        }
+    }
+
+    validate_mesh_arrays(
+        MeshFormat::Glb,
+        positions,
+        if has_all_normals { Some(normals) } else { None },
+        Some(uvs),
+        Some(colors),
+        Some(roughness),
+        indices,
+        bytes,
+    )
+}
+
+/// Encode a `TriMesh3D` into a standards-compliant binary glTF 2.0 (`.glb`) container.
+pub fn encode_glb_mesh(mesh: &TriMesh3D) -> Result<Vec<u8>> {
+    if mesh.positions.is_empty() || mesh.indices.is_empty() {
+        return Err("cannot encode empty TriMesh3D to .glb".into());
+    }
+    let vcount = mesh.positions.len();
+    let icount = mesh.indices.len() * 3;
+    let mut bin = Vec::new();
+    let mut min_p = [f32::INFINITY; 3];
+    let mut max_p = [f32::NEG_INFINITY; 3];
+
+    let pos_off = bin.len();
+    for p in &mesh.positions {
+        for axis in 0..3 {
+            let f = p[axis] as f32;
+            min_p[axis] = min_p[axis].min(f);
+            max_p[axis] = max_p[axis].max(f);
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+    }
+    let pos_len = bin.len() - pos_off;
+
+    let norm_off = bin.len();
+    for n in &mesh.normals {
+        for &c in n {
+            bin.extend_from_slice(&(c as f32).to_le_bytes());
+        }
+    }
+    let norm_len = bin.len() - norm_off;
+
+    let uv_off = bin.len();
+    for uv in &mesh.uvs {
+        for &c in uv {
+            bin.extend_from_slice(&(c as f32).to_le_bytes());
+        }
+    }
+    let uv_len = bin.len() - uv_off;
+
+    let col_off = bin.len();
+    for &rgb in &mesh.colors {
+        bin.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+    }
+    let col_len = bin.len() - col_off;
+
+    while bin.len() % 4 != 0 {
+        bin.push(0);
+    }
+    let idx_off = bin.len();
+    for tri in &mesh.indices {
+        for &i in tri {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+    }
+    let idx_len = bin.len() - idx_off;
+    while bin.len() % 4 != 0 {
+        bin.push(0);
+    }
+
+    let avg_rough = (mesh.roughness.iter().map(|&r| u64::from(r)).sum::<u64>() as f64)
+        / (mesh.roughness.len().max(1) as f64 * 255.0);
+
+    let gltf = json!({
+        "asset": { "version": "2.0", "generator": "wrela-tune-cc0-mesh" },
+        "scene": 0,
+        "scenes": [{ "nodes": [0] }],
+        "nodes": [{ "mesh": 0 }],
+        "materials": [{
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [1.0, 1.0, 1.0, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": avg_rough
+            }
+        }],
+        "meshes": [{
+            "primitives": [{
+                "attributes": {
+                    "POSITION": 0,
+                    "NORMAL": 1,
+                    "TEXCOORD_0": 2,
+                    "COLOR_0": 3
+                },
+                "indices": 4,
+                "material": 0,
+                "mode": 4
+            }]
+        }],
+        "buffers": [{ "byteLength": bin.len() }],
+        "bufferViews": [
+            { "buffer": 0, "byteOffset": pos_off, "byteLength": pos_len },
+            { "buffer": 0, "byteOffset": norm_off, "byteLength": norm_len },
+            { "buffer": 0, "byteOffset": uv_off, "byteLength": uv_len },
+            { "buffer": 0, "byteOffset": col_off, "byteLength": col_len },
+            { "buffer": 0, "byteOffset": idx_off, "byteLength": idx_len }
+        ],
+        "accessors": [
+            { "bufferView": 0, "componentType": 5126, "count": vcount, "type": "VEC3", "min": min_p, "max": max_p },
+            { "bufferView": 1, "componentType": 5126, "count": vcount, "type": "VEC3" },
+            { "bufferView": 2, "componentType": 5126, "count": vcount, "type": "VEC2" },
+            { "bufferView": 3, "componentType": 5121, "normalized": true, "count": vcount, "type": "VEC4" },
+            { "bufferView": 4, "componentType": 5125, "count": icount, "type": "SCALAR" }
+        ]
+    });
+    let mut json_bytes = serde_json::to_vec(&gltf).map_err(|e| e.to_string())?;
+    while json_bytes.len() % 4 != 0 {
+        json_bytes.push(b' ');
+    }
+    let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(b"glTF");
+    out.extend_from_slice(&2u32.to_le_bytes());
+    out.extend_from_slice(&(total_len as u32).to_le_bytes());
+    out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+    out.extend_from_slice(&json_bytes);
+    out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    out.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+    out.extend_from_slice(&bin);
+    Ok(out)
+}
+
+fn resolve_obj_index(raw: isize, len: usize) -> Result<usize> {
+    let idx = if raw > 0 {
+        (raw - 1) as usize
+    } else if raw < 0 {
+        len.checked_sub((-raw) as usize)
+            .ok_or_else(|| format!(".obj negative index {raw} out of bounds"))?
+    } else {
+        return Err(".obj index 0 is invalid".into());
+    };
+    if idx >= len {
+        return Err(format!(".obj index {raw} out of bounds (len {len})"));
+    }
+    Ok(idx)
+}
+
+/// Parse a full 3D triangle mesh from ASCII `.obj` (`v`, optional vertex RGB, `vn`, `vt`, and `f`).
+pub fn parse_obj_mesh(obj_bytes: &[u8]) -> Result<TriMesh3D> {
+    let text = std::str::from_utf8(obj_bytes).map_err(|e| format!("invalid UTF-8 .obj: {e}"))?;
+    let mut raw_pos: Vec<[f64; 3]> = Vec::new();
+    let mut raw_col: Vec<[u8; 3]> = Vec::new();
+    let mut raw_norm: Vec<[f64; 3]> = Vec::new();
+    let mut raw_uv: Vec<[f64; 2]> = Vec::new();
+    let mut has_normals = false;
+    let mut has_any_normal_ref = false;
+
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut uvs = Vec::new();
+    let mut colors = Vec::new();
+    let mut indices = Vec::new();
+    let mut corner_map: BTreeMap<(usize, Option<usize>, Option<usize>), u32> = BTreeMap::new();
+
+    for (lineno, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("v ") {
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            if parts.len() < 3 {
+                return Err(format!(".obj line {}: expected 3 coordinates", lineno + 1));
+            }
+            let mut p = [0.0f64; 3];
+            for i in 0..3 {
+                let n: f64 = parts[i]
+                    .parse()
+                    .map_err(|_| format!(".obj line {}: invalid float '{}'", lineno + 1, parts[i]))?;
+                if !n.is_finite() {
+                    return Err(format!(".obj line {}: non-finite vertex", lineno + 1));
+                }
+                p[i] = n;
+            }
+            let rgb = if parts.len() >= 6 {
+                let mut c = [136u8; 3];
+                for i in 0..3 {
+                    let v: f64 = parts[3 + i].parse().map_err(|_| {
+                        format!(".obj line {}: invalid color '{}'", lineno + 1, parts[3 + i])
+                    })?;
+                    if !v.is_finite() {
+                        return Err(format!(".obj line {}: non-finite color", lineno + 1));
+                    }
+                    c[i] = if v <= 1.0 {
+                        (v.clamp(0.0, 1.0) * 255.0).round() as u8
+                    } else {
+                        v.clamp(0.0, 255.0).round() as u8
+                    };
+                }
+                c
+            } else {
+                [136, 132, 124]
+            };
+            raw_pos.push(p);
+            raw_col.push(rgb);
+        } else if let Some(rest) = trimmed.strip_prefix("vn ") {
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            if parts.len() < 3 {
+                return Err(format!(".obj line {}: expected 3 normal components", lineno + 1));
+            }
+            let mut n = [0.0f64; 3];
+            for i in 0..3 {
+                let v: f64 = parts[i]
+                    .parse()
+                    .map_err(|_| format!(".obj line {}: invalid normal", lineno + 1))?;
+                if !v.is_finite() {
+                    return Err(format!(".obj line {}: non-finite normal", lineno + 1));
+                }
+                n[i] = v;
+            }
+            raw_norm.push(normalize3(n));
+            has_normals = true;
+        } else if let Some(rest) = trimmed.strip_prefix("vt ") {
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            if parts.len() < 2 {
+                return Err(format!(".obj line {}: expected 2 UV coordinates", lineno + 1));
+            }
+            let u: f64 = parts[0]
+                .parse()
+                .map_err(|_| format!(".obj line {}: invalid UV u", lineno + 1))?;
+            let v: f64 = parts[1]
+                .parse()
+                .map_err(|_| format!(".obj line {}: invalid UV v", lineno + 1))?;
+            if !u.is_finite() || !v.is_finite() {
+                return Err(format!(".obj line {}: non-finite UV", lineno + 1));
+            }
+            raw_uv.push([u, v]);
+        } else if let Some(rest) = trimmed.strip_prefix("f ") {
+            let tokens: Vec<&str> = rest.split_whitespace().collect();
+            if tokens.len() < 3 {
+                return Err(format!(".obj line {}: face needs >= 3 vertices", lineno + 1));
+            }
+            let mut face_verts = Vec::with_capacity(tokens.len());
+            for tok in tokens {
+                let mut segs = tok.split('/');
+                let v_str = segs.next().ok_or("missing face vertex index")?;
+                let vi = resolve_obj_index(
+                    v_str
+                        .parse::<isize>()
+                        .map_err(|_| format!(".obj line {}: bad face index '{tok}'", lineno + 1))?,
+                    raw_pos.len(),
+                )?;
+                let ti = match segs.next() {
+                    Some(s) if !s.is_empty() => Some(resolve_obj_index(
+                        s.parse::<isize>().map_err(|_| {
+                            format!(".obj line {}: bad UV index '{tok}'", lineno + 1)
+                        })?,
+                        raw_uv.len(),
+                    )?),
+                    _ => None,
+                };
+                let ni = match segs.next() {
+                    Some(s) if !s.is_empty() => {
+                        has_any_normal_ref = true;
+                        Some(resolve_obj_index(
+                            s.parse::<isize>().map_err(|_| {
+                                format!(".obj line {}: bad normal index '{tok}'", lineno + 1)
+                            })?,
+                            raw_norm.len(),
+                        )?)
+                    }
+                    _ => None,
+                };
+                let key = (vi, ti, ni);
+                let out_idx = if let Some(&existing) = corner_map.get(&key) {
+                    existing
+                } else {
+                    let idx = positions.len() as u32;
+                    positions.push(raw_pos[vi]);
+                    colors.push(raw_col[vi]);
+                    uvs.push(ti.map(|t| raw_uv[t]).unwrap_or([0.0, 0.0]));
+                    normals.push(ni.map(|n| raw_norm[n]).unwrap_or([0.0, 1.0, 0.0]));
+                    corner_map.insert(key, idx);
+                    idx
+                };
+                face_verts.push(out_idx);
+            }
+            for k in 1..face_verts.len() - 1 {
+                indices.push([face_verts[0], face_verts[k], face_verts[k + 1]]);
+            }
+        }
+    }
+
+    let final_normals = if has_normals && has_any_normal_ref {
+        Some(normals)
+    } else {
+        None
+    };
+    validate_mesh_arrays(
+        MeshFormat::Obj,
+        positions,
+        final_normals,
+        Some(uvs),
+        Some(colors),
+        None,
+        indices,
+        obj_bytes,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum PlyScalar {
+    I8,
+    U8,
+    I16,
+    U16,
+    I32,
+    U32,
+    F32,
+    F64,
+}
+
+impl PlyScalar {
+    fn parse(s: &str) -> Result<Self> {
+        match s {
+            "char" | "int8" => Ok(Self::I8),
+            "uchar" | "uint8" => Ok(Self::U8),
+            "short" | "int16" => Ok(Self::I16),
+            "ushort" | "uint16" => Ok(Self::U16),
+            "int" | "int32" => Ok(Self::I32),
+            "uint" | "uint32" => Ok(Self::U32),
+            "float" | "float32" => Ok(Self::F32),
+            "double" | "float64" => Ok(Self::F64),
+            other => Err(format!("unsupported .ply scalar type '{other}'")),
+        }
+    }
+    fn read_le(self, bytes: &[u8], off: &mut usize) -> Result<f64> {
+        let v = match self {
+            Self::I8 => {
+                let b = *bytes.get(*off).ok_or(".ply binary EOF")?;
+                *off += 1;
+                f64::from(b as i8)
+            }
+            Self::U8 => {
+                let b = *bytes.get(*off).ok_or(".ply binary EOF")?;
+                *off += 1;
+                f64::from(b)
+            }
+            Self::I16 => {
+                let s = bytes.get(*off..*off + 2).ok_or(".ply binary EOF")?;
+                *off += 2;
+                f64::from(i16::from_le_bytes([s[0], s[1]]))
+            }
+            Self::U16 => {
+                let s = bytes.get(*off..*off + 2).ok_or(".ply binary EOF")?;
+                *off += 2;
+                f64::from(u16::from_le_bytes([s[0], s[1]]))
+            }
+            Self::I32 => {
+                let s = bytes.get(*off..*off + 4).ok_or(".ply binary EOF")?;
+                *off += 4;
+                f64::from(i32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+            }
+            Self::U32 => {
+                let s = bytes.get(*off..*off + 4).ok_or(".ply binary EOF")?;
+                *off += 4;
+                f64::from(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+            }
+            Self::F32 => {
+                let v = f64::from(read_f32_le(bytes, *off)?);
+                *off += 4;
+                v
+            }
+            Self::F64 => {
+                let s = bytes.get(*off..*off + 8).ok_or(".ply binary EOF")?;
+                *off += 8;
+                let v = f64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
+                if !v.is_finite() {
+                    return Err(".ply binary non-finite f64".into());
+                }
+                v
+            }
+        };
+        Ok(v)
+    }
+}
+
+/// Parse a full 3D triangle mesh from ASCII 1.0 or binary_little_endian 1.0 `.ply`
+/// (3D vertices, optional normals, vertex colors, UVs, and triangle/polygon faces).
+pub fn parse_ply_mesh(ply_bytes: &[u8]) -> Result<TriMesh3D> {
+    let header_end = ply_bytes
+        .windows(10)
+        .position(|w| w == b"end_header")
+        .ok_or("missing .ply 'end_header'")?;
+    let mut payload_start = header_end + 10;
+    if ply_bytes.get(payload_start) == Some(&b'\r') {
+        payload_start += 1;
+    }
+    if ply_bytes.get(payload_start) == Some(&b'\n') {
+        payload_start += 1;
+    }
+    let header = std::str::from_utf8(&ply_bytes[..header_end])
+        .map_err(|e| format!("invalid UTF-8 .ply header: {e}"))?;
+    let mut lines = header.lines();
+    if lines.next().map(str::trim) != Some("ply") {
+        return Err("missing 'ply' magic header".into());
+    }
+    let mut is_binary = false;
+    let mut format_seen = false;
+    let mut cur_elem: Option<String> = None;
+    let mut vertex_count = 0usize;
+    let mut face_count = 0usize;
+    let mut vert_props: Vec<(String, PlyScalar)> = Vec::new();
+    let mut face_list_types: Option<(PlyScalar, PlyScalar)> = None;
+
+    for line in lines {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with("comment") {
+            continue;
+        }
+        if t == "format ascii 1.0" {
+            is_binary = false;
+            format_seen = true;
+        } else if t == "format binary_little_endian 1.0" {
+            is_binary = true;
+            format_seen = true;
+        } else if let Some(rest) = t.strip_prefix("element ") {
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            if parts.len() != 2 {
+                return Err(format!("malformed .ply element line '{t}'"));
+            }
+            let n: usize = parts[1]
+                .parse()
+                .map_err(|_| format!("invalid .ply count '{}'", parts[1]))?;
+            cur_elem = Some(parts[0].to_string());
+            if parts[0] == "vertex" {
+                vertex_count = n;
+            } else if parts[0] == "face" {
+                face_count = n;
+            }
+        } else if let Some(rest) = t.strip_prefix("property ") {
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            match cur_elem.as_deref() {
+                Some("vertex") => {
+                    if parts.len() != 2 {
+                        return Err(format!("unsupported .ply vertex property '{t}'"));
+                    }
+                    vert_props.push((parts[1].to_string(), PlyScalar::parse(parts[0])?));
+                }
+                Some("face") => {
+                    if parts.len() == 4 && parts[0] == "list" {
+                        face_list_types =
+                            Some((PlyScalar::parse(parts[1])?, PlyScalar::parse(parts[2])?));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if !format_seen {
+        return Err("unsupported or missing .ply format".into());
+    }
+    if vertex_count == 0 || face_count == 0 {
+        return Err(".ply mesh must declare non-zero vertices and faces".into());
+    }
+    let idx_of = |names: &[&str]| {
+        vert_props
+            .iter()
+            .position(|(k, _)| names.contains(&k.as_str()))
+    };
+    let ix = idx_of(&["x"]).ok_or(".ply missing vertex property x")?;
+    let iy = idx_of(&["y"]).ok_or(".ply missing vertex property y")?;
+    let iz = idx_of(&["z"]).ok_or(".ply missing vertex property z")?;
+    let inx = idx_of(&["nx"]);
+    let iny = idx_of(&["ny"]);
+    let inz = idx_of(&["nz"]);
+    let ir = idx_of(&["red", "r"]);
+    let ig = idx_of(&["green", "g"]);
+    let ib = idx_of(&["blue", "b"]);
+    let iu = idx_of(&["s", "u", "texture_u"]);
+    let iv = idx_of(&["t", "v", "texture_v"]);
+
+    let mut positions = Vec::with_capacity(vertex_count);
+    let mut normals_opt = if inx.is_some() && iny.is_some() && inz.is_some() {
+        Some(Vec::with_capacity(vertex_count))
+    } else {
+        None
+    };
+    let mut colors_opt = if ir.is_some() && ig.is_some() && ib.is_some() {
+        Some(Vec::with_capacity(vertex_count))
+    } else {
+        None
+    };
+    let mut uvs_opt = if iu.is_some() && iv.is_some() {
+        Some(Vec::with_capacity(vertex_count))
+    } else {
+        None
+    };
+    let mut indices = Vec::with_capacity(face_count);
+
+    let to_u8_col = |val: f64, ty: PlyScalar| -> u8 {
+        match ty {
+            PlyScalar::F32 | PlyScalar::F64 if val <= 1.0 => (val.clamp(0.0, 1.0) * 255.0).round() as u8,
+            _ => val.clamp(0.0, 255.0).round() as u8,
+        }
+    };
+
+    if !is_binary {
+        let body = std::str::from_utf8(&ply_bytes[payload_start..])
+            .map_err(|e| format!("invalid UTF-8 .ply body: {e}"))?;
+        let mut blines = body.lines().filter(|l| !l.trim().is_empty());
+        for vi in 0..vertex_count {
+            let line = blines
+                .next()
+                .ok_or_else(|| format!(".ply truncated at vertex {vi}/{vertex_count}"))?;
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() < vert_props.len() {
+                return Err(format!(".ply vertex {vi}: too few columns"));
+            }
+            let mut vals = Vec::with_capacity(vert_props.len());
+            for (ci, s) in parts.iter().take(vert_props.len()).enumerate() {
+                let v: f64 = s
+                    .parse()
+                    .map_err(|_| format!(".ply vertex {vi} col {ci}: invalid number '{s}'"))?;
+                if !v.is_finite() {
+                    return Err(format!(".ply vertex {vi}: non-finite value"));
+                }
+                vals.push(v);
+            }
+            positions.push([vals[ix], vals[iy], vals[iz]]);
+            if let Some(ns) = normals_opt.as_mut() {
+                ns.push(normalize3([
+                    vals[inx.unwrap()],
+                    vals[iny.unwrap()],
+                    vals[inz.unwrap()],
+                ]));
+            }
+            if let Some(cs) = colors_opt.as_mut() {
+                let (ri, gi, bi) = (ir.unwrap(), ig.unwrap(), ib.unwrap());
+                cs.push([
+                    to_u8_col(vals[ri], vert_props[ri].1),
+                    to_u8_col(vals[gi], vert_props[gi].1),
+                    to_u8_col(vals[bi], vert_props[bi].1),
+                ]);
+            }
+            if let Some(ts) = uvs_opt.as_mut() {
+                ts.push([vals[iu.unwrap()], vals[iv.unwrap()]]);
+            }
+        }
+        for fi in 0..face_count {
+            let line = blines
+                .next()
+                .ok_or_else(|| format!(".ply truncated at face {fi}/{face_count}"))?;
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.is_empty() {
+                return Err(format!(".ply face {fi} empty"));
+            }
+            let n: usize = parts[0]
+                .parse()
+                .map_err(|_| format!(".ply face {fi}: invalid vertex count"))?;
+            if n < 3 || parts.len() < 1 + n {
+                return Err(format!(".ply face {fi}: malformed polygon"));
+            }
+            let mut fv = Vec::with_capacity(n);
+            for k in 0..n {
+                let idx: u32 = parts[1 + k]
+                    .parse()
+                    .map_err(|_| format!(".ply face {fi}: invalid vertex index"))?;
+                if idx as usize >= vertex_count {
+                    return Err(format!(".ply face {fi}: index {idx} OOB"));
+                }
+                fv.push(idx);
+            }
+            for k in 1..fv.len() - 1 {
+                indices.push([fv[0], fv[k], fv[k + 1]]);
+            }
+        }
+    } else {
+        let (cnt_ty, idx_ty) = face_list_types.ok_or(".ply binary missing face list property")?;
+        let mut off = payload_start;
+        for _ in 0..vertex_count {
+            let mut vals = Vec::with_capacity(vert_props.len());
+            for &(_, ty) in &vert_props {
+                vals.push(ty.read_le(ply_bytes, &mut off)?);
+            }
+            positions.push([vals[ix], vals[iy], vals[iz]]);
+            if let Some(ns) = normals_opt.as_mut() {
+                ns.push(normalize3([
+                    vals[inx.unwrap()],
+                    vals[iny.unwrap()],
+                    vals[inz.unwrap()],
+                ]));
+            }
+            if let Some(cs) = colors_opt.as_mut() {
+                let (ri, gi, bi) = (ir.unwrap(), ig.unwrap(), ib.unwrap());
+                cs.push([
+                    to_u8_col(vals[ri], vert_props[ri].1),
+                    to_u8_col(vals[gi], vert_props[gi].1),
+                    to_u8_col(vals[bi], vert_props[bi].1),
+                ]);
+            }
+            if let Some(ts) = uvs_opt.as_mut() {
+                ts.push([vals[iu.unwrap()], vals[iv.unwrap()]]);
+            }
+        }
+        for fi in 0..face_count {
+            let n = cnt_ty.read_le(ply_bytes, &mut off)? as usize;
+            if n < 3 || n > 64 {
+                return Err(format!(".ply binary face {fi}: invalid vertex count {n}"));
+            }
+            let mut fv = Vec::with_capacity(n);
+            for _ in 0..n {
+                let raw = idx_ty.read_le(ply_bytes, &mut off)?;
+                if raw < 0.0 || raw as usize >= vertex_count {
+                    return Err(format!(".ply binary face {fi}: index {raw} OOB"));
+                }
+                fv.push(raw as u32);
+            }
+            for k in 1..fv.len() - 1 {
+                indices.push([fv[0], fv[k], fv[k + 1]]);
+            }
+        }
+    }
+
+    validate_mesh_arrays(
+        MeshFormat::Ply,
+        positions,
+        normals_opt,
+        uvs_opt,
+        colors_opt,
+        None,
+        indices,
+        ply_bytes,
+    )
+}
+
+/// Verify CC0 provenance + SHA-256 receipt and parse a 3D photogrammetry mesh.
+pub fn ingest_cc0_mesh(
+    raw_bytes: &[u8],
+    format: MeshFormat,
+    prov: &MeshProvenance,
+) -> Result<TriMesh3D> {
+    let digest = verify_cc0_mesh_provenance(prov, raw_bytes)?;
+    let mut mesh = match format {
+        MeshFormat::Glb => parse_glb_mesh(raw_bytes)?,
+        MeshFormat::Obj => parse_obj_mesh(raw_bytes)?,
+        MeshFormat::Ply => parse_ply_mesh(raw_bytes)?,
+    };
+    mesh.source_sha256 = digest;
+    Ok(mesh)
+}
+
+/// Fit a conservative pure-integer `fix16` SDF collision hull directly from an ingested `TriMesh3D`.
+pub fn fit_integer_sdf_hull_from_mesh(
+    mesh: &TriMesh3D,
+    scale_units_per_m: f64,
+) -> Result<IntegerSdfHull> {
+    let mut hull = fit_integer_sdf_hull(mesh.source_sha256.as_bytes(), &mesh.positions, scale_units_per_m)?;
+    hull.source_sha256 = mesh.source_sha256.clone();
+    Ok(hull)
+}
+
+/// Deterministically synthesize a closed 3D CC0 basalt/lichen boulder mesh (icosahedron
+/// subdivided + multi-octave crag displacement, vertex colors, normals, UVs, roughness)
+/// suitable for `.glb` / `.obj` / `.ply` serialization and 6D Plücker distillation.
+pub fn generate_cc0_boulder_mesh(seed: u32, subdivisions: u32) -> TriMesh3D {
+    let phi = (1.0 + 5.0f64.sqrt()) * 0.5;
+    let mut verts = vec![
+        normalize3([-1.0, phi, 0.0]),
+        normalize3([1.0, phi, 0.0]),
+        normalize3([-1.0, -phi, 0.0]),
+        normalize3([1.0, -phi, 0.0]),
+        normalize3([0.0, -1.0, phi]),
+        normalize3([0.0, 1.0, phi]),
+        normalize3([0.0, -1.0, -phi]),
+        normalize3([0.0, 1.0, -phi]),
+        normalize3([phi, 0.0, -1.0]),
+        normalize3([phi, 0.0, 1.0]),
+        normalize3([-phi, 0.0, -1.0]),
+        normalize3([-phi, 0.0, 1.0]),
+    ];
+    let mut tris: Vec<[u32; 3]> = vec![
+        [0, 11, 5],
+        [0, 5, 1],
+        [0, 1, 7],
+        [0, 7, 10],
+        [0, 10, 11],
+        [1, 5, 9],
+        [5, 11, 4],
+        [11, 10, 2],
+        [10, 7, 6],
+        [7, 1, 8],
+        [3, 9, 4],
+        [3, 4, 2],
+        [3, 2, 6],
+        [3, 6, 8],
+        [3, 8, 9],
+        [4, 9, 5],
+        [2, 4, 11],
+        [6, 2, 10],
+        [8, 6, 7],
+        [9, 8, 1],
+    ];
+    for _ in 0..subdivisions.min(4) {
+        let mut mid_cache: BTreeMap<(u32, u32), u32> = BTreeMap::new();
+        let mut next = Vec::with_capacity(tris.len() * 4);
+        let mut midpoint = |a: u32, b: u32, vs: &mut Vec<[f64; 3]>| -> u32 {
+            let key = if a < b { (a, b) } else { (b, a) };
+            if let Some(&idx) = mid_cache.get(&key) {
+                return idx;
+            }
+            let p = vs[a as usize];
+            let q = vs[b as usize];
+            let m = normalize3([(p[0] + q[0]) * 0.5, (p[1] + q[1]) * 0.5, (p[2] + q[2]) * 0.5]);
+            let idx = vs.len() as u32;
+            vs.push(m);
+            mid_cache.insert(key, idx);
+            idx
+        };
+        for [a, b, c] in tris {
+            let ab = midpoint(a, b, &mut verts);
+            let bc = midpoint(b, c, &mut verts);
+            let ca = midpoint(c, a, &mut verts);
+            next.push([a, ab, ca]);
+            next.push([b, bc, ab]);
+            next.push([c, ca, bc]);
+            next.push([ab, bc, ca]);
+        }
+        tris = next;
+    }
+
+    let s = f64::from(seed & 255) * 0.13;
+    let mut positions = Vec::with_capacity(verts.len());
+    let mut uvs = Vec::with_capacity(verts.len());
+    let mut colors = Vec::with_capacity(verts.len());
+    let mut roughness = Vec::with_capacity(verts.len());
+    for d in &verts {
+        let f1 = (d[0] * 2.7 + s).sin() * (d[1] * 2.3 - s).cos() * 0.14;
+        let f2 = (d[1] * 5.1 + d[2] * 4.7 + s).sin() * 0.06;
+        let f3 = (d[0] * 9.3 - d[2] * 8.1).cos() * 0.025;
+        let r = (0.72 + f1 + f2 + f3).clamp(0.45, 0.98);
+        // Slightly oblate natural river-washed boulder proportions.
+        positions.push([d[0] * r * 1.12, d[1] * r * 0.84, d[2] * r * 0.96]);
+        let u = (0.5 + d[2].atan2(d[0]) / (2.0 * std::f64::consts::PI)).clamp(0.0, 1.0);
+        let v = (0.5 - d[1].clamp(-1.0, 1.0).asin() / std::f64::consts::PI).clamp(0.0, 1.0);
+        uvs.push([u, v]);
+        // Upper facets carry pale olive-green moss/lichen; sides/crevices are dark wet basalt.
+        let lichen = ((d[1] - 0.25) * 2.2 + f2 * 4.0).clamp(0.0, 1.0);
+        let crevice = (0.5 + (f1 + f2) * 2.5).clamp(0.2, 1.0);
+        let red = ((78.0 + 42.0 * lichen) * crevice).clamp(24.0, 210.0) as u8;
+        let green = ((82.0 + 68.0 * lichen) * crevice).clamp(28.0, 225.0) as u8;
+        let blue = ((76.0 + 24.0 * lichen) * crevice).clamp(24.0, 195.0) as u8;
+        colors.push([red, green, blue]);
+        roughness.push((225.0 - 45.0 * lichen).clamp(120.0, 250.0) as u8);
+    }
+    let normals = compute_smooth_normals(&positions, &tris);
+    let mut hasher = Sha256::new();
+    hasher.update(b"cc0-boulder-v1");
+    hasher.update(seed.to_le_bytes());
+    hasher.update(subdivisions.to_le_bytes());
+    TriMesh3D {
+        format: MeshFormat::Glb,
+        positions,
+        normals,
+        uvs,
+        colors,
+        roughness,
+        indices: tris,
+        source_sha256: format!("{:x}", hasher.finalize()),
+    }
+}
+
+/// Export a `TriMesh3D` to ASCII `.obj` bytes (positions, colors, UVs, normals, faces).
+pub fn encode_obj_mesh(mesh: &TriMesh3D) -> Vec<u8> {
+    let mut s = String::new();
+    writeln!(s, "# Wrela CC0 3D Mesh (sha256={})", mesh.source_sha256).unwrap();
+    for (p, c) in mesh.positions.iter().zip(&mesh.colors) {
+        writeln!(
+            s,
+            "v {:.6} {:.6} {:.6} {:.4} {:.4} {:.4}",
+            p[0],
+            p[1],
+            p[2],
+            f64::from(c[0]) / 255.0,
+            f64::from(c[1]) / 255.0,
+            f64::from(c[2]) / 255.0
+        )
+        .unwrap();
+    }
+    for uv in &mesh.uvs {
+        writeln!(s, "vt {:.6} {:.6}", uv[0], uv[1]).unwrap();
+    }
+    for n in &mesh.normals {
+        writeln!(s, "vn {:.6} {:.6} {:.6}", n[0], n[1], n[2]).unwrap();
+    }
+    for &[a, b, c] in &mesh.indices {
+        writeln!(
+            s,
+            "f {}/{}/{} {}/{}/{} {}/{}/{}",
+            a + 1,
+            a + 1,
+            a + 1,
+            b + 1,
+            b + 1,
+            b + 1,
+            c + 1,
+            c + 1,
+            c + 1
+        )
+        .unwrap();
+    }
+    s.into_bytes()
+}
+
+/// Export a `TriMesh3D` to ASCII 1.0 `.ply` bytes (positions, normals, vertex colors, faces).
+pub fn encode_ply_mesh(mesh: &TriMesh3D) -> Vec<u8> {
+    let mut s = String::new();
+    writeln!(s, "ply").unwrap();
+    writeln!(s, "format ascii 1.0").unwrap();
+    writeln!(s, "element vertex {}", mesh.positions.len()).unwrap();
+    writeln!(s, "property float x").unwrap();
+    writeln!(s, "property float y").unwrap();
+    writeln!(s, "property float z").unwrap();
+    writeln!(s, "property float nx").unwrap();
+    writeln!(s, "property float ny").unwrap();
+    writeln!(s, "property float nz").unwrap();
+    writeln!(s, "property uchar red").unwrap();
+    writeln!(s, "property uchar green").unwrap();
+    writeln!(s, "property uchar blue").unwrap();
+    writeln!(s, "element face {}", mesh.indices.len()).unwrap();
+    writeln!(s, "property list uchar int vertex_indices").unwrap();
+    writeln!(s, "end_header").unwrap();
+    for i in 0..mesh.positions.len() {
+        let p = mesh.positions[i];
+        let n = mesh.normals[i];
+        let c = mesh.colors[i];
+        writeln!(
+            s,
+            "{:.6} {:.6} {:.6} {:.6} {:.6} {:.6} {} {} {}",
+            p[0], p[1], p[2], n[0], n[1], n[2], c[0], c[1], c[2]
+        )
+        .unwrap();
+    }
+    for &[a, b, c] in &mesh.indices {
+        writeln!(s, "3 {a} {b} {c}").unwrap();
+    }
+    s.into_bytes()
+}
+
+// ============================================================================
+// Pure-Integer 3D BVH Ray-Triangle Reference Oracle (`MeshRayOracle`)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy)]
+struct QuantTri {
+    v0: [i32; 3],
+    v1: [i32; 3],
+    v2: [i32; 3],
+    n0: [i16; 3],
+    n1: [i16; 3],
+    n2: [i16; 3],
+    c0: [u8; 3],
+    c1: [u8; 3],
+    c2: [u8; 3],
+    rough: u8,
+    min: [i32; 3],
+    max: [i32; 3],
+    centroid: [i32; 3],
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BvhNode {
+    min: [i32; 3],
+    max: [i32; 3],
+    /// If `count > 0`, leaf starting at `left_or_start` in `tris`.
+    /// If `count == 0`, internal node with left child = `left_or_start`, right child = `right`.
+    left_or_start: u32,
+    right: u32,
+    count: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct MeshRayHit {
+    pub t_q12: i64,
+    pub depth_q8: i32,
+    pub normal_q7: [i32; 3],
+    pub albedo: [i32; 3],
+    pub rough: i32,
+    pub pos_q4: [i32; 3],
+}
+
+/// Pure-integer 3D BVH ray-triangle reference oracle over an ingested CC0 `TriMesh3D`.
+/// Coordinates are centered and scaled into local Q4 integer space (`[-3072, +3072]`,
+/// matching bounding sphere `R = 256` at 16 sub-units/unit) so ray traversal, Möller-Trumbore
+/// intersection, shadow rays, and shading use strictly 64-bit integer arithmetic.
+#[derive(Debug, Clone)]
+pub struct MeshRayOracle {
+    tris: Vec<QuantTri>,
+    nodes: Vec<BvhNode>,
+    pub source_sha256: String,
+    pub triangle_count: usize,
+    pub mera_level: u8,
+    pub hull: IntegerSdfHull,
+}
+
+#[inline]
+fn isqrt_i64(n: i64) -> i64 {
+    if n <= 0 {
+        return 0;
+    }
+    let mut x = n as u64;
+    let mut r = 0u64;
+    let mut bit = 1u64 << 62;
+    while bit > x {
+        bit >>= 2;
+    }
+    while bit != 0 {
+        if x >= r + bit {
+            x -= r + bit;
+            r = (r >> 1) + bit;
+        } else {
+            r >>= 1;
+        }
+        bit >>= 2;
+    }
+    r as i64
+}
+
+#[inline]
+fn cross_i64(a: [i64; 3], b: [i64; 3]) -> [i64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+fn dot_i64(a: [i64; 3], b: [i64; 3]) -> i64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn build_bvh_recursive(tris: &mut [QuantTri], start: usize, end: usize, nodes: &mut Vec<BvhNode>) -> u32 {
+    let mut bmin = [i32::MAX; 3];
+    let mut bmax = [i32::MIN; 3];
+    let mut cmin = [i32::MAX; 3];
+    let mut cmax = [i32::MIN; 3];
+    for t in &tris[start..end] {
+        for a in 0..3 {
+            bmin[a] = bmin[a].min(t.min[a]);
+            bmax[a] = bmax[a].max(t.max[a]);
+            cmin[a] = cmin[a].min(t.centroid[a]);
+            cmax[a] = cmax[a].max(t.centroid[a]);
+        }
+    }
+    let count = end - start;
+    let node_idx = nodes.len() as u32;
+    if count <= 4 {
+        nodes.push(BvhNode {
+            min: bmin,
+            max: bmax,
+            left_or_start: start as u32,
+            right: 0,
+            count: count as u32,
+        });
+        return node_idx;
+    }
+    let ext = [cmax[0] - cmin[0], cmax[1] - cmin[1], cmax[2] - cmin[2]];
+    let axis = if ext[0] >= ext[1] && ext[0] >= ext[2] {
+        0
+    } else if ext[1] >= ext[2] {
+        1
+    } else {
+        2
+    };
+    if ext[axis] == 0 {
+        nodes.push(BvhNode {
+            min: bmin,
+            max: bmax,
+            left_or_start: start as u32,
+            right: 0,
+            count: count as u32,
+        });
+        return node_idx;
+    }
+    let mid = start + count / 2;
+    tris[start..end].select_nth_unstable_by_key(mid - start, |t| t.centroid[axis]);
+    nodes.push(BvhNode {
+        min: bmin,
+        max: bmax,
+        left_or_start: 0,
+        right: 0,
+        count: 0,
+    });
+    let left = build_bvh_recursive(tris, start, mid, nodes);
+    let right = build_bvh_recursive(tris, mid, end, nodes);
+    nodes[node_idx as usize].left_or_start = left;
+    nodes[node_idx as usize].right = right;
+    node_idx
+}
+
+/// Pure-integer slab AABB intersection check over `t_q12 in [0, t_max_q12]`.
+#[inline]
+fn ray_aabb_hit_int(
+    origin: [i64; 3],
+    dir: [i64; 3],
+    bmin: [i32; 3],
+    bmax: [i32; 3],
+    t_max_q12: i64,
+) -> bool {
+    let mut t_enter = 0i64;
+    let mut t_exit = t_max_q12;
+    for a in 0..3 {
+        let d = dir[a];
+        let lo = i64::from(bmin[a]) - origin[a];
+        let hi = i64::from(bmax[a]) - origin[a];
+        if d == 0 {
+            if lo > 0 || hi < 0 {
+                return false;
+            }
+        } else {
+            let (t0, t1) = if d > 0 {
+                ((lo << 12) / d, ((hi << 12) + d - 1) / d)
+            } else {
+                let da = -d;
+                (((-hi) << 12) / da, (((-lo) << 12) + da - 1) / da)
+            };
+            if t0 > t_enter {
+                t_enter = t0;
+            }
+            if t1 < t_exit {
+                t_exit = t1;
+            }
+            if t_enter > t_exit {
+                return false;
+            }
+        }
+    }
+    t_exit >= 0 && t_enter <= t_max_q12
+}
+
+impl MeshRayOracle {
+    /// Build a pure-integer BVH ray-triangle oracle from a validated `TriMesh3D`.
+    pub fn from_mesh(mesh: &TriMesh3D, scale_units_per_m: f64) -> Result<Self> {
+        let hull = fit_integer_sdf_hull_from_mesh(mesh, scale_units_per_m)?;
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for p in &mesh.positions {
+            for a in 0..3 {
+                lo[a] = lo[a].min(p[a]);
+                hi[a] = hi[a].max(p[a]);
+            }
+        }
+        let center = [
+            0.5 * (lo[0] + hi[0]),
+            0.5 * (lo[1] + hi[1]),
+            0.5 * (lo[2] + hi[2]),
+        ];
+        let mut max_r = 1e-6f64;
+        for p in &mesh.positions {
+            let dx = p[0] - center[0];
+            let dy = p[1] - center[1];
+            let dz = p[2] - center[2];
+            max_r = max_r.max((dx * dx + dy * dy + dz * dz).sqrt());
+        }
+        // Map bounding radius to 192 * 16 = 3072 in Q4 integer space so rays on [-248, 248]
+        // see both interior facets and clean silhouettes.
+        let q4_scale = 3072.0 / max_r;
+        let qv: Vec<[i32; 3]> = mesh
+            .positions
+            .iter()
+            .map(|p| {
+                [
+                    ((p[0] - center[0]) * q4_scale).round() as i32,
+                    ((p[1] - center[1]) * q4_scale).round() as i32,
+                    ((p[2] - center[2]) * q4_scale).round() as i32,
+                ]
+            })
+            .collect();
+        let qn: Vec<[i16; 3]> = mesh
+            .normals
+            .iter()
+            .map(|n| {
+                [
+                    (n[0] * 127.0).round().clamp(-127.0, 127.0) as i16,
+                    (n[1] * 127.0).round().clamp(-127.0, 127.0) as i16,
+                    (n[2] * 127.0).round().clamp(-127.0, 127.0) as i16,
+                ]
+            })
+            .collect();
+
+        let mut tris = Vec::with_capacity(mesh.indices.len());
+        for &[i0, i1, i2] in &mesh.indices {
+            let (v0, v1, v2) = (qv[i0 as usize], qv[i1 as usize], qv[i2 as usize]);
+            let mut tmin = [0i32; 3];
+            let mut tmax = [0i32; 3];
+            let mut centroid = [0i32; 3];
+            for a in 0..3 {
+                tmin[a] = v0[a].min(v1[a]).min(v2[a]);
+                tmax[a] = v0[a].max(v1[a]).max(v2[a]);
+                centroid[a] = (v0[a] + v1[a] + v2[a]) / 3;
+            }
+            let r_avg = ((u16::from(mesh.roughness[i0 as usize])
+                + u16::from(mesh.roughness[i1 as usize])
+                + u16::from(mesh.roughness[i2 as usize]))
+                / 3) as u8;
+            tris.push(QuantTri {
+                v0,
+                v1,
+                v2,
+                n0: qn[i0 as usize],
+                n1: qn[i1 as usize],
+                n2: qn[i2 as usize],
+                c0: mesh.colors[i0 as usize],
+                c1: mesh.colors[i1 as usize],
+                c2: mesh.colors[i2 as usize],
+                rough: r_avg,
+                min: tmin,
+                max: tmax,
+                centroid,
+            });
+        }
+        let mut nodes = Vec::with_capacity(tris.len() * 2);
+        let len = tris.len();
+        build_bvh_recursive(&mut tris, 0, len, &mut nodes);
+        Ok(Self {
+            triangle_count: tris.len(),
+            tris,
+            nodes,
+            source_sha256: mesh.source_sha256.clone(),
+            mera_level: 2,
+            hull,
+        })
+    }
+
+    pub fn with_mera_level(&self, level: u8) -> Self {
+        let mut cloned = self.clone();
+        cloned.mera_level = level.min(2);
+        cloned
+    }
+
+    /// Exact pure-integer 64-bit BVH Möller-Trumbore ray-triangle trace.
+    pub fn trace_ray_int(&self, origin_q4: [i64; 3], dir: [i64; 3], max_t_q12: i64) -> Option<MeshRayHit> {
+        let mut best_t = max_t_q12;
+        let mut best_hit: Option<MeshRayHit> = None;
+        let mut stack = [0u32; 64];
+        let mut sp = 0usize;
+        if !self.nodes.is_empty() {
+            stack[0] = 0;
+            sp = 1;
+        }
+        while sp > 0 {
+            sp -= 1;
+            let node = self.nodes[stack[sp] as usize];
+            if !ray_aabb_hit_int(origin_q4, dir, node.min, node.max, best_t) {
+                continue;
+            }
+            if node.count > 0 {
+                let start = node.left_or_start as usize;
+                let end = start + node.count as usize;
+                for tri in &self.tris[start..end] {
+                    let v0 = [i64::from(tri.v0[0]), i64::from(tri.v0[1]), i64::from(tri.v0[2])];
+                    let e1 = [
+                        i64::from(tri.v1[0]) - v0[0],
+                        i64::from(tri.v1[1]) - v0[1],
+                        i64::from(tri.v1[2]) - v0[2],
+                    ];
+                    let e2 = [
+                        i64::from(tri.v2[0]) - v0[0],
+                        i64::from(tri.v2[1]) - v0[1],
+                        i64::from(tri.v2[2]) - v0[2],
+                    ];
+                    let pvec = cross_i64(dir, e2);
+                    let det = dot_i64(e1, pvec);
+                    if det == 0 {
+                        continue;
+                    }
+                    let tvec = [
+                        origin_q4[0] - v0[0],
+                        origin_q4[1] - v0[1],
+                        origin_q4[2] - v0[2],
+                    ];
+                    let (det_abs, u_num, v_num, t_num) = if det > 0 {
+                        let u = dot_i64(tvec, pvec);
+                        if u < 0 || u > det {
+                            continue;
+                        }
+                        let qvec = cross_i64(tvec, e1);
+                        let v = dot_i64(dir, qvec);
+                        if v < 0 || u + v > det {
+                            continue;
+                        }
+                        let t = dot_i64(e2, qvec);
+                        (det, u, v, t)
+                    } else {
+                        let d_pos = -det;
+                        let u = -dot_i64(tvec, pvec);
+                        if u < 0 || u > d_pos {
+                            continue;
+                        }
+                        let qvec = cross_i64(tvec, e1);
+                        let v = -dot_i64(dir, qvec);
+                        if v < 0 || u + v > d_pos {
+                            continue;
+                        }
+                        let t = -dot_i64(e2, qvec);
+                        (d_pos, u, v, t)
+                    };
+                    if t_num <= 0 {
+                        continue;
+                    }
+                    let t_q12 = (t_num << 12) / det_abs;
+                    if t_q12 < 0 || t_q12 >= best_t {
+                        continue;
+                    }
+                    best_t = t_q12;
+                    let w1 = ((u_num << 8) / det_abs).clamp(0, 256);
+                    let w2 = ((v_num << 8) / det_abs).clamp(0, 256 - w1);
+                    let w0 = 256 - w1 - w2;
+                    let mut n = [0i64; 3];
+                    let mut col = [0i32; 3];
+                    for a in 0..3 {
+                        n[a] = (w0 * i64::from(tri.n0[a])
+                            + w1 * i64::from(tri.n1[a])
+                            + w2 * i64::from(tri.n2[a]))
+                            >> 8;
+                        col[a] = ((w0 * i64::from(tri.c0[a])
+                            + w1 * i64::from(tri.c1[a])
+                            + w2 * i64::from(tri.c2[a]))
+                            >> 8) as i32;
+                    }
+                    // Ensure normal faces against incoming ray direction.
+                    if dot_i64(n, dir) > 0 {
+                        n = [-n[0], -n[1], -n[2]];
+                    }
+                    let nlen = isqrt_i64(dot_i64(n, n)).max(1);
+                    let normal_q7 = [
+                        ((n[0] * 127) / nlen).clamp(-127, 127) as i32,
+                        ((n[1] * 127) / nlen).clamp(-127, 127) as i32,
+                        ((n[2] * 127) / nlen).clamp(-127, 127) as i32,
+                    ];
+                    let pos_q4 = [
+                        (origin_q4[0] + ((dir[0] * t_q12) >> 12)) as i32,
+                        (origin_q4[1] + ((dir[1] * t_q12) >> 12)) as i32,
+                        (origin_q4[2] + ((dir[2] * t_q12) >> 12)) as i32,
+                    ];
+                    let depth_q8 = (((pos_q4[2] + 4096) * 255) / 8192).clamp(0, 254);
+                    best_hit = Some(MeshRayHit {
+                        t_q12,
+                        depth_q8,
+                        normal_q7,
+                        albedo: col,
+                        rough: i32::from(tri.rough),
+                        pos_q4,
+                    });
+                }
+            } else if sp + 2 <= stack.len() {
+                stack[sp] = node.left_or_start;
+                stack[sp + 1] = node.right;
+                sp += 2;
+            }
+        }
+        best_hit
+    }
+
+    fn shade_single_ray(&self, u_q4: i64, v_q4: i64, sx: i64, sy: i64, lx: i64, ly: i64) -> Sample {
+        // Ray starts at z = -4096 (Q4, i.e., -256 world units) pointing +z through (u, v, 0).
+        let oz = -4096i64;
+        let ox = u_q4 + (sx * oz) / 512;
+        let oy = v_q4 + (sy * oz) / 512;
+        let dir = [sx, sy, 512];
+        // t_max covers z in [-4096, +4096] -> delta_z = 8192 -> t = 16 -> t_q12 = 65536.
+        if let Some(hit) = self.trace_ray_int([ox, oy, oz], dir, 70_000) {
+            let ldir = [lx, ly, -512];
+            let lnorm = isqrt_i64(dot_i64(ldir, ldir)).max(1);
+            let n64 = [
+                i64::from(hit.normal_q7[0]),
+                i64::from(hit.normal_q7[1]),
+                i64::from(hit.normal_q7[2]),
+            ];
+            let ndotl = ((dot_i64(n64, ldir) * 256) / (127 * lnorm)).clamp(0, 256);
+            // Secondary pure-integer self-shadow ray toward light direction.
+            let shadow_orig = [
+                i64::from(hit.pos_q4[0]) + (n64[0] >> 2),
+                i64::from(hit.pos_q4[1]) + (n64[1] >> 2),
+                i64::from(hit.pos_q4[2]) + (n64[2] >> 2),
+            ];
+            let in_shadow = ndotl > 0 && self.trace_ray_int(shadow_orig, ldir, 32_768).is_some();
+            let direct = if in_shadow { ndotl >> 2 } else { ndotl };
+            let hemi = (48 + ((hit.normal_q7[1] + 127) * 24) / 254).clamp(32, 88);
+            let lit = (hemi + (((direct * 212) >> 8) as i32)).clamp(20, 255);
+
+            // Pure-integer Blinn-Phong specular highlight modulated by roughness.
+            let vnorm = isqrt_i64(dot_i64(dir, dir)).max(1);
+            let hx = (ldir[0] * 256) / lnorm - (dir[0] * 256) / vnorm;
+            let hy = (ldir[1] * 256) / lnorm - (dir[1] * 256) / vnorm;
+            let hz = (ldir[2] * 256) / lnorm - (dir[2] * 256) / vnorm;
+            let hlen = isqrt_i64(hx * hx + hy * hy + hz * hz).max(1);
+            let ndoth = ((n64[0] * hx + n64[1] * hy + n64[2] * hz) * 256 / (127 * hlen)).clamp(0, 256);
+            let s2 = (ndoth * ndoth) >> 8;
+            let s4 = (s2 * s2) >> 8;
+            let s8 = (s4 * s4) >> 8;
+            let gloss = (255 - hit.rough).clamp(8, 220) as i64;
+            let spec = if in_shadow || ndotl == 0 {
+                0
+            } else {
+                ((s8 * gloss) >> 10).clamp(0, 48) as i32
+            };
+
+            let r = (((hit.albedo[0] * lit) >> 8) + spec).clamp(0, 255);
+            let g = (((hit.albedo[1] * lit) >> 8) + spec).clamp(0, 255);
+            let b = (((hit.albedo[2] * lit) >> 8) + spec).clamp(0, 255);
+            let nx_u8 = (128 + hit.normal_q7[0]).clamp(0, 255);
+            let ny_u8 = (128 + hit.normal_q7[1]).clamp(0, 255);
+            // Rock/photogrammetry material code in [1..=63] encoding roughness band.
+            let mat = (1 + (hit.rough >> 2)).clamp(1, 63);
+            [r, g, b, 255, hit.depth_q8, nx_u8, ny_u8, mat]
+        } else {
+            // Clean sky miss encoding matching Phase 42 contract (opacity=0, depth=255, mat=0).
+            let sky_r = (176 - (sy >> 4)).clamp(0, 255) as i32;
+            let sky_g = (198 - (sy >> 5)).clamp(0, 255) as i32;
+            let sky_b = 218;
+            [sky_r, sky_g, sky_b, 0, 255, 128, 128, 0]
+        }
+    }
+}
+
+impl OfflineOracle for MeshRayOracle {
+    fn sample(&mut self, key: Ray) -> Result<Sample> {
+        if key.iter().any(|&b| usize::from(b) >= BINS) {
+            return Err("6D Plücker ray coordinate out of [0, 31] range".into());
+        }
+        // Exact gnomonic Plücker chart matching `std/branch.Wrela` (scaled to Q4 = 16x).
+        let u_q4 = i64::from((i32::from(key[0]) * 2 - 31) * 8 * 16);
+        let v_q4 = i64::from((i32::from(key[1]) * 2 - 31) * 8 * 16);
+        let sx = i64::from((i32::from(key[2]) * 2 - 31) * 12);
+        let sy = i64::from((i32::from(key[3]) * 2 - 31) * 12);
+        let lx = i64::from((i32::from(key[4]) * 2 - 31) * 20);
+        let ly = i64::from((i32::from(key[5]) * 2 - 31) * 20);
+
+        match self.mera_level {
+            0 => {
+                // Level 0 (Coarse / Far > 15 m): 3x3 integer supersampled shell filter.
+                let mut acc = [0i64; 8];
+                let step = 112i64;
+                for dy in [-step, 0, step] {
+                    for dx in [-step, 0, step] {
+                        let s = self.shade_single_ray(u_q4 + dx, v_q4 + dy, sx, sy, lx, ly);
+                        for j in 0..8 {
+                            acc[j] += i64::from(s[j]);
+                        }
+                    }
+                }
+                Ok(std::array::from_fn(|j| (acc[j] / 9) as i32))
+            }
+            1 => {
+                // Level 1 (Mid / 2..15 m): 2x2 facet-cluster filter.
+                let mut acc = [0i64; 8];
+                let step = 48i64;
+                for dy in [-step, step] {
+                    for dx in [-step, step] {
+                        let s = self.shade_single_ray(u_q4 + dx, v_q4 + dy, sx, sy, lx, ly);
+                        for j in 0..8 {
+                            acc[j] += i64::from(s[j]);
+                        }
+                    }
+                }
+                Ok(std::array::from_fn(|j| (acc[j] >> 2) as i32))
+            }
+            _ => Ok(self.shade_single_ray(u_q4, v_q4, sx, sy, lx, ly)),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -445,5 +2383,49 @@ mod tests {
         assert!(parse_obj_vertices(b"v NaN 0.0 0.0\n").is_err());
         assert!(parse_ply_vertices(b"ply\nformat ascii 1.0\nelement vertex 3\nend_header\n0 0 0\n").is_err());
         assert!(fit_integer_sdf_hull(obj, &obj_verts, 100_000.0).is_err());
+    }
+
+    #[test]
+    fn ingests_real_3d_glb_obj_ply_meshes_and_traces_integer_bvh() {
+        let mesh = generate_cc0_boulder_mesh(7, 2);
+        assert_eq!(mesh.triangle_count(), 320);
+
+        let glb = encode_glb_mesh(&mesh).unwrap();
+        let prov = MeshProvenance {
+            asset: "fold_valley_boulder_01".into(),
+            license: "CC0-1.0".into(),
+            source_url: "procedural://wrela/cc0/fold_valley_boulder_01".into(),
+            dimensions_mm: [1200.0, 900.0, 1050.0],
+            expected_size: glb.len(),
+            expected_sha256: hash(&glb),
+        };
+        let parsed_glb = ingest_cc0_mesh(&glb, MeshFormat::Glb, &prov).unwrap();
+        assert_eq!(parsed_glb.triangle_count(), 320);
+
+        // Reject non-CC0 license and corrupted GLB bytes.
+        let mut bad_prov = prov.clone();
+        bad_prov.license = "CC-BY-4.0".into();
+        assert!(ingest_cc0_mesh(&glb, MeshFormat::Glb, &bad_prov).is_err());
+        let mut corrupt_glb = glb.clone();
+        corrupt_glb[0] = b'X';
+        assert!(parse_glb_mesh(&corrupt_glb).is_err());
+        assert!(parse_glb_mesh(&glb[..glb.len() - 8]).is_err());
+
+        // Round-trip OBJ and PLY 3D triangle meshes.
+        let obj = encode_obj_mesh(&mesh);
+        let parsed_obj = parse_obj_mesh(&obj).unwrap();
+        assert_eq!(parsed_obj.triangle_count(), 320);
+        let ply = encode_ply_mesh(&mesh);
+        let parsed_ply = parse_ply_mesh(&ply).unwrap();
+        assert_eq!(parsed_ply.triangle_count(), 320);
+
+        // Pure-integer BVH ray trace hits center and misses corners.
+        let mut oracle = MeshRayOracle::from_mesh(&parsed_glb, 256.0).unwrap();
+        let center_hit = oracle.sample([15, 15, 15, 15, 22, 24]).unwrap();
+        assert_eq!(center_hit[3], 255, "center ray must hit boulder");
+        assert!(center_hit[4] < 255 && center_hit[7] >= 1 && center_hit[7] <= 63);
+        let corner_miss = oracle.sample([0, 0, 15, 15, 22, 24]).unwrap();
+        assert_eq!(corner_miss[3], 0, "corner ray must miss boulder");
+        assert_eq!(corner_miss[4], 255);
     }
 }
