@@ -21,6 +21,7 @@ pub use wrela_abi as abi;
 pub use wrela_abi::{CartridgeManifest, Field, ProbeEvaluator, Vec3Fix16};
 mod cartridge;
 pub use cartridge::ModuleCache;
+pub mod dialogue_channel;
 pub mod landauer_godel;
 pub mod time_bridge;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
