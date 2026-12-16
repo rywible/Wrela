@@ -19,7 +19,10 @@ use crate::real_mind::backbone::{
     MindConfig, PureIntBackbone, SsmMoeLayer, E8_SHELL_CODEBOOK_MAX, GRID_CELLS, GRID_COLORS,
     MAX_POS_LEN, MOTOR_DIM, S4_DECAY_MAX_Q15, SENSORY_FLAT_DIM,
 };
-use crate::real_mind::byte_latent::{ByteLatentBackbone, ByteLatentConfig, BYTE_VOCAB};
+use crate::real_mind::byte_latent::{
+    BennaFusiCascade4, ByteLatentBackbone, ByteLatentConfig, BYTE_VOCAB, DELTANET_KV_DIM,
+    FAST_CONV_DIM, FAST_CONV_IN_DIM, FAST_CONV_TAPS,
+};
 use crate::real_mind::causal_discovery::crc32_pure_int;
 use crate::real_mind::dialogue_adapter::RealMindDialogueResident;
 use crate::real_mind::embodied_life::{
@@ -46,8 +49,18 @@ const WMIND02_VERSION: u32 = 2;
 /// Canonical 8-byte magic header for Wave 3 Byte-Latent + Embodied Life `.wmind` checkpoint files
 /// (`WMIND03\0` — backwards-compatible superset of `WMIND02` carrying `ByteLatentBackbone` +
 /// private `EmbodiedLifeJournal` + IEEE CRC32).
+/// Supports decoding legacy M14 `version = 3` (e.g. `.wrela-checkpoints/village_raised/*.wmind`)
+/// AND encoding/decoding M15 `version = 4` (8-tap conv + gated bilinear FFN + associative DeltaNet).
 pub const WMIND03_MAGIC: &[u8; 8] = b"WMIND03\0";
-const WMIND03_VERSION: u32 = 3;
+const WMIND03_LEGACY_VERSION: u32 = 3;
+const WMIND03_VERSION: u32 = 4;
+
+/// Canonical 8-byte magic header for Wave 3 Track 2b (`#551`) Pure-Wrela 4-Clock + 4-Tier
+/// Benna-Fusi Cascade `.wmind` checkpoint files (`WMIND04\0` — persists full 4-tier `(u0,u1,u2,u3)`
+/// plastic cascade state in `ExactE8I8` mode and compact 1-bit `2*E8` shell in `PackedE8Shell1Bit`
+/// mode, with IEEE CRC32 and 100% transparent backwards compatibility with `WMIND01`/`02`/`03`!).
+pub const WMIND04_MAGIC: &[u8; 8] = b"WMIND04\0";
+const WMIND04_VERSION: u32 = 4;
 
 /// Compact `2*E8` packing mode for `WMIND02` checkpoints.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1220,7 +1233,51 @@ pub fn encode_wmind02_bytes(
     w.buf
 }
 
-fn write_byte_latent(w: &mut Writer, bl: &ByteLatentBackbone, mode: Wmind02PackMode) {
+fn write_cascade4(w: &mut Writer, cas: &BennaFusiCascade4) {
+    w.i32(cas.clamp_abs as i32);
+    w.vec_i16(&cas.u0);
+    w.vec_i16(&cas.u1);
+    w.vec_i16(&cas.u2);
+    w.vec_i16(&cas.u3);
+    w.vec_i8(&cas.rem0);
+    w.vec_i8(&cas.rem1);
+    w.vec_i8(&cas.rem2);
+}
+
+fn read_cascade4(r: &mut Reader<'_>, expected_len: usize) -> Result<BennaFusiCascade4, String> {
+    let clamp_abs = r.i32()?.clamp(1, i16::MAX as i32) as i16;
+    let u0 = r.vec_i16()?;
+    expect_len("cas.u0", u0.len(), expected_len)?;
+    let u1 = r.vec_i16()?;
+    expect_len("cas.u1", u1.len(), expected_len)?;
+    let u2 = r.vec_i16()?;
+    expect_len("cas.u2", u2.len(), expected_len)?;
+    let u3 = r.vec_i16()?;
+    expect_len("cas.u3", u3.len(), expected_len)?;
+    let rem0 = r.vec_i8()?;
+    expect_len("cas.rem0", rem0.len(), expected_len)?;
+    let rem1 = r.vec_i8()?;
+    expect_len("cas.rem1", rem1.len(), expected_len)?;
+    let rem2 = r.vec_i8()?;
+    expect_len("cas.rem2", rem2.len(), expected_len)?;
+    Ok(BennaFusiCascade4 {
+        u0,
+        u1,
+        u2,
+        u3,
+        rem0,
+        rem1,
+        rem2,
+        clamp_abs: clamp_abs.max(1),
+    })
+}
+
+fn write_byte_latent(
+    w: &mut Writer,
+    bl: &ByteLatentBackbone,
+    mode: Wmind02PackMode,
+    include_cascade: bool,
+) {
     w.u32(bl.cfg.d_fast as u32);
     w.u32(bl.cfg.d_med as u32);
     w.u32(bl.cfg.d_slow as u32);
@@ -1285,9 +1342,50 @@ fn write_byte_latent(w: &mut Writer, bl: &ByteLatentBackbone, mode: Wmind02PackM
     w.u64(bl.total_slow_steps);
     w.u64(bl.total_deep_steps);
     w.u64(bl.bptt_steps);
+
+    // M15 (WMIND03 v4 / WMIND04): 8-tap causal byte-order conv + gated bilinear FFN + DeltaNet
+    w.vec_i16(&bl.conv_embed);
+    w.vec_i16(&bl.w_conv_proj);
+    w.vec_i16(&bl.w_ffn_gate);
+    w.vec_i16(&bl.b_ffn_gate);
+    w.vec_i16(&bl.w_ffn_up);
+    w.vec_i16(&bl.b_ffn_up);
+    w.vec_i16(&bl.w_ffn_down);
+    w.vec_i16(&bl.b_ffn_down);
+    w.vec_i16(&bl.w_dq);
+    w.vec_i16(&bl.w_dk);
+    w.vec_i16(&bl.w_dv);
+    w.vec_i16(&bl.w_do);
+
+    if include_cascade {
+        w.u64(bl.med_bptt_updates);
+        w.u64(bl.slow_bptt_updates);
+        w.u64(bl.deep_bptt_updates);
+        let save_tiers = mode == Wmind02PackMode::ExactE8I8;
+        w.u8(u8::from(save_tiers));
+        if save_tiers {
+            write_cascade4(w, &bl.cas_byte_head);
+            write_cascade4(w, &bl.cas_conv_proj);
+            write_cascade4(w, &bl.cas_ffn_gate);
+            write_cascade4(w, &bl.cas_ffn_up);
+            write_cascade4(w, &bl.cas_ffn_down);
+            write_cascade4(w, &bl.cas_fast_in);
+            write_cascade4(w, &bl.cas_med_to_fast);
+            write_cascade4(w, &bl.cas_sens_fast);
+            write_cascade4(w, &bl.cas_slow_to_med);
+            write_cascade4(w, &bl.cas_med_to_slow);
+            write_cascade4(w, &bl.cas_deep_to_slow);
+            write_cascade4(w, &bl.cas_slow_to_deep);
+        }
+    }
 }
 
-fn read_byte_latent(r: &mut Reader<'_>, mode: Wmind02PackMode) -> Result<ByteLatentBackbone, String> {
+fn read_byte_latent(
+    r: &mut Reader<'_>,
+    mode: Wmind02PackMode,
+    is_v4: bool,
+    has_wmind04_cascade: bool,
+) -> Result<ByteLatentBackbone, String> {
     let cfg = ByteLatentConfig {
         d_fast: r.u32()? as usize,
         d_med: r.u32()? as usize,
@@ -1430,6 +1528,160 @@ fn read_byte_latent(r: &mut Reader<'_>, mode: Wmind02PackMode) -> Result<ByteLat
     let total_deep_steps = r.u64()?;
     let bptt_steps = r.u64()?;
 
+    let d_ffn = df * 2;
+    let conv_emb_len = FAST_CONV_TAPS * BYTE_VOCAB * FAST_CONV_DIM;
+    let (
+        conv_embed,
+        w_conv_proj,
+        w_ffn_gate,
+        b_ffn_gate,
+        w_ffn_up,
+        b_ffn_up,
+        w_ffn_down,
+        b_ffn_down,
+        w_dq,
+        w_dk,
+        w_dv,
+        w_do,
+    ) = if is_v4 {
+        let conv_embed = r.vec_i16()?;
+        expect_len("bl.conv_embed", conv_embed.len(), conv_emb_len)?;
+        let w_conv_proj = r.vec_i16()?;
+        expect_len("bl.w_conv_proj", w_conv_proj.len(), df * FAST_CONV_IN_DIM)?;
+        let w_ffn_gate = r.vec_i16()?;
+        expect_len("bl.w_ffn_gate", w_ffn_gate.len(), d_ffn * df)?;
+        let b_ffn_gate = r.vec_i16()?;
+        expect_len("bl.b_ffn_gate", b_ffn_gate.len(), d_ffn)?;
+        let w_ffn_up = r.vec_i16()?;
+        expect_len("bl.w_ffn_up", w_ffn_up.len(), d_ffn * df)?;
+        let b_ffn_up = r.vec_i16()?;
+        expect_len("bl.b_ffn_up", b_ffn_up.len(), d_ffn)?;
+        let w_ffn_down = r.vec_i16()?;
+        expect_len("bl.w_ffn_down", w_ffn_down.len(), df * d_ffn)?;
+        let b_ffn_down = r.vec_i16()?;
+        expect_len("bl.b_ffn_down", b_ffn_down.len(), df)?;
+        let w_dq = r.vec_i16()?;
+        expect_len("bl.w_dq", w_dq.len(), DELTANET_KV_DIM * df)?;
+        let w_dk = r.vec_i16()?;
+        expect_len("bl.w_dk", w_dk.len(), DELTANET_KV_DIM * df)?;
+        let w_dv = r.vec_i16()?;
+        expect_len("bl.w_dv", w_dv.len(), DELTANET_KV_DIM * df)?;
+        let w_do = r.vec_i16()?;
+        expect_len("bl.w_do", w_do.len(), df * DELTANET_KV_DIM)?;
+        (
+            conv_embed,
+            w_conv_proj,
+            w_ffn_gate,
+            b_ffn_gate,
+            w_ffn_up,
+            b_ffn_up,
+            w_ffn_down,
+            b_ffn_down,
+            w_dq,
+            w_dk,
+            w_dv,
+            w_do,
+        )
+    } else {
+        // Legacy M14 WMIND03 version 3: zero-initialize residual M15 blocks so legacy
+        // checkpoints (e.g. `.wrela-checkpoints/village_raised/*.wmind`) load 100% cleanly!
+        (
+            vec![0i16; conv_emb_len],
+            vec![0i16; df * FAST_CONV_IN_DIM],
+            vec![0i16; d_ffn * df],
+            vec![0i16; d_ffn],
+            vec![0i16; d_ffn * df],
+            vec![0i16; d_ffn],
+            vec![0i16; df * d_ffn],
+            vec![0i16; df],
+            vec![0i16; DELTANET_KV_DIM * df],
+            vec![0i16; DELTANET_KV_DIM * df],
+            vec![0i16; DELTANET_KV_DIM * df],
+            vec![0i16; df * DELTANET_KV_DIM],
+        )
+    };
+
+    let (
+        med_bptt_updates,
+        slow_bptt_updates,
+        deep_bptt_updates,
+        cas_byte_head,
+        cas_conv_proj,
+        cas_ffn_gate,
+        cas_ffn_up,
+        cas_ffn_down,
+        cas_fast_in,
+        cas_med_to_fast,
+        cas_sens_fast,
+        cas_slow_to_med,
+        cas_med_to_slow,
+        cas_deep_to_slow,
+        cas_slow_to_deep,
+    ) = if has_wmind04_cascade {
+        let med_u = r.u64()?;
+        let slow_u = r.u64()?;
+        let deep_u = r.u64()?;
+        let has_tiers = r.u8()?;
+        if has_tiers > 1 {
+            return Err(format!("WMIND04 invalid has_cascade_tiers flag {has_tiers}"));
+        }
+        if has_tiers == 1 {
+            (
+                med_u,
+                slow_u,
+                deep_u,
+                read_cascade4(r, BYTE_VOCAB * df)?,
+                read_cascade4(r, df * FAST_CONV_IN_DIM)?,
+                read_cascade4(r, d_ffn * df)?,
+                read_cascade4(r, d_ffn * df)?,
+                read_cascade4(r, df * d_ffn)?,
+                read_cascade4(r, df * df)?,
+                read_cascade4(r, df * dm)?,
+                read_cascade4(r, df * SENSORY_FLAT_DIM)?,
+                read_cascade4(r, dm * ds)?,
+                read_cascade4(r, ds * dm)?,
+                read_cascade4(r, ds * dd)?,
+                read_cascade4(r, dd * ds)?,
+            )
+        } else {
+            (
+                med_u,
+                slow_u,
+                deep_u,
+                BennaFusiCascade4::from_weights(&w_byte_head, 4_500),
+                BennaFusiCascade4::from_weights(&w_conv_proj, 4_096),
+                BennaFusiCascade4::from_weights(&w_ffn_gate, 4_096),
+                BennaFusiCascade4::from_weights(&w_ffn_up, 4_096),
+                BennaFusiCascade4::from_weights(&w_ffn_down, 4_096),
+                BennaFusiCascade4::from_weights(&w_fast_in, 4_096),
+                BennaFusiCascade4::from_weights(&w_med_to_fast, 4_096),
+                BennaFusiCascade4::from_weights(&w_sens_fast, 4_096),
+                BennaFusiCascade4::from_weights(&w_slow_to_med, 1_536),
+                BennaFusiCascade4::from_weights(&w_med_to_slow, 4_096),
+                BennaFusiCascade4::from_weights(&w_deep_to_slow, 1_536),
+                BennaFusiCascade4::from_weights(&w_slow_to_deep, 4_096),
+            )
+        }
+    } else {
+        (
+            0,
+            0,
+            0,
+            BennaFusiCascade4::from_weights(&w_byte_head, 4_500),
+            BennaFusiCascade4::from_weights(&w_conv_proj, 4_096),
+            BennaFusiCascade4::from_weights(&w_ffn_gate, 4_096),
+            BennaFusiCascade4::from_weights(&w_ffn_up, 4_096),
+            BennaFusiCascade4::from_weights(&w_ffn_down, 4_096),
+            BennaFusiCascade4::from_weights(&w_fast_in, 4_096),
+            BennaFusiCascade4::from_weights(&w_med_to_fast, 4_096),
+            BennaFusiCascade4::from_weights(&w_sens_fast, 4_096),
+            BennaFusiCascade4::from_weights(&w_slow_to_med, 1_536),
+            BennaFusiCascade4::from_weights(&w_med_to_slow, 4_096),
+            BennaFusiCascade4::from_weights(&w_deep_to_slow, 1_536),
+            BennaFusiCascade4::from_weights(&w_slow_to_deep, 4_096),
+        )
+    };
+
     Ok(ByteLatentBackbone {
         cfg,
         byte_embed,
@@ -1440,6 +1692,18 @@ fn read_byte_latent(r: &mut Reader<'_>, mode: Wmind02PackMode) -> Result<ByteLat
         w_med_to_fast,
         w_byte_head,
         b_byte_head,
+        conv_embed,
+        w_conv_proj,
+        w_ffn_gate,
+        b_ffn_gate,
+        w_ffn_up,
+        b_ffn_up,
+        w_ffn_down,
+        b_ffn_down,
+        w_dq,
+        w_dk,
+        w_dv,
+        w_do,
         w_fast_to_med,
         w_med_in,
         a_med_q15,
@@ -1461,6 +1725,20 @@ fn read_byte_latent(r: &mut Reader<'_>, mode: Wmind02PackMode) -> Result<ByteLat
         w_deep_in,
         a_deep_q15,
         b_deep,
+        cas_byte_head,
+        cas_conv_proj,
+        cas_ffn_gate,
+        cas_ffn_up,
+        cas_ffn_down,
+        cas_fast_in,
+        cas_med_to_fast,
+        cas_sens_fast,
+        cas_slow_to_med,
+        cas_med_to_slow,
+        cas_deep_to_slow,
+        cas_slow_to_deep,
+        med_expert_cascades: None,
+        slow_expert_cascades: None,
         h_fast: vec![0i32; df],
         h_med: vec![0i32; dm],
         h_slow: vec![0i32; ds],
@@ -1469,16 +1747,31 @@ fn read_byte_latent(r: &mut Reader<'_>, mode: Wmind02PackMode) -> Result<ByteLat
         chunk_span_len: 0,
         med_ticks_since_slow: 0,
         slow_ticks_since_deep: 0,
+        recent_bytes: [0u8; FAST_CONV_TAPS],
+        recent_len: 0,
+        s_ctx: vec![0i32; DELTANET_KV_DIM * DELTANET_KV_DIM],
         mom_byte_head: vec![0i32; BYTE_VOCAB * df],
         mom_fast_in: vec![0i32; df * df],
         mom_med_to_fast: vec![0i32; df * dm],
         mom_fast_to_med: vec![0i32; dm * df],
         mom_sens_fast: vec![0i32; df * SENSORY_FLAT_DIM],
+        mom_conv_proj: vec![0i32; df * FAST_CONV_IN_DIM],
+        mom_ffn_gate: vec![0i32; d_ffn * df],
+        mom_ffn_up: vec![0i32; d_ffn * df],
+        mom_ffn_down: vec![0i32; df * d_ffn],
+        mom_delta_out: vec![0i32; df * DELTANET_KV_DIM],
+        mom_slow_to_med: vec![0i32; dm * ds],
+        mom_med_to_slow: vec![0i32; ds * dm],
+        mom_deep_to_slow: vec![0i32; ds * dd],
+        mom_slow_to_deep: vec![0i32; dd * ds],
         total_bytes_seen,
         total_chunks_emitted,
         total_slow_steps,
         total_deep_steps,
         bptt_steps,
+        med_bptt_updates,
+        slow_bptt_updates,
+        deep_bptt_updates,
     })
 }
 
@@ -1583,12 +1876,13 @@ fn read_life_journal(r: &mut Reader<'_>) -> Result<EmbodiedLifeJournal, String> 
     })
 }
 
-/// Serialize a `RealMindDialogueResident` (including optional Wave 3 `ByteLatentBackbone` and
-/// private `EmbodiedLifeJournal`) into canonical **`WMIND03\0`** binary format with IEEE CRC32!
-pub fn encode_wmind03_bytes(
+fn encode_wmind03_or_04_inner(
     resident: &RealMindDialogueResident,
     name: &str,
     mode: Wmind02PackMode,
+    magic: &[u8; 8],
+    version: u32,
+    include_cascade: bool,
 ) -> Vec<u8> {
     let est_bl = resident
         .mind
@@ -1598,8 +1892,8 @@ pub fn encode_wmind03_bytes(
         .unwrap_or(0);
     let est = resident.mind.backbone.cfg.estimated_wmind02_shell_bytes() + est_bl + 65_536;
     let mut w = Writer::new(est);
-    w.buf.extend_from_slice(WMIND03_MAGIC);
-    w.u32(WMIND03_VERSION);
+    w.buf.extend_from_slice(magic);
+    w.u32(version);
     w.u8(mode as u8);
     w.u32(resident.resident_id_raw());
     w.bytes_lp(name.as_bytes());
@@ -1637,7 +1931,7 @@ pub fn encode_wmind03_bytes(
     match &resident.mind.byte_latent {
         Some(bl) => {
             w.u8(1);
-            write_byte_latent(&mut w, bl, mode);
+            write_byte_latent(&mut w, bl, mode, include_cascade);
         }
         None => {
             w.u8(0);
@@ -1650,9 +1944,30 @@ pub fn encode_wmind03_bytes(
     w.buf
 }
 
-/// Fail-closed deserialization supporting **`WMIND01\0`**, **`WMIND02\0`**, AND **`WMIND03\0`**,
-/// verifying magic, version, IEEE CRC32, S4 decay bounds, `2*E8` shell indices, E4 Zone-15
-/// journal safety, and exact byte consumption!
+/// Serialize a `RealMindDialogueResident` (including optional Wave 3 `ByteLatentBackbone` and
+/// private `EmbodiedLifeJournal`) into canonical **`WMIND03\0`** binary format with IEEE CRC32!
+pub fn encode_wmind03_bytes(
+    resident: &RealMindDialogueResident,
+    name: &str,
+    mode: Wmind02PackMode,
+) -> Vec<u8> {
+    encode_wmind03_or_04_inner(resident, name, mode, WMIND03_MAGIC, WMIND03_VERSION, false)
+}
+
+/// Serialize a `RealMindDialogueResident` into canonical **`WMIND04\0`** binary format
+/// (`#551`: 4-Clock `ByteLatentBackbone` + full 4-Tier `BennaFusiCascade4` plastic tiers in
+/// `ExactE8I8` mode / compact 1-bit `2*E8` shell in `PackedE8Shell1Bit` mode + `EmbodiedLifeJournal` + CRC32).
+pub fn encode_wmind04_bytes(
+    resident: &RealMindDialogueResident,
+    name: &str,
+    mode: Wmind02PackMode,
+) -> Vec<u8> {
+    encode_wmind03_or_04_inner(resident, name, mode, WMIND04_MAGIC, WMIND04_VERSION, true)
+}
+
+/// Fail-closed deserialization supporting **`WMIND01\0`**, **`WMIND02\0`**, **`WMIND03\0`**
+/// (legacy v3 AND v4), AND **`WMIND04\0`**, verifying magic, version, IEEE CRC32, S4 decay bounds,
+/// `2*E8` shell indices, E4 Zone-15 journal safety, and exact byte consumption!
 pub fn decode_wmind_bytes(bytes: &[u8]) -> Result<(RealMindDialogueResident, String), String> {
     if bytes.len() < 16 {
         return Err("WMIND truncated header".into());
@@ -1660,8 +1975,9 @@ pub fn decode_wmind_bytes(bytes: &[u8]) -> Result<(RealMindDialogueResident, Str
     let is_v1 = &bytes[0..8] == WMIND_MAGIC;
     let is_v2 = &bytes[0..8] == WMIND02_MAGIC;
     let is_v3 = &bytes[0..8] == WMIND03_MAGIC;
-    if !is_v1 && !is_v2 && !is_v3 {
-        return Err("WMIND bad magic (expected WMIND01, WMIND02, or WMIND03)".into());
+    let is_v4_magic = &bytes[0..8] == WMIND04_MAGIC;
+    if !is_v1 && !is_v2 && !is_v3 && !is_v4_magic {
+        return Err("WMIND bad magic (expected WMIND01, WMIND02, WMIND03, or WMIND04)".into());
     }
     let body_len = bytes.len() - 4;
     let expected_crc = u32::from_le_bytes(bytes[body_len..].try_into().unwrap());
@@ -1685,9 +2001,14 @@ pub fn decode_wmind_bytes(bytes: &[u8]) -> Result<(RealMindDialogueResident, Str
             return Err(format!("WMIND02 unsupported version {ver}"));
         }
         Some(Wmind02PackMode::from_u8(r.u8()?)?)
-    } else {
-        if ver != WMIND03_VERSION {
+    } else if is_v3 {
+        if ver != WMIND03_LEGACY_VERSION && ver != WMIND03_VERSION {
             return Err(format!("WMIND03 unsupported version {ver}"));
+        }
+        Some(Wmind02PackMode::from_u8(r.u8()?)?)
+    } else {
+        if ver != WMIND04_VERSION {
+            return Err(format!("WMIND04 unsupported version {ver}"));
         }
         Some(Wmind02PackMode::from_u8(r.u8()?)?)
     };
@@ -1744,14 +2065,15 @@ pub fn decode_wmind_bytes(bytes: &[u8]) -> Result<(RealMindDialogueResident, Str
     let kb_slice = r.bytes_lp()?;
     let kbank = KBank::from_bytes(kb_slice)?;
 
-    if is_v3 {
+    if is_v3 || is_v4_magic {
         let mode = wmind02_mode.unwrap();
+        let is_v4 = is_v4_magic || ver == WMIND03_VERSION;
         let has_bl = r.u8()?;
         if has_bl > 1 {
-            return Err(format!("WMIND03 invalid has_byte_latent flag {has_bl}"));
+            return Err(format!("WMIND03/04 invalid has_byte_latent flag {has_bl}"));
         }
         if has_bl == 1 {
-            mind.byte_latent = Some(read_byte_latent(&mut r, mode)?);
+            mind.byte_latent = Some(read_byte_latent(&mut r, mode, is_v4, is_v4_magic)?);
         }
         mind.life_journal = read_life_journal(&mut r)?;
     }
@@ -1891,6 +2213,53 @@ pub fn save_wmind03_to_path(
         _ => Path::new("."),
     };
     let bytes = encode_wmind03_bytes(resident, name, mode);
+    let base = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("resident.wmind");
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{base}.tmp.{}.{seq}", std::process::id()));
+
+    let write_res = (|| -> Result<(), String> {
+        let mut f = std::fs::File::create(&tmp_path)
+            .map_err(|e| format!("create {}: {e}", tmp_path.display()))?;
+        f.write_all(&bytes)
+            .map_err(|e| format!("write {}: {e}", tmp_path.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("sync {}: {e}", tmp_path.display()))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!(
+            "atomic rename {} -> {}: {e}",
+            tmp_path.display(),
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+pub fn save_wmind04_to_path(
+    resident: &RealMindDialogueResident,
+    path: impl AsRef<Path>,
+    name: &str,
+    mode: Wmind02PackMode,
+) -> Result<(), String> {
+    let path = path.as_ref();
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            std::fs::create_dir_all(p)
+                .map_err(|e| format!("create_dir_all {}: {e}", p.display()))?;
+            p
+        }
+        _ => Path::new("."),
+    };
+    let bytes = encode_wmind04_bytes(resident, name, mode);
     let base = path
         .file_name()
         .and_then(|s| s.to_str())
