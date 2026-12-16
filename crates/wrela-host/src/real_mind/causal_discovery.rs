@@ -19,12 +19,18 @@
 //!   5. `LatentDiscoveryModel`: mines recurring action-conditioned forecast errors of `Reactive`,
 //!      enumerates compact pure-integer memory updates strictly from generic `{lag, difference,
 //!      accumulation}` operators over unnamed `(channels[0..8], cmd)` + `use_banner ∈ {false, true}`,
-//!      and retains an invented scalar latent variable `z_t` (`96` cells — 4.5x smaller than
+//!      and retains an invented scalar latent variable `z_t` (`72` cells — 6x smaller than
 //!      `FixedHistory`) ONLY if held-out validation predictive code length beats the STRONGER of
 //!      `(Reactive_with_banner, Reactive_without_banner)` BEYOND exact program + search MDL cost!
-//! - Supports exact **causal erasure (`z := 0`)**, **causal swap (`z_A <-> z_B`)**, **causal
-//!   restoration**, **sham perturbation**, and **cosmetic banner flip** controls on matched
-//!   supported `@sensorium` contexts!
+//!   6. `SequentialLatentDiscoveryModel`: 2-variable exhaustive MDL discovery (`z1` + second generic
+//!      symmetric-sign `{lag, difference, accumulation}` variable `z2`, `96` cells — 4.5x smaller
+//!      than `FixedHistory`), paying FULL 2-variable AST + search MDL cost!
+//!   7. `AgentMindV2 + DiscoveredLatent`: closes the neural loop by feeding autonomously discovered
+//!      `(z1, z2)` strictly as private-memory channels inside `BlanketScope` into the genuine
+//!      3,252,500-param pure-integer `BlanketEnforcedResident`!
+//! - Supports exact **causal erasure (`z1 := 0`, `z2 := 0`)**, **causal swap**, **causal
+//!   restoration**, **sham perturbation**, **cosmetic banner flip**, and **disk cold-restore**
+//!   controls on matched supported `@sensorium` contexts!
 
 use crate::real_mind::backbone::{clamp_i16, neg_log2_q12, Q12_ONE, Q15_ONE};
 use crate::real_mind::grounding_world::TOK_EOS;
@@ -122,11 +128,12 @@ pub fn entropy_bits_q12(probs_q12: [i32; OUTCOME_CLASSES]) -> i32 {
 
 /// Expected flour minus energy cost (`Q12` units) given prospective class probabilities `[p0, p1, p2]`
 /// and candidate action `cmd ∈ {0, 9}` (pure integer: expected work per class is
-/// `0 -> 4g, 1 -> 8g, 2 -> 12g`, energy cost is `cmd=9 -> 2 mJ, cmd=0 -> 1 mJ`).
+/// `0 -> 4g, 1 -> 7g [midpoint of 6g/8g partial flow], 2 -> 12g`, energy cost is
+/// `cmd=9 -> 2 mJ, cmd=0 -> 1 mJ`, identical across ALL arms).
 #[inline]
 pub fn expected_net_work_q12(probs_q12: [i32; OUTCOME_CLASSES], cmd: i32) -> i32 {
     let e_flour: i64 = (probs_q12[0] as i64) * 4
-        + (probs_q12[1] as i64) * 8
+        + (probs_q12[1] as i64) * 7
         + (probs_q12[2] as i64) * 12;
     let cost_mj: i64 = if cmd == CMD_GATE_PULSE { 2 } else { 1 };
     (e_flour - (cost_mj * ENERGY_PRICE_G_PER_MJ as i64 * Q12_ONE as i64)) as i32
@@ -308,9 +315,9 @@ impl ReactivePredictor {
 // ============================================================================
 
 /// Generic finite-window autoregressive history predictor using ONLY lagged raw `@sensorium`
-/// observations `(obs_t, obs_{t-1}, obs_{t-2}, cmd_{t-1}, cmd_{t-2})` — `432` cells (4.5x LARGER
-/// capacity than `LatentDiscovery`'s `96` cells!) with identical marginal backoff and ZERO
-/// cumulative latent state!
+/// observations `(obs_t, obs_{t-1}, obs_{t-2}, cmd_{t-1}, cmd_{t-2})` — `432` cells (6x LARGER
+/// capacity than 1-var `LatentDiscovery`'s `72` cells and 4.5x LARGER than 2-var's `96` cells!)
+/// with identical marginal backoff and ZERO cumulative latent state!
 #[derive(Clone, Debug)]
 pub struct FixedHistoryPredictor {
     /// Table size: `rpm_t(3) * rpm_t1(3) * rpm_t2(3) * rain_t(2) * cmd_t1(2) * cmd_t2(2) * cmd_t(2)` = 432 cells.
@@ -438,9 +445,16 @@ pub fn train_existing_agent_mind_v2_on_valley(
             let mut pkts = Vec::with_capacity(ep.transitions.len());
             for (idx, tr) in ep.transitions.iter().enumerate() {
                 pkts.push(encode_valley_sensory_packet(&tr.obs, tr.cmd));
+                let start = pkts.len().saturating_sub(10);
                 let tgt = [VALLEY_OUTCOME_TOKENS[tr.outcome_class], TOK_EOS];
                 let should_record = record_sleep && (idx % 2 == 1 || tr.cmd == CMD_GATE_PULSE);
-                mind.run_utterance_episode(&pkts, BOS_VALLEY_FORECAST, &tgt, lr, should_record);
+                mind.run_utterance_episode(
+                    &pkts[start..],
+                    BOS_VALLEY_FORECAST,
+                    &tgt,
+                    lr,
+                    should_record,
+                );
             }
         }
     }
@@ -466,7 +480,8 @@ pub fn predict_existing_agent_mind_v2_probs_q12(
     cmd: i32,
 ) -> [i32; OUTCOME_CLASSES] {
     mind.begin_episode();
-    for pkt in prefix_pkts {
+    let start = prefix_pkts.len().saturating_sub(9);
+    for pkt in &prefix_pkts[start..] {
         let _ = mind.observe_tick(pkt);
     }
     let query_pkt = encode_valley_sensory_packet(obs, cmd);
@@ -504,6 +519,14 @@ pub enum LatentOp {
         ch_scale: i32,
         off_delta: i32,
     },
+    /// Symmetric opposite-sign channel-vs-action accumulator over ANY unnamed channel `ch`:
+    /// `z_{t+1} = clamp(z_t + ch_scale * (next_ch >> shift) - (if a==1 { action_drop } else { rest_bias }), 0, 255)`
+    AccumChannelMinusAction {
+        ch: usize,
+        ch_scale: i32,
+        action_drop: i32,
+        rest_bias: i32,
+    },
 }
 
 impl LatentOp {
@@ -516,6 +539,7 @@ impl LatentOp {
             LatentOp::AccumDiff { .. } => 6 * Q12_ONE,
             LatentOp::AccumAction { .. } => 7 * Q12_ONE,
             LatentOp::AccumActionMinusChannel { .. } => 11 * Q12_ONE,
+            LatentOp::AccumChannelMinusAction { .. } => 11 * Q12_ONE,
         }
     }
 
@@ -541,10 +565,12 @@ impl LatentOp {
         let next = match *self {
             LatentOp::Lag { ch } => (obs.channels[ch] >> ch_shifts[ch]) * 6,
             LatentOp::Difference { ch } => {
-                48 + ((next_obs.channels[ch] - obs.channels[ch]) >> ch_shifts[ch]) * 4
+                let div = 1i32 << ch_shifts[ch];
+                48 + ((next_obs.channels[ch] - obs.channels[ch]) / div) * 4
             }
             LatentOp::AccumDiff { ch } => {
-                z + ((next_obs.channels[ch] - obs.channels[ch]) >> ch_shifts[ch]) * 4
+                let div = 1i32 << ch_shifts[ch];
+                z + ((next_obs.channels[ch] - obs.channels[ch]) / div) * 4
             }
             LatentOp::AccumAction { gain, recover } => z + if a_on { gain } else { -recover },
             LatentOp::AccumActionMinusChannel {
@@ -557,6 +583,16 @@ impl LatentOp {
                 let ch_norm = next_obs.channels[ch] >> ch_shifts[ch];
                 z + drive - ch_scale * ch_norm
             }
+            LatentOp::AccumChannelMinusAction {
+                ch,
+                ch_scale,
+                action_drop,
+                rest_bias,
+            } => {
+                let drop = if a_on { action_drop } else { rest_bias };
+                let ch_norm = next_obs.channels[ch] >> ch_shifts[ch];
+                z + ch_scale * ch_norm - drop
+            }
         };
         next.clamp(0, 255)
     }
@@ -566,6 +602,20 @@ impl LatentOp {
     #[inline]
     pub fn bin_z(z: i32) -> usize {
         ((z.clamp(0, 255) as usize) >> 4).min(5)
+    }
+
+    /// Clean 1-bit binary discretization (`0` vs `1`) symmetric across ALL operator families
+    /// (zero-initialized accumulators split at `16`; centered `Lag`/`Difference`/`AccumDiff` ops
+    /// split at `48`) — yields a compact `48`-cell 2-variable joint table (equal to `Reactive`'s
+    /// `48` cells and **9x smaller** than `FixedHistory`'s `432` cells, eliminating empty-cell
+    /// fragmentation!).
+    #[inline]
+    pub fn bin_z2(&self, z: i32) -> usize {
+        let thr = match *self {
+            LatentOp::Lag { .. } | LatentOp::Difference { .. } | LatentOp::AccumDiff { .. } => 48,
+            _ => 16,
+        };
+        if z >= thr { 1 } else { 0 }
     }
 }
 
@@ -610,8 +660,8 @@ pub struct DiscoverySearchReport {
     pub best_non_accum_val_bits_q12: i64,
 }
 
-/// Pure-integer discovered latent-abstraction predictor (`96` cells when `use_banner == false`,
-/// `192` cells when `use_banner == true` — strictly smaller than `FixedHistoryPredictor`'s `432`
+/// Pure-integer discovered latent-abstraction predictor (`72` cells when `use_banner == false`,
+/// `144` cells when `use_banner == true` — 6x smaller than `FixedHistoryPredictor`'s `432`
 /// cells, with identical marginal backoff and ZERO hardcoded latches!).
 #[derive(Clone, Debug)]
 pub struct LatentDiscoveryModel {
@@ -875,4 +925,669 @@ pub struct CausalInterventionReport {
     pub sham_decision_flips: usize,
     pub banner_flip_forecast_flips: usize,
     pub banner_flip_decision_flips: usize,
+}
+
+// ============================================================================
+// M6: 2-Variable Sequential MDL Discovery + Closed-Loop 3.25M Neural Integration
+//     + CRC32 Cold-Restore Checkpoint Serialization (ZERO floats, ZERO hints!)
+// ============================================================================
+
+/// Pure-integer IEEE CRC32 (zero floats, zero external dependencies) for fail-closed cold-restore
+/// verification of serialized resident private latent state & world checkpoints.
+#[inline]
+fn crc32_pure_int(bytes: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in bytes {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// Complete runtime state of a 2-variable sequential MDL discovered model:
+/// holds ONLY the two autonomously invented scalars `(z1, z2)`, `prev_obs`, and an orthogonal
+/// equal-width `sham_reg` for causal negative controls. Supports CRC32-checked binary cold-restore!
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SequentialLatentState {
+    pub z1: i32,
+    pub z2: i32,
+    pub prev_obs: Option<PermittedSensorTick>,
+    pub sham_reg: i32,
+}
+
+impl SequentialLatentState {
+    pub fn new(op1: LatentOp, op2: LatentOp) -> Self {
+        Self {
+            z1: op1.init_value(),
+            z2: op2.init_value(),
+            prev_obs: None,
+            sham_reg: 0,
+        }
+    }
+
+    /// Serialize private discovered state `(z1, z2, sham_reg, prev_obs)` into a CRC32-checked
+    /// binary record (`b"WRLZ2\0\0\0"`) for disk cold-restore!
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(68);
+        out.extend_from_slice(b"WRLZ2\0\0\0");
+        out.extend_from_slice(&self.z1.to_le_bytes());
+        out.extend_from_slice(&self.z2.to_le_bytes());
+        out.extend_from_slice(&self.sham_reg.to_le_bytes());
+        match self.prev_obs {
+            None => out.push(0u8),
+            Some(p) => {
+                out.push(1u8);
+                for c in p.channels {
+                    out.extend_from_slice(&c.to_le_bytes());
+                }
+                out.extend_from_slice(&p.last_cmd.to_le_bytes());
+                out.extend_from_slice(&p.energy_mj.to_le_bytes());
+                out.extend_from_slice(&p.tick.to_le_bytes());
+            }
+        }
+        let crc = crc32_pure_int(&out);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out
+    }
+
+    /// Fail-closed cold-restore deserialization: rejects truncated, bad-magic, or 1-bit tampered
+    /// records!
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 25 || &bytes[0..8] != b"WRLZ2\0\0\0" {
+            return None;
+        }
+        let body_len = bytes.len() - 4;
+        let expected_crc = u32::from_le_bytes(bytes[body_len..].try_into().ok()?);
+        if crc32_pure_int(&bytes[..body_len]) != expected_crc {
+            return None;
+        }
+        let z1 = i32::from_le_bytes(bytes[8..12].try_into().ok()?);
+        let z2 = i32::from_le_bytes(bytes[12..16].try_into().ok()?);
+        let sham_reg = i32::from_le_bytes(bytes[16..20].try_into().ok()?);
+        let has_prev = bytes[20];
+        let prev_obs = if has_prev == 0 {
+            if body_len != 21 {
+                return None;
+            }
+            None
+        } else if has_prev == 1 {
+            if body_len != 21 + (SENSOR_CHANNELS + 3) * 4 {
+                return None;
+            }
+            let mut off = 21usize;
+            let mut channels = [0i32; SENSOR_CHANNELS];
+            for c in &mut channels {
+                *c = i32::from_le_bytes(bytes[off..off + 4].try_into().ok()?);
+                off += 4;
+            }
+            let last_cmd = i32::from_le_bytes(bytes[off..off + 4].try_into().ok()?);
+            let energy_mj = i32::from_le_bytes(bytes[off + 4..off + 8].try_into().ok()?);
+            let tick = i32::from_le_bytes(bytes[off + 8..off + 12].try_into().ok()?);
+            Some(PermittedSensorTick {
+                channels,
+                last_cmd,
+                energy_mj,
+                tick,
+            })
+        } else {
+            return None;
+        };
+        Some(Self {
+            z1,
+            z2,
+            prev_obs,
+            sham_reg,
+        })
+    }
+}
+
+/// Complete report for 2-variable sequential MDL discovery (`z1` + `z2`).
+#[derive(Clone, Debug)]
+pub struct SequentialDiscoveryReport {
+    pub stage1: DiscoverySearchReport,
+    pub stage2_candidates_evaluated: usize,
+    pub stage1_val_bits_q12: i64,
+    pub stage2_val_bits_q12: i64,
+    pub stage2_mdl_penalty_q12: i64,
+    pub stage2_net_mdl_gain_bits_q12: i64,
+    pub total_2var_mdl_gain_bits_q12: i64,
+    pub retained_z2: bool,
+    pub selected_op2: LatentOp,
+}
+
+/// 2-variable exhaustive MDL discovered predictor (`96` cells when `use_banner == false` —
+/// **4.5x smaller** than `FixedHistoryPredictor`'s `432` cells, strictly extending
+/// `ReactivePredictor`'s exact base key `(rpm_c, rain_b, prev_cmd, cmd)` with `(z1, z2)`!).
+#[derive(Clone, Debug)]
+pub struct SequentialLatentDiscoveryModel {
+    pub op1: LatentOp,
+    pub op2: LatentOp,
+    pub use_banner: bool,
+    pub ch_shifts: [u8; SENSOR_CHANNELS],
+    pub retained_z1: bool,
+    pub retained_z2: bool,
+    /// Joint table: `rpm_c(3) * rain_b(2) * prev_cmd(2) * cmd(2) * z1_bit(2) * z2_bit(2)` = `96` cells
+    /// (or `192` if `use_banner == true`).
+    counts_2var: Vec<[u32; OUTCOME_CLASSES]>,
+    /// Stage-1 backoff table: `rpm_c(3) * rain_b(2) * prev_cmd(2) * cmd(2) * z1_bit(2)` = `48` cells
+    /// (or `96` if `use_banner == true`).
+    counts_1var: Vec<[u32; OUTCOME_CLASSES]>,
+    /// Coarse marginal backoff table: `12` cells.
+    marginal: Vec<[u32; OUTCOME_CLASSES]>,
+    pub report: SequentialDiscoveryReport,
+}
+
+impl SequentialLatentDiscoveryModel {
+    #[inline]
+    fn key_1var(
+        op1: LatentOp,
+        obs: &PermittedSensorTick,
+        z1: i32,
+        cmd: i32,
+        use_banner: bool,
+    ) -> usize {
+        let rpm_c = outcome_class_from_rpm(obs.channels[0]);
+        let rain_b = if obs.channels[2] >= 3 { 1 } else { 0 };
+        let prev_c = if obs.last_cmd == CMD_GATE_PULSE { 1 } else { 0 };
+        let cmd_b = if cmd == CMD_GATE_PULSE { 1 } else { 0 };
+        let b1 = op1.bin_z2(z1);
+        if use_banner {
+            let banner_b = if obs.channels[4] != 0 { 1 } else { 0 };
+            (((((rpm_c * 2 + rain_b) * 2 + banner_b) * 2 + prev_c) * 2 + cmd_b) * 2) + b1
+        } else {
+            ((((rpm_c * 2 + rain_b) * 2 + prev_c) * 2 + cmd_b) * 2) + b1
+        }
+    }
+
+    #[inline]
+    fn key_2var(
+        op1: LatentOp,
+        op2: LatentOp,
+        obs: &PermittedSensorTick,
+        st: &SequentialLatentState,
+        cmd: i32,
+        use_banner: bool,
+    ) -> usize {
+        let k1 = Self::key_1var(op1, obs, st.z1, cmd, use_banner);
+        let b2 = op2.bin_z2(st.z2);
+        k1 * 2 + b2
+    }
+
+    /// Complete symmetric-sign Stage-2 candidate grammar over ALL 8 unnamed channels `0..8`
+    /// (`{Lag, Difference, AccumDiff, AccumAction, AccumActionMinusChannel, AccumChannelMinusAction}`).
+    pub fn enumerate_stage2_candidates() -> Vec<LatentOp> {
+        let mut cands = LatentDiscoveryModel::enumerate_candidates();
+        for ch in 0..SENSOR_CHANNELS {
+            for &ch_scale in &[1i32, 2, 4] {
+                for &action_drop in &[8i32, 16, 24] {
+                    for &rest_bias in &[0i32, 4] {
+                        cands.push(LatentOp::AccumChannelMinusAction {
+                            ch,
+                            ch_scale,
+                            action_drop,
+                            rest_bias,
+                        });
+                    }
+                }
+            }
+        }
+        cands
+    }
+
+    fn fit_2var(
+        op1: LatentOp,
+        op2: LatentOp,
+        use_banner: bool,
+        ch_shifts: &[u8; SENSOR_CHANNELS],
+        train_eps: &[SensorEpisode],
+    ) -> (
+        Vec<[u32; OUTCOME_CLASSES]>,
+        Vec<[u32; OUTCOME_CLASSES]>,
+        Vec<[u32; OUTCOME_CLASSES]>,
+    ) {
+        let n1 = if use_banner { 96 } else { 48 };
+        let n2 = n1 * 2;
+        let mut c2 = vec![[0u32; OUTCOME_CLASSES]; n2];
+        let mut c1 = vec![[0u32; OUTCOME_CLASSES]; n1];
+        let mut marg = vec![[0u32; OUTCOME_CLASSES]; 12];
+        for ep in train_eps {
+            let mut st = SequentialLatentState::new(op1, op2);
+            for tr in &ep.transitions {
+                let y = tr.outcome_class.min(OUTCOME_CLASSES - 1);
+                c2[Self::key_2var(op1, op2, &tr.obs, &st, tr.cmd, use_banner)][y] += 1;
+                c1[Self::key_1var(op1, &tr.obs, st.z1, tr.cmd, use_banner)][y] += 1;
+                marg[marginal_key(&tr.obs, tr.cmd)][y] += 1;
+                Self::advance_state_inner(op1, op2, ch_shifts, &mut st, &tr.obs, &tr.next_obs, tr.cmd);
+            }
+        }
+        (c2, c1, marg)
+    }
+
+    #[inline]
+    fn advance_state_inner(
+        op1: LatentOp,
+        op2: LatentOp,
+        ch_shifts: &[u8; SENSOR_CHANNELS],
+        st: &mut SequentialLatentState,
+        obs: &PermittedSensorTick,
+        next_obs: &PermittedSensorTick,
+        cmd: i32,
+    ) {
+        let nz1 = op1.step(st.z1, obs, next_obs, cmd, ch_shifts);
+        let nz2 = op2.step(st.z2, obs, next_obs, cmd, ch_shifts);
+        st.prev_obs = Some(*obs);
+        st.z1 = nz1;
+        st.z2 = nz2;
+    }
+
+    pub fn advance_state(
+        &self,
+        st: &mut SequentialLatentState,
+        obs: &PermittedSensorTick,
+        next_obs: &PermittedSensorTick,
+        cmd: i32,
+    ) {
+        Self::advance_state_inner(self.op1, self.op2, &self.ch_shifts, st, obs, next_obs, cmd);
+    }
+
+    #[inline]
+    fn predict_from_tables(
+        op1: LatentOp,
+        op2: LatentOp,
+        c2: &[[u32; OUTCOME_CLASSES]],
+        c1: &[[u32; OUTCOME_CLASSES]],
+        marg: &[[u32; OUTCOME_CLASSES]],
+        obs: &PermittedSensorTick,
+        st: &SequentialLatentState,
+        cmd: i32,
+        use_banner: bool,
+        use_z2: bool,
+    ) -> [i32; OUTCOME_CLASSES] {
+        let m = marg[marginal_key(obs, cmd)];
+        let k1 = c1[Self::key_1var(op1, obs, st.z1, cmd, use_banner)];
+        if !use_z2 {
+            return counts_with_backoff_q12(k1, m);
+        }
+        let k2 = c2[Self::key_2var(op1, op2, obs, st, cmd, use_banner)];
+        if k2[0] + k2[1] + k2[2] > 0 {
+            counts_to_probs_q12(k2)
+        } else {
+            counts_with_backoff_q12(k1, m)
+        }
+    }
+
+    /// Zero-allocation stack-buffered 2-variable fit & held-out validation NLL evaluation for
+    /// exact exhaustive joint 2-variable MDL search (`use_banner == false`: `96` cells;
+    /// `use_banner == true`: `192` cells).
+    fn eval_pair_val_bits_fast(
+        op1: LatentOp,
+        op2: LatentOp,
+        use_banner: bool,
+        ch_shifts: &[u8; SENSOR_CHANNELS],
+        train_eps: &[SensorEpisode],
+        val_eps: &[SensorEpisode],
+    ) -> i64 {
+        let mut c2 = [[0u32; OUTCOME_CLASSES]; 192];
+        let mut c1 = [[0u32; OUTCOME_CLASSES]; 96];
+        let mut marg = [[0u32; OUTCOME_CLASSES]; 12];
+        for ep in train_eps {
+            let mut st = SequentialLatentState::new(op1, op2);
+            for tr in &ep.transitions {
+                let y = tr.outcome_class.min(OUTCOME_CLASSES - 1);
+                let k1 = Self::key_1var(op1, &tr.obs, st.z1, tr.cmd, use_banner);
+                let k2 = k1 * 2 + op2.bin_z2(st.z2);
+                c2[k2][y] += 1;
+                c1[k1][y] += 1;
+                marg[marginal_key(&tr.obs, tr.cmd)][y] += 1;
+                Self::advance_state_inner(op1, op2, ch_shifts, &mut st, &tr.obs, &tr.next_obs, tr.cmd);
+            }
+        }
+        let mut total_bits: i64 = 0;
+        for ep in val_eps {
+            let mut st = SequentialLatentState::new(op1, op2);
+            for tr in &ep.transitions {
+                let m = marg[marginal_key(&tr.obs, tr.cmd)];
+                let k1 = Self::key_1var(op1, &tr.obs, st.z1, tr.cmd, use_banner);
+                let k2 = k1 * 2 + op2.bin_z2(st.z2);
+                let fine = c2[k2];
+                let p = if fine[0] + fine[1] + fine[2] > 0 {
+                    counts_to_probs_q12(fine)
+                } else {
+                    counts_with_backoff_q12(c1[k1], m)
+                };
+                total_bits += nll_bits_q12(p, tr.outcome_class) as i64;
+                Self::advance_state_inner(op1, op2, ch_shifts, &mut st, &tr.obs, &tr.next_obs, tr.cmd);
+            }
+        }
+        total_bits
+    }
+
+    /// Fast 1-variable evaluation on the EXACT SAME `(rpm_c, rain_b, prev_cmd, cmd, z1_bit)`
+    /// `48`-cell base key used by Stage 2 (`96` cells) so Stage-1 vs Stage-2 comparison is
+    /// strictly apples-to-apples!
+    fn eval_1var_val_bits_fast(
+        op1: LatentOp,
+        use_banner: bool,
+        ch_shifts: &[u8; SENSOR_CHANNELS],
+        train_eps: &[SensorEpisode],
+        val_eps: &[SensorEpisode],
+    ) -> i64 {
+        let mut c1 = [[0u32; OUTCOME_CLASSES]; 96];
+        let mut marg = [[0u32; OUTCOME_CLASSES]; 12];
+        for ep in train_eps {
+            let mut z1 = op1.init_value();
+            for tr in &ep.transitions {
+                let y = tr.outcome_class.min(OUTCOME_CLASSES - 1);
+                let k1 = Self::key_1var(op1, &tr.obs, z1, tr.cmd, use_banner);
+                c1[k1][y] += 1;
+                marg[marginal_key(&tr.obs, tr.cmd)][y] += 1;
+                z1 = op1.step(z1, &tr.obs, &tr.next_obs, tr.cmd, ch_shifts);
+            }
+        }
+        let mut total_bits: i64 = 0;
+        for ep in val_eps {
+            let mut z1 = op1.init_value();
+            for tr in &ep.transitions {
+                let m = marg[marginal_key(&tr.obs, tr.cmd)];
+                let k1 = Self::key_1var(op1, &tr.obs, z1, tr.cmd, use_banner);
+                let p = counts_with_backoff_q12(c1[k1], m);
+                total_bits += nll_bits_q12(p, tr.outcome_class) as i64;
+                z1 = op1.step(z1, &tr.obs, &tr.next_obs, tr.cmd, ch_shifts);
+            }
+        }
+        total_bits
+    }
+
+    /// Run exact exhaustive 2-variable MDL discovery strictly on `(train_eps, val_eps)`:
+    /// 1. Stage 1 evaluates all `360` single-variable hypotheses on the exact `48`-cell base key
+    ///    (`MDL_1var = val_bits_1 + |op1| + 9`).
+    /// 2. Stage 2 exhaustively evaluates ALL `180 * 324 = 58,320` pairs `(op1, op2)` over ALL 8
+    ///    unnamed channels `0..8` (ZERO beam pruning bias, ZERO synergy trap!), charging the FULL
+    ///    exact joint MDL penalty `|op1| + |op2| + ceil(log2(58320))` (`~38 bits` total!).
+    /// 3. Retains `(z1, z2)` ONLY if `MDL_2var < MDL_1var` AND `MDL_2var < best_reactive_val_bits`!
+    pub fn discover(train_eps: &[SensorEpisode], val_eps: &[SensorEpisode]) -> Self {
+        let stage1_base = LatentDiscoveryModel::discover(train_eps, val_eps);
+        let ch_shifts = stage1_base.ch_shifts;
+        let use_banner = stage1_base.use_banner;
+
+        let stage1_ops = LatentDiscoveryModel::enumerate_candidates();
+        let mut s1_search_bits = 0i64;
+        while (1usize << s1_search_bits) < (stage1_ops.len() * 2) {
+            s1_search_bits += 1;
+        }
+        let s1_search_pen_q12 = s1_search_bits * Q12_ONE as i64;
+
+        let mut best_s1_op = stage1_ops[0];
+        let mut best_s1_val_bits = i64::MAX;
+        let mut best_s1_mdl_total = i64::MAX;
+        for &op1 in &stage1_ops {
+            let vb = Self::eval_1var_val_bits_fast(op1, use_banner, &ch_shifts, train_eps, val_eps);
+            let pen = op1.description_cost_bits_q12() as i64 + s1_search_pen_q12;
+            let tot = vb + pen;
+            if tot < best_s1_mdl_total {
+                best_s1_mdl_total = tot;
+                best_s1_val_bits = vb;
+                best_s1_op = op1;
+            }
+        }
+        let stage1_val_bits = best_s1_val_bits;
+        let stage1_mdl_total = best_s1_mdl_total;
+
+        let stage2_cands = Self::enumerate_stage2_candidates();
+        let total_stage2_evals = stage1_ops.len() * stage2_cands.len();
+        let mut joint_search_bits = 0i64;
+        while (1usize << joint_search_bits) < total_stage2_evals {
+            joint_search_bits += 1;
+        }
+        let joint_search_pen_q12 = joint_search_bits * Q12_ONE as i64;
+
+        let mut best_op1 = best_s1_op;
+        let mut best_op2 = stage2_cands[0];
+        let mut best_val_bits = i64::MAX;
+        let mut best_mdl_total = i64::MAX;
+        let mut best_joint_penalty = 0i64;
+
+        for &op1 in &stage1_ops {
+            for &op2 in &stage2_cands {
+                let val_bits = Self::eval_pair_val_bits_fast(
+                    op1, op2, use_banner, &ch_shifts, train_eps, val_eps,
+                );
+                let banner_pen = if use_banner { Q12_ONE as i64 } else { 0 };
+                let joint_penalty = op1.description_cost_bits_q12() as i64
+                    + op2.description_cost_bits_q12() as i64
+                    + banner_pen
+                    + joint_search_pen_q12;
+                let mdl_total = val_bits + joint_penalty;
+                if mdl_total < best_mdl_total {
+                    best_mdl_total = mdl_total;
+                    best_val_bits = val_bits;
+                    best_joint_penalty = joint_penalty;
+                    best_op1 = op1;
+                    best_op2 = op2;
+                }
+            }
+        }
+
+        let stage2_net_mdl_gain = stage1_mdl_total - best_mdl_total;
+        let total_2var_mdl_gain = stage1_base.report.best_reactive_val_bits_q12 - best_mdl_total;
+        let retained_z2 = stage2_net_mdl_gain > 0 && total_2var_mdl_gain > 0;
+        let final_op1 = if retained_z2 { best_op1 } else { best_s1_op };
+
+        // Refit final tables on `train_eps` + `val_eps` ONLY AFTER both ops are frozen!
+        let mut combined = Vec::with_capacity(train_eps.len() + val_eps.len());
+        combined.extend_from_slice(train_eps);
+        combined.extend_from_slice(val_eps);
+        let (counts_2var, counts_1var, marginal) =
+            Self::fit_2var(final_op1, best_op2, use_banner, &ch_shifts, &combined);
+
+        let report = SequentialDiscoveryReport {
+            stage1: stage1_base.report,
+            stage2_candidates_evaluated: total_stage2_evals,
+            stage1_val_bits_q12: stage1_val_bits,
+            stage2_val_bits_q12: best_val_bits,
+            stage2_mdl_penalty_q12: best_joint_penalty,
+            stage2_net_mdl_gain_bits_q12: stage2_net_mdl_gain,
+            total_2var_mdl_gain_bits_q12: total_2var_mdl_gain,
+            retained_z2,
+            selected_op2: best_op2,
+        };
+
+        Self {
+            op1: final_op1,
+            op2: best_op2,
+            use_banner,
+            ch_shifts,
+            retained_z1: stage1_base.retained,
+            retained_z2,
+            counts_2var,
+            counts_1var,
+            marginal,
+            report,
+        }
+    }
+
+    pub fn predict_probs_q12(
+        &self,
+        obs: &PermittedSensorTick,
+        st: &SequentialLatentState,
+        cmd: i32,
+    ) -> [i32; OUTCOME_CLASSES] {
+        Self::predict_from_tables(
+            self.op1,
+            self.op2,
+            &self.counts_2var,
+            &self.counts_1var,
+            &self.marginal,
+            obs,
+            st,
+            cmd,
+            self.use_banner,
+            self.retained_z2,
+        )
+    }
+}
+
+/// Encode one permitted `@sensorium` tick + candidate paid action `cmd` PLUS the resident's own
+/// autonomously discovered private latent scalars `(z1, z2)` and their discovered binary phase
+/// indicators `(b1, b2)` strictly inside `BlanketScope` (ZERO privileged `@world` state, ZERO
+/// domain labels!) for the genuine 3.25M-param `AgentMindV2`!
+pub fn encode_valley_sensory_packet_with_latent(
+    obs: &PermittedSensorTick,
+    cmd: i32,
+    op1: LatentOp,
+    op2: LatentOp,
+    z1: i32,
+    z2: i32,
+) -> SensoryPacket {
+    let mut pkt = encode_valley_sensory_packet(obs, cmd);
+    let b1 = op1.bin_z2(z1) as i32;
+    let b2 = op2.bin_z2(z2) as i32;
+    // Inject discovered private memory strictly into unused proprioception[4..8],
+    // acoustic_tokens[4..6], and grid_patch[0..16] (high-SNR pure-integer private memory channel!).
+    pkt.proprioception[4] = clamp_i16(((z1.clamp(0, 255) - 32) * 32).clamp(-3200, 3200));
+    pkt.proprioception[5] = clamp_i16(((z2.clamp(0, 255) - 32) * 32).clamp(-3200, 3200));
+    pkt.proprioception[6] = if b1 > 0 { 2800 } else { -2800 };
+    pkt.proprioception[7] = if b2 > 0 { 2800 } else { -2800 };
+    pkt.acoustic_tokens[4] = 90 + (b1 as u16);
+    pkt.acoustic_tokens[5] = 98 + (b2 as u16);
+    pkt.acoustic_len = 6;
+    for k in 0..8usize {
+        pkt.grid_patch[k] = if b1 > 0 { 2800 } else { -2800 };
+        pkt.grid_patch[8 + k] = if b2 > 0 { 2800 } else { -2800 };
+    }
+    pkt.grid_len = 16;
+    pkt
+}
+
+/// Train the genuine 3,252,500-param `BlanketEnforcedResident` (`AgentMindV2`) with the
+/// autonomously discovered private latent variables `(z1, z2)` fed strictly through `BlanketScope`
+/// proprioception/token channels — identical Online E-Prop + Sleep Integer-Muon BPTT regime!
+pub fn train_agent_mind_v2_with_latent_on_valley(
+    mind: &mut BlanketEnforcedResident,
+    model: &SequentialLatentDiscoveryModel,
+    episodes: &[SensorEpisode],
+    awake_passes: usize,
+    sleep_epochs: usize,
+) -> Vec<i32> {
+    for pass in 0..awake_passes {
+        let lr = if pass == 0 { 1536 } else { 1024 };
+        let record_sleep = pass + 1 == awake_passes;
+        for ep in episodes {
+            let mut st = SequentialLatentState::new(model.op1, model.op2);
+            let mut pkts = Vec::with_capacity(ep.transitions.len());
+            for (idx, tr) in ep.transitions.iter().enumerate() {
+                pkts.push(encode_valley_sensory_packet_with_latent(
+                    &tr.obs, tr.cmd, model.op1, model.op2, st.z1, st.z2,
+                ));
+                let start = pkts.len().saturating_sub(10);
+                let tgt = [VALLEY_OUTCOME_TOKENS[tr.outcome_class], TOK_EOS];
+                let should_record = record_sleep && (idx % 2 == 1 || tr.cmd == CMD_GATE_PULSE);
+                mind.run_utterance_episode(
+                    &pkts[start..],
+                    BOS_VALLEY_FORECAST,
+                    &tgt,
+                    lr,
+                    should_record,
+                );
+                model.advance_state(&mut st, &tr.obs, &tr.next_obs, tr.cmd);
+            }
+        }
+    }
+    let n_ep = mind.memory.replay_episodes.len();
+    let batch = n_ep.clamp(1, 32);
+    let max_ep = n_ep.clamp(1, 256);
+    let mut losses = Vec::with_capacity(sleep_epochs);
+    for ep in 0..sleep_epochs {
+        let lr = if ep < 2 { 4 } else { 2 };
+        let rep = mind.sleep_bptt_epoch(lr, batch, max_ep);
+        losses.push(rep.mean_loss_q12);
+    }
+    losses
+}
+
+/// Query the trained 3.25M-param `AgentMindV2 + DiscoveredLatent` strictly at ZERO learning
+/// (`online_lr == 0`) using the current `(z1, z2)` private latent state!
+pub fn predict_agent_mind_v2_with_latent_probs_q12(
+    mind: &mut BlanketEnforcedResident,
+    prefix_pkts: &[SensoryPacket],
+    obs: &PermittedSensorTick,
+    cmd: i32,
+    op1: LatentOp,
+    op2: LatentOp,
+    z1: i32,
+    z2: i32,
+) -> [i32; OUTCOME_CLASSES] {
+    mind.begin_episode();
+    let start = prefix_pkts.len().saturating_sub(9);
+    for pkt in &prefix_pkts[start..] {
+        let _ = mind.observe_tick(pkt);
+    }
+    let query_pkt = encode_valley_sensory_packet_with_latent(obs, cmd, op1, op2, z1, z2);
+    let (_, tr) = mind.observe_tick(&query_pkt);
+    let dec = mind
+        .backbone
+        .decode_utterance(&tr.latent_h, BOS_VALLEY_FORECAST, 1, None, None);
+    let (probs, _) = subset_softmax_and_entropy_q12(&dec.logits_per_step[0], &VALLEY_OUTCOME_TOKENS);
+    [probs[0], probs[1], probs[2]]
+}
+
+/// CRC32-verified binary cold-restore checkpoint bundling BOTH `ValleyFrontier.Wrela` Wasmtime
+/// state bytes AND the resident's private discovered `SequentialLatentState` mid-episode!
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValleyColdCheckpoint {
+    pub vm_state: Vec<u8>,
+    pub latent_state: SequentialLatentState,
+    pub prev_flour_g: i32,
+    pub tick_index: u32,
+    pub ctrl: i32,
+}
+
+impl ValleyColdCheckpoint {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let lat_bytes = self.latent_state.to_bytes();
+        let mut out = Vec::with_capacity(32 + self.vm_state.len() + lat_bytes.len());
+        out.extend_from_slice(b"WRLCHK01");
+        out.extend_from_slice(&(self.vm_state.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(lat_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.prev_flour_g.to_le_bytes());
+        out.extend_from_slice(&self.tick_index.to_le_bytes());
+        out.extend_from_slice(&self.ctrl.to_le_bytes());
+        out.extend_from_slice(&self.vm_state);
+        out.extend_from_slice(&lat_bytes);
+        let crc = crc32_pure_int(&out);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 32 || &bytes[0..8] != b"WRLCHK01" {
+            return None;
+        }
+        let body_len = bytes.len() - 4;
+        let expected_crc = u32::from_le_bytes(bytes[body_len..].try_into().ok()?);
+        if crc32_pure_int(&bytes[..body_len]) != expected_crc {
+            return None;
+        }
+        let vm_len = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;
+        let lat_len = u32::from_le_bytes(bytes[12..16].try_into().ok()?) as usize;
+        let prev_flour_g = i32::from_le_bytes(bytes[16..20].try_into().ok()?);
+        let tick_index = u32::from_le_bytes(bytes[20..24].try_into().ok()?);
+        let ctrl = i32::from_le_bytes(bytes[24..28].try_into().ok()?);
+        if 28 + vm_len + lat_len != body_len {
+            return None;
+        }
+        let vm_state = bytes[28..28 + vm_len].to_vec();
+        let latent_state =
+            SequentialLatentState::from_bytes(&bytes[28 + vm_len..28 + vm_len + lat_len])?;
+        Some(Self {
+            vm_state,
+            latent_state,
+            prev_flour_g,
+            tick_index,
+            ctrl,
+        })
+    }
 }
