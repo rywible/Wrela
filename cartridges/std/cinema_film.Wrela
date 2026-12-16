@@ -86,16 +86,16 @@ module CinemaFilm {
     )
   }
 
-  // Convert linear Q8 [0..256] to 8-bit sRGB [0..255] (accurate piecewise gamma 2.4).
+  // Convert linear Q8 [0..256] to 8-bit sRGB [0..255] with exact piecewise linear toe
+  // (ZERO negative offset shadow crush: 0->0, 1->11, 2->22, 3->33, 46(18%)->120, 256->255!).
   step lin_to_srgb8(lin: i32) -> i32 {
     let c = clamp(lin, 0, 256);
-    if c <= 1 {
-      (c * 13) >> 0
+    if c <= 3 {
+      c * 11
     } else {
       let r1 = isqrt16(c << 8);
       let r2 = isqrt16(r1 << 8);
-      let approx = (r1 * 212 + r2 * 44) >> 8;
-      clamp(((approx * 270) >> 8) - 14, 0, 255)
+      clamp((r1 * 204 + r2 * 52) >> 8, 0, 255)
     }
   }
 
@@ -197,22 +197,23 @@ module CinemaFilm {
   // --- 8-Band Physical Spectral Atmosphere (Rayleigh lambda^-4 + Chappuis Ozone + Mie + Clouds) ---
   // View dir (dx,dy,dz) and sun dir (sx,sy,sz) are Q8 unit vectors [-256..256].
   // vapour [0..256], rain [0..16] come directly from committed watershed state.
+  // --- 8-Band Physical Spectral Atmosphere (Luminous Nordic Golden-Hour Morning Sky) ---
   step sky_band(tau_r: i32, tau_o3: i32, m_view: i32, m_sun: i32,
                 ray_phase: i32, mie_phase: i32, mie_tau: i32,
-                sun_disk: i32, cloud_alpha: i32, cloud_lit: i32) -> i32 {
+                sun_disk: i32, cloud_alpha: i32, cloud_lit: i32, horizon_warm: i32) -> i32 {
     // Solar beam transmittance through atmosphere
-    let sun_ext = ((tau_r + tau_o3 + (mie_tau >> 1)) * m_sun) >> 8;
+    let sun_ext = ((tau_r + tau_o3 + (mie_tau >> 1)) * m_sun) >> 9;
     let sun_t = exp_neg_q8(sun_ext);
-    // Scattered sky radiance along view ray calibrated to photographic [48..280] linear Q8
-    let view_ext = ((tau_r + (tau_o3 >> 1) + mie_tau) * m_view) >> 8;
+    // Radiant clear-sky Rayleigh + golden-hour Mie in-scatter calibrated to [96..340] linear Q8
+    let view_ext = ((tau_r + (tau_o3 >> 2) + mie_tau) * m_view) >> 8;
     let scatter_w = 256 - exp_neg_q8(view_ext);
-    let ray_in = (tau_r * ray_phase) >> 9;
-    let mie_in = (mie_tau * mie_phase) >> 9;
-    let base_sky = clamp((((scatter_w * (ray_in + mie_in)) >> 8) * (74 + ((sun_t * 172) >> 8))) >> 8, 12, 260);
+    let ray_in = (tau_r * ray_phase) >> 8;
+    let mie_in = (mie_tau * mie_phase) >> 8;
+    let base_sky = clamp((((scatter_w * (ray_in + mie_in)) >> 8) * (128 + ((sun_t * 176) >> 8))) >> 8, 28, 340) + horizon_warm;
     let direct_sun = (sun_disk * sun_t) >> 8;
     let clear = base_sky + direct_sun;
-    // Volumetric clouds: warm sunlit ivory rims & soft slate-blue shaded bellies
-    let cloud_c = clamp(((cloud_lit * (44 + ((sun_t * 176) >> 8))) >> 8) + ((base_sky * 84) >> 8), 24, 310);
+    // Crisp sunlit ivory-gold cumulus/cirrus clouds floating in clear Nordic azure sky
+    let cloud_c = clamp(((cloud_lit * (92 + ((sun_t * 184) >> 8))) >> 8) + ((base_sky * 72) >> 8), 84, 380);
     clear + (((cloud_c - clear) * cloud_alpha) >> 8)
   }
 
@@ -221,57 +222,60 @@ module CinemaFilm {
                         vapour: i32, rain: i32) -> i32 {
     let elev = clamp(dy, 0, 256);
     let sun_alt = clamp(sy, -32, 256);
-    // Optical airmass along view ray & sun ray (Q8, 256 = zenith, ~1600 = horizon)
-    let m_view = min(1800, 65536 / (elev + 34));
-    let m_sun = min(1900, 65536 / (max(0, sun_alt) + 32));
+    // Optical airmass along view ray & sun ray (Q8)
+    let m_view = min(1400, 58000 / (elev + 42));
+    let m_sun = min(1200, 56000 / (max(24, sun_alt) + 48));
     let cos_t = clamp((dx * sx + dy * sy + dz * sz) >> 8, -256, 256);
-    // Rayleigh phase: 3/4 * (1 + cos^2) in Q8
     let ray_phase = 192 + (((cos_t * cos_t) >> 8) * 192 >> 8);
-    // Henyey-Greenstein Mie forward scatter (g ~ 0.76)
+    // Luminous golden-hour Mie forward aureole
     let g_dot = 256 - cos_t;
-    let mie_core = 65536 / max(28, 36 + g_dot * 4);
-    let mie_phase = clamp(32 + (mie_core >> 2), 0, 640);
-    // Crisp solar disk + warm aureole
+    let mie_core = 65536 / max(28, 40 + g_dot * 3);
+    let mie_phase = clamp(44 + (mie_core >> 2), 0, 540);
     let gap = max(0, 256 - cos_t);
-    let sun_disk = if gap < 4 { 420 } else { if gap < 14 { (14 - gap) * 32 } else { 0 } };
-    let mie_tau = clamp(36 + (vapour >> 2) + (rain << 3), 24, 148);
-    // Multi-octave backlit cloud strata projected onto celestial dome
-    let inv_e = min(2048, 32768 / (elev + 26));
+    let sun_disk = if gap < 4 { 420 } else { if gap < 16 { (16 - gap) * 26 } else { 0 } };
+    let mie_tau = clamp(32 + (vapour >> 3) + (rain << 2), 24, 108);
+    // Airy sunlit Nordic cirrus/cumulus wisps (crisp high-contrast sunlit ridges, never muddy grey!)
+    let inv_e = min(1600, 28000 / (elev + 32));
     let cu = (dx * inv_e) >> 6;
     let cv = (dz * inv_e) >> 6;
     let c_warp = fbm2_q8(cu >> 1, cv >> 1) - 128;
-    let c_raw = fbm2_q8(cu + (c_warp << 1), cv - c_warp);
-    let cover_thresh = clamp(152 - (vapour >> 3) - (rain << 2), 102, 168);
-    let c_fade = clamp((elev - 8) * 5, 0, 256);
-    let cloud_alpha = (clamp((c_raw - cover_thresh) * 3, 0, 215) * c_fade) >> 8;
-    // Cloud sun-facing silver/golden lining vs shaded belly
-    let c_sun = fbm2_q8(cu + (sx >> 1) + (c_warp << 1), cv + (sz >> 1) - c_warp);
-    let cloud_lit = clamp(118 + ((c_raw - c_sun) * 3) + (mie_phase >> 2), 54, 340);
+    let c_raw = fbm2_q8(cu + c_warp, cv - (c_warp >> 1));
+    let cover_thresh = clamp(156 - (vapour >> 4) - (rain << 1), 124, 172);
+    let c_fade = clamp((elev - 10) * 5, 0, 256);
+    let cloud_alpha = (clamp((c_raw - cover_thresh) * 3, 0, 196) * c_fade) >> 8;
+    let c_sun = fbm2_q8(cu + (sx >> 2) + c_warp, cv + (sz >> 2) - (c_warp >> 1));
+    let cloud_lit = clamp(188 + ((c_raw - c_sun) * 3) + (mie_phase >> 2), 112, 360);
+    // Warm golden-apricot horizon lift near low elevation (gives genuine golden-hour radiance!)
+    let hor = clamp(120 - elev * 2, 0, 120);
+    let h_cool = hor >> 3;
+    let h_mid = (hor * 3) >> 3;
+    let h_warm = (hor * 6) >> 3;
 
-    // 8 spectral bands: tau_R ~ lambda^-4, tau_O3 = Chappuis ozone peak at 580-620nm
-    let b0 = sky_band(248,  2, m_view, m_sun, ray_phase, mie_phase, mie_tau, sun_disk, cloud_alpha, cloud_lit);
-    let b1 = sky_band(172,  4, m_view, m_sun, ray_phase, mie_phase, mie_tau, sun_disk, cloud_alpha, cloud_lit);
-    let b2 = sky_band(123, 14, m_view, m_sun, ray_phase, mie_phase, mie_tau, sun_disk, cloud_alpha, cloud_lit);
-    let b3 = sky_band( 90, 34, m_view, m_sun, ray_phase, mie_phase, mie_tau, sun_disk, cloud_alpha, cloud_lit);
-    let b4 = sky_band( 67, 58, m_view, m_sun, ray_phase, mie_phase, mie_tau, sun_disk, cloud_alpha, cloud_lit);
-    let b5 = sky_band( 51, 48, m_view, m_sun, ray_phase, mie_phase, mie_tau, sun_disk, cloud_alpha, cloud_lit);
-    let b6 = sky_band( 40, 22, m_view, m_sun, ray_phase, mie_phase, mie_tau, sun_disk, cloud_alpha, cloud_lit);
-    let b7 = sky_band( 31,  8, m_view, m_sun, ray_phase, mie_phase, mie_tau, sun_disk, cloud_alpha, cloud_lit);
-    let day = clamp(42 + max(0, sun_alt) * 3, 18, 256);
+    // 8 spectral bands: crisp cerulean-azure zenith (strong 460-500nm, restrained 420nm violet!)
+    // + warm golden-hour 580-660nm horizon!
+    let b0 = sky_band(172,  2, m_view, m_sun, ray_phase, mie_phase, mie_tau, sun_disk, cloud_alpha, cloud_lit, h_cool);
+    let b1 = sky_band(214,  3, m_view, m_sun, ray_phase, mie_phase, mie_tau, sun_disk, cloud_alpha, cloud_lit, h_cool);
+    let b2 = sky_band(176,  8, m_view, m_sun, ray_phase, mie_phase, mie_tau, sun_disk, cloud_alpha, cloud_lit, h_mid);
+    let b3 = sky_band(118, 18, m_view, m_sun, ray_phase, mie_phase, mie_tau, sun_disk, cloud_alpha, cloud_lit, h_mid);
+    let b4 = sky_band( 84, 24, m_view, m_sun, ray_phase, mie_phase, mie_tau, sun_disk, cloud_alpha, cloud_lit, h_warm);
+    let b5 = sky_band( 64, 18, m_view, m_sun, ray_phase, mie_phase, mie_tau, sun_disk, cloud_alpha, cloud_lit, h_warm);
+    let b6 = sky_band( 46,  8, m_view, m_sun, ray_phase, mie_phase, mie_tau, sun_disk, cloud_alpha, cloud_lit, h_mid);
+    let b7 = sky_band( 34,  4, m_view, m_sun, ray_phase, mie_phase, mie_tau, sun_disk, cloud_alpha, cloud_lit, h_cool);
+    let day = clamp(96 + max(0, sun_alt) * 2, 48, 256);
     let raw_hdr = spectral8_to_hdr(b0, b1, b2, b3, b4, b5, b6, b7);
-    hdr_scale(raw_hdr, day, day, clamp(day + 16, 24, 256))
+    hdr_scale(raw_hdr, day, day, clamp(day + 12, 48, 256))
   }
 
   // --- 8-Band Beer-Lambert River Column + Cauchy Chromatic Dispersion Caustics ---
-  // Single caustic pattern intensity at shifted phase (for Cauchy spectral dispersion).
+  // Single organic interference caustic web at shifted phase (Cauchy spectral dispersion, compact locals!).
   step caustic_lobe_q8(gx: i32, gz: i32, stamp: i32, shift: i32) -> i32 {
     let t = (stamp * 7) & 4095;
     let u0 = (gx * 5 + t + shift) >> 1;
     let v0 = (gz * 5 - t + (shift >> 1)) >> 1;
-    let r0 = ridged2_q8(u0, v0);
-    let r1 = 256 - abs((((gx * 3 - gz * 4 - t + shift) & 255) * 2) - 256);
+    let r0 = 256 - abs(vnoise2_q8(u0, v0) * 2 - 256);
+    let r1 = 256 - abs(vnoise2_q8((gx * 3 - gz * 4 - t + shift) >> 1, (gx * 4 + gz * 3 + t) >> 1) * 2 - 256);
     let web = (r0 * r1) >> 8;
-    let sharp = max(0, web - 96);
+    let sharp = max(0, web - 88);
     min(256, (sharp * sharp) >> 6)
   }
 
@@ -287,10 +291,10 @@ module CinemaFilm {
     let br = hdr_r(bed_hdr);
     let bg = hdr_g(bed_hdr);
     let bb = hdr_b(bed_hdr);
-    // Delicate natural Cauchy-dispersed caustics dancing across riverbed pebbles
-    let lr = br + ((br * ca_r * 3) >> 9) + (ca_r >> 3);
-    let lg = bg + ((bg * ca_g * 3) >> 9) + (ca_g >> 3);
-    let lb = bb + ((bb * ca_b * 3) >> 9) + (ca_b >> 3);
+    // Vivid Cauchy-dispersed prismatic caustic ribbons dancing across sunlit riverbed stones!
+    let lr = br + ((br * ca_r) >> 7) + ((ca_r * 5) >> 4);
+    let lg = bg + ((bg * ca_g) >> 7) + ((ca_g * 5) >> 4);
+    let lb = bb + ((bb * ca_b) >> 7) + ((ca_b * 5) >> 4);
     // Reconstruct 8 approximate bed reflectance bands from linear RGB
     let s0 = lb;
     let s1 = (lb * 224 + lg * 32) >> 8;
@@ -300,28 +304,29 @@ module CinemaFilm {
     let s5 = lr;
     let s6 = lr;
     let s7 = (lr * 220) >> 8;
-    // Scale path length into optical depth; sediment adds uniform warm mineral extinction
+    // Scale path length into optical depth; crystal-clear alpine water (low gentle mineral turbidity!)
     let len = clamp(path_len, 0, 1200);
-    let sed_ext = (len * sediment) >> 6;
-    // True pure-water absorption alpha(lambda): red dies rapidly, emerald/teal persists!
-    let t0 = exp_neg_q8(((len *  14) >> 5) + sed_ext);
-    let t1 = exp_neg_q8(((len *   9) >> 5) + sed_ext);
-    let t2 = exp_neg_q8(((len *  11) >> 5) + sed_ext);
-    let t3 = exp_neg_q8(((len *  20) >> 5) + sed_ext);
-    let t4 = exp_neg_q8(((len *  44) >> 5) + sed_ext);
-    let t5 = exp_neg_q8(((len *  98) >> 5) + sed_ext);
-    let t6 = exp_neg_q8(((len * 152) >> 5) + sed_ext);
-    let t7 = exp_neg_q8(((len * 210) >> 5) + sed_ext);
-    // Volume backscatter: deep Nordic glacial teal + committed suspended ochre sediment
-    let scatter_lit = 96 + ((sun_vis * 140) >> 8);
-    let w0 = (((18 + ((sediment * 28) >> 8)) * scatter_lit) >> 8);
-    let w1 = (((36 + ((sediment * 38) >> 8)) * scatter_lit) >> 8);
-    let w2 = (((62 + ((sediment * 50) >> 8)) * scatter_lit) >> 8);
-    let w3 = (((56 + ((sediment * 74) >> 8)) * scatter_lit) >> 8);
-    let w4 = (((28 + ((sediment * 102) >> 8)) * scatter_lit) >> 8);
-    let w5 = (((16 + ((sediment * 118) >> 8)) * scatter_lit) >> 8);
-    let w6 = (((10 + ((sediment * 104) >> 8)) * scatter_lit) >> 8);
-    let w7 = ((( 8 + ((sediment *  84) >> 8)) * scatter_lit) >> 8);
+    let sed = clamp(sediment, 0, 84);
+    let sed_ext = (len * sed) >> 8;
+    // True pure-water absorption alpha(lambda): red dies rapidly, alpine emerald/cyan persists!
+    let t0 = exp_neg_q8(((len *  16) >> 5) + sed_ext);
+    let t1 = exp_neg_q8(((len *  10) >> 5) + sed_ext);
+    let t2 = exp_neg_q8(((len *  10) >> 5) + sed_ext);
+    let t3 = exp_neg_q8(((len *  18) >> 5) + sed_ext);
+    let t4 = exp_neg_q8(((len *  46) >> 5) + sed_ext);
+    let t5 = exp_neg_q8(((len * 108) >> 5) + sed_ext);
+    let t6 = exp_neg_q8(((len * 164) >> 5) + sed_ext);
+    let t7 = exp_neg_q8(((len * 224) >> 5) + sed_ext);
+    // Volume backscatter: deep luminous Nordic glacial emerald-teal (NEVER pale beige or khaki!)
+    let scatter_lit = 72 + ((sun_vis * 124) >> 8);
+    let w0 = (((18 + ((sed * 12) >> 8)) * scatter_lit) >> 8);
+    let w1 = (((42 + ((sed * 16) >> 8)) * scatter_lit) >> 8);
+    let w2 = (((68 + ((sed * 18) >> 8)) * scatter_lit) >> 8);
+    let w3 = (((54 + ((sed * 24) >> 8)) * scatter_lit) >> 8);
+    let w4 = (((20 + ((sed * 28) >> 8)) * scatter_lit) >> 8);
+    let w5 = ((( 9 + ((sed * 24) >> 8)) * scatter_lit) >> 8);
+    let w6 = ((( 5 + ((sed * 16) >> 8)) * scatter_lit) >> 8);
+    let w7 = ((( 4 + ((sed * 12) >> 8)) * scatter_lit) >> 8);
     let b0 = ((s0 * t0) + (w0 * (256 - t0))) >> 8;
     let b1 = ((s1 * t1) + (w1 * (256 - t1))) >> 8;
     let b2 = ((s2 * t2) + (w2 * (256 - t2))) >> 8;
@@ -373,13 +378,12 @@ module CinemaFilm {
 
   // --- Physical Film-Stock Grading: Spectral Halation + Optical Vignette + AgX/Kodak-2383 ---
   step agx_curve_q8(v: i32) -> i32 {
-    // Rich photographic S-curve (ZERO i32 overflow: max num<<8 = 7.3e7 << 2.14e9!).
-    // Input v in [0..1023] linear Q8 (256 = 1.0 white, 46 = 18% middle gray -> ~42 lin / sRGB 113).
+    // Full-precision rounded photographic S-curve (ZERO i32 overflow, ZERO dark-shadow truncation to 0!).
+    // Input v in [0..1023] linear Q8: 2->3, 4->6, 46(18%)->60, 256(1.0)->176, 1023->234.
     let x = clamp(v, 0, 1023);
-    let toe = if x < 56 { (x * (196 + ((x * 60) / 56))) >> 8 } else { x };
-    let num = (toe * (toe + 96)) >> 2;
-    let den = ((toe * (toe + 170)) >> 2) + 7000;
-    clamp((num << 8) / max(1, den), 0, 256)
+    let num = x * (x + 128);
+    let den = x * (x + 216) + 22000;
+    clamp(((num << 8) + (den >> 1)) / max(1, den), 0, 256)
   }
 
   step cinema_finish_rgb(hdr: i32, u_q8: i32, v_q8: i32, vignette_q8: i32) -> i32 {
@@ -409,11 +413,12 @@ module CinemaFilm {
     let tr = agx_curve_q8(xr);
     let tg = agx_curve_q8(xg);
     let tb = agx_curve_q8(xb);
-    // 5. Gentle outset saturation recovery (preserves jewel-like emerald/amber/sapphire tones)
+    // 5. Shadow-safe gentle outset saturation (preserves rich midtones, NEVER turns shadows maroon!)
     let lum = (tr * 77 + tg * 150 + tb * 29) >> 8;
-    let or = clamp(lum + (((tr - lum) * 292) >> 8), 0, 256);
-    let og = clamp(lum + (((tg - lum) * 292) >> 8), 0, 256);
-    let ob = clamp(lum + (((tb - lum) * 284) >> 8), 0, 256);
+    let sat = 256 + clamp((lum - 20) >> 2, 0, 18);
+    let or = clamp(lum + (((tr - lum) * sat) >> 8), 0, 256);
+    let og = clamp(lum + (((tg - lum) * sat) >> 8), 0, 256);
+    let ob = clamp(lum + (((tb - lum) * sat) >> 8), 0, 256);
     pack_rgb(lin_to_srgb8(or), lin_to_srgb8(og), lin_to_srgb8(ob))
   }
 }
