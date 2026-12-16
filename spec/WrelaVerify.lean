@@ -73,4 +73,5 @@ import WrelaVerify.TimeWarpCert
 import WrelaVerify.ObserverRefinement
 import WrelaVerify.FrontierClosure
 import WrelaVerify.HydrologyEnergyClosure
+import WrelaVerify.NecessaryDistinction
 import WrelaVerify.Audit
