@@ -24,6 +24,7 @@ pub use cartridge::ModuleCache;
 pub mod archipelago;
 pub mod async_horizon;
 pub mod bitslice_exec;
+pub mod cache_verdict;
 pub mod dialogue_channel;
 pub mod fused_window;
 pub mod hashlife_dag;

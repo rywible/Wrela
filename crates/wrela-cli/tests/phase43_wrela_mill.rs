@@ -20,8 +20,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use wrela_cli::inspect::WatchPrograms;
 use wrela_gpu::{GpuContext, WrelaGpuSession};
-use wrela_host::mill_ambiguity::{
-    CacheRejection, EquivalenceVerdict, ExperimentFamily, HostCacheKeyPolicy,
+use wrela_host::cache_verdict::{
+    BoundedEquivalenceProof, CacheRejection, EquivalenceScope, EquivalenceVerdict,
+    HostCacheKeyPolicy, PermittedActionSet,
 };
 use wrela_host::{CartridgeManifest, WrelaHost, WrelaInstance};
 use wrela_tune::{
@@ -669,9 +670,12 @@ fn wrela_mill_32_of_32_shuttered_upstream_toggle_separation_fail_closed_cache_an
         assert_eq!(obs_rest_g, obs_rest_s);
         let merged_key = fnv1a64(&obs_rest_g["field.obs_packet"]);
 
-        // Fail-closed host cache check on Unknown verdict for this compiled Wrela observation key:
-        let unknown_verdict = EquivalenceVerdict::NoWitnessFoundWithinSearch {
-            family: ExperimentFamily::ShutteredUpstreamWithActuation,
+        // Fail-closed host cache check on Unknown verdict + action-set widening invalidation:
+        let passive_scope = EquivalenceScope::new(PermittedActionSet::PASSIVE_ONLY, 32, 2000);
+        let actuated_scope =
+            EquivalenceScope::new(PermittedActionSet::PASSIVE_WITH_ACTUATION, 32, 2000);
+        let unknown_verdict = EquivalenceVerdict::Unknown {
+            scope: actuated_scope,
             merged_key,
             searched_paths: 1,
             max_search_steps: 1,
@@ -679,6 +683,20 @@ fn wrela_mill_32_of_32_shuttered_upstream_toggle_separation_fail_closed_cache_an
         assert!(matches!(
             HostCacheKeyPolicy::admit_from_verdict(unknown_verdict),
             Err(CacheRejection::UnknownMustFailClosed {
+                merged_key: k, ..
+            }) if k == merged_key
+        ));
+        let passive_admitted = HostCacheKeyPolicy::admit_from_verdict(
+            EquivalenceVerdict::ProvenEquivalent(BoundedEquivalenceProof {
+                merged_key,
+                scope: passive_scope,
+                justification: "shuttered passive observation equivalence",
+            }),
+        )
+        .unwrap();
+        assert!(matches!(
+            passive_admitted.check_reuse(actuated_scope),
+            Err(CacheRejection::ScopeWidenedMustInvalidate {
                 merged_key: k, ..
             }) if k == merged_key
         ));
