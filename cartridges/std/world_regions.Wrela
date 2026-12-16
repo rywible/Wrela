@@ -163,6 +163,40 @@ module WorldRegions {
     clamp(accepted_water >> 2, 0, min(bed_sediment, transport_cap))
   }
 
+  // Conservative bounded Q8 (1/256 quantum) fractional carry for dilute suspended
+  // sediment/tracer advection. Eliminates integer floor pinning (e.g. load=1 in
+  // water=16 with swept=2 -> 32/256 per tick -> leaves cleanly on tick 8) while
+  // strictly bounding released units <= mobile <= load (ZERO mass creation!).
+  step sediment_carry_units(mobile: i32, swept: i32, liquid: i32, credit: i32) -> i32 {
+    if mobile <= 0 || swept <= 0 || liquid <= 0 {
+      0
+    } else {
+      let prod = mobile * swept;
+      let whole = prod / liquid;
+      let rem = prod - whole * liquid;
+      let frac_raw = (rem * 256) / liquid;
+      let frac = if rem > 0 && frac_raw == 0 { 1 } else { frac_raw };
+      let acc = clamp(credit, 0, 255) + frac;
+      let carry = if acc >= 256 && whole < mobile { 1 } else { 0 };
+      clamp(whole + carry, 0, mobile)
+    }
+  }
+
+  step sediment_carry_next_credit(mobile: i32, swept: i32, liquid: i32, credit: i32) -> i32 {
+    if mobile <= 0 || swept <= 0 || liquid <= 0 {
+      0
+    } else {
+      let prod = mobile * swept;
+      let whole = prod / liquid;
+      let rem = prod - whole * liquid;
+      let frac_raw = (rem * 256) / liquid;
+      let frac = if rem > 0 && frac_raw == 0 { 1 } else { frac_raw };
+      let acc = clamp(credit, 0, 255) + frac;
+      let carry = if acc >= 256 && whole < mobile { 1 } else { 0 };
+      if whole >= mobile { 0 } else { if carry > 0 { clamp(acc - 256, 0, 255) } else { clamp(acc, 0, 255) } }
+    }
+  }
+
   // Committed hydrodynamic water-quality & shoreline substrate helpers (M9):
   // Pure integer, driven strictly by committed current/flux/load/litter/duff state.
   step flow_speed(current_word: i32, inflow: i32, outflow: i32) -> i32 {
@@ -181,6 +215,25 @@ module WorldRegions {
         clamp(cur + 1, 0, 1024)
       } else {
         clamp(cur - clamp(speed >> 3, 1, 32), 0, 1024)
+      }
+    }
+  }
+
+  // Physical residence / stagnation counter strictly from committed water exchange / volume:
+  //   - Dry (water_vol <= 0): resets to 0.
+  //   - Active throughflow ((inflow + outflow) * 8 >= water_vol, e.g. steady 8 in / 8 out
+  //     of stock 16 has exchange = 16 -> 128 >= 16): clears stagnation, NEVER stagnant!
+  //   - Impounded / stagnant pool ((inflow + outflow) * 8 < water_vol): builds +1/tick.
+  step next_stagnation_exchange(cur: i32, water_vol: i32, inflow: i32, outflow: i32) -> i32 {
+    if water_vol <= 0 {
+      0
+    } else {
+      let exch = inflow + outflow;
+      if exch * 8 < water_vol {
+        clamp(cur + 1, 0, 1024)
+      } else {
+        let flush = clamp((exch * 8) / max(1, water_vol), 1, 32);
+        clamp(cur - flush, 0, 1024)
       }
     }
   }
