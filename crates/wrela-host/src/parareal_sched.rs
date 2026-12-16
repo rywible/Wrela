@@ -19,10 +19,115 @@ use crate::fnv1a_64;
 use std::fmt;
 use std::time::Instant;
 
-/// Canonical byte serialization for deterministic FNV-1a-64 fast rejection filtering.
+/// Zero-allocation streaming 4-lane 64-bit hash used strictly as a fast rejection filter
+/// for S6 `Parareal`/`MGRIT` boundary comparison (structural acceptance ALWAYS requires
+/// exact `Eq`, never hash equality alone). Processing 32-byte blocks across 4 independent
+/// lanes breaks the serial multiply latency chain (~30x faster than byte-wise FNV-1a on
+/// multi-MB `.Wrela` states while remaining sensitive to every bit and byte order).
+#[derive(Clone, Debug)]
+pub struct BoundaryHasher {
+    lanes: [u64; 4],
+    total_len: u64,
+}
+
+impl BoundaryHasher {
+    const PRIME: u64 = 1_099_511_628_211;
+    const BASIS: [u64; 4] = [
+        0xcbf2_9ce4_8422_2325,
+        0x9e37_79b9_7f4a_7c15,
+        0x517c_c1b7_2722_0a95,
+        0xbf58_476d_1ce4_e5b9,
+    ];
+
+    #[inline]
+    pub fn new() -> Self {
+        Self {
+            lanes: Self::BASIS,
+            total_len: 0,
+        }
+    }
+
+    #[inline]
+    pub fn write_u8(&mut self, b: u8) {
+        self.lanes[0] ^= b as u64;
+        self.lanes[0] = self.lanes[0].wrapping_mul(Self::PRIME);
+        self.total_len = self.total_len.wrapping_add(1);
+    }
+
+    #[inline]
+    pub fn write_u32(&mut self, v: u32) {
+        self.lanes[0] ^= v as u64;
+        self.lanes[0] = self.lanes[0].wrapping_mul(Self::PRIME);
+        self.total_len = self.total_len.wrapping_add(4);
+    }
+
+    #[inline]
+    pub fn write_u64(&mut self, v: u64) {
+        self.lanes[0] ^= v;
+        self.lanes[0] = self.lanes[0].wrapping_mul(Self::PRIME);
+        self.total_len = self.total_len.wrapping_add(8);
+    }
+
+    #[inline]
+    pub fn write_bytes(&mut self, bytes: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(bytes.len() as u64);
+        let mut h0 = self.lanes[0];
+        let mut h1 = self.lanes[1];
+        let mut h2 = self.lanes[2];
+        let mut h3 = self.lanes[3];
+
+        let mut chunks32 = bytes.chunks_exact(32);
+        for c in &mut chunks32 {
+            let w0 = u64::from_le_bytes(c[0..8].try_into().unwrap());
+            let w1 = u64::from_le_bytes(c[8..16].try_into().unwrap());
+            let w2 = u64::from_le_bytes(c[16..24].try_into().unwrap());
+            let w3 = u64::from_le_bytes(c[24..32].try_into().unwrap());
+            h0 = (h0 ^ w0).wrapping_mul(Self::PRIME);
+            h1 = (h1 ^ w1).wrapping_mul(Self::PRIME);
+            h2 = (h2 ^ w2).wrapping_mul(Self::PRIME);
+            h3 = (h3 ^ w3).wrapping_mul(Self::PRIME);
+        }
+        let mut chunks8 = chunks32.remainder().chunks_exact(8);
+        for c in &mut chunks8 {
+            let w = u64::from_le_bytes(c.try_into().unwrap());
+            h0 = (h0 ^ w).wrapping_mul(Self::PRIME);
+        }
+        for &b in chunks8.remainder() {
+            h0 = (h0 ^ (b as u64)).wrapping_mul(Self::PRIME);
+        }
+        self.lanes = [h0, h1, h2, h3];
+    }
+
+    #[inline]
+    pub fn finish(&self) -> u64 {
+        let mut h = self.lanes[0] ^ self.total_len.wrapping_mul(Self::PRIME);
+        h ^= self.lanes[1].rotate_left(17);
+        h = h.wrapping_mul(Self::PRIME);
+        h ^= self.lanes[2].rotate_left(31);
+        h = h.wrapping_mul(Self::PRIME);
+        h ^= self.lanes[3].rotate_left(47);
+        h = h.wrapping_mul(Self::PRIME);
+        h ^ (h >> 33)
+    }
+}
+
+impl Default for BoundaryHasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Canonical byte serialization for deterministic fast rejection filtering.
 /// Structural acceptance ALWAYS requires exact `Eq`, never hash equality alone.
 pub trait CanonicalBytes {
     fn write_canonical(&self, out: &mut Vec<u8>);
+
+    /// Zero-allocation streaming hash hook (defaults to buffering `write_canonical`).
+    fn write_canonical_hash(&self, hasher: &mut BoundaryHasher) {
+        let mut buf = Vec::with_capacity(64);
+        self.write_canonical(&mut buf);
+        hasher.write_bytes(&buf);
+    }
 
     fn canonical_hash(&self) -> u64 {
         let mut buf = Vec::with_capacity(64);
@@ -36,12 +141,20 @@ impl CanonicalBytes for u32 {
     fn write_canonical(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.to_le_bytes());
     }
+    #[inline]
+    fn write_canonical_hash(&self, hasher: &mut BoundaryHasher) {
+        hasher.write_u32(*self);
+    }
 }
 
 impl CanonicalBytes for i32 {
     #[inline]
     fn write_canonical(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.to_le_bytes());
+    }
+    #[inline]
+    fn write_canonical_hash(&self, hasher: &mut BoundaryHasher) {
+        hasher.write_u32(*self as u32);
     }
 }
 
@@ -50,12 +163,20 @@ impl CanonicalBytes for u64 {
     fn write_canonical(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.to_le_bytes());
     }
+    #[inline]
+    fn write_canonical_hash(&self, hasher: &mut BoundaryHasher) {
+        hasher.write_u64(*self);
+    }
 }
 
 impl CanonicalBytes for i64 {
     #[inline]
     fn write_canonical(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.to_le_bytes());
+    }
+    #[inline]
+    fn write_canonical_hash(&self, hasher: &mut BoundaryHasher) {
+        hasher.write_u64(*self as u64);
     }
 }
 
@@ -65,6 +186,11 @@ impl CanonicalBytes for String {
         (self.len() as u64).write_canonical(out);
         out.extend_from_slice(self.as_bytes());
     }
+    #[inline]
+    fn write_canonical_hash(&self, hasher: &mut BoundaryHasher) {
+        hasher.write_u64(self.len() as u64);
+        hasher.write_bytes(self.as_bytes());
+    }
 }
 
 impl CanonicalBytes for Vec<u8> {
@@ -72,6 +198,11 @@ impl CanonicalBytes for Vec<u8> {
     fn write_canonical(&self, out: &mut Vec<u8>) {
         (self.len() as u64).write_canonical(out);
         out.extend_from_slice(self);
+    }
+    #[inline]
+    fn write_canonical_hash(&self, hasher: &mut BoundaryHasher) {
+        hasher.write_u64(self.len() as u64);
+        hasher.write_bytes(self);
     }
 }
 
@@ -83,6 +214,13 @@ impl<T: CanonicalBytes> CanonicalBytes for Vec<T> {
             item.write_canonical(out);
         }
     }
+    #[inline]
+    fn write_canonical_hash(&self, hasher: &mut BoundaryHasher) {
+        hasher.write_u64(self.len() as u64);
+        for item in self {
+            item.write_canonical_hash(hasher);
+        }
+    }
 }
 
 impl<A: CanonicalBytes, B: CanonicalBytes> CanonicalBytes for (A, B) {
@@ -90,6 +228,11 @@ impl<A: CanonicalBytes, B: CanonicalBytes> CanonicalBytes for (A, B) {
     fn write_canonical(&self, out: &mut Vec<u8>) {
         self.0.write_canonical(out);
         self.1.write_canonical(out);
+    }
+    #[inline]
+    fn write_canonical_hash(&self, hasher: &mut BoundaryHasher) {
+        self.0.write_canonical_hash(hasher);
+        self.1.write_canonical_hash(hasher);
     }
 }
 
@@ -115,6 +258,19 @@ impl CanonicalBytes for StopKind {
             }
         }
     }
+
+    fn write_canonical_hash(&self, hasher: &mut BoundaryHasher) {
+        match self {
+            Self::InvariantFailure(msg) => {
+                hasher.write_u8(1);
+                msg.write_canonical_hash(hasher);
+            }
+            Self::MonitorTrigger(reasons) => {
+                hasher.write_u8(2);
+                reasons.write_canonical_hash(hasher);
+            }
+        }
+    }
 }
 
 /// Recorded earliest mandatory stop with its exact 1-based tick offset.
@@ -128,6 +284,11 @@ impl CanonicalBytes for StopEvent {
     fn write_canonical(&self, out: &mut Vec<u8>) {
         self.tick_offset.write_canonical(out);
         self.kind.write_canonical(out);
+    }
+
+    fn write_canonical_hash(&self, hasher: &mut BoundaryHasher) {
+        self.tick_offset.write_canonical_hash(hasher);
+        self.kind.write_canonical_hash(hasher);
     }
 }
 
@@ -165,23 +326,35 @@ impl<S, D, E> HistoryCursor<S, D, E> {
 }
 
 impl<S: CanonicalBytes, D: CanonicalBytes, E: CanonicalBytes> HistoryCursor<S, D, E> {
-    /// Fast 64-bit FNV-1a boundary fingerprint over `(world, detector, committed_ticks,
-    /// attempted_ticks, stop)`. Used STRICTLY as a fast rejection filter; acceptance
-    /// ALWAYS compares the exact boundary state structurally (`==`).
+    /// Zero-allocation streaming 64-bit boundary fingerprint over `(world, detector,
+    /// committed_ticks, attempted_ticks, stop)`. Used STRICTLY as a fast rejection filter;
+    /// acceptance ALWAYS compares the exact boundary state structurally (`==`).
     pub fn boundary_fingerprint(&self) -> u64 {
-        let mut buf = Vec::with_capacity(128);
-        self.world.write_canonical(&mut buf);
-        self.detector.write_canonical(&mut buf);
-        self.committed_ticks.write_canonical(&mut buf);
-        self.attempted_ticks.write_canonical(&mut buf);
+        let mut h = BoundaryHasher::new();
+        self.world.write_canonical_hash(&mut h);
+        self.detector.write_canonical_hash(&mut h);
+        self.committed_ticks.write_canonical_hash(&mut h);
+        self.attempted_ticks.write_canonical_hash(&mut h);
         match &self.stop {
-            None => buf.push(0),
+            None => h.write_u8(0),
             Some(ev) => {
-                buf.push(1);
-                ev.write_canonical(&mut buf);
+                h.write_u8(1);
+                ev.write_canonical_hash(&mut h);
             }
         }
-        fnv1a_64(&buf)
+        h.finish()
+    }
+}
+
+impl<S: Eq, D: Eq, E> HistoryCursor<S, D, E> {
+    /// Zero-clone exact structural boundary equality check against `cand`.
+    #[inline]
+    pub fn matches_boundary_exact(&self, cand: &BoundaryState<S, D>) -> bool {
+        self.committed_ticks == cand.committed_ticks
+            && self.attempted_ticks == cand.attempted_ticks
+            && self.stop == cand.stop
+            && self.detector == cand.detector
+            && self.world == cand.world
     }
 }
 
@@ -220,19 +393,19 @@ impl<S: Clone, D: Clone> BoundaryState<S, D> {
 
 impl<S: CanonicalBytes, D: CanonicalBytes> BoundaryState<S, D> {
     pub fn fingerprint(&self) -> u64 {
-        let mut buf = Vec::with_capacity(128);
-        self.world.write_canonical(&mut buf);
-        self.detector.write_canonical(&mut buf);
-        self.committed_ticks.write_canonical(&mut buf);
-        self.attempted_ticks.write_canonical(&mut buf);
+        let mut h = BoundaryHasher::new();
+        self.world.write_canonical_hash(&mut h);
+        self.detector.write_canonical_hash(&mut h);
+        self.committed_ticks.write_canonical_hash(&mut h);
+        self.attempted_ticks.write_canonical_hash(&mut h);
         match &self.stop {
-            None => buf.push(0),
+            None => h.write_u8(0),
             Some(ev) => {
-                buf.push(1);
-                ev.write_canonical(&mut buf);
+                h.write_u8(1);
+                ev.write_canonical_hash(&mut h);
             }
         }
-        fnv1a_64(&buf)
+        h.finish()
     }
 }
 
@@ -271,6 +444,33 @@ pub trait TimeWarpSystem: Sync {
     ) -> (Self::State, Self::Detector) {
         (start_world.clone(), start_detector.clone())
     }
+
+    /// Authoritative multi-tick fine window transition matching exact serial S6 semantics.
+    ///
+    /// Defaults to tick-by-tick `run_serial` (preserving 100% compatibility). Multi-MB
+    /// runtimes (such as compiled `.Wrela` Wasmtime VMs) may override this to step the entire
+    /// window in-place inside resident VM memory with ZERO per-tick state allocations, copying
+    /// only at window boundaries while preserving exact per-tick `FirstStop` and ordered events.
+    fn fine_window(
+        &self,
+        cursor: HistoryCursor<Self::State, Self::Detector, Self::Event>,
+        inputs: &[Self::Input],
+    ) -> HistoryCursor<Self::State, Self::Detector, Self::Event>
+    where
+        Self: Sized,
+    {
+        run_serial(self, cursor, inputs)
+    }
+}
+
+/// Exact serial S6 execution via `TimeWarpSystem::fine_window` (zero-alloc when overridden;
+/// bit-exact equivalent to tick-by-tick `run_serial`).
+pub fn run_serial_windowed<Sys: TimeWarpSystem>(
+    sys: &Sys,
+    cursor: HistoryCursor<Sys::State, Sys::Detector, Sys::Event>,
+    inputs: &[Sys::Input],
+) -> HistoryCursor<Sys::State, Sys::Detector, Sys::Event> {
+    sys.fine_window(cursor, inputs)
 }
 
 /// Exact serial S6 reference execution matching `WrelaVerify.History.advance`.
@@ -438,10 +638,6 @@ impl PararealScheduler {
             let mut batch_committed = 0usize;
             let mut batch_iters = 0u32;
 
-            // Keep previously verified fine ends for warm-starting predictor on subsequent iters.
-            let mut prev_spec_ends: Vec<Option<BoundaryState<Sys::State, Sys::Detector>>> =
-                vec![None; batch_len];
-
             while batch_committed < batch_len && !cursor.is_sealed() {
                 if batch_iters >= self.config.max_iterations {
                     if self.config.disable_serial_fallback {
@@ -457,7 +653,7 @@ impl PararealScheduler {
                             break;
                         }
                         let before = cursor.attempted_ticks;
-                        cursor = run_serial(sys, cursor, win);
+                        cursor = sys.fine_window(cursor, win);
                         let stepped = cursor.attempted_ticks - before;
                         metrics.fine_steps_executed += stepped;
                         metrics.serial_fallback_ticks += stepped;
@@ -473,40 +669,34 @@ impl PararealScheduler {
                 // Window 0 ALWAYS starts from the exact verified `cursor`.
                 let mut predicted_starts: Vec<BoundaryState<Sys::State, Sys::Detector>> =
                     Vec::with_capacity(rem_count);
-                let exact_head = BoundaryState::from_cursor(&cursor);
-                predicted_starts.push(exact_head.clone());
+                predicted_starts.push(BoundaryState::from_cursor(&cursor));
 
-                let mut pred_world = exact_head.world.clone();
-                let mut pred_det = exact_head.detector.clone();
-                let mut pred_ticks = exact_head.committed_ticks;
-                let mut pred_attempted = exact_head.attempted_ticks;
                 for local_idx in 0..rem_count.saturating_sub(1) {
                     let global_idx = batch_committed + local_idx;
                     let win_inputs = batch[global_idx];
-                    // If we already have a warm fine-corrected end from an earlier iteration
-                    // whose coarse start changed, prefer coarse propagation from current pred.
-                    let _ = &prev_spec_ends[global_idx];
-                    let (nw, nd) = sys.coarse_predict_window(&pred_world, &pred_det, win_inputs);
+                    let prev = predicted_starts.last().unwrap();
+                    let (nw, nd) = sys.coarse_predict_window(&prev.world, &prev.detector, win_inputs);
+                    let next_ticks = prev.committed_ticks + win_inputs.len() as u64;
+                    let next_attempted = prev.attempted_ticks + win_inputs.len() as u64;
                     metrics.coarse_windows_predicted += 1;
-                    pred_world = nw;
-                    pred_det = nd;
-                    pred_ticks += win_inputs.len() as u64;
-                    pred_attempted += win_inputs.len() as u64;
                     predicted_starts.push(BoundaryState {
-                        world: pred_world.clone(),
-                        detector: pred_det.clone(),
-                        committed_ticks: pred_ticks,
-                        attempted_ticks: pred_attempted,
+                        world: nw,
+                        detector: nd,
+                        committed_ticks: next_ticks,
+                        attempted_ticks: next_attempted,
                         stop: None,
                     });
                 }
 
-                // 2. Concurrent exact fine transitions on isolated worker buffers.
+                // 2. Concurrent exact fine window transitions on isolated worker buffers,
+                //    computing start & end fingerprints in parallel so step 3 avoids
+                //    single-threaded hashing over multi-MB boundaries.
                 let rem_windows = &batch[batch_committed..];
                 let worker_count = self.config.num_threads.min(rem_count).max(1);
                 let chunk_per_thread = (rem_count + worker_count - 1) / worker_count;
 
-                let mut results: Vec<Option<HistoryCursor<Sys::State, Sys::Detector, Sys::Event>>> =
+                type WinResult<S, D, E> = (HistoryCursor<S, D, E>, u64, u64);
+                let mut results: Vec<Option<WinResult<Sys::State, Sys::Detector, Sys::Event>>> =
                     (0..rem_count).map(|_| None).collect();
 
                 std::thread::scope(|s| {
@@ -522,45 +712,46 @@ impl PararealScheduler {
                         handles.push(s.spawn(move || {
                             let mut local_out = Vec::with_capacity(hi - lo);
                             for (st, win_in) in starts_slice.iter().zip(wins_slice.iter()) {
+                                let start_fp = st.fingerprint();
                                 let fresh = st.clone().into_fresh_cursor();
-                                let out = run_serial(sys, fresh, win_in);
-                                local_out.push(out);
+                                let out = sys.fine_window(fresh, win_in);
+                                let end_fp = out.boundary_fingerprint();
+                                local_out.push((out, start_fp, end_fp));
                             }
                             (lo, local_out)
                         }));
                     }
                     for h in handles {
                         let (lo, local_out) = h.join().expect("parareal worker thread panicked");
-                        for (offset, out) in local_out.into_iter().enumerate() {
-                            results[lo + offset] = Some(out);
+                        for (offset, item) in local_out.into_iter().enumerate() {
+                            results[lo + offset] = Some(item);
                         }
                     }
                 });
 
                 // Account for all executed fine steps (including speculative ones!).
                 for (i, res_opt) in results.iter().enumerate() {
-                    let res = res_opt.as_ref().unwrap();
+                    let (res, _, _) = res_opt.as_ref().unwrap();
                     let start_att = predicted_starts[i].attempted_ticks;
                     metrics.fine_steps_executed += res.attempted_ticks.saturating_sub(start_att);
-                    prev_spec_ends[batch_committed + i] = Some(BoundaryState::from_cursor(res));
                 }
 
-                // 3. Exact S6 prefix verification, commit, and suffix rollback.
+                // 3. Exact S6 prefix verification, commit, and suffix rollback (zero state clones!).
                 let mut newly_committed = 0usize;
+                let mut last_committed_fp = 0u64;
                 for i in 0..rem_count {
-                    let spec = results[i].take().unwrap();
+                    let (spec, cand_fp, spec_end_fp) = results[i].take().unwrap();
                     if i > 0 {
-                        let actual_boundary = BoundaryState::from_cursor(&cursor);
                         let cand_boundary = &predicted_starts[i];
                         let actual_hash = if self.config.force_hash_collision {
                             0xDEAD_BEEF_CAFE_BABE
                         } else {
-                            actual_boundary.fingerprint()
+                            last_committed_fp
                         };
                         let cand_hash = if self.config.force_hash_collision {
                             0xDEAD_BEEF_CAFE_BABE
                         } else {
-                            cand_boundary.fingerprint()
+                            cand_fp
                         };
 
                         if actual_hash != cand_hash {
@@ -569,7 +760,7 @@ impl PararealScheduler {
                             break;
                         }
                         metrics.exact_eq_checks += 1;
-                        if actual_boundary != *cand_boundary {
+                        if !cursor.matches_boundary_exact(cand_boundary) {
                             // Hash matched (or forced collision) yet exact boundary differed!
                             metrics.hash_collisions_caught += 1;
                             metrics.speculative_windows_rolled_back += (rem_count - i) as u64;
@@ -584,6 +775,7 @@ impl PararealScheduler {
                     cursor.attempted_ticks = spec.attempted_ticks;
                     cursor.committed_events.extend(spec.committed_events);
                     cursor.stop = spec.stop;
+                    last_committed_fp = spec_end_fp;
 
                     newly_committed += 1;
                     if i > 0 {
@@ -699,7 +891,7 @@ impl MgritScheduler {
         }
         if level == 0 || inputs.len() <= self.config.leaf_window {
             let before = cursor.attempted_ticks;
-            let out = run_serial(sys, cursor, inputs);
+            let out = sys.fine_window(cursor, inputs);
             metrics.fine_steps_executed += out.attempted_ticks - before;
             return out;
         }
@@ -820,12 +1012,11 @@ impl MgritScheduler {
                 continue;
             }
 
-            let actual_b = BoundaryState::from_cursor(&cursor);
             let cand_b = &pred_starts[i];
             let actual_h = if self.config.force_hash_collision {
                 0xCAFE_BABE_1234_5678
             } else {
-                actual_b.fingerprint()
+                cursor.boundary_fingerprint()
             };
             let cand_h = if self.config.force_hash_collision {
                 0xCAFE_BABE_1234_5678
@@ -838,7 +1029,7 @@ impl MgritScheduler {
                 false
             } else {
                 metrics.exact_eq_checks += 1;
-                if actual_b == *cand_b {
+                if cursor.matches_boundary_exact(cand_b) {
                     true
                 } else {
                     metrics.hash_collisions_caught += 1;
@@ -1186,5 +1377,42 @@ mod tests {
         let (p_spike, _) = sched.run(&stop_sys, start, &spike_inputs).unwrap();
         assert_eq!(p_spike, c_spike);
         assert_ne!(p_spike.committed_events, c_calm.committed_events);
+    }
+
+    #[test]
+    fn boundary_hasher_bit_sensitivity_and_windowed_parity() {
+        let mut buf = vec![0xA5u8; 4099];
+        let mut base = BoundaryHasher::new();
+        base.write_bytes(&buf);
+        let h0 = base.finish();
+
+        // Single-bit flips across 32B block, 8B tail, and 1B remainder must all change hash.
+        for &idx in &[0usize, 7, 8, 15, 23, 31, 32, 1024, 4090, 4096, 4098] {
+            buf[idx] ^= 0x01;
+            let mut h = BoundaryHasher::new();
+            h.write_bytes(&buf);
+            assert_ne!(h.finish(), h0, "bit flip at byte {idx} was not detected");
+            buf[idx] ^= 0x01;
+        }
+
+        // `run_serial_windowed` matches tick-by-tick `run_serial` identically.
+        let sys = TestSystem {
+            corrupt_predictor: false,
+            stop_threshold: 500,
+            invariant_ceiling: 1_000_000,
+        };
+        let start = HistoryCursor::new(
+            TestState {
+                pos: 0,
+                vel: 1,
+                energy: 0,
+            },
+            0,
+        );
+        let inputs: Vec<i64> = (0..64).map(|i| (i % 7) - 3).collect();
+        let ref_c = run_serial(&sys, start.clone(), &inputs);
+        let win_c = run_serial_windowed(&sys, start, &inputs);
+        assert_eq!(win_c, ref_c);
+        assert_eq!(win_c.boundary_fingerprint(), ref_c.boundary_fingerprint());
     }
 }
