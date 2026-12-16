@@ -1,0 +1,21 @@
+// Phase 40 P5/P6/P10: Volcanic eruption tagged-ejecta conservation and
+// gravitational settling / burial across the cubed-sphere atmosphere.
+module Geodynamics {
+  // P6 volcanic vent injection from conserved magma chamber into airborne plume.
+  // Returns 0 when erupt_on == 0 (sealed reservoir control).
+  step erupt_inject(magma_tag: i32, erupt_on: i32, step_no: i32) -> i32 {
+    if erupt_on == 1 && step_no < 20 && magma_tag > 0 {
+      clamp(magma_tag, 0, 50)
+    } else { 0 }
+  }
+
+  // Gravitational ash settling from airborne plume onto landed surface deposit.
+  step ash_settle(airborne_tag: i32) -> i32 {
+    if airborne_tag > 0 { clamp((airborne_tag + 3) >> 2, 1, airborne_tag) } else { 0 }
+  }
+
+  // Stratigraphic burial of older landed tephra into durable buried_tag layer.
+  step ash_bury(landed_tag: i32, rain: i32) -> i32 {
+    if landed_tag > 0 && rain > 0 { clamp(rain, 0, landed_tag) } else { 0 }
+  }
+}
