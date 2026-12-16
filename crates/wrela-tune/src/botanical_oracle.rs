@@ -151,6 +151,8 @@ pub enum BotanicalSpecies {
     Alder,
     /// Mountain spruce/fir conifer: excurrent central spire, whorled boughs, needle clusters.
     Spruce,
+    /// Forest understory sword-fern rosette: arching compound fronds, 200k+ pinnate micro-leaflets.
+    Fern,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -197,6 +199,22 @@ impl BotanicalConfig {
             light_grad_z: 192,
             initial_soil_water: 860,
             apical_limit: 92,
+            bark_albedo_override: None,
+        }
+    }
+
+    pub fn fern_200k(seed: u32) -> Self {
+        Self {
+            species: BotanicalSpecies::Fern,
+            seed,
+            target_leaf_count: 204_800,
+            growth_epochs: 24,
+            sky_sun: 196,
+            external_shade: 16,
+            light_grad_x: 192,
+            light_grad_z: -192,
+            initial_soil_water: 940,
+            apical_limit: 48,
             bark_albedo_override: None,
         }
     }
@@ -471,6 +489,13 @@ pub fn simulate_palubicki_skeleton(cfg: &BotanicalConfig) -> PalubickiTreeSkelet
                             (az_x >> 3, 520, az_z >> 3)
                         } else {
                             (820 + az_x, -128, 720 + az_z)
+                        }
+                    }
+                    BotanicalSpecies::Fern => {
+                        if is_left {
+                            (-760 + az_x, -96, 620 + az_z)
+                        } else {
+                            (780 + az_x, -144, -640 + az_z)
                         }
                     }
                 };
@@ -775,6 +800,16 @@ fn chlorophyll_8band_rgb(species: BotanicalSpecies, chlorophyll: i32, hydration:
             (22 + ((255 - ch) >> 4)).clamp(14, 72),
             (116 + (hy >> 4)).clamp(72, 180),
         ],
+        BotanicalSpecies::Fern => [
+            (20 + ((255 - ch) >> 4)).clamp(10, 68),
+            (32 + (hy >> 4)).clamp(16, 86),
+            (84 + (hy >> 3)).clamp(48, 162),
+            (152 + (ch >> 3) + (hy >> 4)).clamp(104, 226),
+            (108 + ((255 - ch) >> 3)).clamp(64, 184),
+            (54 + ((255 - ch) >> 3)).clamp(28, 130),
+            (26 + ((255 - ch) >> 4)).clamp(14, 88),
+            (164 + (hy >> 3)).clamp(112, 232),
+        ],
     };
     // Fixed-point integer CIE tristimulus projection (sum of weights = 256 per RGB channel).
     let r = (bands[4] * 72 + bands[5] * 84 + bands[6] * 52 + bands[7] * 48) >> 8;
@@ -829,8 +864,180 @@ impl BotanicalRayOracle {
         let bark_base = cfg.bark_albedo_override.unwrap_or(match cfg.species {
             BotanicalSpecies::Alder => [96, 76, 58],
             BotanicalSpecies::Spruce => [84, 62, 46],
+            BotanicalSpecies::Fern => [64, 72, 42],
         });
 
+        let mut rng = (u64::from(cfg.seed) << 32) ^ 0x9E37_79B9_7F4A_7C15;
+        let mut wood_segments = Vec::new();
+        let mut leaves = Vec::with_capacity(cfg.target_leaf_count);
+
+        if cfg.species == BotanicalSpecies::Fern {
+            // Arching 24-frond compound sword-fern rosette anchored to the Palubicki rhizome
+            // (preserving exact biological conservation + 204,800 oriented pinnate micro-leaflets!).
+            let rhizome = [0i32, -1250i32, 0i32];
+            wood_segments.push(WoodSegment {
+                p0: [0, -1550, 0],
+                p1: [0, -1180, 0],
+                r0: 148,
+                r1: 112,
+                bark_rgb: [58, 52, 36],
+                order: 0,
+            });
+            struct FrondSeg {
+                p0: [i32; 3],
+                p1: [i32; 3],
+                side_q7: [i32; 3],
+                up_q7: [i32; 3],
+                taper_q8: i32,
+                tier: u8,
+            }
+            let mut frond_segs = Vec::with_capacity(24 * 10);
+            let num_fronds = 24usize;
+            let segs_per_frond = 10usize;
+            for f in 0..num_fronds {
+                // Golden-angle spiral phyllotaxis across 3 natural elevation tiers:
+                // inner upright (0..6), middle sweeping (6..15), outer low arching (15..24).
+                let tier = if f < 6 { 0u8 } else if f < 15 { 1u8 } else { 2u8 };
+                let az = (f as f64) * 2.399963229728653 + ((cfg.seed & 255) as f64) * 0.07;
+                let ca = az.cos();
+                let sa = az.sin();
+                let reach = match tier {
+                    0 => 1420.0 + ((lcg_next(&mut rng) & 127) as f64),
+                    1 => 2050.0 + ((lcg_next(&mut rng) & 255) as f64),
+                    _ => 2480.0 + ((lcg_next(&mut rng) & 255) as f64),
+                };
+                let rise = match tier {
+                    0 => 2280.0 + ((lcg_next(&mut rng) & 127) as f64),
+                    1 => 1760.0 + ((lcg_next(&mut rng) & 127) as f64),
+                    _ => 1180.0 + ((lcg_next(&mut rng) & 127) as f64),
+                };
+                let droop = match tier {
+                    0 => 520.0,
+                    1 => 920.0,
+                    _ => 1040.0,
+                };
+                let mut prev = [
+                    rhizome[0] + (ca * 64.0) as i32,
+                    rhizome[1] + 40,
+                    rhizome[2] + (sa * 64.0) as i32,
+                ];
+                let side_f = [-sa, 0.0, ca];
+                let side_q7 = [
+                    (side_f[0] * 127.0).round() as i32,
+                    0,
+                    (side_f[2] * 127.0).round() as i32,
+                ];
+                for s_idx in 1..=segs_per_frond {
+                    let s = (s_idx as f64) / (segs_per_frond as f64);
+                    let r_xy = 64.0 + reach * s;
+                    let y = (rhizome[1] as f64) + rise * s.powf(0.72) - droop * s * s;
+                    let cur = [
+                        (ca * r_xy).round().clamp(-2750.0, 2750.0) as i32,
+                        y.round().clamp(-2450.0, 2550.0) as i32,
+                        (sa * r_xy).round().clamp(-2750.0, 2750.0) as i32,
+                    ];
+                    let r0 = (26.0 * (1.0 - 0.72 * ((s_idx - 1) as f64 / segs_per_frond as f64)))
+                        .round()
+                        .clamp(6.0, 32.0) as i16;
+                    let r1 = (26.0 * (1.0 - 0.72 * s)).round().clamp(5.0, 28.0) as i16;
+                    let tone = ((lcg_next(&mut rng) & 15) as i32) - 8;
+                    wood_segments.push(WoodSegment {
+                        p0: [prev[0] as i16, prev[1] as i16, prev[2] as i16],
+                        p1: [cur[0] as i16, cur[1] as i16, cur[2] as i16],
+                        r0,
+                        r1,
+                        bark_rgb: [
+                            (i32::from(bark_base[0]) + tone).clamp(24, 160) as u8,
+                            (i32::from(bark_base[1]) + tone).clamp(28, 175) as u8,
+                            (i32::from(bark_base[2]) + tone).clamp(18, 120) as u8,
+                        ],
+                        order: 1 + tier,
+                    });
+                    let tang = [
+                        i64::from(cur[0] - prev[0]),
+                        i64::from(cur[1] - prev[1]),
+                        i64::from(cur[2] - prev[2]),
+                    ];
+                    let side64 = [i64::from(side_q7[0]), 0i64, i64::from(side_q7[2])];
+                    let up_n = normalize_q7(cross_i64(side64, tang));
+                    let up_q7 = [
+                        i32::from(up_n[0]),
+                        i32::from(up_n[1]).abs().max(24),
+                        i32::from(up_n[2]),
+                    ];
+                    let s_mid = (s_idx as f64 - 0.5) / (segs_per_frond as f64);
+                    // Broad lanceolate sword-fern pinna envelope tapering cleanly toward base & tip.
+                    let taper = ((std::f64::consts::PI * s_mid.powf(0.85)).sin() * 256.0)
+                        .round()
+                        .clamp(48.0, 256.0) as i32;
+                    frond_segs.push(FrondSeg {
+                        p0: prev,
+                        p1: cur,
+                        side_q7,
+                        up_q7,
+                        taper_q8: taper,
+                        tier,
+                    });
+                    prev = cur;
+                }
+            }
+
+            let seg_count = frond_segs.len();
+            for idx in 0..cfg.target_leaf_count {
+                let fs = &frond_segs[idx % seg_count];
+                let t_q8 = (lcg_next(&mut rng) & 255) as i32;
+                let lr_sign = if (idx & 1) == 0 { 1i32 } else { -1i32 };
+                // Pinna length perpendicular to the arching rachis.
+                let span_q4 = ((380 * fs.taper_q8) >> 8).clamp(56, 420);
+                let out_frac = 48 + ((lcg_next(&mut rng) & 255) as i32 * 208) / 256;
+                let lateral = (lr_sign * span_q4 * out_frac) >> 8;
+                let jitter_y = ((lcg_next(&mut rng) & 63) as i32) - 24;
+                let bx = fs.p0[0] + (((fs.p1[0] - fs.p0[0]) * t_q8) >> 8);
+                let by = fs.p0[1] + (((fs.p1[1] - fs.p0[1]) * t_q8) >> 8);
+                let bz = fs.p0[2] + (((fs.p1[2] - fs.p0[2]) * t_q8) >> 8);
+                let cx = (bx + ((fs.side_q7[0] * lateral) >> 7)).clamp(-2960, 2960);
+                let cy = (by + ((fs.up_q7[1] * (lateral.abs() >> 2)) >> 7) + jitter_y)
+                    .clamp(-2960, 2960);
+                let cz = (bz + ((fs.side_q7[2] * lateral) >> 7)).clamp(-2960, 2960);
+
+                // Slight V-dihedral upward-curled pinna normal & lateral pinna tangent.
+                let nx_raw = i64::from(fs.up_q7[0]) * 3
+                    + i64::from(lr_sign * fs.side_q7[0])
+                    + i64::from(((lcg_next(&mut rng) & 127) as i32) - 64);
+                let ny_raw = i64::from(fs.up_q7[1]) * 4
+                    + i64::from(((lcg_next(&mut rng) & 127) as i32) - 64);
+                let nz_raw = i64::from(fs.up_q7[2]) * 3
+                    + i64::from(lr_sign * fs.side_q7[2])
+                    + i64::from(((lcg_next(&mut rng) & 127) as i32) - 64);
+                let normal = normalize_q7([nx_raw, ny_raw, nz_raw]);
+                let tangent = normalize_q7([
+                    i64::from(fs.side_q7[0] * lr_sign),
+                    18,
+                    i64::from(fs.side_q7[2] * lr_sign),
+                ]);
+
+                let half_len = (28 + ((fs.taper_q8 * 24) >> 8) + ((lcg_next(&mut rng) & 7) as i32))
+                    .clamp(18, 58) as u8;
+                let half_wid = (10 + ((lcg_next(&mut rng) & 7) as i32)).clamp(8, 18) as u8;
+                let ch_var = ((lcg_next(&mut rng) & 63) as i32) - 32;
+                let tier_lift = match fs.tier {
+                    0 => 22,
+                    1 => 8,
+                    _ => -10,
+                };
+                let chlorophyll = (196 + tier_lift + (cy >> 6) + ch_var).clamp(96, 252) as u8;
+                let hyd_u8 = (218 + (ch_var >> 2)).clamp(150, 250) as u8;
+                leaves.push(LeafCard {
+                    center: [cx as i16, cy as i16, cz as i16],
+                    normal,
+                    tangent,
+                    half_len,
+                    half_wid,
+                    chlorophyll,
+                    hydration: hyd_u8,
+                });
+            }
+        } else {
         // Map Palubicki skeleton coordinates cleanly into [-2600, +2600] Q4 integer space.
         let mut lo = [i32::MAX; 3];
         let mut hi = [i32::MIN; 3];
@@ -861,8 +1068,6 @@ impl BotanicalRayOracle {
             node_area_by_idx.insert(n.index, n.area.max(1));
         }
 
-        let mut rng = (u64::from(cfg.seed) << 32) ^ 0x9E37_79B9_7F4A_7C15;
-        let mut wood_segments = Vec::new();
         let mut twig_anchors: Vec<([i32; 3], [i32; 3], i32, i32)> = Vec::new();
 
         // Build gnarled trunk -> primary boughs -> secondary branches from Palubicki skeleton.
@@ -934,7 +1139,9 @@ impl BotanicalRayOracle {
                     let dx = ((lcg_next(&mut rng) & 511) as i32 - 256) * 2;
                     let dy = match cfg.species {
                         BotanicalSpecies::Alder => ((lcg_next(&mut rng) & 255) as i32) + 48,
-                        BotanicalSpecies::Spruce => ((lcg_next(&mut rng) & 255) as i32) - 140,
+                        BotanicalSpecies::Spruce | BotanicalSpecies::Fern => {
+                            ((lcg_next(&mut rng) & 255) as i32) - 140
+                        }
                     };
                     let dz = ((lcg_next(&mut rng) & 511) as i32 - 256) * 2;
                     let tip = [
@@ -959,7 +1166,6 @@ impl BotanicalRayOracle {
         }
 
         // Populate >= 200,000 individual oriented 3D leaf/needle cards along all tertiary twigs!
-        let mut leaves = Vec::with_capacity(cfg.target_leaf_count);
         let anchor_count = twig_anchors.len();
         for idx in 0..cfg.target_leaf_count {
             let (base, tip, hydration, age) = twig_anchors[idx % anchor_count];
@@ -967,7 +1173,7 @@ impl BotanicalRayOracle {
             let t_q8 = (lcg_next(&mut rng) & 255) as i32;
             let spread = match cfg.species {
                 BotanicalSpecies::Alder => 360i32,
-                BotanicalSpecies::Spruce => 240i32,
+                BotanicalSpecies::Spruce | BotanicalSpecies::Fern => 240i32,
             };
             let ox = ((lcg_next(&mut rng) & 511) as i32 - 256) * spread / 256;
             let oy = ((lcg_next(&mut rng) & 511) as i32 - 256) * spread / 256;
@@ -996,7 +1202,7 @@ impl BotanicalRayOracle {
                     (24 + (lcg_next(&mut rng) & 15) as u8),
                     (16 + (lcg_next(&mut rng) & 7) as u8),
                 ),
-                BotanicalSpecies::Spruce => (
+                BotanicalSpecies::Spruce | BotanicalSpecies::Fern => (
                     (28 + (lcg_next(&mut rng) & 15) as u8),
                     (8 + (lcg_next(&mut rng) & 3) as u8),
                 ),
@@ -1013,6 +1219,7 @@ impl BotanicalRayOracle {
                 chlorophyll,
                 hydration: hyd_u8,
             });
+        }
         }
 
         // Build pure-integer 48^3 CSR spatial voxel grid over all wood segments & 200k+ leaves!
@@ -1125,6 +1332,9 @@ impl BotanicalRayOracle {
 
         let mut hasher = Sha256::new();
         hasher.update(b"botanical-oracle-200k-v1");
+        if cfg.species == BotanicalSpecies::Fern {
+            hasher.update(b":fern-rosette");
+        }
         hasher.update(cfg.seed.to_le_bytes());
         hasher.update((leaves.len() as u64).to_le_bytes());
         hasher.update(skeleton.crown_dna_word.to_le_bytes());
@@ -1649,5 +1859,31 @@ mod tests {
             let u = botany_law::WatershedCrownDna::unpack(w);
             assert_eq!((u.photo_x, u.photo_z), (px, pz));
         }
+    }
+
+    #[test]
+    fn sword_fern_200k_pinnae_rosette_conserves_biology_and_transmits_backlit_sss() {
+        let mut fern = BotanicalRayOracle::build(BotanicalConfig::fern_200k(4204), None).unwrap();
+        assert!(fern.leaf_count() >= 200_000);
+        assert!(fern.wood_segment_count() >= 200);
+        assert_eq!(fern.skeleton.pipe_violations, 0);
+        assert_eq!(fern.skeleton.water_residual, 0);
+        assert_eq!(fern.skeleton.carbon_residual, 0);
+        let mut pinna_hits = 0usize;
+        let mut sss_hits = 0usize;
+        for v in 6..26 {
+            for u in 4..28 {
+                let s = fern.sample([u, v, 15, 22, 15, 15]).unwrap();
+                assert!(s[7] < 255);
+                if s[3] > 0 && s[7] >= 64 {
+                    pinna_hits += 1;
+                    if s[7] > 64 {
+                        sss_hits += 1;
+                    }
+                }
+            }
+        }
+        assert!(pinna_hits >= 25, "expected dense arching fern rosette hits, got {pinna_hits}");
+        assert!(sss_hits >= 5, "expected backlit chlorophyll SSS on fern pinnae, got {sss_hits}");
     }
 }

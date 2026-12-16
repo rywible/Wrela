@@ -791,6 +791,10 @@ pub struct MeraLevelDistill {
     pub certified_fast_path_psnr_db: f64,
     /// Raw `OpticalTT` RGB PSNR on strictly untouched `unseen_eval_samples` (zero DefectM / zero fallback).
     pub unseen_eval_raw_tt_psnr_db: f64,
+    /// Count of strictly untouched `unseen_eval_samples` hitting the object (`target[3] > 0`).
+    pub unseen_eval_hit_count: usize,
+    /// Raw `OpticalTT` RGB PSNR strictly over untouched HIT rays (`target[3] > 0`; zero miss rays, zero DefectM).
+    pub unseen_eval_hit_only_raw_tt_psnr_db: f64,
     /// Raw `OpticalTT` max channel error on strictly untouched `unseen_eval_samples`.
     pub unseen_eval_raw_tt_max_lsb: i32,
     /// Count of strictly untouched `unseen_eval_samples` passing `<= max_certified_lsb` via raw `OpticalTT` alone.
@@ -2460,6 +2464,7 @@ pub fn distill_mera_level<O: OfflineOracle>(
     let mut unseen_eval_raw_tt_max_lsb = 0i32;
     let mut unseen_eval_tt_only_pass_count = 0usize;
     let mut unseen_raw_pairs = Vec::with_capacity(unseen_eval_rays.len());
+    let mut unseen_hit_only_pairs = Vec::new();
     for &(key, target) in &unseen_eval_rays {
         let pred = eval_optical_tt_int(&fit, key)?;
         let max_err = (0..RANK)
@@ -2471,6 +2476,9 @@ pub fn distill_mera_level<O: OfflineOracle>(
             unseen_eval_tt_only_pass_count += 1;
         }
         unseen_raw_pairs.push((target, pred));
+        if target[3] > 0 {
+            unseen_hit_only_pairs.push((target, pred));
+        }
     }
 
     let core_bytes = fit.cores.len();
@@ -2514,6 +2522,8 @@ pub fn distill_mera_level<O: OfflineOracle>(
 
     let certified_fast_path_psnr_db = compute_rgb_psnr_db(&fast_path_pairs);
     let unseen_eval_raw_tt_psnr_db = compute_rgb_psnr_db(&unseen_raw_pairs);
+    let unseen_eval_hit_count = unseen_hit_only_pairs.len();
+    let unseen_eval_hit_only_raw_tt_psnr_db = compute_rgb_psnr_db(&unseen_hit_only_pairs);
     let unseen_eval_tt_only_rate = if unseen_eval_rays.is_empty() {
         0.0
     } else {
@@ -2540,6 +2550,8 @@ pub fn distill_mera_level<O: OfflineOracle>(
         certified_fast_path_max_lsb,
         certified_fast_path_psnr_db,
         unseen_eval_raw_tt_psnr_db,
+        unseen_eval_hit_count,
+        unseen_eval_hit_only_raw_tt_psnr_db,
         unseen_eval_raw_tt_max_lsb,
         unseen_eval_tt_only_pass_count,
         unseen_eval_tt_only_rate,
