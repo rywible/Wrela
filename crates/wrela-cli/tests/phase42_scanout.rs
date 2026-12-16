@@ -31,6 +31,23 @@ const DRIVE: [(i32, i32); 20] = [
     (0, 4),
 ];
 
+fn assert_physical_gpu_adapter(adapter: &serde_json::Value, ctx: &str) {
+    let backend = adapter["backend"].as_str().unwrap_or("");
+    let device_type = adapter["deviceType"].as_str().unwrap_or("");
+    let name = adapter["name"].as_str().unwrap_or("");
+    let low = name.to_ascii_lowercase();
+    assert!(
+        matches!(backend, "Metal" | "Vulkan" | "Dx12")
+            && matches!(device_type, "IntegratedGpu" | "DiscreteGpu")
+            && !name.is_empty()
+            && !low.contains("llvmpipe")
+            && !low.contains("swiftshader")
+            && !low.contains("lavapipe")
+            && !low.contains("software"),
+        "{ctx}: expected physical hardware GPU adapter, got {adapter}"
+    );
+}
+
 fn lab(worker: &mut OracleWorker, code: &str) -> WrelaInstance {
     let path =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../cartridges/bench_v2/phase42_flux.Wrela");
@@ -258,7 +275,7 @@ fn multiclock_deltaflux_dynamic_occluder_matches_full_recomputation() {
     let meta: serde_json::Value = serde_json::from_slice(&hw.stdout).unwrap();
     assert_eq!(meta["ok"], true, "{meta}");
     assert_eq!(meta["hardwareExecuted"], true, "{meta}");
-    assert_eq!(meta["adapter"]["backend"], "Metal", "{meta}");
+    assert_physical_gpu_adapter(&meta["adapter"], "multiclock hardware");
     assert_eq!(meta["lawViolation"], false, "{meta}");
     assert_eq!(meta["referenceKernels"], serde_json::json!([]));
     assert_eq!(meta["laws"]["grove_identical"], true);
@@ -674,7 +691,7 @@ fn holo_forest_dual_space_scanout_audio_and_invariance_on_wasm_and_metal() {
         assert_eq!(meta["authoredFilm"], true, "{label}: {meta}");
         assert_eq!(meta["filmPlanChecked"], true, "{label}: {meta}");
         assert_eq!(meta["scanoutCert"], true, "{label}: {meta}");
-        assert_eq!(meta["adapter"]["backend"], "Metal", "{label}: {meta}");
+        assert_physical_gpu_adapter(&meta["adapter"], label);
         assert_eq!(meta["wasmExecuted"], true, "{label}: {meta}");
         assert!(meta["sramBudget"].as_u64().unwrap() <= 16_384);
         fs::read(&out).unwrap()

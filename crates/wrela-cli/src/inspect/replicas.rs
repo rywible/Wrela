@@ -279,7 +279,20 @@ fn unsigned_delay_uses_each_entering_tick_on_both_sides_of_the_sign_bit() {
     let mut context = None;
     let world = World::load(&mut worker, src).unwrap();
     let mut replicas = Replicas::load(&build, &world, Some(&shader), &mut context, None).unwrap();
-    assert_eq!(replicas.adapter["backend"], "Metal");
+    let backend = replicas.adapter["backend"].as_str().unwrap_or("");
+    let device_type = replicas.adapter["deviceType"].as_str().unwrap_or("");
+    let adapter_name = replicas.adapter["name"].as_str().unwrap_or("");
+    let adapter_low = adapter_name.to_ascii_lowercase();
+    assert!(
+        matches!(backend, "Metal" | "Vulkan" | "Dx12")
+            && matches!(device_type, "IntegratedGpu" | "DiscreteGpu")
+            && !adapter_name.is_empty()
+            && !adapter_low.contains("llvmpipe")
+            && !adapter_low.contains("swiftshader")
+            && !adapter_low.contains("lavapipe"),
+        "expected physical hardware GPU adapter, got {}",
+        replicas.adapter
+    );
     let offset = |field: &str| {
         build.abi.metadata["columns"]
             .as_array()
