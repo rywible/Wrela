@@ -1122,6 +1122,57 @@ fn apply_eprop_backbone_broadcast<'d>(
             8192,
         );
     }
+
+    // 4. Reverse-mode E-Prop gradient into the Compositional Sequence Language Encoder
+    // (`tok_embed`, `pos_embed`, `w_enc_in`) when physical acoustic / Loop-A prefix tokens
+    // were present on this tick (zero work when `acoustic_tokens` is empty!).
+    if !tick_trace.acoustic_tokens.is_empty() {
+        let v = backbone.cfg.vocab_size;
+        let mut d_h = d_fused_raw;
+        let mut d_cand = vec![0i32; d];
+        let mut d_x_tok = vec![0i32; d];
+        let mut x_tok = vec![0i32; d];
+        for (pos, &tok) in tick_trace
+            .acoustic_tokens
+            .iter()
+            .take(MAX_POS_LEN)
+            .enumerate()
+            .rev()
+        {
+            for i in 0..d {
+                let a = clamp_i32(backbone.a_enc_q15[i], 0, S4_DECAY_MAX_Q15);
+                d_cand[i] = ((d_h[i] as i64 * (Q15_ONE - a) as i64) >> 15) as i32;
+                d_h[i] = ((d_h[i] as i64 * a as i64) >> 15) as i32;
+            }
+            d_x_tok.fill(0);
+            dense_matvec_t_add_q12(&backbone.w_enc_in, d, d, &d_cand, &mut d_x_tok);
+            let tid = (tok as usize) % v;
+            let t_off = tid * d;
+            let p_off = pos * d;
+            for i in 0..d {
+                x_tok[i] = (backbone.tok_embed[t_off + i] as i32)
+                    + (backbone.pos_embed[p_off + i] as i32);
+                let dt = ((lr_q12 as i64 * d_x_tok[i] as i64) >> 12).clamp(-64, 64) as i32;
+                backbone.tok_embed[t_off + i] =
+                    clamp_i16(clamp_i32(backbone.tok_embed[t_off + i] as i32 - dt, -8192, 8192));
+                let dp = (dt >> 2).clamp(-16, 16);
+                backbone.pos_embed[p_off + i] =
+                    clamp_i16(clamp_i32(backbone.pos_embed[p_off + i] as i32 - dp, -4096, 4096));
+            }
+            updates += eprop_sgd_outer_i16(
+                &mut backbone.w_enc_in,
+                d,
+                d,
+                &d_cand,
+                &x_tok,
+                lr_q12 / 2,
+                8192,
+            );
+            dense_matvec_t_add_q12(&backbone.w_enc_rec, d, d, &d_cand, &mut d_h);
+            macs += (2 * d * d) as u64;
+            updates += (2 * d) as u64;
+        }
+    }
     (updates, macs)
 }
 
@@ -1854,6 +1905,37 @@ pub fn run_sleep_bptt_epoch_with_dispatcher<'d>(
                     rms_norm_backward_q12(&tr.rel_k_norm, tr.rel_k_inv_rms, &d_k_norm, &mut d_k);
                     accum_outer(&mut g_rel_q, d, SENSORY_FLAT_DIM, &d_q, &tr.flat_sensory);
                     accum_outer(&mut g_rel_k, d, SENSORY_FLAT_DIM, &d_k, &tr.prev_sensory);
+                }
+                if !tr.acoustic_tokens.is_empty() {
+                    let mut d_h = d_fused_raw;
+                    let mut d_cand = vec![0i32; d];
+                    let mut d_x_tok = vec![0i32; d];
+                    for (pos, &tok) in tr
+                        .acoustic_tokens
+                        .iter()
+                        .take(MAX_POS_LEN)
+                        .enumerate()
+                        .rev()
+                    {
+                        for i in 0..d {
+                            let a = clamp_i32(backbone.a_enc_q15[i], 0, S4_DECAY_MAX_Q15);
+                            d_cand[i] = ((d_h[i] as i64 * (Q15_ONE - a) as i64) >> 15) as i32;
+                            d_h[i] = ((d_h[i] as i64 * a as i64) >> 15) as i32;
+                        }
+                        d_x_tok.fill(0);
+                        dense_matvec_t_add_q12(&backbone.w_enc_in, d, d, &d_cand, &mut d_x_tok);
+                        let tid = (tok as usize) % v;
+                        let t_off = tid * d;
+                        let p_off = pos * d;
+                        for i in 0..d {
+                            g_tok_embed[t_off + i] =
+                                g_tok_embed[t_off + i].saturating_add(d_x_tok[i]);
+                            g_pos_embed[p_off + i] =
+                                g_pos_embed[p_off + i].saturating_add(d_x_tok[i] >> 2);
+                        }
+                        dense_matvec_t_add_q12(&backbone.w_enc_rec, d, d, &d_cand, &mut d_h);
+                        total_macs += (2 * d * d) as u64;
+                    }
                 }
             }
         }
