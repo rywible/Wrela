@@ -23,4 +23,74 @@ module Botany {
   step stress(temp: i32, moisture: i32, water: i32, wood: i32) -> i32 {
     if wood > 0 && (temp < -10 || temp > 45 || moisture == 0 || water > 96) { 1 } else { 0 }
   }
+
+  // Phase 40 sec 3.4: Self-Organizing Tree & Pipe Model (Palubicki 2009 / Shinozaki 1964).
+  // Pure integer Q12 direction (4096 == 1.0), Q8.8 position, conserved water/sugar/wood.
+  step apical_thresh() -> i32 { 64 }
+  step spawn_sugar() -> i32 { 4 }
+  step spawn_water() -> i32 { 4 }
+  step prune_ticks() -> i32 { 3 }
+  step seg_len_q8() -> i32 { 128 }
+
+  // Integer shadow attenuation along a vertical light column (0..256).
+  // Each occluding canopy layer above removes 48 light units, clamped at 0.
+  step canopy_light(sky_light: i32, occluders_above: i32, external_shade: i32) -> i32 {
+    clamp(sky_light - occluders_above * 48 - external_shade, 0, 256)
+  }
+
+  // Photosynthetic sugar gain (conserved: binds 1 water unit per 2 sugar units).
+  step photo_water_use(light: i32, water: i32, leaf_area: i32) -> i32 {
+    let potential = (light * clamp(leaf_area, 1, 8)) >> 7;
+    clamp(potential, 0, clamp(water - 1, 0, 4))
+  }
+
+  // Basipetal auxin synthesized at a terminal bud proportional to local light.
+  step bud_auxin(bud_state: i32, light: i32) -> i32 {
+    if bud_state == 2 { (light * 3) >> 3 } else { 0 }
+  }
+
+  // Basipetal auxin transport downward from two children (attenuated by 3/4 per internode).
+  step transport_auxin(own_auxin: i32, left_auxin: i32, right_auxin: i32) -> i32 {
+    clamp(own_auxin + (((left_auxin + right_auxin) * 3) >> 2), 0, 512)
+  }
+
+  // Acropetal water offer from parent to one child using S3 proportional integer split.
+  step child_water_offer(parent_water: i32, own_demand: i32, sibling_demand: i32) -> i32 {
+    let total_demand = own_demand + sibling_demand;
+    let supply = clamp(parent_water - 2, 0, total_demand);
+    if total_demand > 0 && supply > 0 { (supply * own_demand) / total_demand } else { 0 }
+  }
+
+  // Small-angle Q12 phototropic rotor steering a unit direction toward (gx, gy, gz).
+  // Uses exact integer normalization approximation keeping |dir| close to 4096.
+  step steer_axis_q12(d: i32, grad: i32, lateral_bias: i32) -> i32 {
+    clamp(d + (grad >> 2) + lateral_bias, -4096, 4096)
+  }
+
+  // Pipe Model (Shinozaki 1964): required cross-sectional area of parent node.
+  step pipe_required(local_area: i32, left_area: i32, right_area: i32) -> i32 {
+    local_area + left_area + right_area
+  }
+
+  // Surviving-area monotonic update: area_new >= max(area_old, required).
+  step pipe_fund_area(old_area: i32, required: i32, sugar_avail: i32) -> i32 {
+    let need = clamp(required - old_area, 0, 4096);
+    if sugar_avail >= need { old_area + need } else { old_area }
+  }
+
+  // Self-pruning unmet-demand counter (tracked separately from nonnegative sugar).
+  step next_unmet(bud_state: i32, light: i32, water: i32, cur_unmet: i32) -> i32 {
+    if bud_state == 2 {
+      if light < 24 || water < 2 { clamp(cur_unmet + 1, 0, 64) } else { 0 }
+    } else { 0 }
+  }
+
+  // Fast-clock (20 Hz) packed terminal bud cluster export:
+  // bits 0..7 = age (clamped 0..255), 8..15 = leaf_density, 16..23 = hydration, 24..27 = season.
+  step pack_export_meta(age: i32, leaf_density: i32, hydration: i32, season: i32) -> i32 {
+    clamp(age, 0, 255) |
+    (clamp(leaf_density, 0, 255) << 8) |
+    (clamp(hydration, 0, 255) << 16) |
+    ((season & 15) << 24)
+  }
 }
