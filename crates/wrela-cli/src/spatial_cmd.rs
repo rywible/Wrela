@@ -10,6 +10,7 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use wrela_cli::spatial_runtime::{
+    run_live_wrela_bitslice_breach_control, run_live_wrela_bitslice_column_scan,
     run_live_wrela_parareal, CompiledWrelaWorld, LiveWrelaArchipelago, LiveWrelaPararealSystem,
     LiveWrelaSpatialSession, SpatialRuntimeError, WrelaCoarsePredictor, WrelaTickInput,
 };
@@ -26,6 +27,7 @@ use wrela_flash::gutenberg_pack::{
     SEALED_EVAL_ZONE,
 };
 use wrela_flash::{NvmeSlabStore, FLASH_SLAB_MIN_BYTES};
+use wrela_host::bitslice_exec::{BitSliceError, TritPlane64};
 use wrela_host::fnv1a_64;
 use wrela_host::parareal_sched::PararealConfig;
 use wrela_host::spatial_os::SpatialOsError;
@@ -617,15 +619,47 @@ fn run_spatial_check(cfg: &SpatialCliArgs) -> Result<serde_json::Value, String> 
         return Err("gutenberg_pack LibraryPager read/RAM-cap/Zone-15 check failed".into());
     }
 
-    // 9. Seal real `wrela-flash::experiment_ledger::DurableAuditCheckpoint` + tamper check.
+    // 9. Live `wrela_host::bitslice_exec`: exact 64-lane `BitSlice64<32>` + `TritPlane64`
+    //    scan on real compiled `.Wrela` state column + 1-cell breach & corrupted-plane controls.
+    let (bs_col_name, _, bs_card) = compiled
+        .largest_state_i32_column()
+        .map_err(|e| format!("largest_state_i32_column: {e}"))?;
+    let bs_rep = run_live_wrela_bitslice_column_scan(
+        &compiled,
+        &ref_state,
+        &bs_col_name,
+        0,
+        1,
+        64,
+    )
+    .map_err(|e| format!("run_live_wrela_bitslice_column_scan: {e}"))?;
+    if !bs_rep.exact_zero_lsb_parity || !bs_rep.trit_plane_invariant_valid {
+        return Err("BitSlice64<32> scan diverged from scalar per-cell scan".into());
+    }
+    let breach_target = (bs_card / 2).min(bs_card.saturating_sub(1));
+    let (breach_detected, breach_cell) =
+        run_live_wrela_bitslice_breach_control(&compiled, &ref_state, &bs_col_name, breach_target)
+            .map_err(|e| format!("run_live_wrela_bitslice_breach_control: {e}"))?;
+    if !breach_detected || breach_cell != Some(breach_target) {
+        return Err("BitSlice64<32> 1-cell threshold-breach control failed".into());
+    }
+    let corrupt_trit_rejected = matches!(
+        TritPlane64::from_raw(0b11, 0b10),
+        Err(BitSliceError::CorruptedTritPlane { overlap_mask: 0b10 })
+    );
+    if !corrupt_trit_rejected {
+        return Err("TritPlane64 failed to reject corrupted overlapping bitplanes".into());
+    }
+
+    // 10. Seal real `wrela-flash::experiment_ledger::DurableAuditCheckpoint` + tamper check.
     let manifest = ExperimentManifest {
         manifest_id: format!("spatial-cli-{}-t{}-i{}-w{}", compiled.world_name, cfg.ticks, cfg.islands, cfg.workers),
-        claim: "Real compiled .Wrela Spatial OS, Archipelago CoW, Parareal, ChunkPager, and GutenbergPack bit-exactness check".into(),
-        phase: "Phase44-M9".into(),
+        claim: "Real compiled .Wrela Spatial OS, Archipelago CoW, Parareal, BitSlice64, ChunkPager, and GutenbergPack bit-exactness check".into(),
+        phase: "Phase44-M10".into(),
         arm: "wrela_spatial_cli".into(),
-        prior_tag: "e2978b9".into(),
+        prior_tag: "251ddda".into(),
         source_commit_digest: compiled.world_fingerprint().max(1),
-        config_digest: ref_state_hash ^ cow_rep.host_report.compression_ratio_x100 ^ crust_digest ^ vol0_content_hash,
+        config_digest: ref_state_hash ^ cow_rep.host_report.compression_ratio_x100 ^ crust_digest ^ vol0_content_hash ^ bs_rep.mask_digest,
         world_family: compiled.world_name.clone(),
         lineage_ids: vec![1, cfg.islands as u64, cfg.workers as u64],
         intervention_tick: half as u64,
@@ -746,6 +780,20 @@ fn run_spatial_check(cfg: &SpatialCliArgs) -> Result<serde_json::Value, String> 
                 "catalog_roundtrip_verified": cat_roundtrip_ok,
                 "tamper_rejected": cat_tamper_rejected
             },
+            "bitslice_exec": {
+                "column": bs_rep.column_name,
+                "card": bs_rep.card,
+                "num_tiles": bs_rep.num_tiles,
+                "min": bs_rep.bs_min,
+                "max": bs_rep.bs_max,
+                "high_trigger_count": bs_rep.high_trigger_count,
+                "low_quiescent_count": bs_rep.low_quiescent_count,
+                "zero_lsb_exact": bs_rep.exact_zero_lsb_parity,
+                "breach_control_pinpointed": breach_detected,
+                "breach_cell": breach_target,
+                "corrupt_trit_rejected": corrupt_trit_rejected,
+                "mask_digest": format!("{:#018x}", bs_rep.mask_digest)
+            },
             "experiment_ledger": {
                 "manifest_commitment_hash": format!("{:#018x}", audit_ckpt.manifest_commitment),
                 "checkpoint_bytes": ledger_bytes.len(),
@@ -762,7 +810,11 @@ fn run_spatial_check(cfg: &SpatialCliArgs) -> Result<serde_json::Value, String> 
             "warm_speedup": (par_rep.speedup * 100.0).round() / 100.0,
             "warm_speedup_vs_raw_wasm": (par_rep.speedup_vs_raw_wasm * 100.0).round() / 100.0,
             "cold_speedup": (par_rep.cold_speedup * 100.0).round() / 100.0,
-            "cold_speedup_vs_raw_wasm": (par_rep.cold_speedup_vs_raw_wasm * 100.0).round() / 100.0
+            "cold_speedup_vs_raw_wasm": (par_rep.cold_speedup_vs_raw_wasm * 100.0).round() / 100.0,
+            "bitslice_transpose_ns": bs_rep.transpose_ns,
+            "bitslice_cold_single_speedup": (bs_rep.cold_single_speedup * 100.0).round() / 100.0,
+            "bitslice_amortized_64q_speedup": (bs_rep.amortized_multi_speedup * 100.0).round() / 100.0,
+            "bitslice_warm_64q_speedup": (bs_rep.warm_resident_multi_speedup * 100.0).round() / 100.0
         }
     }))
 }
