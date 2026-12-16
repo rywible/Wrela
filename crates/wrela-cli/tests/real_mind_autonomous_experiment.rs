@@ -840,8 +840,9 @@ fn step2_autonomous_experiment_evoi_voluntary_skip_and_anti_shortcut_controls() 
     assert!(pb_ea.explored_actions.is_empty(), "Control (b): EVOI must voluntarily skip cmd=8 when dye readout is occluded!");
     assert!(pb_evoi > pb_clock);
 
-    // Control (c): Distinct Mechanism Transfer WITHOUT Hand Mapping (`restr=0 vs restr=2`, feed=32, FIXED H=20)
-    //              PLUS Broken Analogy (frozen `cap=1 vs 2` planner dropped onto `restr=2` blocked `cap=1 vs 2`!)
+    // Control (c1a): Distinct Mechanism Relearning (retrained on restr=0 vs restr=2, feed=32, FIXED H=20)
+    //                — explicitly labeled RELEARNING (not frozen zero-shot transfer!)
+    //                PLUS Broken Analogy (c2): frozen `cap=1 vs 2` planner dropped onto `restr=2` blocked `cap=1 vs 2`!
     let ctrl_r0 = pack_valley_ctrl(false, 26, false, 0, 1, 0, false); // unblocked feed=32
     let ctrl_r2 = pack_valley_ctrl(false, 26, false, 0, 1, 2, false); // half-orifice blocked feed=32
     let (mech_eps, mech_truth) = build_anonymous_dev_pool(&valley, ctrl_r0, ctrl_r2, false);
@@ -861,7 +862,7 @@ fn step2_autonomous_experiment_evoi_voluntary_skip_and_anti_shortcut_controls() 
     let (pc_blind, _, _) = eval_pair(&valley, ctrl_r0, ctrl_r2, 20, &std_prices, &mech_planner, PlannerArm::BlindOptimal, false);
     let (pc_always899, _, _) = eval_pair(&valley, ctrl_r0, ctrl_r2, 20, &std_prices, &mech_planner, PlannerArm::AlwaysTest899, false);
     println!(
-        "  (c1a) Distinct Mechanism Transfer (restr=0 vs restr=2, FIXED H=20, purity={}/{}): EVOI={:+4} (exp={:?}, k={}/{}) vs Blind={:+4} vs Always899={:+4}",
+        "  (c1a) Distinct Mechanism Relearning (retrained restr=0 vs restr=2, FIXED H=20, purity={}/{}): EVOI={:+4} (exp={:?}, k={}/{}) vs Blind={:+4} vs Always899={:+4}",
         mech_purity, mech_conf, pc_evoi, fmt_cmds(&pc_ea.explored_actions), pc_ea.commit_count, pc_eb.commit_count, pc_blind, pc_always899
     );
     assert_eq!(mech_purity, mech_conf);
@@ -870,7 +871,7 @@ fn step2_autonomous_experiment_evoi_voluntary_skip_and_anti_shortcut_controls() 
     assert!(!fmt_cmds(&pc_ea.explored_actions).contains(&CMD_DYE_INJECT), "Control (c1a): must NEVER use useless cmd=8 on orifice blockage!");
     assert!(pc_evoi > pc_blind && pc_evoi > pc_always899);
 
-    // Control (c1b): Active-Pulse-Only Distinct Mechanism (`restr=0 vs restr=3, cap=2, feed=32, FIXED H=20`):
+    // Control (c1b): Active-Pulse-Only Distinct Mechanism Relearning (retrained on `restr=0 vs restr=3, cap=2, feed=32, FIXED H=20`):
     // Under `cmd=0` (rest), BOTH worlds have identical `obs_rpm_q8=256`, so ONLY active paid `cmd=9`
     // separates `768 vs 512`!
     let ctrl_r0c2 = pack_valley_ctrl(false, 26, false, 0, 2, 0, false);
@@ -892,7 +893,7 @@ fn step2_autonomous_experiment_evoi_voluntary_skip_and_anti_shortcut_controls() 
     let (p3_blind, _, _) = eval_pair(&valley, ctrl_r0c2, ctrl_r3c2, 20, &std_prices, &m3_planner, PlannerArm::BlindOptimal, false);
     let (p3_always899, _, _) = eval_pair(&valley, ctrl_r0c2, ctrl_r3c2, 20, &std_prices, &m3_planner, PlannerArm::AlwaysTest899, false);
     println!(
-        "  (c1b) Active-Pulse-Only Mechanism (restr=0 vs restr=3 cap=2, FIXED H=20, purity={}/{}): EVOI={:+4} (exp={:?}, k={}/{}) vs Blind={:+4} vs Always899={:+4}",
+        "  (c1b) Active-Pulse-Only Relearning (retrained restr=0 vs restr=3 cap=2, FIXED H=20, purity={}/{}): EVOI={:+4} (exp={:?}, k={}/{}) vs Blind={:+4} vs Always899={:+4}",
         m3_purity, m3_conf, p3_evoi, fmt_cmds(&p3_ea.explored_actions), p3_ea.commit_count, p3_eb.commit_count, p3_blind, p3_always899
     );
     assert_eq!(m3_purity, m3_conf);
@@ -979,4 +980,333 @@ fn step2_autonomous_experiment_evoi_voluntary_skip_and_anti_shortcut_controls() 
     assert_ne!(orig_plan_1.commit_count, orig_plan_2.commit_count);
     assert_eq!(erase_plan_1.commit_count, erase_plan_2.commit_count);
     assert_eq!(sham_dec, orig_dec, "Orthogonal sham_reg perturbation must cause ZERO change!");
+}
+
+/// M10 (`#412` item B — `bb2b60a0` Science Follow-Up):
+/// **Shifted-Window Genuine Invention on Compiled `ValleyFrontier.Wrela` + Paid Self-Collected Trial Loop**!
+///
+/// Proves that when ALL 12 episodes opening with `8->9->*` at `t=1..3` are REMOVED from the 108-episode
+/// anonymous pool (leaving 96 shuffled episodes where `8->9->*` NEVER occurs at `t=1..3`):
+/// 1. Shifted prefixes `0->8->9->9` and `9->8->9->9` produce `obs_race_dye = 3 vs 1` at `t=4` with
+///    ZERO leaks across ALL 29 `@sensorium` fields on `t=1..3`.
+/// 2. M8's `t=1..3` absolute prefix-only baseline FAILS (`0` discovered nodes, loses `H=20` lift -> `+51`).
+/// 3. M10's position-invariant relative action-window learner (`P(o_t | a_{t-k..t}, z)`) discovers the
+///    causal dye-flush law strictly from shifted `t=2..4` windows AND the generic Bellman/POMDP EVOI
+///    planner AUTONOMOUSLY INVENTS & DEPLOYS `[8, 9, 9]` at the NEVER-OBSERVED opening `t=1..3`
+///    position (`H=20 = +76` vs `+51`, while voluntarily skipping at `H=4 = +32` vs `+16`)!
+/// 4. Paid Self-Collected Trial Loop: starting from ZERO offline episodes, the agent pays its own
+///    real `ValleyFrontier.Wrela` mJ/horizon across 24 self-collected trajectories (with ZERO `8->9->*`
+///    openings at `t=1..3`, ZERO labels), learns the relative-window law from its own experience, and
+///    deploys `[8, 9, 9]` at `t=1..3` (`H=20 = +76`, `H=4 = +32`)!
+#[test]
+fn step3_shifted_window_genuine_invention_and_paid_self_collection() {
+    let valley = CompiledValley::compile();
+    let ctrl_c1 = pack_valley_ctrl(false, 26, false, 2, 1, 0, false); // cap=96, feed=8, phase=26
+    let ctrl_c2 = pack_valley_ctrl(false, 26, false, 2, 2, 0, false); // cap=240, feed=8, phase=26
+    let std_prices = VisiblePriceSpec::valley_default();
+
+    println!("\n================================================================================");
+    println!("=== M10 STEP 3: SHIFTED-WINDOW GENUINE INVENTION ON COMPILED ValleyFrontier  ===");
+    println!("================================================================================");
+
+    // 1. Verify shifted prefixes `0->8->9->9` and `9->8->9->9` on compiled ValleyFrontier.Wrela:
+    //    ZERO leaks across ALL 29 @sensorium fields on t=1..3, exact `obs_race_dye = 3 vs 1` at t=4!
+    for (label, seq) in [
+        ("0->8->9->9", [(CMD_REST, 0), (CMD_DYE_INJECT, 20), (CMD_GATE_PULSE, 0), (CMD_GATE_PULSE, 0)]),
+        ("9->8->9->9", [(CMD_GATE_PULSE, 0), (CMD_DYE_INJECT, 20), (CMD_GATE_PULSE, 0), (CMD_GATE_PULSE, 0)]),
+    ] {
+        let mut vm1 = valley.spawn_vm();
+        let mut vm2 = valley.spawn_vm();
+        let mut t4_diffs = Vec::new();
+        for (ti, &(cmd, arg)) in seq.iter().enumerate() {
+            step_valley_raw(&mut vm1, ctrl_c1, cmd, arg);
+            step_valley_raw(&mut vm2, ctrl_c2, cmd, arg);
+            let s1 = read_all_sensorium(&vm1);
+            let s2 = read_all_sensorium(&vm2);
+            let mut diffs = Vec::new();
+            for fi in 0..29 {
+                if s1[fi] != s2[fi] {
+                    diffs.push((ALL_SENSORIUM_FIELDS[fi], s1[fi], s2[fi]));
+                }
+            }
+            if ti < 3 {
+                assert!(
+                    diffs.is_empty(),
+                    "Shifted prefix {label} leaked at t={}: {:?}",
+                    ti + 1,
+                    diffs
+                );
+            } else {
+                t4_diffs = diffs;
+            }
+        }
+        assert_valley_conservation_laws(&vm1);
+        assert_valley_conservation_laws(&vm2);
+        println!("  Shifted Prefix [{label}]: t1..t3 leaks=0/29 | t4 diffs={:?}", t4_diffs);
+        assert_eq!(t4_diffs.len(), 1);
+        assert_eq!(t4_diffs[0], ("obs_race_dye", 3, 1));
+    }
+
+    // 2. Build the 108-episode anonymous pool, DROP ONLY the 12 episodes opening `8->9->*`
+    //    (action indices [1, 2, *]), leaving exactly 96 episodes, and deterministically shuffle!
+    let (full_eps, full_truth) = build_anonymous_dev_pool(&valley, ctrl_c1, ctrl_c2, false);
+    assert_eq!(full_eps.len(), 108);
+    let mut dropped_pairs: Vec<(ExpEpisode, bool)> = full_eps
+        .into_iter()
+        .zip(full_truth.into_iter())
+        .filter(|(ep, _)| !(ep.actions.len() >= 2 && ep.actions[0] == 1 && ep.actions[1] == 2))
+        .collect();
+    assert_eq!(
+        dropped_pairs.len(),
+        96,
+        "Dropping ONLY the 12 opening `8->9->*` episodes must leave exactly 96 episodes!"
+    );
+
+    // Deterministic Fisher-Yates shuffle (pure integer LCG, zero privileged ordering!)
+    let mut lcg: u64 = 0x51AF_7ED9_2026;
+    for i in (1..dropped_pairs.len()).rev() {
+        lcg = lcg.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let j = ((lcg >> 33) as usize) % (i + 1);
+        dropped_pairs.swap(i, j);
+    }
+    let dropped_eps: Vec<ExpEpisode> = dropped_pairs.iter().map(|(e, _)| e.clone()).collect();
+    let dropped_truth: Vec<bool> = dropped_pairs.iter().map(|(_, t)| *t).collect();
+    assert!(
+        dropped_eps.iter().all(|ep| !(ep.actions[0] == 1 && ep.actions[1] == 2)),
+        "96-episode pool must contain ZERO episodes opening with 8->9->* at t=1..3!"
+    );
+
+    // 3. Confirm M8's `t=1..3` absolute prefix-only baseline FAILS on the 96-episode dropped pool!
+    let prefix_only = GenericBellmanEvoiPlanner::learn_unsupervised(&dropped_eps);
+    let (pre_h20, pre_a, _) = eval_pair(
+        &valley,
+        ctrl_c1,
+        ctrl_c2,
+        20,
+        &std_prices,
+        &prefix_only,
+        PlannerArm::GenericBellmanEvoi,
+        false,
+    );
+    let (pre_h4, pre_4a, _) = eval_pair(
+        &valley,
+        ctrl_c1,
+        ctrl_c2,
+        4,
+        &std_prices,
+        &prefix_only,
+        PlannerArm::GenericBellmanEvoi,
+        false,
+    );
+    println!(
+        "  M8 Prefix-Only Baseline (96 shuffled eps, 0 opening 8->9->*): disc_nodes={} | H=20 net={:+4} (exp={:?}) | H=4 net={:+4} (exp={:?})",
+        prefix_only.report.discovered_channels.len(),
+        pre_h20,
+        fmt_cmds(&pre_a.explored_actions),
+        pre_h4,
+        fmt_cmds(&pre_4a.explored_actions)
+    );
+    assert_eq!(
+        prefix_only.report.discovered_channels.len(),
+        0,
+        "M8 prefix-only baseline must find 0 informative t=1..3 nodes when opening 8->9->* is dropped!"
+    );
+    assert_eq!(pre_h20, 51, "M8 prefix-only baseline must collapse to BlindOptimal (+51) at H=20!");
+    assert!(pre_a.explored_actions.is_empty());
+
+    // 4. M10 Position-Invariant Relative Action-Window Learner (`P(o_t | a_{t-k..t}, z)`) on the
+    //    EXACT SAME 96 shuffled anonymous episodes (ZERO opening `8->9->*`, ZERO labels!):
+    let rel_planner = GenericBellmanEvoiPlanner::learn_unsupervised_relative_window(&dropped_eps);
+    let mut conf_n = 0usize;
+    let mut match_d = 0usize;
+    for (&pz, &tr) in rel_planner.train_assignments.iter().zip(dropped_truth.iter()) {
+        if pz < 2 {
+            conf_n += 1;
+            if (pz == 1) == tr {
+                match_d += 1;
+            }
+        }
+    }
+    let rel_purity = match_d.max(conf_n - match_d);
+
+    let (rel_h20, rel_20a, rel_20b) = eval_pair(
+        &valley,
+        ctrl_c1,
+        ctrl_c2,
+        20,
+        &std_prices,
+        &rel_planner,
+        PlannerArm::GenericBellmanEvoi,
+        false,
+    );
+    let (rel_h4, rel_4a, _) = eval_pair(
+        &valley,
+        ctrl_c1,
+        ctrl_c2,
+        4,
+        &std_prices,
+        &rel_planner,
+        PlannerArm::GenericBellmanEvoi,
+        false,
+    );
+    let high_price = VisiblePriceSpec {
+        price_per_mj: 4,
+        base_cost_mj: [1, 2, 2],
+        extra_cost_g: [0, 24, 0],
+    };
+    let (rel_hp, rel_hpa, _) = eval_pair(
+        &valley,
+        ctrl_c1,
+        ctrl_c2,
+        20,
+        &high_price,
+        &rel_planner,
+        PlannerArm::GenericBellmanEvoi,
+        false,
+    );
+    let nogain_prices = VisiblePriceSpec {
+        price_per_mj: 9,
+        base_cost_mj: [1, 2, 2],
+        extra_cost_g: [0, 0, 0],
+    };
+    let (rel_ng, rel_nga, _) = eval_pair(
+        &valley,
+        ctrl_c1,
+        ctrl_c2,
+        20,
+        &nogain_prices,
+        &rel_planner,
+        PlannerArm::GenericBellmanEvoi,
+        false,
+    );
+
+    println!(
+        "  M10 Relative-Window Learner (SAME 96 shuffled eps, 0 opening 8->9->*): purity={}/{} | disc_nodes={:?} | H=20 net={:+4} (INVENTED exp={:?}, k={}/{}) | H=4 net={:+4} (exp={:?}) | HighPrice={:+4} (exp={:?}) | NoGain={:+4} (exp={:?})",
+        rel_purity,
+        conf_n,
+        rel_planner.report.discovered_channels,
+        rel_h20,
+        fmt_cmds(&rel_20a.explored_actions),
+        rel_20a.commit_count,
+        rel_20b.commit_count,
+        rel_h4,
+        fmt_cmds(&rel_4a.explored_actions),
+        rel_hp,
+        fmt_cmds(&rel_hpa.explored_actions),
+        rel_ng,
+        fmt_cmds(&rel_nga.explored_actions),
+    );
+    assert_eq!(rel_purity, conf_n, "Relative-window Soft-EM must maintain 100% purity!");
+    assert!(
+        !rel_planner.report.discovered_channels.is_empty(),
+        "Relative-window learner must discover `obs_race_dye` from shifted t=2..4 windows!"
+    );
+    for &(_node, _a, ch, mi_q12) in &rel_planner.report.discovered_channels {
+        assert_eq!(ch, 8, "Discovered channel must be unnamed ch=8 (obs_race_dye)!");
+        assert!(mi_q12 >= 2800, "Discovered shifted-window MI must be strongly informative (got {mi_q12})!");
+    }
+    let rel_cmds = fmt_cmds(&rel_20a.explored_actions);
+    assert_eq!(
+        rel_cmds,
+        vec![8, 9, 9],
+        "Relative-window planner must AUTONOMOUSLY INVENT & DEPLOY [8, 9, 9] at never-seen t=1..3 (got {:?})!",
+        rel_cmds
+    );
+    assert_eq!(rel_h20, 76, "Shifted-window invention must achieve exact +76 at H=20 (vs prefix-only +51)!");
+    assert!(rel_h20 > pre_h20, "Relative-window learner must strictly beat M8 prefix-only baseline!");
+    assert!(rel_4a.explored_actions.is_empty(), "Relative-window planner must still voluntarily skip at H=4!");
+    assert_eq!(rel_h4, 32);
+    assert!(rel_hpa.explored_actions.is_empty() && rel_hp == 51, "High-price fixed-H=20 control must skip!");
+    assert!(rel_nga.explored_actions.is_empty(), "No-gain fixed-H=20 control must skip!");
+
+    // 5. PAID SELF-COLLECTED TRIAL LOOP (ZERO offline dataset; agent pays its own real mJ/horizon
+    //    on compiled ValleyFrontier.Wrela across 24 self-collected T=20 trials with ZERO `8->9->*`
+    //    at t=1..3, learns via `learn_unsupervised_relative_window`, then deploys on fresh episodes!)
+    let mut self_eps = Vec::with_capacity(24);
+    let mut total_self_paid_mj: i64 = 0;
+    let mut total_self_net: i64 = 0;
+    let mut self_rng: u64 = 0x5E1F_C011_EC71;
+    // 12 deterministic non-89*-opening exploratory schedules (all length 20), each experienced
+    // anonymously once per environment context (24 paid self-collected trials, shuffled!).
+    let mut schedules: Vec<Vec<usize>> = Vec::with_capacity(12);
+    for s_idx in 0..12usize {
+        let mut seq = Vec::with_capacity(20);
+        // Generate opening 3 actions strictly avoiding `8->9->*` (`[1, 2, *]`) at t=1..3!
+        // Include shifted unconfounded exploratory prefixes (`9->8->9`, `9->9->8`, `0->8->9`)
+        // plus LCG-sampled non-89* prefixes, paired with sustained/short commitment tails!
+        let (a0, a1, a2) = match s_idx {
+            0 => (2usize, 1usize, 2usize), // 9->8->9->9 (shifted t=2..4)
+            1 => (2usize, 2usize, 1usize), // 9->9->8->9->9 (shifted t=3..5)
+            2 => (0usize, 1usize, 2usize), // 0->8->9->9 (shifted t=2..4)
+            3 => (0usize, 0usize, 1usize), // 0->0->8->9->9 (shifted t=3..5)
+            _ => loop {
+                self_rng = self_rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let x0 = ((self_rng >> 33) as usize) % 3;
+                self_rng = self_rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let x1 = ((self_rng >> 33) as usize) % 3;
+                self_rng = self_rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let x2 = ((self_rng >> 33) as usize) % 3;
+                if !(x0 == 1 && x1 == 2) {
+                    break (x0, x1, x2);
+                }
+            },
+        };
+        seq.push(a0);
+        seq.push(a1);
+        seq.push(a2);
+        // Balanced commitment probe tails: first 6 sustained (`2` x 17), last 6 short (`2` x 4 + `0` x 13)
+        if s_idx < 6 {
+            seq.extend(std::iter::repeat(2usize).take(17));
+        } else {
+            seq.extend(std::iter::repeat(2usize).take(4));
+            seq.extend(std::iter::repeat(0usize).take(13));
+        }
+        schedules.push(seq);
+    }
+    for seq in &schedules {
+        for &ctrl in &[ctrl_c1, ctrl_c2] {
+            let ep = record_anonymous_episode(&valley, ctrl, seq, false);
+            for (&a, ob) in ep.actions.iter().zip(ep.obs.iter()) {
+                total_self_paid_mj += ob.paid_mj as i64;
+                total_self_net += std_prices.step_net_payoff(ob.yield_g, a) as i64;
+            }
+            self_eps.push(ep);
+        }
+    }
+    // Shuffle the 24 paid self-collected episodes anonymously
+    for i in (1..self_eps.len()).rev() {
+        self_rng = self_rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let j = ((self_rng >> 33) as usize) % (i + 1);
+        self_eps.swap(i, j);
+    }
+    assert!(self_eps.iter().all(|ep| !(ep.actions[0] == 1 && ep.actions[1] == 2)));
+
+    let self_prefix = GenericBellmanEvoiPlanner::learn_unsupervised(&self_eps);
+    let self_rel = GenericBellmanEvoiPlanner::learn_unsupervised_relative_window(&self_eps);
+    let (sp_h20, _, _) = eval_pair(
+        &valley, ctrl_c1, ctrl_c2, 20, &std_prices, &self_prefix, PlannerArm::GenericBellmanEvoi, false,
+    );
+    let (sr_h20, sr_20a, sr_20b) = eval_pair(
+        &valley, ctrl_c1, ctrl_c2, 20, &std_prices, &self_rel, PlannerArm::GenericBellmanEvoi, false,
+    );
+    let (sr_h4, sr_4a, _) = eval_pair(
+        &valley, ctrl_c1, ctrl_c2, 4, &std_prices, &self_rel, PlannerArm::GenericBellmanEvoi, false,
+    );
+    println!(
+        "  Paid Self-Collected Loop (24 paid trials, total_paid={} mJ, train_net={:+}): PrefixOnly H=20={:+4} | RelWindow H=20={:+4} (INVENTED exp={:?}, k={}/{}) | H=4={:+4} (exp={:?})",
+        total_self_paid_mj,
+        total_self_net,
+        sp_h20,
+        sr_h20,
+        fmt_cmds(&sr_20a.explored_actions),
+        sr_20a.commit_count,
+        sr_20b.commit_count,
+        sr_h4,
+        fmt_cmds(&sr_4a.explored_actions),
+    );
+    assert!(total_self_paid_mj > 0);
+    assert_eq!(sp_h20, 51, "Self-collected prefix-only baseline must stay at +51!");
+    assert_eq!(fmt_cmds(&sr_20a.explored_actions), vec![8, 9, 9]);
+    assert_eq!(sr_h20, 76, "Paid self-collected relative-window learner must achieve +76 at H=20!");
+    assert!(sr_4a.explored_actions.is_empty() && sr_h4 == 32, "Paid self-collected learner must skip at H=4!");
 }
