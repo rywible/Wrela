@@ -456,6 +456,62 @@ fn run_village_self_check(
             return Err("energy conservation drift on courtyard /api/talk".into());
         }
 
+        // 3a. Non-Echo Query Zero-Mutation Falsification Control (`#441` / `#474`):
+        //     Sending a novel distractor query (`?glorp snarkle`) AND `ask_attr` MUST NOT echo
+        //     unheard distractor words and MUST leave heard_vocab_size & teaching_turns invariant!
+        let (st, v_pre_q) = http_json_request(addr, "GET", "/api/village", None)?;
+        if st != 200 {
+            return Err(format!("GET /api/village pre-query failed (status={st})"));
+        }
+        let v_before_q: VillageInfoDto = serde_json::from_str(&v_pre_q)
+            .map_err(|e| format!("parse /api/village pre-query: {e}"))?;
+        let (st, q_dist_body) = http_json_request(
+            addr,
+            "POST",
+            "/api/talk",
+            Some(r#"{"text":"?glorp snarkle","use_last_point":true}"#),
+        )?;
+        if st != 200 {
+            return Err(format!("POST /api/talk non-echo distractor failed (status={st})"));
+        }
+        let q_dist: TalkResponse = serde_json::from_str(&q_dist_body)
+            .map_err(|e| format!("parse non-echo distractor: {e}"))?;
+        let distractor_echoed = q_dist.resident_outcomes.iter().any(|o| {
+            let low = o.response_transcript.to_ascii_lowercase();
+            low.contains("glorp") || low.contains("snarkle")
+        });
+        if distractor_echoed {
+            return Err("non-echo query echoed unheard distractor token!".into());
+        }
+        let (st, _) = http_json_request(
+            addr,
+            "POST",
+            "/api/talk",
+            Some(r#"{"text":"ask_attr","use_last_point":true}"#),
+        )?;
+        if st != 200 {
+            return Err(format!("POST /api/talk ask_attr failed (status={st})"));
+        }
+        let (st, v_post_q) = http_json_request(addr, "GET", "/api/village", None)?;
+        if st != 200 {
+            return Err(format!("GET /api/village post-query failed (status={st})"));
+        }
+        let v_after_q: VillageInfoDto = serde_json::from_str(&v_post_q)
+            .map_err(|e| format!("parse /api/village post-query: {e}"))?;
+        let non_echo_zero_mutation = v_before_q
+            .checkpoints
+            .iter()
+            .zip(v_after_q.checkpoints.iter())
+            .all(|(a, b)| {
+                a.heard_vocab_size == b.heard_vocab_size && a.teaching_turns == b.teaching_turns
+            });
+        if !non_echo_zero_mutation {
+            return Err(
+                "non-echo conversational query mutated resident heard_vocab_size or teaching_turns!"
+                    .into(),
+            );
+        }
+
         // 3b. Live Physical 3D Chess in Courtyard (`GET /api/chess` & `POST /api/chess`):
         //     human move e2->e4, Hearth resident live-mind turn, Alcove out-of-reach negative control!
         let (st, ch0_body) = http_json_request(addr, "GET", "/api/chess", None)?;
@@ -826,6 +882,8 @@ fn run_village_self_check(
                 "library_e4_overlap": lib_cat.e4_receipt.intersecting_windows,
                 "library_rulebook_glyph": rb_read.resident_reads.get(2).map(|r| r.obs_library_glyph).unwrap_or(0),
                 "library_zone15_denied_403": st_z15_cat == 403 && st_z15_raw == 403,
+                "non_echo_zero_mutation": non_echo_zero_mutation,
+                "non_echo_distractor_echo": distractor_echoed,
             },
             "gpu_telemetry": if use_gpu { Some(gpu_snapshots) } else { None }
         }))
@@ -852,10 +910,12 @@ fn print_repl_help() {
     println!(
         "=== Wrela Village Dialogue REPL (3 Embodied AgentMindV2 Residents, Zero Templates) ===\n\
          Commands:\n\
-           <words>                    Speak 1..3 words aloud (uses last /point if active)\n\
-           /teach <0..26> <words>     Point at gallery artifact <id> and speak 1..3 words\n\
+           <words>                    Non-echo conversational query (ZERO weight/vocab mutation)\n\
+           /talk <1..3 words>         Non-echo conversational query using last /point if active\n\
+           /ask [0..26] <1..3 words>  Non-echo grounded Q&A (e.g. /ask 0 ask_attr | /ask ask_zone)\n\
+           /query <0..26> [words]     Silent or spoken non-echo pointing query (zero weight update)\n\
+           /teach <0..26> <words>     Explicit ostensive teaching (Online E-Prop weight update)\n\
            /point <0..26>             Point at gallery artifact <id> and inspect dual-LOS\n\
-           /query <0..26>             Silent pointing query (zero weight update)\n\
            /zone <name>               Walk to: courtyard | hearth | terrace | alcove | doorway\n\
            /move <x_dm> <z_dm>        Walk to exact decimetre coordinates (e.g. /move -90 10)\n\
            /chatter [rounds]          Let residents speak to each other across physical acoustics\n\
@@ -1115,12 +1175,20 @@ fn run_interactive_repl(addr: SocketAddr, auto_save_dir: Option<&Path>) {
             } else {
                 println!("usage: /point <0..26>");
             }
-        } else if let Some(rest) = line.strip_prefix("/query ").or_else(|| line.strip_prefix("/ask "))
-        {
-            if let Ok(oid) = rest.trim().parse::<u8>() {
+        } else if let Some(rest) = line.strip_prefix("/query ") {
+            let mut parts = rest.trim().splitn(2, char::is_whitespace);
+            let oid_s = parts.next().unwrap_or("");
+            let extra_words = parts.next().unwrap_or("").trim();
+            if let Ok(oid) = oid_s.parse::<u8>() {
                 if oid < 27 {
                     let target = gallery_object_center_mm(oid);
-                    let req = serde_json::json!({ "text": "", "point_target_mm": target }).to_string();
+                    let text_val = if extra_words.is_empty() {
+                        String::new()
+                    } else {
+                        format!("?{extra_words}")
+                    };
+                    let req = serde_json::json!({ "text": text_val, "point_target_mm": target })
+                        .to_string();
                     match http_json_request(addr, "POST", "/api/talk", Some(&req)) {
                         Ok((200, body)) => {
                             if let Ok(tr) = serde_json::from_str::<TalkResponse>(&body) {
@@ -1134,7 +1202,68 @@ fn run_interactive_repl(addr: SocketAddr, auto_save_dir: Option<&Path>) {
                     println!("artifact id must be in 0..26");
                 }
             } else {
-                println!("usage: /query <0..26>");
+                println!("usage: /query <0..26> [1..3 words]");
+            }
+        } else if let Some(rest) = line.strip_prefix("/ask ") {
+            let trimmed = rest.trim();
+            let mut parts = trimmed.splitn(2, char::is_whitespace);
+            let first = parts.next().unwrap_or("");
+            let second = parts.next().unwrap_or("").trim();
+            let req = if let Ok(oid) = first.parse::<u8>() {
+                if oid < 27 {
+                    let target = gallery_object_center_mm(oid);
+                    let text_val = if second.is_empty() {
+                        String::new()
+                    } else {
+                        format!("?{second}")
+                    };
+                    Some(
+                        serde_json::json!({ "text": text_val, "point_target_mm": target })
+                            .to_string(),
+                    )
+                } else {
+                    println!("artifact id must be in 0..26");
+                    None
+                }
+            } else if !trimmed.is_empty() {
+                Some(
+                    serde_json::json!({ "text": format!("?{trimmed}"), "use_last_point": true })
+                        .to_string(),
+                )
+            } else {
+                println!("usage: /ask [0..26] <1..3 words>");
+                None
+            };
+            if let Some(req_body) = req {
+                match http_json_request(addr, "POST", "/api/talk", Some(&req_body)) {
+                    Ok((200, body)) => {
+                        if let Ok(tr) = serde_json::from_str::<TalkResponse>(&body) {
+                            format_talk_response(&tr);
+                        }
+                    }
+                    Ok((st, body)) => println!("ask failed ({st}): {body}"),
+                    Err(e) => println!("ask error: {e}"),
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("/talk ") {
+            let words_s = rest.trim();
+            if words_s.is_empty() {
+                println!("usage: /talk <1..3 words>");
+            } else {
+                let req = serde_json::json!({
+                    "text": format!("?{words_s}"),
+                    "use_last_point": true
+                })
+                .to_string();
+                match http_json_request(addr, "POST", "/api/talk", Some(&req)) {
+                    Ok((200, body)) => {
+                        if let Ok(tr) = serde_json::from_str::<TalkResponse>(&body) {
+                            format_talk_response(&tr);
+                        }
+                    }
+                    Ok((st, body)) => println!("talk failed ({st}): {body}"),
+                    Err(e) => println!("talk error: {e}"),
+                }
             }
         } else if let Some(rest) = line.strip_prefix("/teach ") {
             let mut parts = rest.splitn(2, char::is_whitespace);
@@ -1528,7 +1657,13 @@ fn run_interactive_repl(addr: SocketAddr, auto_save_dir: Option<&Path>) {
         } else if line.starts_with('/') {
             println!("unknown command '{line}' (type /help)");
         } else {
-            let req = serde_json::json!({ "text": line, "use_last_point": true }).to_string();
+            // Bare conversational input defaults strictly to non-echo query gating (`#474`):
+            // NEVER echo-memorizes weights/vocab unless user explicitly calls `/teach`.
+            let req = serde_json::json!({
+                "text": format!("?{line}"),
+                "use_last_point": true
+            })
+            .to_string();
             match http_json_request(addr, "POST", "/api/talk", Some(&req)) {
                 Ok((200, body)) => {
                     if let Ok(tr) = serde_json::from_str::<TalkResponse>(&body) {

@@ -42,7 +42,7 @@ use wrela_host::real_mind::backbone::{
     clamp_i16, MindAccounting, MindConfig, GRID_CELLS, GRID_COLORS, MAX_UTT_LEN, SENSORY_GRID_DIM,
     SENSORY_POINT_DIM, SENSORY_PROPRIO_DIM, SENSORY_RAY_DIM,
 };
-use wrela_host::real_mind::{RealMindDialogueResident, SensoryPacket};
+use wrela_host::real_mind::{DialogueTurnMode, RealMindDialogueResident, SensoryPacket};
 use wrela_host::{CartridgeManifest, WrelaHost, WrelaInstance};
 use wrela_tune::oracle::{Operation, OracleWorker};
 use wrela_tune::world::World;
@@ -963,6 +963,22 @@ impl VillageMindResident {
 
     pub fn gpu_telemetry_handle(&self) -> Option<Arc<Mutex<GpuDialogueTelemetry>>> {
         self.gpu_telemetry.clone()
+    }
+
+    pub fn turn_mode(&self) -> DialogueTurnMode {
+        self.inner.turn_mode()
+    }
+
+    pub fn set_turn_mode(&mut self, mode: DialogueTurnMode) {
+        self.inner.set_turn_mode(mode);
+    }
+
+    /// Strict zero-weight-update, zero-vocab-mutation non-echo conversational query (`#441`).
+    pub fn observe_non_echo_query(
+        &mut self,
+        sensory_turn: &PhysicalSensoryTurn,
+    ) -> ResidentResponse {
+        self.inner.observe_non_echo_query(sensory_turn)
     }
 
     pub fn checkpoint_summary(&self, default_path: &Path) -> ResidentCheckpointSummaryDto {
@@ -2490,9 +2506,11 @@ impl WrelaVillageSessionBackend {
             let mut reply_transcript = String::new();
 
             if heard {
+                // Resident-to-resident chatter uses strict zero-mutation non-echo decoding so
+                // peer exchanges never echo-overwrite trained weights or vocab.
                 let resp = self.residents[listener_idx]
                     .resident
-                    .observe_and_respond(&turn);
+                    .observe_non_echo_query(&turn);
                 self.residents[listener_idx].last_heard_count =
                     turn.acoustic_arrival.received_tokens.len();
                 self.residents[listener_idx].last_saw_pointing = turn.perceived_pointing.is_some();
@@ -2937,13 +2955,31 @@ impl DialogueSessionBackend for WrelaVillageSessionBackend {
     }
 
     fn talk(&mut self, req: TalkRequest) -> Result<TalkResponse, ApiError> {
-        let words: Vec<String> = if let Some(toks) = req.tokens {
+        let mut explicit_query = false;
+        let raw_words: Vec<String> = if let Some(toks) = req.tokens {
             toks.into_iter().filter(|w| !w.trim().is_empty()).collect()
         } else if let Some(text) = req.text {
-            text.split_whitespace().map(|s| s.to_string()).collect()
+            let trimmed = text.trim();
+            if let Some(rest) = trimmed.strip_prefix('?') {
+                explicit_query = true;
+                rest.split_whitespace().map(|s| s.to_string()).collect()
+            } else {
+                trimmed.split_whitespace().map(|s| s.to_string()).collect()
+            }
         } else {
             Vec::new()
         };
+        let mut words: Vec<String> = Vec::with_capacity(raw_words.len());
+        for w in raw_words {
+            if let Some(stripped) = w.strip_prefix('?') {
+                explicit_query = true;
+                if !stripped.is_empty() {
+                    words.push(stripped.to_string());
+                }
+            } else {
+                words.push(w);
+            }
+        }
         if words.len() > 3 {
             return Err(ApiError::BadRequest(
                 "VillageDialogue supports up to 3 acoustic tokens per tick".to_string(),
@@ -2987,6 +3023,19 @@ impl DialogueSessionBackend for WrelaVillageSessionBackend {
         } else {
             (None, PointingHitDto::none())
         };
+
+        // Strict non-echo query gating (`#441` / `#474`):
+        // - Explicit `?` query prefix (`/talk`, `/ask`, `/query`, bare REPL text),
+        // - Silent pointing (`words.is_empty()`),
+        // - Unpointed conversational speech (`obj_id.is_none()`), or
+        // - Question tokens (`ask_*` or trailing `?`)
+        // ALL route strictly to `observe_non_echo_query` with ZERO weight/vocab/replay mutation!
+        // Only explicit pointed ostensive teaching (`/teach <id> <words>`) mutates weights.
+        let looks_like_question = words
+            .iter()
+            .any(|w| w.ends_with('?') || w.to_ascii_lowercase().starts_with("ask_"));
+        let is_non_echo_query =
+            explicit_query || words.is_empty() || obj_id.is_none() || looks_like_question;
 
         let mut tok_ids = [0i32; 3];
         let mut emitted_phonemes = Vec::with_capacity(words.len());
@@ -3049,7 +3098,11 @@ impl DialogueSessionBackend for WrelaVillageSessionBackend {
                     .collect(),
             };
 
-            let resp = self.residents[idx].resident.observe_and_respond(&turn);
+            let resp = if is_non_echo_query {
+                self.residents[idx].resident.observe_non_echo_query(&turn)
+            } else {
+                self.residents[idx].resident.observe_and_respond(&turn)
+            };
             self.residents[idx].last_heard_count = turn.acoustic_arrival.received_tokens.len();
             self.residents[idx].last_saw_pointing = turn.perceived_pointing.is_some();
 
@@ -3890,7 +3943,9 @@ impl DialogueSessionBackend for WrelaVillageSessionBackend {
                         .iter()
                         .map(|t| t.token.symbol.clone())
                         .collect();
-                    let resp = self.residents[idx].resident.observe_and_respond(&turn);
+                    // Library read-aloud uses non-echo decoding so browsing shelves never
+                    // echo-overwrites trained resident weights unless explicitly taught.
+                    let resp = self.residents[idx].resident.observe_non_echo_query(&turn);
                     self.residents[idx].last_heard_count = heard_syms.len();
                     if !resp.utterance_tokens.is_empty() {
                         let tr = resp
