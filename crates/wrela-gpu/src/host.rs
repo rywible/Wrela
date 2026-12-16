@@ -115,11 +115,22 @@ impl GpuContext {
             device_type: format!("{:?}", info_raw.device_type),
         };
 
+        // Request adapter-supported limits cleanly so multi-hundred-MB weight
+        // and gradient slabs work on Apple Metal and Vulkan instead of being
+        // capped at the 128 MiB `wgpu::Limits::default()` ceiling.
+        let mut required_limits = adapter.limits();
+        let max_binding_cap = required_limits
+            .max_buffer_size
+            .min(u32::MAX as u64) as u32;
+        required_limits.max_storage_buffer_binding_size = required_limits
+            .max_storage_buffer_binding_size
+            .min(max_binding_cap);
+
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("wrela-audit-wgsl-device"),
                 required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::default(),
+                required_limits,
                 memory_hints: wgpu::MemoryHints::Performance,
             },
             None,
@@ -131,6 +142,11 @@ impl GpuContext {
             queue: Arc::new(queue),
             info,
         })
+    }
+
+    /// Return the active device limits negotiated with the hardware adapter.
+    pub fn limits(&self) -> wgpu::Limits {
+        self.device.limits()
     }
 }
 
@@ -1100,6 +1116,80 @@ mod tests {
                     "expected majority of workgroups to take fast path"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn gpu_context_lifts_storage_buffer_limits_above_default() {
+        let Ok(ctx) = GpuContext::acquire() else {
+            eprintln!("[wrela-gpu] skipping live GPU limits test (no WebGPU adapter)");
+            return;
+        };
+        let lim = ctx.limits();
+        let default_lim = wgpu::Limits::default();
+        eprintln!(
+            "[wrela-gpu] limits on {} ({}): max_buffer_size={} MiB, max_storage_buffer_binding_size={} MiB (default={} MiB)",
+            ctx.info.name,
+            ctx.info.backend,
+            lim.max_buffer_size / (1024 * 1024),
+            lim.max_storage_buffer_binding_size / (1024 * 1024),
+            default_lim.max_storage_buffer_binding_size / (1024 * 1024),
+        );
+        assert!(
+            lim.max_storage_buffer_binding_size >= default_lim.max_storage_buffer_binding_size,
+            "lifted binding limit {} fell below default {}",
+            lim.max_storage_buffer_binding_size,
+            default_lim.max_storage_buffer_binding_size
+        );
+        assert!(
+            lim.max_buffer_size >= default_lim.max_buffer_size,
+            "lifted buffer limit {} fell below default {}",
+            lim.max_buffer_size,
+            default_lim.max_buffer_size
+        );
+        if matches!(ctx.info.device_type.as_str(), "IntegratedGpu" | "DiscreteGpu") {
+            assert!(
+                lim.max_storage_buffer_binding_size > default_lim.max_storage_buffer_binding_size,
+                "physical GPU {} should lift max_storage_buffer_binding_size above 128 MiB default (got {})",
+                ctx.info.name,
+                lim.max_storage_buffer_binding_size
+            );
+        }
+        // Live witness: allocate a 144 MiB storage buffer (> 128 MiB WebGPU default),
+        // write sentinel words at byte 0 and near the 144 MiB tail, and verify exact readback.
+        const SLAB_BYTES: u64 = 144 * 1024 * 1024;
+        if lim.max_storage_buffer_binding_size as u64 >= SLAB_BYTES
+            && lim.max_buffer_size >= SLAB_BYTES
+        {
+            let buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("wrela-144mib-limit-witness"),
+                size: SLAB_BYTES,
+                mapped_at_creation: false,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
+            });
+            let head_word: [u8; 4] = 0x5752_454Cu32.to_le_bytes();
+            let tail_word: [u8; 4] = 0xCAFE_BABEu32.to_le_bytes();
+            let tail_off = SLAB_BYTES - 4;
+            ctx.queue.write_buffer(&buf, 0, &head_word);
+            ctx.queue.write_buffer(&buf, tail_off, &tail_word);
+            let staging = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("wrela-144mib-staging"),
+                size: 8,
+                mapped_at_creation: false,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            });
+            let mut enc = ctx
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            enc.copy_buffer_to_buffer(&buf, 0, &staging, 0, 4);
+            enc.copy_buffer_to_buffer(&buf, tail_off, &staging, 4, 4);
+            ctx.queue.submit(Some(enc.finish()));
+            let got = map_and_read_buffer(&ctx.device, &staging, 8)
+                .expect("readback from 144 MiB storage buffer must succeed");
+            assert_eq!(&got[0..4], &head_word);
+            assert_eq!(&got[4..8], &tail_word);
         }
     }
 }
