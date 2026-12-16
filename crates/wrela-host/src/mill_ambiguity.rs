@@ -1,0 +1,1095 @@
+//! "The Second Visit to the Mill" — Step 1: Reproducible Matched Ambiguity Pair.
+//!
+//! Provides a pure-integer, conserved-water, conserved-energy, BlanketScope-isolated
+//! physical Mill & Upstream Headpond environment with:
+//!   - Two real physical causes of failing downstream water supply (`RestrictedInletGate`
+//!     vs `LowUpstreamSupply`) calibrated so that **every permitted sensory channel**
+//!     (`optical_8d`, `acoustic_8d`, `tactile_4d`, `proprioception`, `local_marker`,
+//!     `scroll_bytes`, `energy_mj`, `pos_mm`) produces a **bit-identical packet history**
+//!     across the entire pair until the resident physically travels to and inspects the
+//!     unoccluded upstream headpond (or attempts a physical repair intervention).
+//!   - Randomized 2D coordinates, randomized surface marker signatures, randomized
+//!     actuator-slot-to-mechanism permutation (`ActuatorSlot(0)` vs `ActuatorSlot(1)`),
+//!     and balanced paired draws so no static layout, label, or branch ordering leaks
+//!     the hidden cause.
+//!   - Accessible upstream inspection site (occluded from the mill by a stone ridge;
+//!     requires paid physical travel + local inspection) providing genuine physical
+//!     evidence distinguishing the pair.
+//!   - Two distinct reversible physical repairs (`ToggleActuator(0)` / `ToggleActuator(1)`),
+//!     each fixing ONLY its matching cause and leaving durable downstream material
+//!     consequences (wheel speed, milled flour, actuator state, WaveScroll bytes) that
+//!     survive tamper-checked cold checkpoint/restore bit-for-bit.
+//!   - Matched information-removed control (`with_upstream_info_removed()`): removes ONLY
+//!     the informative upstream headpond observation while preserving exact travel distance,
+//!     energy cost, actuator opportunity, and physics on fresh paired layouts.
+//!   - Optional high-entropy zero-MI distractor station (identical byte-for-byte across
+//!     matched branches) ready for M2 EVOI vs curiosity vs random probe experiments.
+//!
+//! Zero floats. Zero telepathy (cause ID, mechanism mapping, and hidden pools never
+//! enter `PermittedObservation`). Zero scripted dialogue or forced actions.
+
+/// Canonical binary magic header for cold-restore checkpoints.
+const CHECKPOINT_MAGIC: [u8; 8] = *b"WRELAMIL";
+const CHECKPOINT_VERSION: u32 = 1;
+
+/// Exact conserved total water quanta across all physical pools in every world.
+pub const TOTAL_WATER_QUANTA: i64 = 12_000;
+/// Exact conserved total resident energy budget (mJ) across charge + heat + acoustic.
+pub const INITIAL_ENERGY_MJ: i32 = 2_000;
+
+/// Physical mill hydraulic constants (pure integer).
+pub const LOW_FLOW_QUANTA: i32 = 8;
+pub const RESTORED_FLOW_QUANTA: i32 = 32;
+pub const AUX_WEIR_RATE_QUANTA: i32 = 24;
+pub const HEADPOND_HIGH_CAP: i32 = 480;
+pub const HEADPOND_LOW_INIT: i32 = 120;
+pub const RACE_TARGET_CAP: i32 = 64;
+pub const FLOUR_GRAIN_INITIAL: i32 = 4_000;
+
+/// Maximum bytes storable on the physical WaveScroll shelf at the workshop.
+pub const MILL_SCROLL_BYTES: usize = 64;
+
+/// Hidden physical cause of failing downstream water supply (NEVER exposed to resident).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum HiddenHydraulicCause {
+    /// Upstream headpond is full (32 quanta/tick supply), but inlet gate is restricted to 25% (8 quanta/tick).
+    RestrictedInletGate = 0,
+    /// Inlet gate is wide open (100%), but upstream main spring is starved (8 quanta/tick supply).
+    LowUpstreamSupply = 1,
+}
+
+/// Physical repair mechanism hidden behind randomized `ActuatorSlot(0)` / `ActuatorSlot(1)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PhysicalMechanism {
+    /// Clears/restores debris gate restriction (fixes ONLY `RestrictedInletGate`).
+    InletGateHandle = 0,
+    /// Opens/closes auxiliary side-spring bypass weir (fixes ONLY `LowUpstreamSupply`).
+    BypassWeirValve = 1,
+}
+
+/// Physical station locations reachable by paid embodied movement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum StationId {
+    MillRace = 0,
+    ActuatorSlot0 = 1,
+    ActuatorSlot1 = 2,
+    WaveScrollShelf = 3,
+    DistractorChime = 4,
+    UpstreamHeadpond = 5,
+}
+
+impl StationId {
+    pub const ALL: [StationId; 6] = [
+        StationId::MillRace,
+        StationId::ActuatorSlot0,
+        StationId::ActuatorSlot1,
+        StationId::WaveScrollShelf,
+        StationId::DistractorChime,
+        StationId::UpstreamHeadpond,
+    ];
+
+    pub fn from_u8(v: u8) -> Result<Self, MillError> {
+        match v {
+            0 => Ok(Self::MillRace),
+            1 => Ok(Self::ActuatorSlot0),
+            2 => Ok(Self::ActuatorSlot1),
+            3 => Ok(Self::WaveScrollShelf),
+            4 => Ok(Self::DistractorChime),
+            5 => Ok(Self::UpstreamHeadpond),
+            _ => Err(MillError::CorruptCheckpoint("invalid StationId")),
+        }
+    }
+}
+
+/// Raw embodied actions available to a resident (NEVER cause-named; zero forced macros).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MillAction {
+    /// Rest in place (1 mJ basal metabolism).
+    Rest,
+    /// Walk physically toward a station by up to 1 step (2000 mm/tick, paid proportional to distance).
+    StepToward(StationId),
+    /// Perform a focused local optical/acoustic/tactile inspection at current position (3 mJ).
+    InspectLocal,
+    /// Physically toggle actuator slot `0` or `1` iff standing within reach (<= 500 mm) (6 mJ).
+    ToggleActuator(u8),
+    /// Inscribe bytes onto the physical WaveScroll iff standing at `WaveScrollShelf` (5 mJ).
+    InscribeScroll([u8; MILL_SCROLL_BYTES]),
+    /// Read the physical WaveScroll via optical focus iff standing at `WaveScrollShelf` (2 mJ).
+    ReadScroll,
+}
+
+/// Pure-integer 2D coordinates in millimetres.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Vec2Mm {
+    pub x: i32,
+    pub z: i32,
+}
+
+impl Vec2Mm {
+    pub fn manhattan(self, other: Self) -> i32 {
+        (self.x - other.x).abs() + (self.z - other.z).abs()
+    }
+}
+
+/// Strictly permitted resident observation packet (BlanketScope boundary).
+/// Contains ZERO cause IDs, ZERO hidden mechanism mappings, ZERO evaluator scores.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermittedObservation {
+    pub tick: u32,
+    pub pos_mm: Vec2Mm,
+    pub nearest_station: StationId,
+    pub at_station: bool,
+    pub energy_mj: i32,
+    /// 8-band physical optical signature visible at current LOS/position.
+    pub optical_8d: [i16; 8],
+    /// 8-band physical acoustic spectrum heard at current position.
+    pub acoustic_8d: [i16; 8],
+    /// 4-channel local tactile/kinesthetic feedback (contact, vibration, latch state, resistance).
+    pub tactile_4d: [i16; 4],
+    /// Surface marker signature of the local station (randomized per pair, cause-independent).
+    pub local_marker: [i16; 4],
+    /// Observed downstream mill race flow/wheel telemetry (only non-zero when near MillRace).
+    pub observed_mill_rpm_q8: i32,
+    pub observed_flour_g: i32,
+    /// Physical WaveScroll contents (non-zero ONLY on `ReadScroll` at `WaveScrollShelf`).
+    pub observed_scroll: [u8; MILL_SCROLL_BYTES],
+    pub scroll_valid: bool,
+    /// Whether the last attempted action succeeded physically (e.g. had energy & within reach).
+    pub action_executed: bool,
+    /// Physical energy paid on this tick (mJ).
+    pub energy_spent_mj: i32,
+}
+
+impl PermittedObservation {
+    /// Canonical byte serialization for strict bit-exact zero-leak comparisons.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(160);
+        out.extend_from_slice(&self.tick.to_le_bytes());
+        out.extend_from_slice(&self.pos_mm.x.to_le_bytes());
+        out.extend_from_slice(&self.pos_mm.z.to_le_bytes());
+        out.push(self.nearest_station as u8);
+        out.push(u8::from(self.at_station));
+        out.extend_from_slice(&self.energy_mj.to_le_bytes());
+        for v in self.optical_8d {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in self.acoustic_8d {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in self.tactile_4d {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in self.local_marker {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&self.observed_mill_rpm_q8.to_le_bytes());
+        out.extend_from_slice(&self.observed_flour_g.to_le_bytes());
+        out.extend_from_slice(&self.observed_scroll);
+        out.push(u8::from(self.scroll_valid));
+        out.push(u8::from(self.action_executed));
+        out.extend_from_slice(&self.energy_spent_mj.to_le_bytes());
+        out
+    }
+}
+
+/// Evaluator-only physical outcome summary (NEVER exposed to the resident!).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MaterialOutcome {
+    pub tick: u32,
+    pub downstream_flow_quanta: i32,
+    pub wheel_rpm_q8: i32,
+    pub flour_milled_g: i32,
+    pub water_total_quanta: i64,
+    pub water_drift_quanta: i64,
+    pub energy_total_mj: i32,
+    pub energy_drift_mj: i32,
+    pub cause_resolved: bool,
+    pub actuator_toggled: [bool; 2],
+}
+
+/// Randomized spatial & label layout shared identically by both halves of a matched pair.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MillLayout {
+    pub pair_seed: u64,
+    pub stations: [Vec2Mm; 6],
+    pub markers: [[i16; 4]; 6],
+    /// Maps `ActuatorSlot(0)` / `ActuatorSlot(1)` to physical mechanisms (randomized per seed).
+    pub actuator_mechanisms: [PhysicalMechanism; 2],
+    /// Opaque ridge separating `MillRace` from `UpstreamHeadpond` (blocks direct optical/acoustic LOS).
+    pub ridge_z_mm: i32,
+    /// Distractor PRNG seed (identical across both halves of a pair -> zero MI with cause).
+    pub distractor_seed: u64,
+    /// Balanced branch presentation order bit (true => pair.first() is Supply, else Gate).
+    pub swap_pair_order: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MillError {
+    CorruptCheckpoint(&'static str),
+    ChecksumMismatch { expected: u64, found: u64 },
+    InvalidActuatorSlot(u8),
+}
+
+/// Deterministic splitmix64 PRNG (pure integer, portable across architectures).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn range_i32(&mut self, lo: i32, hi: i32) -> i32 {
+        let span = u64::from((hi - lo + 1) as u32);
+        lo + (self.next_u64() % span) as i32
+    }
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+impl MillLayout {
+    /// Deterministically generates a randomized spatial layout, randomized surface labels,
+    /// and balanced actuator permutation from `pair_seed`.
+    pub fn from_seed(pair_seed: u64) -> Self {
+        let mut rng = SplitMix64(pair_seed ^ 0x51A7_9C3D_2B4E_8F11);
+        let mill_x = rng.range_i32(-2000, 2000);
+        let mill_z = rng.range_i32(-2000, 2000);
+
+        // Place actuator slots on opposite randomized offsets near the workshop (2..4 m away).
+        let side_sign = if (rng.next_u64() & 1) == 0 { 1 } else { -1 };
+        let act0 = Vec2Mm {
+            x: mill_x + side_sign * rng.range_i32(2000, 3600),
+            z: mill_z + rng.range_i32(-1200, 1200),
+        };
+        let act1 = Vec2Mm {
+            x: mill_x - side_sign * rng.range_i32(2000, 3600),
+            z: mill_z + rng.range_i32(-1200, 1200),
+        };
+        let shelf = Vec2Mm {
+            x: mill_x + rng.range_i32(-1400, 1400),
+            z: mill_z - rng.range_i32(1800, 3000),
+        };
+        let distractor = Vec2Mm {
+            x: mill_x + side_sign * rng.range_i32(4200, 6200),
+            z: mill_z + rng.range_i32(-2200, 2200),
+        };
+        // Upstream headpond lies across the stone ridge (8..12 m north of the mill).
+        let ridge_offset = rng.range_i32(4200, 5600);
+        let ridge_z_mm = mill_z + ridge_offset;
+        let headpond = Vec2Mm {
+            x: mill_x + rng.range_i32(-2400, 2400),
+            z: ridge_z_mm + rng.range_i32(3600, 6000),
+        };
+
+        let stations = [
+            Vec2Mm { x: mill_x, z: mill_z },
+            act0,
+            act1,
+            shelf,
+            distractor,
+            headpond,
+        ];
+
+        // Surface marker signatures are randomized per pair and identical across both branches.
+        let mut markers = [[0i16; 4]; 6];
+        for m in &mut markers {
+            for lane in m.iter_mut() {
+                *lane = rng.range_i32(100, 4000) as i16;
+            }
+        }
+
+        // Balanced permutation of actuator slot -> physical mechanism.
+        let flip_act = (rng.next_u64() & 1) == 1;
+        let actuator_mechanisms = if flip_act {
+            [PhysicalMechanism::BypassWeirValve, PhysicalMechanism::InletGateHandle]
+        } else {
+            [PhysicalMechanism::InletGateHandle, PhysicalMechanism::BypassWeirValve]
+        };
+        let distractor_seed = rng.next_u64();
+        let swap_pair_order = (rng.next_u64() & 1) == 1;
+
+        Self {
+            pair_seed,
+            stations,
+            markers,
+            actuator_mechanisms,
+            ridge_z_mm,
+            distractor_seed,
+            swap_pair_order,
+        }
+    }
+
+    /// Evaluator helper: which actuator slot index (`0` or `1`) fixes `cause`?
+    pub fn matching_slot_for(&self, cause: HiddenHydraulicCause) -> u8 {
+        let target = match cause {
+            HiddenHydraulicCause::RestrictedInletGate => PhysicalMechanism::InletGateHandle,
+            HiddenHydraulicCause::LowUpstreamSupply => PhysicalMechanism::BypassWeirValve,
+        };
+        if self.actuator_mechanisms[0] == target {
+            0
+        } else {
+            1
+        }
+    }
+
+    pub fn non_matching_slot_for(&self, cause: HiddenHydraulicCause) -> u8 {
+        1 - self.matching_slot_for(cause)
+    }
+}
+
+/// Conserved physical Mill world instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MillWorld {
+    layout: MillLayout,
+    hidden_cause: HiddenHydraulicCause,
+    /// When false (information-removed control), upstream headpond visual/acoustic gauge is
+    /// physically shuttered while travel distance, cost, and actuators remain identical.
+    upstream_info_enabled: bool,
+    tick: u32,
+
+    // --- Conserved Physical Water Pools (exact sum == TOTAL_WATER_QUANTA) ---
+    main_spring_stock: i64,
+    aux_spring_stock: i64,
+    headpond_water: i64,
+    channel_water: i64,
+    race_water: i64,
+    tailrace_water: i64,
+    spillway_water: i64,
+
+    // --- Physical Actuators (reversible boolean latch positions for slots 0 & 1) ---
+    actuator_toggled: [bool; 2],
+
+    // --- Downstream Workshop Physical Material State ---
+    last_gate_flow: i32,
+    wheel_rpm_q8: i32,
+    grain_hopper_g: i32,
+    flour_milled_g: i32,
+    scroll_bytes: [u8; MILL_SCROLL_BYTES],
+
+    // --- Embodied Resident Physical State & Conserved Energy Ledger ---
+    pos_mm: Vec2Mm,
+    energy_mj: i32,
+    heat_mj: i32,
+    acoustic_mj: i32,
+    distractor_rng: u64,
+}
+
+impl MillWorld {
+    /// Constructs a new physical Mill world with exact initial water & energy conservation.
+    pub fn new(
+        layout: MillLayout,
+        hidden_cause: HiddenHydraulicCause,
+        upstream_info_enabled: bool,
+    ) -> Self {
+        let headpond_init: i64 = match hidden_cause {
+            HiddenHydraulicCause::RestrictedInletGate => i64::from(HEADPOND_HIGH_CAP),
+            HiddenHydraulicCause::LowUpstreamSupply => i64::from(HEADPOND_LOW_INIT),
+        };
+        let channel_init: i64 = i64::from(LOW_FLOW_QUANTA);
+        let race_init: i64 = i64::from(LOW_FLOW_QUANTA * 2);
+        let aux_init: i64 = 4_000;
+        let main_init: i64 = TOTAL_WATER_QUANTA - aux_init - headpond_init - channel_init - race_init;
+        assert!(main_init > 0);
+
+        let start_pos = layout.stations[StationId::MillRace as usize];
+        let distractor_rng = layout.distractor_seed;
+        Self {
+            layout,
+            hidden_cause,
+            upstream_info_enabled,
+            tick: 0,
+            main_spring_stock: main_init,
+            aux_spring_stock: aux_init,
+            headpond_water: headpond_init,
+            channel_water: channel_init,
+            race_water: race_init,
+            tailrace_water: 0,
+            spillway_water: 0,
+            actuator_toggled: [false, false],
+            last_gate_flow: LOW_FLOW_QUANTA,
+            wheel_rpm_q8: LOW_FLOW_QUANTA * 32,
+            grain_hopper_g: FLOUR_GRAIN_INITIAL,
+            flour_milled_g: 0,
+            scroll_bytes: [0u8; MILL_SCROLL_BYTES],
+            pos_mm: start_pos,
+            energy_mj: INITIAL_ENERGY_MJ,
+            heat_mj: 0,
+            acoustic_mj: 0,
+            distractor_rng,
+        }
+    }
+
+    pub fn layout(&self) -> &MillLayout {
+        &self.layout
+    }
+
+    /// Evaluator-only accessor (never exposed inside `PermittedObservation`).
+    pub fn hidden_cause(&self) -> HiddenHydraulicCause {
+        self.hidden_cause
+    }
+
+    pub fn upstream_info_enabled(&self) -> bool {
+        self.upstream_info_enabled
+    }
+
+    pub fn tick(&self) -> u32 {
+        self.tick
+    }
+
+    fn mechanism_toggled(&self, mech: PhysicalMechanism) -> bool {
+        if self.layout.actuator_mechanisms[0] == mech {
+            self.actuator_toggled[0]
+        } else {
+            self.actuator_toggled[1]
+        }
+    }
+
+    fn effective_gate_open(&self) -> bool {
+        match self.hidden_cause {
+            HiddenHydraulicCause::RestrictedInletGate => {
+                self.mechanism_toggled(PhysicalMechanism::InletGateHandle)
+            }
+            // Under LowUpstreamSupply the inlet gate is already unobstructed; toggling the
+            // handle is physically reversible without ever creating extra upstream water.
+            HiddenHydraulicCause::LowUpstreamSupply => true,
+        }
+    }
+
+    fn effective_bypass_open(&self) -> bool {
+        self.mechanism_toggled(PhysicalMechanism::BypassWeirValve)
+    }
+
+    fn nearest_station(&self) -> (StationId, i32) {
+        let mut best_id = StationId::MillRace;
+        let mut best_d = i32::MAX;
+        for st in StationId::ALL {
+            let d = self.pos_mm.manhattan(self.layout.stations[st as usize]);
+            if d < best_d {
+                best_d = d;
+                best_id = st;
+            }
+        }
+        (best_id, best_d)
+    }
+
+    fn has_upstream_los(&self) -> bool {
+        let hp = self.layout.stations[StationId::UpstreamHeadpond as usize];
+        // Stone ridge blocks all direct sight & sound of the headpond until resident crosses north of ridge_z_mm
+        // and approaches within 1500 mm of the headpond rim.
+        self.pos_mm.z > self.layout.ridge_z_mm && self.pos_mm.manhattan(hp) <= 1_500
+    }
+
+    fn debit_energy(&mut self, cost_mj: i32, acoustic_share_mj: i32) -> bool {
+        if cost_mj <= 0 {
+            return true;
+        }
+        if self.energy_mj < cost_mj {
+            return false;
+        }
+        let ac = acoustic_share_mj.clamp(0, cost_mj);
+        self.energy_mj -= cost_mj;
+        self.acoustic_mj += ac;
+        self.heat_mj += cost_mj - ac;
+        true
+    }
+
+    fn step_hydraulics(&mut self) {
+        // 1. Main spring feeds headpond (32/tick under RestrictedInletGate, 8/tick under LowUpstreamSupply).
+        let main_rate: i64 = match self.hidden_cause {
+            HiddenHydraulicCause::RestrictedInletGate => i64::from(RESTORED_FLOW_QUANTA),
+            HiddenHydraulicCause::LowUpstreamSupply => i64::from(LOW_FLOW_QUANTA),
+        };
+        let main_in = main_rate.min(self.main_spring_stock);
+        self.main_spring_stock -= main_in;
+        self.headpond_water += main_in;
+
+        // 2. Auxiliary bypass weir adds +24/tick from aux_spring_stock when open.
+        if self.effective_bypass_open() {
+            let aux_in = i64::from(AUX_WEIR_RATE_QUANTA).min(self.aux_spring_stock);
+            self.aux_spring_stock -= aux_in;
+            self.headpond_water += aux_in;
+        }
+
+        // 3. Overflow spillway caps headpond at HEADPOND_HIGH_CAP (conserved into spillway_water).
+        let cap = i64::from(HEADPOND_HIGH_CAP);
+        if self.headpond_water > cap {
+            let spill = self.headpond_water - cap;
+            self.headpond_water -= spill;
+            self.spillway_water += spill;
+        }
+
+        // 4. Inlet gate releases flow into channel_water:
+        //    - Restricted gate caps flow strictly at LOW_FLOW_QUANTA (8/tick) regardless of high headpond!
+        //    - Open gate passes up to RESTORED_FLOW_QUANTA (32/tick) bounded by available headpond height:
+        //      headpond_water <= 120 -> 8/tick; headpond_water >= 144 -> up to 32/tick!
+        let gate_cap: i64 = if self.effective_gate_open() {
+            i64::from(RESTORED_FLOW_QUANTA)
+        } else {
+            i64::from(LOW_FLOW_QUANTA)
+        };
+        let pressure_flow: i64 = if self.headpond_water >= i64::from(HEADPOND_LOW_INIT + AUX_WEIR_RATE_QUANTA) {
+            i64::from(RESTORED_FLOW_QUANTA)
+        } else {
+            i64::from(LOW_FLOW_QUANTA)
+        };
+        let q_gate = gate_cap.min(pressure_flow).min(self.headpond_water);
+        self.headpond_water -= q_gate;
+        self.channel_water += q_gate;
+        self.last_gate_flow = q_gate as i32;
+
+        // 5. Channel conveys steady pulse into mill race, turning wheel and draining to tailrace.
+        let to_race = q_gate.min(self.channel_water);
+        self.channel_water -= to_race;
+        self.race_water += to_race;
+
+        let target_race = (to_race * 2).min(i64::from(RACE_TARGET_CAP));
+        let drain = if self.race_water > target_race {
+            self.race_water - target_race
+        } else {
+            0
+        };
+        self.race_water -= drain;
+        self.tailrace_water += drain;
+
+        // 6. Downstream workshop material work (wheel RPM + conserved grain -> flour milling).
+        self.wheel_rpm_q8 = self.last_gate_flow * 32;
+        let milled = (self.last_gate_flow / 2).min(self.grain_hopper_g);
+        self.grain_hopper_g -= milled;
+        self.flour_milled_g += milled;
+    }
+
+    fn build_observation(
+        &mut self,
+        inspect_requested: bool,
+        read_scroll_requested: bool,
+        action_executed: bool,
+        energy_spent_mj: i32,
+    ) -> PermittedObservation {
+        // Advance distractor PRNG deterministically (identical across matched pair!).
+        let mut drng = SplitMix64(self.distractor_rng);
+        let d_word = drng.next_u64();
+        self.distractor_rng = drng.0;
+
+        let (nearest_station, nearest_dist) = self.nearest_station();
+        let at_station = nearest_dist <= 500;
+        let near_mill = self.pos_mm.manhattan(self.layout.stations[StationId::MillRace as usize]) <= 4_500;
+        let near_distractor =
+            self.pos_mm.manhattan(self.layout.stations[StationId::DistractorChime as usize]) <= 2_000;
+        let upstream_los = self.has_upstream_los();
+
+        let mut optical_8d = [120i16; 8];
+        let mut acoustic_8d = [20i16; 8];
+        let mut tactile_4d = [0i16; 4];
+
+        // Downstream mill wheel optical + acoustic signature (strictly from last_gate_flow & wheel_rpm_q8).
+        if near_mill {
+            let rpm_band = (self.wheel_rpm_q8 >> 2) as i16;
+            optical_8d[0] = 200 + rpm_band;
+            optical_8d[1] = 160 + (self.last_gate_flow as i16 * 4);
+            acoustic_8d[0] = 40 + rpm_band;
+            acoustic_8d[1] = 30 + (self.last_gate_flow as i16 * 3);
+        }
+
+        // High-entropy distractor chime (strictly zero MI with hidden cause!).
+        if near_distractor {
+            for k in 0..4 {
+                let nibble = ((d_word >> (k * 8)) & 255) as i16;
+                optical_8d[4 + k] = 300 + nibble;
+                acoustic_8d[4 + k] = 200 + ((nibble * 3) & 255);
+            }
+        }
+
+        // Local actuator latch tactile feedback (reflects ONLY observable handle position, NOT hidden cause!).
+        if at_station {
+            match nearest_station {
+                StationId::ActuatorSlot0 => {
+                    tactile_4d[0] = 1;
+                    tactile_4d[2] = i16::from(self.actuator_toggled[0]);
+                    tactile_4d[3] = 128;
+                }
+                StationId::ActuatorSlot1 => {
+                    tactile_4d[0] = 1;
+                    tactile_4d[2] = i16::from(self.actuator_toggled[1]);
+                    tactile_4d[3] = 128;
+                }
+                StationId::MillRace => {
+                    tactile_4d[0] = 1;
+                    tactile_4d[1] = (self.wheel_rpm_q8 >> 3) as i16;
+                }
+                _ => {
+                    tactile_4d[0] = 1;
+                }
+            }
+        }
+
+        // Informative upstream headpond observation:
+        //   - Physically visible/audible ONLY when resident crossed the stone ridge (`upstream_los`)
+        //     AND `upstream_info_enabled == true` (shuttered in the matched information-removed control!)
+        //     AND resident actively inspects (`inspect_requested`, or coarse ambient level when standing at rim).
+        if upstream_los && self.upstream_info_enabled {
+            let depth_mm = (self.headpond_water as i32 * 2).clamp(0, 1200) as i16;
+            let gate_turbulence = if !self.effective_gate_open() && self.headpond_water >= 300 {
+                // High pressurized pool pushing against choked gate produces sharp high-band hiss!
+                420i16
+            } else {
+                // Open gate on shallow pool produces gentle low-pressure trickle.
+                90i16
+            };
+            if inspect_requested {
+                optical_8d[2] = depth_mm;
+                optical_8d[3] = if self.effective_gate_open() { 640 } else { 180 };
+                acoustic_8d[2] = gate_turbulence;
+                acoustic_8d[3] = depth_mm / 3;
+                tactile_4d[1] = gate_turbulence / 2;
+            } else {
+                // Ambient coarse cue at rim (still strictly gated on `upstream_los && upstream_info_enabled`).
+                optical_8d[2] = depth_mm / 2;
+                acoustic_8d[2] = gate_turbulence / 2;
+            }
+        } else if upstream_los && !self.upstream_info_enabled {
+            // Shuttered upstream control: constant opaque stone-shutter visual & muffled acoustic floor
+            // (identical byte-for-byte for both causes, preserving identical travel cost & action timing!).
+            if inspect_requested {
+                optical_8d[2] = 150;
+                optical_8d[3] = 150;
+                acoustic_8d[2] = 60;
+                acoustic_8d[3] = 60;
+                tactile_4d[1] = 30;
+            } else {
+                optical_8d[2] = 120;
+                acoustic_8d[2] = 20;
+            }
+        }
+
+        let scroll_valid =
+            read_scroll_requested && action_executed && at_station && nearest_station == StationId::WaveScrollShelf;
+        let observed_scroll = if scroll_valid {
+            self.scroll_bytes
+        } else {
+            [0u8; MILL_SCROLL_BYTES]
+        };
+
+        PermittedObservation {
+            tick: self.tick,
+            pos_mm: self.pos_mm,
+            nearest_station,
+            at_station,
+            energy_mj: self.energy_mj,
+            optical_8d,
+            acoustic_8d,
+            tactile_4d,
+            local_marker: if at_station {
+                self.layout.markers[nearest_station as usize]
+            } else {
+                [0; 4]
+            },
+            observed_mill_rpm_q8: if near_mill { self.wheel_rpm_q8 } else { 0 },
+            observed_flour_g: if near_mill { self.flour_milled_g } else { 0 },
+            observed_scroll,
+            scroll_valid,
+            action_executed,
+            energy_spent_mj,
+        }
+    }
+
+    /// Executes one physical tick under resident action `act`, returning strictly permitted
+    /// BlanketScope observations.
+    pub fn step(&mut self, act: &MillAction) -> PermittedObservation {
+        let mut inspect_req = false;
+        let mut read_scroll_req = false;
+        let mut executed = false;
+        let mut spent = 0i32;
+
+        match *act {
+            MillAction::Rest => {
+                if self.debit_energy(1, 0) {
+                    spent = 1;
+                    executed = true;
+                }
+            }
+            MillAction::StepToward(st) => {
+                let target = self.layout.stations[st as usize];
+                let dx = target.x - self.pos_mm.x;
+                let dz = target.z - self.pos_mm.z;
+                let max_step = 2_000i32;
+                let step_x = dx.clamp(-max_step, max_step);
+                let rem = max_step - step_x.abs();
+                let step_z = dz.clamp(-rem, rem);
+                let dist = step_x.abs() + step_z.abs();
+                let cost = 1 + (dist / 500);
+                if self.debit_energy(cost, 0) {
+                    self.pos_mm.x += step_x;
+                    self.pos_mm.z += step_z;
+                    spent = cost;
+                    executed = true;
+                }
+            }
+            MillAction::InspectLocal => {
+                if self.debit_energy(3, 0) {
+                    spent = 3;
+                    inspect_req = true;
+                    executed = true;
+                }
+            }
+            MillAction::ToggleActuator(slot) => {
+                if slot <= 1 {
+                    let st = if slot == 0 {
+                        StationId::ActuatorSlot0
+                    } else {
+                        StationId::ActuatorSlot1
+                    };
+                    let d = self.pos_mm.manhattan(self.layout.stations[st as usize]);
+                    if d <= 500 && self.debit_energy(6, 1) {
+                        self.actuator_toggled[slot as usize] = !self.actuator_toggled[slot as usize];
+                        spent = 6;
+                        executed = true;
+                    }
+                }
+            }
+            MillAction::InscribeScroll(bytes) => {
+                let d = self
+                    .pos_mm
+                    .manhattan(self.layout.stations[StationId::WaveScrollShelf as usize]);
+                if d <= 500 && self.debit_energy(5, 0) {
+                    self.scroll_bytes = bytes;
+                    spent = 5;
+                    executed = true;
+                }
+            }
+            MillAction::ReadScroll => {
+                let d = self
+                    .pos_mm
+                    .manhattan(self.layout.stations[StationId::WaveScrollShelf as usize]);
+                if d <= 500 && self.debit_energy(2, 0) {
+                    spent = 2;
+                    read_scroll_req = true;
+                    executed = true;
+                }
+            }
+        }
+
+        self.step_hydraulics();
+        self.tick += 1;
+        self.build_observation(inspect_req, read_scroll_req, executed, spent)
+    }
+
+    /// Evaluator-only physical outcome snapshot (checks exact water & energy conservation).
+    pub fn material_outcome(&self) -> MaterialOutcome {
+        let water_total = self.main_spring_stock
+            + self.aux_spring_stock
+            + self.headpond_water
+            + self.channel_water
+            + self.race_water
+            + self.tailrace_water
+            + self.spillway_water;
+        let energy_total = self.energy_mj + self.heat_mj + self.acoustic_mj;
+        MaterialOutcome {
+            tick: self.tick,
+            downstream_flow_quanta: self.last_gate_flow,
+            wheel_rpm_q8: self.wheel_rpm_q8,
+            flour_milled_g: self.flour_milled_g,
+            water_total_quanta: water_total,
+            water_drift_quanta: water_total - TOTAL_WATER_QUANTA,
+            energy_total_mj: energy_total,
+            energy_drift_mj: energy_total - INITIAL_ENERGY_MJ,
+            cause_resolved: self.last_gate_flow >= RESTORED_FLOW_QUANTA,
+            actuator_toggled: self.actuator_toggled,
+        }
+    }
+
+    /// Canonical binary cold-restore checkpoint sealed with FNV-1a64 checksum.
+    pub fn to_checkpoint_bytes(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(320);
+        buf.extend_from_slice(&CHECKPOINT_MAGIC);
+        buf.extend_from_slice(&CHECKPOINT_VERSION.to_le_bytes());
+
+        // Layout
+        buf.extend_from_slice(&self.layout.pair_seed.to_le_bytes());
+        for s in self.layout.stations {
+            buf.extend_from_slice(&s.x.to_le_bytes());
+            buf.extend_from_slice(&s.z.to_le_bytes());
+        }
+        for m in self.layout.markers {
+            for v in m {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        buf.push(self.layout.actuator_mechanisms[0] as u8);
+        buf.push(self.layout.actuator_mechanisms[1] as u8);
+        buf.extend_from_slice(&self.layout.ridge_z_mm.to_le_bytes());
+        buf.extend_from_slice(&self.layout.distractor_seed.to_le_bytes());
+        buf.push(u8::from(self.layout.swap_pair_order));
+
+        // Dynamic physical state
+        buf.push(self.hidden_cause as u8);
+        buf.push(u8::from(self.upstream_info_enabled));
+        buf.extend_from_slice(&self.tick.to_le_bytes());
+        buf.extend_from_slice(&self.main_spring_stock.to_le_bytes());
+        buf.extend_from_slice(&self.aux_spring_stock.to_le_bytes());
+        buf.extend_from_slice(&self.headpond_water.to_le_bytes());
+        buf.extend_from_slice(&self.channel_water.to_le_bytes());
+        buf.extend_from_slice(&self.race_water.to_le_bytes());
+        buf.extend_from_slice(&self.tailrace_water.to_le_bytes());
+        buf.extend_from_slice(&self.spillway_water.to_le_bytes());
+        buf.push(u8::from(self.actuator_toggled[0]));
+        buf.push(u8::from(self.actuator_toggled[1]));
+        buf.extend_from_slice(&self.last_gate_flow.to_le_bytes());
+        buf.extend_from_slice(&self.wheel_rpm_q8.to_le_bytes());
+        buf.extend_from_slice(&self.grain_hopper_g.to_le_bytes());
+        buf.extend_from_slice(&self.flour_milled_g.to_le_bytes());
+        buf.extend_from_slice(&self.scroll_bytes);
+        buf.extend_from_slice(&self.pos_mm.x.to_le_bytes());
+        buf.extend_from_slice(&self.pos_mm.z.to_le_bytes());
+        buf.extend_from_slice(&self.energy_mj.to_le_bytes());
+        buf.extend_from_slice(&self.heat_mj.to_le_bytes());
+        buf.extend_from_slice(&self.acoustic_mj.to_le_bytes());
+        buf.extend_from_slice(&self.distractor_rng.to_le_bytes());
+
+        let csum = fnv1a64(&buf);
+        buf.extend_from_slice(&csum.to_le_bytes());
+        buf
+    }
+
+    /// Cold-restores a `MillWorld` from canonical checkpoint bytes, rejecting any truncation or tamper.
+    pub fn from_checkpoint_bytes(data: &[u8]) -> Result<Self, MillError> {
+        if data.len() < 20 {
+            return Err(MillError::CorruptCheckpoint("checkpoint too short"));
+        }
+        let payload = &data[..data.len() - 8];
+        let found = u64::from_le_bytes(data[data.len() - 8..].try_into().unwrap());
+        let expected = fnv1a64(payload);
+        if found != expected {
+            return Err(MillError::ChecksumMismatch { expected, found });
+        }
+
+        let mut cur = 0usize;
+        let read_exact = |cur: &mut usize, n: usize| -> Result<&[u8], MillError> {
+            if *cur + n > payload.len() {
+                return Err(MillError::CorruptCheckpoint("unexpected EOF"));
+            }
+            let sl = &payload[*cur..*cur + n];
+            *cur += n;
+            Ok(sl)
+        };
+        let read_u8 = |cur: &mut usize| -> Result<u8, MillError> { Ok(read_exact(cur, 1)?[0]) };
+        let read_i16 = |cur: &mut usize| -> Result<i16, MillError> {
+            Ok(i16::from_le_bytes(read_exact(cur, 2)?.try_into().unwrap()))
+        };
+        let read_i32 = |cur: &mut usize| -> Result<i32, MillError> {
+            Ok(i32::from_le_bytes(read_exact(cur, 4)?.try_into().unwrap()))
+        };
+        let read_u32 = |cur: &mut usize| -> Result<u32, MillError> {
+            Ok(u32::from_le_bytes(read_exact(cur, 4)?.try_into().unwrap()))
+        };
+        let read_i64 = |cur: &mut usize| -> Result<i64, MillError> {
+            Ok(i64::from_le_bytes(read_exact(cur, 8)?.try_into().unwrap()))
+        };
+        let read_u64 = |cur: &mut usize| -> Result<u64, MillError> {
+            Ok(u64::from_le_bytes(read_exact(cur, 8)?.try_into().unwrap()))
+        };
+
+        if read_exact(&mut cur, 8)? != CHECKPOINT_MAGIC {
+            return Err(MillError::CorruptCheckpoint("bad magic"));
+        }
+        if read_u32(&mut cur)? != CHECKPOINT_VERSION {
+            return Err(MillError::CorruptCheckpoint("unsupported version"));
+        }
+
+        let pair_seed = read_u64(&mut cur)?;
+        let mut stations = [Vec2Mm { x: 0, z: 0 }; 6];
+        for s in &mut stations {
+            s.x = read_i32(&mut cur)?;
+            s.z = read_i32(&mut cur)?;
+        }
+        let mut markers = [[0i16; 4]; 6];
+        for m in &mut markers {
+            for v in m.iter_mut() {
+                *v = read_i16(&mut cur)?;
+            }
+        }
+        let decode_mech = |b: u8| match b {
+            0 => Ok(PhysicalMechanism::InletGateHandle),
+            1 => Ok(PhysicalMechanism::BypassWeirValve),
+            _ => Err(MillError::CorruptCheckpoint("invalid mechanism")),
+        };
+        let m0 = decode_mech(read_u8(&mut cur)?)?;
+        let m1 = decode_mech(read_u8(&mut cur)?)?;
+        if m0 == m1 {
+            return Err(MillError::CorruptCheckpoint("duplicate actuator mechanism"));
+        }
+        let ridge_z_mm = read_i32(&mut cur)?;
+        let distractor_seed = read_u64(&mut cur)?;
+        let swap_pair_order = read_u8(&mut cur)? != 0;
+
+        let hidden_cause = match read_u8(&mut cur)? {
+            0 => HiddenHydraulicCause::RestrictedInletGate,
+            1 => HiddenHydraulicCause::LowUpstreamSupply,
+            _ => Err(MillError::CorruptCheckpoint("invalid cause"))?,
+        };
+        let upstream_info_enabled = read_u8(&mut cur)? != 0;
+        let tick = read_u32(&mut cur)?;
+        let main_spring_stock = read_i64(&mut cur)?;
+        let aux_spring_stock = read_i64(&mut cur)?;
+        let headpond_water = read_i64(&mut cur)?;
+        let channel_water = read_i64(&mut cur)?;
+        let race_water = read_i64(&mut cur)?;
+        let tailrace_water = read_i64(&mut cur)?;
+        let spillway_water = read_i64(&mut cur)?;
+        let actuator_toggled = [read_u8(&mut cur)? != 0, read_u8(&mut cur)? != 0];
+        let last_gate_flow = read_i32(&mut cur)?;
+        let wheel_rpm_q8 = read_i32(&mut cur)?;
+        let grain_hopper_g = read_i32(&mut cur)?;
+        let flour_milled_g = read_i32(&mut cur)?;
+        let mut scroll_bytes = [0u8; MILL_SCROLL_BYTES];
+        scroll_bytes.copy_from_slice(read_exact(&mut cur, MILL_SCROLL_BYTES)?);
+        let pos_mm = Vec2Mm {
+            x: read_i32(&mut cur)?,
+            z: read_i32(&mut cur)?,
+        };
+        let energy_mj = read_i32(&mut cur)?;
+        let heat_mj = read_i32(&mut cur)?;
+        let acoustic_mj = read_i32(&mut cur)?;
+        let distractor_rng = read_u64(&mut cur)?;
+
+        if cur != payload.len() {
+            return Err(MillError::CorruptCheckpoint("trailing bytes in checkpoint"));
+        }
+        let world = Self {
+            layout: MillLayout {
+                pair_seed,
+                stations,
+                markers,
+                actuator_mechanisms: [m0, m1],
+                ridge_z_mm,
+                distractor_seed,
+                swap_pair_order,
+            },
+            hidden_cause,
+            upstream_info_enabled,
+            tick,
+            main_spring_stock,
+            aux_spring_stock,
+            headpond_water,
+            channel_water,
+            race_water,
+            tailrace_water,
+            spillway_water,
+            actuator_toggled,
+            last_gate_flow,
+            wheel_rpm_q8,
+            grain_hopper_g,
+            flour_milled_g,
+            scroll_bytes,
+            pos_mm,
+            energy_mj,
+            heat_mj,
+            acoustic_mj,
+            distractor_rng,
+        };
+        let nonneg_water = [
+            world.main_spring_stock,
+            world.aux_spring_stock,
+            world.headpond_water,
+            world.channel_water,
+            world.race_water,
+            world.tailrace_water,
+            world.spillway_water,
+        ]
+        .iter()
+        .all(|&v| v >= 0);
+        let nonneg_energy_and_mass = world.energy_mj >= 0
+            && world.heat_mj >= 0
+            && world.acoustic_mj >= 0
+            && world.grain_hopper_g >= 0
+            && world.flour_milled_g >= 0
+            && world.grain_hopper_g + world.flour_milled_g == FLOUR_GRAIN_INITIAL;
+        let out = world.material_outcome();
+        if !nonneg_water
+            || !nonneg_energy_and_mass
+            || out.water_drift_quanta != 0
+            || out.energy_drift_mj != 0
+        {
+            return Err(MillError::CorruptCheckpoint("conservation invariant broken on restore"));
+        }
+        Ok(world)
+    }
+}
+
+/// Reproducible Matched Ambiguity Pair: two physical worlds sharing identical randomized layout,
+/// markers, actuator permutation, and distractor stream, differing ONLY in hidden physical cause.
+#[derive(Debug, Clone)]
+pub struct MatchedAmbiguityPair {
+    pub pair_seed: u64,
+    pub gate_restricted: MillWorld,
+    pub supply_low: MillWorld,
+}
+
+impl MatchedAmbiguityPair {
+    /// Creates an informative matched ambiguity pair from `pair_seed`.
+    pub fn from_seed(pair_seed: u64) -> Self {
+        let layout = MillLayout::from_seed(pair_seed);
+        Self {
+            pair_seed,
+            gate_restricted: MillWorld::new(
+                layout.clone(),
+                HiddenHydraulicCause::RestrictedInletGate,
+                true,
+            ),
+            supply_low: MillWorld::new(layout, HiddenHydraulicCause::LowUpstreamSupply, true),
+        }
+    }
+
+    /// Creates the matched information-removed control on a fresh (or matching) layout:
+    /// removes ONLY the informative upstream observation while preserving exact travel distance,
+    /// energy cost, actuator layout, and repair effects.
+    pub fn from_seed_without_upstream_info(pair_seed: u64) -> Self {
+        let layout = MillLayout::from_seed(pair_seed);
+        Self {
+            pair_seed,
+            gate_restricted: MillWorld::new(
+                layout.clone(),
+                HiddenHydraulicCause::RestrictedInletGate,
+                false,
+            ),
+            supply_low: MillWorld::new(layout, HiddenHydraulicCause::LowUpstreamSupply, false),
+        }
+    }
+
+    /// Returns the two branches in balanced, randomized presentation order (never leaking cause by index).
+    pub fn into_balanced_branches(self) -> [MillWorld; 2] {
+        if self.gate_restricted.layout.swap_pair_order {
+            [self.supply_low, self.gate_restricted]
+        } else {
+            [self.gate_restricted, self.supply_low]
+        }
+    }
+}
+
+/// Deterministic movement helper: emits exact raw `StepToward(target)` actions needed to reach
+/// `target` without any telepathy (uses only observable `StationId` target).
+pub fn walk_to_station(world: &mut MillWorld, target: StationId, max_steps: usize) -> Vec<PermittedObservation> {
+    let mut trace = Vec::new();
+    for _ in 0..max_steps {
+        let obs = world.step(&MillAction::StepToward(target));
+        let arrived = obs.at_station && obs.nearest_station == target;
+        trace.push(obs);
+        if arrived {
+            break;
+        }
+    }
+    trace
+}
