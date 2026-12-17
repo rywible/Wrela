@@ -1388,6 +1388,13 @@ world BrowserWalk {
     min(b_dist, k_dist)
   }
 
+  // Flood/health can strip an existing crown; neither can create wood.
+  // A fallback snag has geometry only if the committed snag stock is nonzero.
+  step committed_canopy_height(live: i32, snag: i32) -> i32 {
+    if live > 0 { live }
+    else { if snag > 0 { clamp(160 + snag * 36, 160, 520) } else { 0 } }
+  }
+
   step @snapshot reach(anchor:idx<Valley__Cell>, x:i32, y:i32, z:i32, t:i32, sx:i32, sz:i32) -> i32 {
     let gx = x+28109;
     let gz = 61952-z;
@@ -1431,8 +1438,7 @@ world BrowserWalk {
     // drowned/anoxic river channels or deep standing floods; submerged woody stock renders strictly as leafless snags!
     let deep_flood = Valley__water[j] >= 10 || water_q8 >= 10;
     let is_snag = health == 3 || deep_flood || (live_canopy == 0 && snag_stock > 0);
-    let canopy = if live_canopy > 0 { live_canopy }
-                 else { if snag_stock > 0 { clamp(160 + snag_stock * 36, 160, 520) } else { 0 } };
+    let canopy = committed_canopy_height(live_canopy, snag_stock);
     let jx = tree_jx(u, v);
     let jz = tree_jz(u, v);
     let in_tree_h = canopy > 0 && h < canopy + 32 && norm2(ax - jx, az - jz) < 440;
@@ -1834,17 +1840,14 @@ world BrowserWalk {
     let j = index_at(anchor, u + v * 64);
     let ax = gx - (u << 10);
     let az = gz - (v << 10);
-    let a = chart_patch(gx,gz);
-    let ground = bilerp(
-      surface_height[index_at(anchor, a)],
-      surface_height[index_at(anchor, a + 1)],
-      surface_height[index_at(anchor, a + 64)],
-      surface_height[index_at(anchor, a + 65)],
-      chart_phase(gx), chart_phase(gz));
+    // Use the same warped bed as primary terrain and free-surface rays.
+    // Otherwise water/glass mirrors and shadow probes see a second bank.
+    let ground = relief(anchor, gx, gz);
     let base_gap = y - ground;
     let live_canopy = (Valley__tree_cm[j] * 655) >> 8;
-    let is_snag = ((Valley__bud_export_meta[j] >> 24) & 15) == 3 || Valley__water[j] >= 10 || (Valley__tree_cm[j] == 0 && Valley__drowned_snag[j] > 0);
-    let canopy = if live_canopy > 0 { live_canopy } else { if is_snag { clamp(160 + Valley__drowned_snag[j] * 36, 160, 520) } else { 0 } };
+    let snag_stock = Valley__drowned_snag[j];
+    let is_snag = ((Valley__bud_export_meta[j] >> 24) & 15) == 3 || Valley__water[j] >= 10 || (Valley__tree_cm[j] == 0 && snag_stock > 0);
+    let canopy = committed_canopy_height(live_canopy, snag_stock);
     let has_tree = canopy > 0;
     let jx = tree_jx(u, v);
     let jz = tree_jz(u, v);
@@ -1935,14 +1938,17 @@ world BrowserWalk {
     bed+water_above(anchor,a,chart_phase(wx),chart_phase(wz),b0,b1,b2,b3,bed)
   }
 
-  // Anti-aliased flow-advected anisotropic capillary + gravity wave interference.
+  // Eulerian anisotropic capillary + gravity wave interference.
   // Bilinearly interpolated flow current, film_b & speed_b + 6 incommensurate diagonally-rotated
   // wave trains eliminate BOTH 4m per-cell parcel seams AND horizontal Venetian-blind water slats!
   step @snapshot ripple(j:idx<Valley__Cell>,x:i32,z:i32,stamp:i32,wet:i32,dist:i32,
                         film_b:i32,speed_b:i32,cur_u:i32,cur_v:i32)->i32 {
-    let substep=stamp&63;
-    let px=x-((cur_u*substep)>>6);
-    let pz=z-((cur_v*substep)>>6);
+    // Instantaneous committed velocity drives orientation and amplitude, not
+    // position history: lifting velocity by a sawtooth clock spuriously
+    // teleports the pattern every 64 exposure ticks. Keep Eulerian phase until
+    // an actual accumulated advection state is available.
+    let px=x;
+    let pz=z;
     let wx=Valley__wind_x[j];
     let wz=0-Valley__wind_z[j];
     let east=wx*4-cur_u*5;
