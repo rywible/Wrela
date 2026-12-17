@@ -79,3 +79,38 @@ consumers. The tape does not recover tokens discarded by a sliding-window
 crop. Full fast Conv8/DeltaNet semantics across arbitrary interior masked
 samples, durable replay cursors, nonlinear model differentiation, and
 comparative paid held-out learning remain separate evidence obligations.
+
+## Live route
+
+The compiled forward path now transports the same descriptor through
+pooling, delayed feedback and broadcast transpose. The observed leading
+feedback rows in the unbroken, zero-based hierarchy are 4, 20 and 84;
+a completion is not itself a consumer. Training normalizes each upper
+optimizer by the sum of actual completed events, not rectangular storage.
+No complete event means no step for that band. With a complete event,
+the existing optimizer can apply decay even without a later causal
+consumer. A tensor difference count is therefore not a learning metric.
+
+Padding is a storage contract, not an invented byte. The active fast
+path supports real tokens and reset-before-token, with terminal storage
+only in inference. Invalid word bits, interior padding and any padding
+in training are rejected. This does not establish arbitrary compaction
+for Conv8, DeltaNet or a general masked loss. No promise is made across
+a discarded context or independently restarted evaluation windows.
+Rebuild both host and matching Oracle. Legacy ratio operators remain
+explicit calibration controls, not the live dispatch route.
+
+The audited delayed-broadcast theorem covers the chronological event law
+and the shared route guard/index. It is not a theorem that both emitters
+refine every part of the trainer. The two CPU trajectory regressions use
+synthetic, physically received development checkpoints and the emitted
+module from the same checkout. Choose a **new** fixture directory:
+
+```sh
+WRELA_PAID_REPLAY_EXPORT_DIR="$PWD/paid-clock-fixture" cargo test -p wrela-cli \
+  --test northlight_paid_replay northlight_paid_opposite_mapping_control -- --ignored
+WRELA_PARAD_TEST_WASM="$PWD/paid-clock-fixture/parad.wasm" \
+WRELA_PARAD_TRAJECTORY_WMIND_A="$PWD/paid-clock-fixture/natural.wmind" \
+WRELA_PARAD_TRAJECTORY_WMIND_B="$PWD/paid-clock-fixture/shifted.wmind" \
+  cargo test -p wrela-gpu --lib causal_trajectory_tests -- --ignored
+```

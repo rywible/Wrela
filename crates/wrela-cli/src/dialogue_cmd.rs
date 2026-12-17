@@ -1291,8 +1291,8 @@ impl DialogueSessionBackend for NorthlightWrelaBackend {
             let mut steps_done = 0usize;
             let mut episodes_used = vec![false; eps.len()];
             for _ in 0..ticks {
-                // Do not mix unrelated episodes in a row: the coarser clock
-                // pools are not episode-aware. No padding, repetition to fill,
+                // Replay exactly one real episode per batch. All active
+                // clock bands see its reset. No padding, repetition to fill,
                 // hard cut at 32 bytes, or host-generated reply labels.
                 let episode = next % eps.len();
                 let (token_meta, tgt_sal_meta) = frame_heard_episode(&eps[episode]);
@@ -2571,8 +2571,8 @@ fn failed_final_optimizer_plane_publishes_no_owner_or_replay_cursor() {
         .filter_map(|(i, ring)| (!ring.is_empty()).then_some(i)).collect();
     assert!(listeners.len() > 1, "need distinct owners of real acoustic receipts");
     let last = *listeners.last().unwrap();
-    // The twelfth cascade is reached after earlier owners and eleven
-    // other transfers on this one. A torn transport plane must return Err.
+    // The last owner has a torn twelfth plane. Even if this short
+    // exposure produces no deep events, its transport must be validated.
     let tail = session.wmind_momenta[last].deep_to_slow.pop().unwrap();
     let weights = session.wmind_residents.clone();
     let moments = session.wmind_momenta.clone();

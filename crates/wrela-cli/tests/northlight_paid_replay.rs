@@ -215,6 +215,16 @@ fn paid_byte_controls(opposite_mapping: bool) {
         assert!(totals[0][0] < totals[0][1], "natural replay did not prefer its paired label: {totals:?}");
         assert!(totals[1][1] < totals[1][0], "shifted replay did not prefer its paired label: {totals:?}");
         eprintln!("synthetic opposite mappings, {count} contexts/arm: CE Q12 sums {totals:?}; strict rank wins {rank_wins:?}; exact KT (own, alternate) {bigram_ratios:?}");
+        // Explicit test-artifact output. This path never exports an existing
+        // user session, and creating a new directory refuses to overwrite data.
+        if let Some(path) = std::env::var_os("WRELA_PAID_REPLAY_EXPORT_DIR") {
+            let out = PathBuf::from(path);
+            std::fs::create_dir(&out).expect("fixture export requires a new output directory");
+            use wrela_host::wmind04_io::save_wmind04_slabs_atomic;
+            save_wmind04_slabs_atomic(&left[0], &out.join("natural.wmind")).unwrap();
+            save_wmind04_slabs_atomic(&right[0], &out.join("shifted.wmind")).unwrap();
+            std::fs::write(out.join("parad.wasm"), &bundle.parad_wasm).unwrap();
+        }
         return;
     }
     let (no_replay, replay, journal, paid) = run("audible", false, &train);

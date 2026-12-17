@@ -1195,9 +1195,8 @@ impl WrelaComputeBackend {
     ) -> Result<u64, GpuError> {
         let n = cas.len();
         // Reject torn transport planes before packing or indexing a slab.
-        if n == 0 || [mom.len(), grad.len(), cas.u1.len(), cas.u2.len(), cas.u3.len(),
-            cas.rem0.len(), cas.rem1.len(), cas.rem2.len()].iter().any(|&len| len != n)
-        {
+        validate_cascade_planes(cas, mom)?;
+        if grad.len() != n {
             return Err(GpuError::InvalidLayout("inconsistent cascade plane lengths".into()));
         }
         let prev_u0 = cas.u0.clone();
@@ -1859,7 +1858,8 @@ impl WrelaTrunkMomenta {
     }
 }
 
-/// Per-tensor sync diff counts proving ALL 4 clocks + core trunk update cleanly.
+/// Changed storage lanes, including decay. Not evidence of nonzero
+/// backpropagated signal, learning, or downstream use by any particular band.
 #[derive(Default, Clone, Debug)]
 pub struct WrelaTrunkSyncDiffs {
     pub byte_head: u64,
@@ -1963,9 +1963,225 @@ fn select_readout_rows<'a>(
     Ok(Cow::Owned(selected))
 }
 
+// The emitted planner owns event boundaries, reset semantics, routing and
+// inverse lists. Transport only validates and unpacks its rectangular ABI;
+// neither the row capacity nor the window horizon determines a parent index.
+#[derive(PartialEq, Eq, Debug)]
+struct ClockTape {
+    batches: usize,
+    lower: usize,
+    upper: usize,
+    active: usize,
+    words: Vec<i32>,
+    upper_meta: Vec<i32>,
+}
+
+impl ClockTape {
+    fn plan(
+        backend: &mut WrelaComputeBackend, meta: &[i32], batches: usize, lower: usize,
+    ) -> Result<Self, GpuError> {
+        if lower == 0 {
+            return Ok(Self { batches, lower, upper: 0, active: 0, words: vec![], upper_meta: vec![] });
+        }
+        let cfg = [0, 0, batches as u32, lower as u32, 0, 0, 0, 0, 0, 0, 0, 0];
+        let (gx, gy) = dispatch_2d_wg64(batches);
+        let (words, _) = backend.dispatch(
+            "clock_tape4_plan_main", "parad_clock_tape4_plan", &cfg, meta, &[], None, None,
+            batches * (1 + lower * 10), 0, gx, gy,
+        )?;
+        Self::unpack(words, batches, lower)
+    }
+
+    fn unpack(words: Vec<i32>, batches: usize, lower: usize) -> Result<Self, GpuError> {
+        let invalid = || GpuError::InvalidLayout("malformed compiled clock tape".into());
+        // [count | lower holds | upper metadata | children | consumers].
+        let stride = 1 + lower * 10;
+        if words.len() != batches * stride {
+            return Err(invalid());
+        }
+        let mut upper = 0;
+        let mut active = 0;
+        for rec in words.chunks_exact(stride) {
+            let count = usize::try_from(rec[0]).map_err(|_| invalid())?;
+            if count > lower ||
+                rec[1 + lower..1 + lower + count].iter().any(|&i| i != 0 && i != 256) ||
+                rec[1 + lower + count..1 + 2 * lower].iter().any(|&i| i != 512) ||
+                rec[1..=lower].iter().any(|&i| i < -1 || i >= rec[0]) ||
+                rec[1 + 2 * lower..].iter().any(|&i| i < -1 || i >= lower as i32) {
+                return Err(invalid());
+            }
+            upper = upper.max(count);
+            active += count;
+        }
+        let mut upper_meta = Vec::with_capacity(batches * upper);
+        for rec in words.chunks_exact(stride) {
+            upper_meta.extend_from_slice(&rec[1 + lower..1 + lower + upper]);
+        }
+        Ok(Self { batches, lower, upper, active, words, upper_meta })
+    }
+
+    fn rows(&self) -> usize {
+        self.batches * self.upper
+    }
+
+    fn dispatch(
+        &self, backend: &mut WrelaComputeBackend, op: ClockOp, src: &[i32],
+        dim: usize, shift: u32,
+    ) -> Result<Vec<i32>, GpuError> {
+        let (shader, export, up) = match op {
+            ClockOp::Pool => ("clock_tape4_pool_main", "parad_clock_tape4_pool", true),
+            ClockOp::Broadcast => ("clock_tape4_broadcast_main", "parad_clock_tape4_broadcast", false),
+            ClockOp::Pullback => ("clock_tape4_pullback_main", "parad_clock_tape4_pullback", true),
+        };
+        let (from, to) = if up { (self.lower, self.upper) } else { (self.upper, self.lower) };
+        if self.upper == 0 || shift > 15 || dim == 0 || src.len() != self.batches * from * dim {
+            return Err(GpuError::InvalidLayout("invalid clock transfer buffers".into()));
+        }
+        let cfg = [
+            dim as u32, self.upper as u32, self.batches as u32, self.lower as u32,
+            0, 0, 0, 0, 0, 0, 0, shift,
+        ];
+        let n = self.batches * to * dim;
+        let (gx, gy) = dispatch_2d_wg64(n);
+        let (out, _) = backend.dispatch(
+            shader, export, &cfg, src, &self.words, None, None, n, 0, gx, gy,
+        )?;
+        Ok(out)
+    }
+}
+
+enum ClockOp { Pool, Broadcast, Pullback }
+
+#[derive(PartialEq, Eq, Debug)]
+struct ClockLevel {
+    tape: ClockTape,
+    pooled: Vec<i32>,
+    state: Vec<i32>,
+}
+
+impl ClockLevel {
+    #[allow(clippy::too_many_arguments)]
+    fn ascend(
+        backend: &mut WrelaComputeBackend,
+        src: &[i32], meta: &[i32], batches: usize, width: usize,
+        proj: &Cascade4Slab, decay: &[i16], input_dim: usize, dim: usize, scale: i32,
+    ) -> Result<Self, GpuError> {
+        let tape = ClockTape::plan(backend, meta, batches, width)?;
+        let n = tape.rows();
+        if n == 0 {
+            return Ok(Self { tape, pooled: vec![], state: vec![] });
+        }
+        let pooled = tape.dispatch(backend, ClockOp::Pool, src, input_dim, 0)?;
+        let pre = backend.dense_fwd(
+            &i16_to_i32(&proj.u0), &pooled, None, n, dim, input_dim, 10, scale, 16384,
+        )?;
+        let raw = backend.s4_fast_episode_fwd(
+            &pre, &tape.upper_meta, decay, batches, tape.upper, dim,
+        )?;
+        let (state, _) = backend.rms_norm_fwd(&raw, n, dim, 2048)?;
+        Ok(Self { tape, pooled, state })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn condition(
+        &self, backend: &mut WrelaComputeBackend, lower: &mut Vec<i32>,
+        proj: &Cascade4Slab, lower_dim: usize, dim: usize, scale: i32, shift: u32,
+    ) -> Result<Option<Vec<i32>>, GpuError> {
+        if self.tape.active != 0 {
+            let up = backend.dense_fwd(
+                &i16_to_i32(&proj.u0), &self.state, None, self.tape.rows(), lower_dim, dim,
+                10, scale, 4096,
+            )?;
+            let held = self.tape.dispatch(backend, ClockOp::Broadcast, &up, lower_dim, shift)?;
+            *lower = backend.vec_add_clamp(lower, &held, 0, 16384)?;
+            return Ok(Some(held));
+        }
+        Ok(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn return_edge(
+        &self, backend: &mut WrelaComputeBackend, lower_grad: &[i32],
+        proj: &Cascade4Slab, lower_dim: usize, dim: usize, scale: i32, shift: u32, outer_shift: u32,
+    ) -> Result<ClockGrads, GpuError> {
+        if self.tape.active == 0 {
+            return Ok(ClockGrads::default());
+        }
+        let n = self.tape.rows();
+        let incoming = self.tape.dispatch(backend, ClockOp::Pullback, lower_grad, lower_dim, shift)?;
+        let down = backend.dense_outer_grad(
+            &incoming, &self.state, n, lower_dim, dim, outer_shift, 524_287,
+        )?;
+        let shared = backend.dense_bwd_in(
+            &i16_to_i32(&proj.u0), &incoming, n, lower_dim, dim, 10, scale, 16384,
+        )?;
+        let up = backend.dense_outer_grad(
+            &shared, &self.pooled, n, dim, lower_dim, outer_shift, 524_287,
+        )?;
+        Ok(ClockGrads { down, shared, up })
+    }
+}
+
+#[derive(Default)]
+struct ClockGrads {
+    down: Vec<i32>,
+    shared: Vec<i32>,
+    up: Vec<i32>,
+}
+
+struct Forward4 {
+    u_conv: Vec<i32>,
+    drive: Vec<i32>,
+    med: ClockLevel,
+    slow: ClockLevel,
+    deep: ClockLevel,
+    x_mix: Vec<i32>,
+    x_mix_inv_rms: Vec<i32>,
+    g_pre: Vec<i32>,
+    v_pre: Vec<i32>,
+    ffn_hid: Vec<i32>,
+    ro_q12: Vec<i32>,
+    ro_inv_rms: Vec<i32>,
+    logits: Vec<i32>,
+}
+
+fn checked_frame_len(meta: &[i32], batches: usize, width: usize) -> Result<usize, GpuError> {
+    batches.checked_mul(width)
+        .filter(|&n| n != 0 && n <= 65_536 && n == meta.len())
+        .ok_or_else(|| GpuError::InvalidLayout("invalid clock input frame".into()))
+}
+
+fn validate_cascade_planes(cas: &Cascade4Slab, mom: &[i32]) -> Result<(), GpuError> {
+    let n = cas.len();
+    if n == 0 || [mom.len(), cas.u1.len(), cas.u2.len(), cas.u3.len(),
+        cas.rem0.len(), cas.rem1.len(), cas.rem2.len()].iter().any(|&len| len != n)
+    {
+        return Err(GpuError::InvalidLayout("inconsistent cascade plane lengths".into()));
+    }
+    Ok(())
+}
+
+// The compiled fast path does not compact holes across Conv8, DeltaNet
+// or train-time CE. Only trailing inference storage can be ignored end to
+// end. Refuse unsupported masks rather than treating them as NUL samples.
+fn validate_fast_metadata(meta: &[i32], width: usize, training: bool) -> Result<(), GpuError> {
+    for row in meta.chunks_exact(width) {
+        let mut storage = false;
+        for &word in row {
+            match word {
+                0..=511 if !storage => {}
+                512 | 768 if !training => storage = true,
+                _ => return Err(GpuError::InvalidLayout(
+                    "invalid or unsupported fast-clock storage mask".into(),
+                )),
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Execute ONLY the compiled `.Wrela` 4-clock forward pass (`ablate_slow_deep` controls `@slow/@deep`
 /// causal ablation probe) — used by BOTH training AND read-only evaluation AND Boltzmann generation!
-#[allow(clippy::type_complexity)]
 fn run_compiled_forward_4clock(
     backend: &mut WrelaComputeBackend,
     ckpt: &Wmind04Checkpoint,
@@ -1974,39 +2190,14 @@ fn run_compiled_forward_4clock(
     seq_len: usize,
     ablate_slow_deep: bool,
     readout_rows: Option<&[usize]>,
-) -> Result<
-    (
-        Vec<i32>, // u_conv [bt * 128]
-        Vec<i32>, // drive [bt * df]
-        Vec<i32>, // chunk_in [bm * df]
-        Vec<i32>, // med_plus_slow [bm * dm]
-        Vec<i32>, // slow_in [bs * dm]
-        Vec<i32>, // slow_plus_deep [bs * ds]
-        Vec<i32>, // deep_in [bd * ds]
-        Vec<i32>, // h_deep [bd * dd]
-        Vec<i32>, // x_mix [bt * df]
-        Vec<i32>, // x_mix_inv_rms [bt]
-        Vec<i32>, // g_pre [readout_n * dff]
-        Vec<i32>, // v_pre [readout_n * dff]
-        Vec<i32>, // ffn_hid [readout_n * dff]
-        Vec<i32>, // ro_q12 [readout_n * df]
-        Vec<i32>, // ro_inv_rms [readout_n]
-        Vec<i32>, // logits [readout_n * 256]
-    ),
-    GpuError,
-> {
+) -> Result<Forward4, GpuError> {
     let df = ckpt.cfg.d_fast;
     let dff = ckpt.cfg.d_ffn();
     let dm = ckpt.cfg.d_med;
     let ds = ckpt.cfg.d_slow;
     let dd = ckpt.cfg.d_deep;
-    let bt = batch_size * seq_len;
-    let t_med = (seq_len / 4).clamp(2, 64).min(seq_len.max(1));
-    let t_slow = (t_med / 4).clamp(2, 32).min(t_med);
-    let t_deep = (t_slow / 4).clamp(2, 16).min(t_slow);
-    let bm = batch_size * t_med;
-    let bs = batch_size * t_slow;
-    let bd = batch_size * t_deep;
+    let bt = checked_frame_len(token_meta, batch_size, seq_len)?;
+    validate_fast_metadata(token_meta, seq_len, false)?;
 
     let sc_df = mup_hidden_fwd_scale_q12(df);
     let sc_dff = mup_hidden_fwd_scale_q12(dff);
@@ -2032,47 +2223,28 @@ fn run_compiled_forward_4clock(
         df,
     )?;
 
-    // 2. Causal 4-Clock Hierarchy (`@fast -> @med -> @slow -> @deep -> top-down`)
-    let chunk_in = backend.clock_pool_mean(&h_fast0, batch_size, seq_len, t_med, df, 0)?;
-    let w_f2m = i16_to_i32(&ckpt.cas_fast_to_med.u0);
-    let med_pre = backend.dense_fwd(&w_f2m, &chunk_in, None, bm, dm, df, 10, sc_df, 16384)?;
-    let med_meta = vec![0i32; bm];
-    let h_med_raw = backend.s4_fast_episode_fwd(&med_pre, &med_meta, &ckpt.a_med_q15, batch_size, t_med, dm)?;
-    let (h_med, _) = backend.rms_norm_fwd(&h_med_raw, bm, dm, 2048)?;
-
-    let slow_in = backend.clock_pool_mean(&h_med, batch_size, t_med, t_slow, dm, 0)?;
-    let w_m2s = i16_to_i32(&ckpt.cas_med_to_slow.u0);
-    let slow_pre = backend.dense_fwd(&w_m2s, &slow_in, None, bs, ds, dm, 10, sc_dm, 16384)?;
-    let slow_meta = vec![0i32; bs];
-    let h_slow_raw = backend.s4_fast_episode_fwd(&slow_pre, &slow_meta, &ckpt.a_slow_q15, batch_size, t_slow, ds)?;
-    let (h_slow, _) = backend.rms_norm_fwd(&h_slow_raw, bs, ds, 2048)?;
-
-    let deep_in = backend.clock_pool_mean(&h_slow, batch_size, t_slow, t_deep, ds, 0)?;
-    let w_s2d = i16_to_i32(&ckpt.cas_slow_to_deep.u0);
-    let deep_pre = backend.dense_fwd(&w_s2d, &deep_in, None, bd, dd, ds, 10, sc_ds, 16384)?;
-    let deep_meta = vec![0i32; bd];
-    let h_deep_raw = backend.s4_fast_episode_fwd(&deep_pre, &deep_meta, &ckpt.a_deep_q15, batch_size, t_deep, dd)?;
-    let (h_deep, _) = backend.rms_norm_fwd(&h_deep_raw, bd, dd, 2048)?;
-
-    let (slow_plus_deep, med_plus_slow) = if ablate_slow_deep {
-        (h_slow.clone(), h_med.clone())
-    } else {
-        let w_d2s = i16_to_i32(&ckpt.cas_deep_to_slow.u0);
-        let d_ctx_deep = backend.dense_fwd(&w_d2s, &h_deep, None, bd, ds, dd, 10, sc_dd, 4096)?;
-        let d_ctx_slow = backend.clock_broadcast_causal(&d_ctx_deep, &slow_meta, batch_size, t_deep, t_slow, ds, 0)?;
-        let spd = backend.vec_add_clamp(&h_slow, &d_ctx_slow, 0, 16384)?;
-        let w_s2m = i16_to_i32(&ckpt.cas_slow_to_med.u0);
-        let s_ctx_slow = backend.dense_fwd(&w_s2m, &spd, None, bs, dm, ds, 10, sc_ds, 4096)?;
-        let s_ctx_med = backend.clock_broadcast_causal(&s_ctx_slow, &med_meta, batch_size, t_slow, t_med, dm, 0)?;
-        let mps = backend.vec_add_clamp(&h_med, &s_ctx_med, 0, 16384)?;
-        (spd, mps)
-    };
-    let w_m2f = i16_to_i32(&ckpt.cas_med_to_fast.u0);
-    let med_fb_med = backend.dense_fwd(&w_m2f, &med_plus_slow, None, bm, df, dm, 10, sc_dm, 4096)?;
-    let med_fb_fast = backend.clock_broadcast_causal(&med_fb_med, token_meta, batch_size, t_med, seq_len, df, 2)?;
+    // 2. Each band uses only the complete events and reset bits produced
+    // by its own checked tape. Its exact forward tape survives for the VJP.
+    let mut med = ClockLevel::ascend(
+        backend, &h_fast0, token_meta, batch_size, seq_len,
+        &ckpt.cas_fast_to_med, &ckpt.a_med_q15, df, dm, sc_df,
+    )?;
+    let mut slow = ClockLevel::ascend(
+        backend, &med.state, &med.tape.upper_meta, batch_size, med.tape.upper,
+        &ckpt.cas_med_to_slow, &ckpt.a_slow_q15, dm, ds, sc_dm,
+    )?;
+    let deep = ClockLevel::ascend(
+        backend, &slow.state, &slow.tape.upper_meta, batch_size, slow.tape.upper,
+        &ckpt.cas_slow_to_deep, &ckpt.a_deep_q15, ds, dd, sc_ds,
+    )?;
+    if !ablate_slow_deep {
+        deep.condition(backend, &mut slow.state, &ckpt.cas_deep_to_slow, ds, dd, sc_dd, 0)?;
+        slow.condition(backend, &mut med.state, &ckpt.cas_slow_to_med, dm, ds, sc_ds, 0)?;
+    }
 
     // 3. Top-Down Conditioned @fast S4 + DeltaNet + RMSNorm
-    let drive = backend.vec_add_clamp(&u_local, &med_fb_fast, 0, 16384)?;
+    let mut drive = u_local;
+    let med_fb_fast = med.condition(backend, &mut drive, &ckpt.cas_med_to_fast, df, dm, sc_dm, 2)?;
     let fast_proj = backend.dense_fwd(&w_fi, &drive, None, bt, df, df, 10, sc_df, 16384)?;
     let h_fast = backend.s4_fast_episode_fwd(
         &fast_proj,
@@ -2084,7 +2256,11 @@ fn run_compiled_forward_4clock(
     )?;
     let x_pre0 = backend.vec_add_clamp(&h_fast, &conv_out, 0, 16384)?;
     let x_pre1 = backend.vec_add_clamp(&x_pre0, &emb_out, 0, 16384)?;
-    let x_pre = backend.vec_add_clamp(&x_pre1, &med_fb_fast, 0, 16384)?;
+    let x_pre = if let Some(held) = med_fb_fast {
+        backend.vec_add_clamp(&x_pre1, &held, 0, 16384)?
+    } else {
+        x_pre1
+    };
 
     let q_raw = backend.dense_fwd(&i16_to_i32(&ckpt.w_dq), &x_pre, None, bt, DELTANET_KV_DIM, df, 10, sc_df, 16384)?;
     let k_raw = backend.dense_fwd(&i16_to_i32(&ckpt.w_dk), &x_pre, None, bt, DELTANET_KV_DIM, df, 10, sc_df, 16384)?;
@@ -2120,24 +2296,10 @@ fn run_compiled_forward_4clock(
     let b_bh = i16_to_i32(&ckpt.b_byte_head);
     let logits = backend.dense_fwd(&w_bh, &ro_q12, Some(&b_bh), readout_n, BYTE_VOCAB, df, 10, sc_ro, 32767)?;
 
-    Ok((
-        u_conv,
-        drive,
-        chunk_in,
-        med_plus_slow,
-        slow_in,
-        slow_plus_deep,
-        deep_in,
-        h_deep,
-        x_mix,
-        x_mix_inv_rms,
-        g_pre,
-        v_pre,
-        ffn_hid,
-        ro_q12,
-        ro_inv_rms,
-        logits,
-    ))
+    Ok(Forward4 {
+        u_conv, drive, med, slow, deep, x_mix, x_mix_inv_rms, g_pre, v_pre,
+        ffn_hid, ro_q12, ro_inv_rms, logits,
+    })
 }
 
 // Host wiring for the conditioned @fast residual slice. Each operation is
@@ -2183,13 +2345,23 @@ pub fn run_compiled_mup_sleep_step(
     let dm = ckpt.cfg.d_med;
     let ds = ckpt.cfg.d_slow;
     let dd = ckpt.cfg.d_deep;
-    let bt = batch_size * seq_len;
-    let t_med = (seq_len / 4).clamp(2, 64).min(seq_len.max(1));
-    let t_slow = (t_med / 4).clamp(2, 32).min(t_med);
-    let t_deep = (t_slow / 4).clamp(2, 16).min(t_slow);
-    let bm = batch_size * t_med;
-    let bs = batch_size * t_slow;
-    let bd = batch_size * t_deep;
+    let bt = checked_frame_len(token_meta, batch_size, seq_len)?;
+    validate_fast_metadata(token_meta, seq_len, true)?;
+    if tgt_sal_meta.len() != bt || tgt_sal_meta.iter().any(|t| !(0..=511).contains(t)) {
+        return Err(GpuError::InvalidLayout("invalid training target frame".into()));
+    }
+    // Even an inactive band must not turn a torn checkpoint into a valid one.
+    // This is transport validation, not a synthetic optimizer event.
+    for (slab, plane) in [
+        (&ckpt.cas_fast_to_med, &mom.fast_to_med),
+        (&ckpt.cas_med_to_fast, &mom.med_to_fast),
+        (&ckpt.cas_med_to_slow, &mom.med_to_slow),
+        (&ckpt.cas_slow_to_med, &mom.slow_to_med),
+        (&ckpt.cas_slow_to_deep, &mom.slow_to_deep),
+        (&ckpt.cas_deep_to_slow, &mom.deep_to_slow),
+    ] {
+        validate_cascade_planes(slab, plane)?;
+    }
 
     let sc_df = mup_hidden_fwd_scale_q12(df);
     let sc_dff = mup_hidden_fwd_scale_q12(dff);
@@ -2198,24 +2370,10 @@ pub fn run_compiled_mup_sleep_step(
     let sc_dd = mup_hidden_fwd_scale_q12(dd);
     let sc_ro = mup_readout_fwd_scale_q12(df);
 
-    let (
-        u_conv,
-        drive,
-        chunk_in,
-        med_plus_slow,
-        slow_in,
-        slow_plus_deep,
-        deep_in,
-        h_deep,
-        x_mix,
-        x_mix_inv_rms,
-        g_pre,
-        v_pre,
-        ffn_hid,
-        ro_q12,
-        ro_inv_rms,
-        logits,
-    ) = run_compiled_forward_4clock(backend, ckpt, token_meta, batch_size, seq_len, false, None)?;
+    let Forward4 {
+        u_conv, drive, med, slow, deep, x_mix, x_mix_inv_rms, g_pre, v_pre,
+        ffn_hid, ro_q12, ro_inv_rms, logits,
+    } = run_compiled_forward_4clock(backend, ckpt, token_meta, batch_size, seq_len, false, None)?;
 
     // Softmax CE + 2x reply salience gradient
     let (d_logit_all, ce_per_pos) = backend.softmax_ce_salient(&logits, tgt_sal_meta, bt)?;
@@ -2259,31 +2417,11 @@ pub fn run_compiled_mup_sleep_step(
     let d_u_conv = backend.dense_bwd_in(&i16_to_i32(&ckpt.cas_conv_proj.u0), &d_fast_shared, bt, df, FAST_CONV_IN_DIM, 10, 4096, 16384)?;
     let g_fast_in = backend.dense_outer_grad(&d_proj_all, &drive, bt, df, df, 14, 524_287)?;
 
-    // Transpose the backward edge of each previous-completed-slot broadcast.
-    // The coarse metadata below matches the forward branch; the complete
-    // multiscale backward recurrence is a separate contract.
-    let d_med_fb = backend.clock_broadcast_pullback(
-        &d_fast_shared, token_meta, batch_size, t_med, seq_len, df, 2,
-    )?;
-    let g_med_to_fast = backend.dense_outer_grad(&d_med_fb, &med_plus_slow, bm, df, dm, 13, 524_287)?;
-    let d_med_ps = backend.dense_bwd_in(&i16_to_i32(&ckpt.cas_med_to_fast.u0), &d_med_fb, bm, df, dm, 10, sc_dm, 16384)?;
-    let g_fast_to_med = backend.dense_outer_grad(&d_med_ps, &chunk_in, bm, dm, df, 13, 524_287)?;
-
-    let med_meta = vec![0i32; bm];
-    let d_slow_ctx = backend.clock_broadcast_pullback(
-        &d_med_ps, &med_meta, batch_size, t_slow, t_med, dm, 0,
-    )?;
-    let g_slow_to_med = backend.dense_outer_grad(&d_slow_ctx, &slow_plus_deep, bs, dm, ds, 12, 524_287)?;
-    let d_slow_ps = backend.dense_bwd_in(&i16_to_i32(&ckpt.cas_slow_to_med.u0), &d_slow_ctx, bs, dm, ds, 10, sc_ds, 16384)?;
-    let g_med_to_slow = backend.dense_outer_grad(&d_slow_ps, &slow_in, bs, ds, dm, 12, 524_287)?;
-
-    let slow_meta = vec![0i32; bs];
-    let d_deep_ctx = backend.clock_broadcast_pullback(
-        &d_slow_ps, &slow_meta, batch_size, t_deep, t_slow, ds, 0,
-    )?;
-    let g_deep_to_slow = backend.dense_outer_grad(&d_deep_ctx, &h_deep, bd, ds, dd, 11, 524_287)?;
-    let d_h_deep = backend.dense_bwd_in(&i16_to_i32(&ckpt.cas_deep_to_slow.u0), &d_deep_ctx, bd, ds, dd, 10, sc_dd, 16384)?;
-    let g_slow_to_deep = backend.dense_outer_grad(&d_h_deep, &deep_in, bd, dd, ds, 11, 524_287)?;
+    // Transpose the exact broadcasts, including mixed-length rows and
+    // cold starts. This remains the existing partial coarse reverse graph.
+    let gm = med.return_edge(backend, &d_fast_shared, &ckpt.cas_med_to_fast, df, dm, sc_dm, 2, 13)?;
+    let gs = slow.return_edge(backend, &gm.shared, &ckpt.cas_slow_to_med, dm, ds, sc_ds, 0, 12)?;
+    let gd = deep.return_edge(backend, &gs.shared, &ckpt.cas_deep_to_slow, ds, dd, sc_dd, 0, 11)?;
 
     // Exact Integer muP + Lyapunov Interior Contraction + 4-Tier BennaFusiCascade4 updates!
     let lr_ro = base_lr_q12.clamp(64, 4096);
@@ -2308,12 +2446,22 @@ pub fn run_compiled_mup_sleep_step(
     diffs.conv_proj = backend.mup_benna_fusi_momentum(&mut ckpt.cas_conv_proj, &mut mom.conv_proj, &g_conv_proj, lr_hid, bt, FAST_CONV_IN_DIM, 8, 2, 1024, mean_ce_q12, true)?;
     diffs.fast_in = backend.mup_benna_fusi_momentum(&mut ckpt.cas_fast_in, &mut mom.fast_in, &g_fast_in, lr_hid, bt, df, 8, 2, r_df, mean_ce_q12, true)?;
 
-    diffs.fast_to_med = backend.mup_benna_fusi_momentum(&mut ckpt.cas_fast_to_med, &mut mom.fast_to_med, &g_fast_to_med, lr_clk, bm, df, 8, 2, r_df, mean_ce_q12, true)?;
-    diffs.med_to_fast = backend.mup_benna_fusi_momentum(&mut ckpt.cas_med_to_fast, &mut mom.med_to_fast, &g_med_to_fast, lr_clk, bm, dm, 8, 2, r_dm, mean_ce_q12, true)?;
-    diffs.med_to_slow = backend.mup_benna_fusi_momentum(&mut ckpt.cas_med_to_slow, &mut mom.med_to_slow, &g_med_to_slow, lr_clk, bs, dm, 8, 2, r_dm, mean_ce_q12, true)?;
-    diffs.slow_to_med = backend.mup_benna_fusi_momentum(&mut ckpt.cas_slow_to_med, &mut mom.slow_to_med, &g_slow_to_med, lr_clk, bs, ds, 7, 1, r_gate_s, mean_ce_q12, true)?;
-    diffs.slow_to_deep = backend.mup_benna_fusi_momentum(&mut ckpt.cas_slow_to_deep, &mut mom.slow_to_deep, &g_slow_to_deep, lr_clk, bd, ds, 8, 2, r_ds, mean_ce_q12, true)?;
-    diffs.deep_to_slow = backend.mup_benna_fusi_momentum(&mut ckpt.cas_deep_to_slow, &mut mom.deep_to_slow, &g_deep_to_slow, lr_clk, bd, dd, 7, 1, r_gate_d, mean_ce_q12, true)?;
+    // No optimizer time, decay or momentum advance for a nonexistent band.
+    // Padded storage is not a sample in the update normalization.
+    // Existing weight decay is event-based: even the final completion of
+    // an episode can decay a matrix without a later broadcast consumer.
+    if med.tape.active != 0 {
+        diffs.fast_to_med = backend.mup_benna_fusi_momentum(&mut ckpt.cas_fast_to_med, &mut mom.fast_to_med, &gm.up, lr_clk, med.tape.active, df, 8, 2, r_df, mean_ce_q12, true)?;
+        diffs.med_to_fast = backend.mup_benna_fusi_momentum(&mut ckpt.cas_med_to_fast, &mut mom.med_to_fast, &gm.down, lr_clk, med.tape.active, dm, 8, 2, r_dm, mean_ce_q12, true)?;
+    }
+    if slow.tape.active != 0 {
+        diffs.med_to_slow = backend.mup_benna_fusi_momentum(&mut ckpt.cas_med_to_slow, &mut mom.med_to_slow, &gs.up, lr_clk, slow.tape.active, dm, 8, 2, r_dm, mean_ce_q12, true)?;
+        diffs.slow_to_med = backend.mup_benna_fusi_momentum(&mut ckpt.cas_slow_to_med, &mut mom.slow_to_med, &gs.down, lr_clk, slow.tape.active, ds, 7, 1, r_gate_s, mean_ce_q12, true)?;
+    }
+    if deep.tape.active != 0 {
+        diffs.slow_to_deep = backend.mup_benna_fusi_momentum(&mut ckpt.cas_slow_to_deep, &mut mom.slow_to_deep, &gd.up, lr_clk, deep.tape.active, ds, 8, 2, r_ds, mean_ce_q12, true)?;
+        diffs.deep_to_slow = backend.mup_benna_fusi_momentum(&mut ckpt.cas_deep_to_slow, &mut mom.deep_to_slow, &gd.down, lr_clk, deep.tape.active, dd, 7, 1, r_gate_d, mean_ce_q12, true)?;
+    }
 
     diffs.b_byte_head = backend.bias_lyapunov_update(&mut ckpt.b_byte_head, &d_logit_all, bt, 6, lr_bias, 10, 12, 4096)?;
     let _ = backend.bias_lyapunov_update(&mut ckpt.b_ffn_down, &d_ro_all, bt, 2, lr_bias, 8, 2, 512)?;
@@ -2364,12 +2512,12 @@ pub fn eval_compiled_mup_bytes(
                 tgt_meta[pos] = bytes[src + 1] as i32;
                 valid_mask[pos] = true;
             } else {
-                token_meta[pos] = 256;
+                token_meta[pos] = 0x300; // clear-only storage, never a sample
                 tgt_meta[pos] = 0;
             }
         }
     }
-    let (_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, logits) = run_compiled_forward_4clock(
+    let Forward4 { logits, .. } = run_compiled_forward_4clock(
         backend,
         ckpt,
         &token_meta,
@@ -2513,7 +2661,7 @@ fn generate_reply_with_readout(
             break;
         }
         let t_len = seqs.iter().map(|s| s.len()).max().unwrap_or(1).min(128).max(8);
-        let mut meta = vec![256i32; drafts * t_len];
+        let mut meta = vec![0x300i32; drafts * t_len];
         let mut last_idx = vec![0usize; drafts];
         for d in 0..drafts {
             let s = &seqs[d];
@@ -2524,7 +2672,7 @@ fn generate_reply_with_readout(
             }
             last_idx[d] = d * t_len + take - 1;
         }
-        let (_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, logits) =
+        let Forward4 { logits, .. } =
             run_compiled_forward_4clock(
                 backend, ckpt, &meta, drafts, t_len, false,
                 selected_rows.then_some(last_idx.as_slice()),
@@ -2670,7 +2818,7 @@ mod readout_projection_tests {
     }
 
     fn materialize(t: usize) -> (Vec<i32>, Vec<usize>) {
-        let mut meta = vec![256; 4 * t];
+        let mut meta = vec![0x300; 4 * t];
         let mut rows = Vec::new();
         for (d, missing) in [0, 1, 3, 5].into_iter().enumerate() {
             let len = t - missing;
@@ -2702,13 +2850,13 @@ mod readout_projection_tests {
             let mut cold = runner(&wasm);
             let all = run_compiled_forward_4clock(&mut cold, &ckpt, &meta, 4, t, false, None).unwrap();
             let selected = run_compiled_forward_4clock(&mut warm, &ckpt, &meta, 4, t, false, Some(&rows)).unwrap();
-            assert_eq!(all.8, selected.8, "recurrent x_mix at t={t}");
-            assert_eq!(all.9, selected.9, "normalization at t={t}");
-            assert_eq!(selected.15.len(), 4 * BYTE_VOCAB);
+            assert_eq!(all.x_mix, selected.x_mix, "recurrent x_mix at t={t}");
+            assert_eq!(all.x_mix_inv_rms, selected.x_mix_inv_rms, "normalization at t={t}");
+            assert_eq!(selected.logits.len(), 4 * BYTE_VOCAB);
             let expected: Vec<_> = rows.iter().flat_map(|r| {
-                all.15[r * BYTE_VOCAB..(r + 1) * BYTE_VOCAB].iter().copied()
+                all.logits[r * BYTE_VOCAB..(r + 1) * BYTE_VOCAB].iter().copied()
             }).collect();
-            assert_eq!(selected.15, expected, "every logit of each selected row at t={t}");
+            assert_eq!(selected.logits, expected, "every logit of each selected row at t={t}");
             if t == 128 {
                 assert_ne!(expected[..BYTE_VOCAB], expected[BYTE_VOCAB..2 * BYTE_VOCAB],
                     "projection control must distinguish two draft rows");
@@ -2852,7 +3000,12 @@ mod dense_replay_tests {
             let mut results = [None, None];
             for arm in [i & 1, 1 - (i & 1)] {
                 let f = run_compiled_forward_4clock(&mut runners[arm], &ckpts[arm], &meta, 2, t, false, None).unwrap();
-                let arrays = [f.0, f.1, f.2, f.3, f.4, f.5, f.6, f.7, f.8, f.9, f.10, f.11, f.12, f.13, f.14, f.15];
+                let arrays = [
+                    f.u_conv, f.drive, f.med.pooled, f.med.state, f.slow.pooled, f.slow.state,
+                    f.deep.pooled, f.deep.state, f.x_mix, f.x_mix_inv_rms, f.g_pre, f.v_pre,
+                    f.ffn_hid, f.ro_q12, f.ro_inv_rms, f.logits,
+                    f.med.tape.words, f.slow.tape.words, f.deep.tape.words,
+                ];
                 let receipt = run_compiled_mup_sleep_step(&mut runners[arm], &mut ckpts[arm], &mut mom[arm], &meta, &target, 2, t, 1024).unwrap();
                 results[arm] = Some((arrays, receipt));
             }
@@ -2865,6 +3018,199 @@ mod dense_replay_tests {
                 (rb.mean_ce_q12, rb.bytes_trained, count_diffs(&rb.diffs)));
             // Report paired observations only; never gate correctness on noisy timing.
             eprintln!("dense replay b=2 t={t}: baseline={} us, candidate={} us", ra.elapsed_us, rb.elapsed_us);
+        }
+    }
+}
+
+#[cfg(test)]
+mod clock_transfer_checks {
+    use super::*;
+
+    #[test]
+    fn invalid_masks_do_not_become_fast_samples() {
+        assert!(checked_frame_len(&[], 0, 1).is_err());
+        assert!(checked_frame_len(&[0], usize::MAX, 2).is_err());
+        assert!(validate_fast_metadata(&[0, 255, 256, 511], 4, true).is_ok());
+        assert!(validate_fast_metadata(&[0, 512, 768, 1, 256, 512], 3, false).is_ok());
+        for bad in [512, 768, 513, 1024, -1] {
+            assert!(validate_fast_metadata(&[0, bad], 2, true).is_err());
+            assert!(validate_fast_metadata(&[0, bad, 256], 3, false).is_err());
+        }
+    }
+
+    #[test]
+    fn rejects_truncated_tape_and_out_of_bounds_addresses() {
+        let mut words = vec![-1; 41];
+        words[0] = 0;
+        words[5..9].fill(512);
+        let record = ClockTape::unpack(words.clone(), 1, 4).unwrap();
+        assert_eq!((record.active, record.rows()), (0, 0));
+        assert!(ClockTape::unpack(words[1..].to_vec(), 1, 4).is_err());
+        for (offset, bad) in [(0, -1), (0, 5), (1, 0), (5, 0), (9, 4), (40, -2)] {
+            let mut changed = words.clone();
+            changed[offset] = bad;
+            assert!(ClockTape::unpack(changed, 1, 4).is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod causal_trajectory_tests {
+    use super::*;
+    use wrela_host::wmind04_io::load_wmind04_slabs;
+
+    // Keep this test independent of the emitter's proposed replacement. Two
+    // complete checkpoint files must be made through the synthetic physical
+    // paid-replay controls, not loaded from a private session or tuned by hand.
+    fn physically_trained_checkpoint(var: &str) -> Wmind04Checkpoint {
+        let path = std::env::var_os(var)
+            .unwrap_or_else(|| panic!("set {var} to an independently physically trained development WMIND04"));
+        let checkpoint = load_wmind04_slabs(std::path::Path::new(&path)).unwrap();
+        assert!(
+            checkpoint.cas_byte_head.u0.iter().any(|&w| w != 0)
+                || checkpoint.b_byte_head.iter().any(|&w| w != 0),
+            "nonzero trained readout required: a cold uniform head can mask a causal regression",
+        );
+        checkpoint
+    }
+
+    struct ObservedRows {
+        drive: Vec<i32>,
+        recurrent: Vec<i32>,
+        norm: Vec<i32>,
+        logits: Vec<i32>,
+    }
+
+    fn observe(
+        backend: &mut WrelaComputeBackend,
+        ck: &Wmind04Checkpoint,
+        tokens: &[i32],
+    ) -> ObservedRows {
+        let f = run_compiled_forward_4clock(backend, ck, tokens, 1, tokens.len(), false, None)
+            .expect("actual compiled four-clock forward");
+        ObservedRows { drive: f.drive, recurrent: f.x_mix, norm: f.x_mix_inv_rms, logits: f.logits }
+    }
+
+    fn equal_rows(
+        a: &ObservedRows, at: usize, b: &ObservedRows, bt: usize, n: usize, d: usize,
+        context: impl std::fmt::Display,
+    ) {
+        for (layer, cols, av, bv) in [
+            ("input drive", d, &a.drive, &b.drive),
+            ("recurrent trunk", d, &a.recurrent, &b.recurrent),
+            ("norm", 1, &a.norm, &b.norm),
+            ("logits", BYTE_VOCAB, &a.logits, &b.logits),
+        ] {
+            let xs = &av[at * cols .. (at + n) * cols];
+            let ys = &bv[bt * cols .. (bt + n) * cols];
+            if let Some(i) = xs.iter().zip(ys).position(|(x, y)| x != y) {
+                panic!("{context}: {layer} changed at row {}, column {}", i / cols, i % cols);
+            }
+        }
+    }
+
+    // Deterministic byte input, with binary-valued bytes in the payload. No
+    // byte value implies a control event: bit 8 alone marks an episode reset.
+    fn payload(seed: usize, n: usize) -> Vec<i32> {
+        (0..n).map(|i| {
+            let bytes = [b'a', b'b', b'c', b'd', b'm', b'n', b'o', b'p', 0, 2, 3, 255];
+            i32::from(bytes[(seed + (i * i + 5 * i + 13) % 17) % bytes.len()])
+        }).collect()
+    }
+
+    fn frame(raw: &[i32]) -> Vec<i32> {
+        std::iter::once(0x102).chain(raw.iter().copied()).collect()
+    }
+
+    // WRELA_PARAD_TEST_WASM must be the normal emitted production export.
+    // Reproduce the nonprivate fixtures with the optional
+    // WRELA_PAID_REPLAY_EXPORT_DIR output of northlight_paid_replay's
+    // northlight_paid_opposite_mapping_control. That writes parad.wasm,
+    // natural.wmind and shifted.wmind from actual paid /api/talk and /api/sleep.
+    fn fixtures() -> (Vec<u8>, [Wmind04Checkpoint; 2]) {
+        let wasm = std::fs::read(std::env::var_os("WRELA_PARAD_TEST_WASM").unwrap()).unwrap();
+        let minds = [
+            physically_trained_checkpoint("WRELA_PARAD_TRAJECTORY_WMIND_A"),
+            physically_trained_checkpoint("WRELA_PARAD_TRAJECTORY_WMIND_B"),
+        ];
+        assert!(minds[0] != minds[1], "the two physically replayed controls must differ");
+        (wasm, minds)
+    }
+
+    // The opt-in is for artifact availability, not an expected failure.
+    #[test]
+    #[ignore = "requires fresh production ParAD Wasm and two physically replayed synthetic checkpoints"]
+    fn compiled_history_preserves_prefix_across_future_allocations() {
+        let (wasm, minds) = fixtures();
+        for (arm, ck) in minds.iter().enumerate() {
+            let mut cpu = WrelaComputeBackend::Wasm(ParADWasmRunner::new(&wasm).unwrap());
+            let dim = ck.cfg.d_fast;
+            let mut changed_suffix_after_future_edit = false;
+            for n in [11, 4, 5, 15, 16, 17, 23, 31, 63, 64, 65] {
+                let committed = frame(&payload(arm, n - 1));
+                let short = observe(&mut cpu, ck, &committed);
+                for extra in [1, 8] {
+                    let mut full = committed.clone();
+                    full.extend(payload(3, extra));
+                    let mut future_edit = committed.clone();
+                    future_edit.extend(payload(8, extra));
+                    let long = observe(&mut cpu, ck, &full);
+                    let variant = observe(&mut cpu, ck, &future_edit);
+                    // Check future content independently of allocation length.
+                    equal_rows(&long, 0, &variant, 0, n, dim, format_args!("arm {arm}, unchanged allocation {n}+{extra}"));
+                    equal_rows(&short, 0, &long, 0, n, dim, format_args!("arm {arm}, prefix {n} plus {extra} future tokens"));
+                    changed_suffix_after_future_edit |= long.logits[n * BYTE_VOCAB..] != variant.logits[n * BYTE_VOCAB..];
+                }
+            }
+            assert!(changed_suffix_after_future_edit, "fixed-length future edit must affect some later row");
+
+        }
+    }
+
+    #[test]
+    #[ignore = "requires fresh production ParAD Wasm and two physically replayed synthetic checkpoints"]
+    fn compiled_history_isolates_explicit_episode_reset() {
+        let (wasm, minds) = fixtures();
+        for (arm, ck) in minds.iter().enumerate() {
+            let mut cpu = WrelaComputeBackend::Wasm(ParADWasmRunner::new(&wasm).unwrap());
+            let dim = ck.cfg.d_fast;
+            // Short equal-allocation reset witness. Only the earlier three
+            // payload bytes differ; the second three framed rows must agree.
+            let left = frame(&(*b"can").map(i32::from));
+            let right = frame(&(*b"mcp").map(i32::from));
+            let short_episode = frame(&(*b"db").map(i32::from));
+            let attach = |a: &[i32]| a.iter().chain(&short_episode).copied().collect::<Vec<_>>();
+            let rl = observe(&mut cpu, ck, &attach(&left));
+            let rr = observe(&mut cpu, ck, &attach(&right));
+            equal_rows(&rl, left.len(), &rr, right.len(), short_episode.len(), dim,
+                format_args!("arm {arm}, short same-allocation reset"));
+
+            let mut carried_prefix_changed_suffix = false;
+            for (before_reset, continued) in [(5, 3), (16, 17), (65, 67)] {
+                let b = frame(&payload(9, continued - 1));
+                let clean = observe(&mut cpu, ck, &b);
+                let a0 = frame(&payload(2, before_reset - 1));
+                let a1 = frame(&payload(7, before_reset - 1));
+                let join = |a: &[i32], b: &[i32]| a.iter().chain(b).copied().collect::<Vec<_>>();
+                let reset0 = observe(&mut cpu, ck, &join(&a0, &b));
+                let reset1 = observe(&mut cpu, ck, &join(&a1, &b));
+                let mut longer_a = a1.clone();
+                longer_a.push(i32::from(b'p'));
+                let reset_later = observe(&mut cpu, ck, &join(&longer_a, &b));
+                equal_rows(&reset0, a0.len(), &reset1, a1.len(), b.len(), dim,
+                    format_args!("arm {arm}, different preceding episode before same explicit reset at {before_reset}"));
+                equal_rows(&clean, 0, &reset0, a0.len(), b.len(), dim,
+                    format_args!("arm {arm}, isolated vs explicit reset at {before_reset}"));
+                equal_rows(&clean, 0, &reset_later, longer_a.len(), b.len(), dim,
+                    format_args!("arm {arm}, same reset episode after one extra earlier byte"));
+                let mut carried = b.clone();
+                carried[0] &= 255;
+                let no_reset0 = observe(&mut cpu, ck, &join(&a0, &carried));
+                let no_reset1 = observe(&mut cpu, ck, &join(&a1, &carried));
+                carried_prefix_changed_suffix |= no_reset0.logits[a0.len() * BYTE_VOCAB..]
+                    != no_reset1.logits[a1.len() * BYTE_VOCAB..];
+            }
+            assert!(carried_prefix_changed_suffix, "removed-reset arm must expose some carry from its past");
         }
     }
 }
