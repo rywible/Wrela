@@ -1067,9 +1067,7 @@ impl DialogueSessionBackend for NorthlightWrelaBackend {
             let reply_str = if occluded {
                 String::new()
             } else {
-                let seed = tick_now
-                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                    ^ ((idx as u64 + 1) * 0xBF58_476D_1CE4_E5B9);
+                let seed = resident_reply_seed(tick_now, idx);
                 let reply = generate_compiled_boltzmann_reply(
                     &mut self.compute_backend,
                     &self.wmind_residents[idx],
@@ -1987,6 +1985,18 @@ pub fn verify_mind_conservation(vm: &WrelaInstance) -> Result<(), String> {
         return Err(format!("mind_energy_closed drift: {energy} != 40000"));
     }
     Ok(())
+}
+
+fn resident_reply_seed(tick: u64, slot: usize) -> u64 {
+    tick.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (slot as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+}
+
+#[test]
+fn resident_reply_seed_wraps_for_all_slots() {
+    // At tick 2 the tick product and both nonzero slots' products exceed u64.
+    assert_eq!(resident_reply_seed(2, 0), 0x8336_B41F_E270_1D93);
+    assert_eq!(resident_reply_seed(2, 1), 0x42DE_7DA8_C75D_3358);
+    assert_eq!(resident_reply_seed(2, 2), 0x0266_2535_A83A_4901);
 }
 
 fn stage_u8(stage: CurriculumStage) -> u8 {
