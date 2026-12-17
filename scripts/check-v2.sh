@@ -13,6 +13,7 @@ python3 -B scripts/v2_matrix_test.py
 (cd spec && lake env lean --run WrelaHistorySmoke.lean "${1:-quick}" && lake env lean --run WrelaRolloverSmoke.lean && lake env lean --run WrelaLedgerSmoke.lean && lake env lean --run WrelaTimeWarpSmoke.lean && lake env lean --run WrelaCertsSmoke.lean)
 (cd spec && lake env lean -j1 --run WrelaNorthlightRolloverSmoke.lean)
 (cd spec && lake env lean -j1 --run WrelaMillApertureSmoke.lean)
+(cd spec && lake env lean -j1 --run WrelaLocalResponseSmoke.lean)
 export WRELA_ORACLE="$PWD/spec/.lake/build/bin/wrela-oracle"
 cargo build --offline --locked -p wrela-cli -p wrela-exec
 export WRELA_EXEC="$PWD/target/debug/wrela-exec"

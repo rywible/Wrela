@@ -1,0 +1,81 @@
+// Bounded set identification for one measured integer response. The
+// hypothesis family is a prior: unknown deadband 0..3 and stop 0..4.
+// No action, target, clock, or hidden fixture fields belong to this module.
+module LocalResponseModel {
+  index Hypothesis = fin(20);
+  index Drive = fin(4);
+  step unknown() -> i32 { 1048575 }
+
+  step predict(h: i32, drive: i32) -> i32 {
+    min(max(0, drive - (h / 5)), h % 5)
+  }
+
+  step revise(mask: i32, drive: i32, measured_delta: i32) -> i32 {
+    if drive < 1 || drive > 4 { mask } else {
+      fold(h: Hypothesis, kept = mask & unknown()) {
+        let n = to_i32(h);
+        let bit = 1 << n;
+        if predict(n, drive) == measured_delta { kept } else { kept & (bit ^ unknown()) }
+      }
+    }
+  }
+
+  // Four exact-drive observation slots under one caller-validated setup
+  // and owner. Zero is unmeasured; response 0..4 is encoded as 1..5;
+  // 6 is sticky conflict/unusable. This is empirical evidence, not safety
+  // authority or permission to extrapolate between neighboring drives.
+  step exact_observation(evidence: i32, drive: i32) -> i32 {
+    if drive < 1 || drive > 4 { 0 } else {
+      min(6, (evidence >> (3 * (drive - 1))) & 7)
+    }
+  }
+
+  // Use only the body-delivered, physically settled drive and response.
+  // No settled drive (zero) contributes no evidence. Contradictions
+  // invalidate that drive, not independent observations at other drives.
+  step retain_observation(evidence: i32, drive: i32, measured: i32) -> i32 {
+    if drive < 1 || drive > 4 { evidence } else {
+      let prior = exact_observation(evidence, drive);
+      let sample = if measured < 0 || measured > drive { 6 } else { measured + 1 };
+      let next = if prior == 0 || prior == sample { sample } else { 6 };
+      let shift = 3 * (drive - 1);
+      (evidence & (4095 ^ (7 << shift))) | (next << shift)
+    }
+  }
+
+  // Packed 3-bit lower and upper prospective responses. A zero mask is
+  // an unmodeled observation, not a confident zero prediction.
+  step bounds(mask: i32, drive: i32) -> i32 {
+    if mask == 0 { 7 } else {
+      fold(h: Hypothesis, range = 7) {
+        let n = to_i32(h);
+        let lo = range & 7;
+        let hi = (range >> 3) & 7;
+        let alive = ((mask >> n) & 1) != 0;
+        let v = predict(n, drive);
+        let l = if alive { min(lo, v) } else { lo };
+        let u = if alive { max(hi, v) } else { hi };
+        (u << 3) | l
+      }
+    }
+  }
+
+  step width(mask: i32, drive: i32) -> i32 {
+    let b = bounds(mask, drive);
+    max(0, (b >> 3) - (b & 7))
+  }
+
+  // Select the experiment with largest still-disputed response per unit
+  // charge. The first action in a tie wins. Never drive when no hypothesis
+  // or no legal discriminating experiment remains.
+  step choose_trial(mask: i32, max_drive: i32, fixed_cost: i32) -> i32 {
+    let max_d = clamp(max_drive, 0, 4);
+    let cost = clamp(fixed_cost, 1, 16);
+    fold(d: Drive, best = 0) {
+      let candidate = to_i32(d) + 1;
+      let improve = candidate <= max_d &&
+        width(mask, candidate) * (cost + best) > width(mask, best) * (cost + candidate);
+      if improve { candidate } else { best }
+    }
+  }
+}
