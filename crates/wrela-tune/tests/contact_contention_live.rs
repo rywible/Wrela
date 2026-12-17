@@ -186,3 +186,90 @@ fn higher_priority_remote_bid_cannot_shadow_a_paid_local_hand() {
         assert_eq!(world.read_field::<i32>("stock", 0).unwrap(), 2 - won[1]);
     }
 }
+
+
+#[test]
+fn the_same_paid_material_can_release_and_reblock_a_shared_flow() {
+    let mut oracle = OracleClient::discover(None).unwrap().spawn_worker().unwrap();
+    let tape: Tape = serde_json::from_str(r#"{"version":1,"ticks":16,"events":[]}"#).unwrap();
+    let mut measurements = Vec::new();
+
+    for (gap, remount) in [(0, 5), (0, 1), (1, 5)] {
+        let source = SOURCE
+            .replace("step right_gap() -> i32 { 0 }", &format!("step right_gap() -> i32 {{ {gap} }}"))
+            .replace("step remount_direction() -> i32 { 5 }", &format!("step remount_direction() -> i32 {{ {remount} }}"));
+        let linked = oracle.link_file(Path::new(PATH), source.as_bytes()).unwrap();
+        assert!(linked.accepted, "{}", linked.metadata);
+        let isolation = oracle.request(Operation::Inspect, &linked.artifact, "isolation").unwrap();
+        assert!(isolation.accepted, "{}", isolation.metadata);
+        assert_eq!(isolation.metadata["privateHistory"], true);
+        assert_eq!(isolation.metadata["actuatorEgress"]["fields"], serde_json::json!(["motor"]));
+        let plan = Plan { linked: &linked.artifact, dependencies: source.as_bytes(), tape: &tape, detectors: &[] };
+        let mut live = Live::start(&mut oracle, plan).unwrap();
+        let mut arrivals = Vec::new();
+        let mut tariffs = Vec::new();
+        let mut previous_downstream = 0;
+        for boundary in 1..=16 {
+            assert_eq!(live.advance_receipted(|_, _| Ok(())).unwrap().unwrap().boundary(), boundary);
+            let world = live.world();
+            let read = |field, p| world.read_field::<i32>(field, p).unwrap();
+            let bill = [read("paid", 0), read("paid", 1)];
+            tariffs.push(bill);
+            let total = (0..4).map(|p| read("water_supply", p) + read("water_at", p)).sum::<i32>();
+            assert_eq!(total, 440);
+            let downstream = read("water_at", 2);
+            let arrival = downstream - previous_downstream;
+            assert_eq!(arrival, read("staged_discharge", 1));
+            arrivals.push(arrival);
+            previous_downstream = downstream;
+            match boundary {
+                4 => {
+                    // Both settled releases paid after their actual approach.
+                    // One socket cannot take two inventory units.
+                    assert_eq!(bill, [2, 2]);
+                    assert_eq!(hands(world), [0, 1]);
+                    assert_eq!(read("stock", 1), 1);
+                    assert_eq!(read("lead", 1), 1);
+                }
+                6 | 7 => assert_eq!([read("stock", 1), read("stock", 2)], [1, 1]),
+                8 => {
+                    assert_eq!(hands(world), [0, 1]);
+                    assert_eq!(read("stock", 1), 0, "paid removal did not release the seat");
+                    assert_eq!(read("stock", 2), 1);
+                    assert_eq!(bill, [2, 2]);
+                }
+                12 => {
+                    assert_eq!(hands(world), [0, 0]);
+                    assert_eq!(read("stock", 2), 1);
+                    assert_eq!(read("stock", if remount == 5 { 1 } else { 3 }), 1);
+                    assert_eq!(read("stock", if remount == 5 { 3 } else { 1 }), 0);
+                    assert_eq!(bill, [1, 2]);
+                }
+                16 => assert_eq!(read("water_supply", 1), 0, "still drawing from a hidden supply"),
+                _ => {}
+            }
+            if boundary == 7 {
+                let before = world.state().to_vec();
+                let mut archive = Vec::new();
+                live.save(&mut archive).unwrap();
+                drop(live);
+                live = Live::restore(&mut oracle, plan, 7, &[], &mut archive.as_slice()).unwrap().0;
+                assert_eq!(live.world().state(), before);
+            }
+        }
+        measurements.push((arrivals, tariffs, previous_downstream));
+    }
+
+    let (match_seat, match_bill, match_total) = &measurements[0];
+    let (sham_remount, sham_bill, sham_total) = &measurements[1];
+    let (gapped, gapped_bill, gapped_total) = &measurements[2];
+    assert_eq!(match_bill, sham_bill);
+    assert_eq!(match_bill, gapped_bill);
+    assert_eq!(&match_seat[..5], &gapped[..5], "water changed without stock contact");
+    assert_eq!((match_seat[5], gapped[5]), (12, 24), "geometry must discriminate equal material");
+    assert_eq!(&match_seat[..11], &sham_remount[..11], "B/C fork leaked before remount");
+    assert_eq!(match_seat[7], 35, "removal did not restore flow at the live upstream head");
+    assert_eq!((match_seat[11], sham_remount[11], gapped[11]), (12, 25, 24));
+    assert!(match_seat[8..11].iter().all(|&accepted| accepted > 0));
+    assert_eq!((*match_total, *sham_total, *gapped_total), (377, 415, 415));
+}

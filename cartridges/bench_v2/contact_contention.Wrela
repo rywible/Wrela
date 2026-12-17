@@ -2,6 +2,7 @@
 // stimuli, never resident behavior. Site dynamics don't know their phases.
 import "std/body_21.Wrela" as Body<Agent>;
 import "std/material_contacts.Wrela" as Contact;
+import "std/world_regions.Wrela" as Hydro;
 
 world ContactContention {
   index Agent = fin(2);
@@ -18,6 +19,13 @@ world ContactContention {
   field received_work[Pad] : i32 = 0 @world;
   field work[Agent] : i32 = 0 @world;
 
+  // Finite head supply, wet pad and receiving pad in this calibration
+  // chart. None of these columns or their result reaches owner policy.
+  field water_supply[Pad] : i32 = at(1, 360) @world;
+  field water_at[Pad] : i32 = at(1, 80) @world;
+  field staged_feed[Pad] : i32 = 0 @world;
+  field staged_discharge[Pad] : i32 = 0 @world;
+
   field available[Agent] : i32 = 64 @world;
   field heat[Agent] : i32 = 0 @world;
   field paid[Agent] : i32 = 0 @world;
@@ -26,6 +34,9 @@ world ContactContention {
   field motor[Agent] : i32 = 0 @actuator;
 
   step right_gap() -> i32 { 0 }
+  // Test stimulus only. The same carried unit can return to the seat
+  // (turn west) or enter the dry socket (keep going east).
+  step remount_direction() -> i32 { 5 }
   step supply() -> i32 { 2 }
   step pad_pos(p: i32) -> i32 { 16 * p + (if p == 2 { right_gap() } else { 0 }) }
   step capacity(p: i32) -> i32 { if p == 0 { 2 } else { 1 } }
@@ -49,7 +60,10 @@ world ContactContention {
         if t == 2 || (t == 4 && has) { 1 } else {
         if (t == 3 || t == 5) && has { 10 } else {
         if (t == 6 || t == 8) && n == 0 { 11 } else {
-        if t == 6 && n == 1 { 5 } else { 0 } } } } };
+        if t == 6 && n == 1 { 5 } else {
+        if t == 9 && n == 1 && has { 1 } else {
+        if t == 10 && n == 1 && has { remount_direction() } else {
+        if t == 11 && n == 1 && has { 10 } else { 0 } } } } } } } };
       store motor[a] = cmd;
     }
   }
@@ -121,6 +135,33 @@ world ContactContention {
     }
   }
 
+  // The water responds to post-transfer stock and surface reach, never
+  // to owner ID, a press/release opcode, or the supplied test chronology.
+  dynamics stage_water @fast (locality: 0, rewind: none) {
+    for p: Pad {
+      let i = to_i32(p);
+      let downstream = index_at(p, min(3, i + 1));
+      let covered = Contact__bonded(stock[p], stock[downstream],
+                                    pad_pos(to_i32(downstream)) - pad_pos(i), 2 * half_extent());
+      store staged_feed[p] = if i == 1 { clamp(24, 0, water_supply[p]) } else { 0 };
+      store staged_discharge[p] = if i == 1 {
+        Hydro__obstruction_discharge(water_at[p], if covered { 1 } else { 0 })
+      } else { 0 };
+    }
+  }
+
+  dynamics account_water @fast (locality: 0, rewind: none) {
+    for p: Pad {
+      let i = to_i32(p);
+      let feed = clamp(staged_feed[p], 0, water_supply[p]);
+      let sent = clamp(staged_discharge[p], 0, water_at[p]);
+      let upstream = index_at(p, max(0, i - 1));
+      let received = if i == 2 { staged_discharge[upstream] } else { 0 };
+      store water_supply[p] = water_supply[p] - feed;
+      store water_at[p] = water_at[p] - sent + feed + received;
+    }
+  }
+
   dynamics observe @fast (locality: 0, rewind: none) {
     for a: Agent {
       store available[a] = available[a] - paid[a];
@@ -162,6 +203,10 @@ world ContactContention {
     reduce(+, 0, for a: Agent => available[a] + heat[a]) +
       reduce(+, 0, for p: Pad => received_work[p]) == starting_energy();
   }
+  law water_closed {
+    reduce(+, 0, for p: Pad => water_supply[p] + water_at[p]) == 440;
+  }
+
   probe installed_units { reduce(+, 0, for p: Pad => if to_i32(p) > 0 { stock[p] } else { 0 }); }
   probe effect { reduce(+, 0, for p: Pad => received_work[p]); }
 }

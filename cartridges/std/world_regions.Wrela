@@ -130,6 +130,13 @@ module WorldRegions {
     clamp(diff,0-to_b,to_a)
   }
 
+  // Existing Northlight reach rule: a committed obstruction reduces the
+  // offer, not the amount of water stored. The caller supplies nonnegative
+  // donor inventory and witnessed physical obstruction, not an action ID.
+  step obstruction_discharge(donor: i32, obstruction: i32) -> i32 {
+    clamp(donor >> (1 + clamp(obstruction, 0, 3)), 0, donor)
+  }
+
   // Demand may be asymmetric across four subfaces. Pay exactly the
   // smaller of the supply and total demand. Each request is 0..192.
   // Arguments are rotated so that a is the local subface.

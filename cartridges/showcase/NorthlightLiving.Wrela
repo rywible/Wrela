@@ -1754,8 +1754,7 @@ world NorthlightLiving {
       // Higher `weir_stone[1]` impedes outflow across the weir, physically raising upstream depth `reach_water_0`!
       let s0 = site_anchor[b];
       let w_lvl = weir_stone[index_at(s0, 1)];
-      let shift_weir = 1 + clamp(w_lvl, 0, 3);
-      let fl01 = clamp(reach_water_0[b] >> shift_weir, 0, reach_water_0[b]);
+      let fl01 = Hydro__obstruction_discharge(reach_water_0[b], w_lvl);
       let fl12 = clamp(reach_water_1[b] >> 1, 0, reach_water_1[b]);
       let fl23 = Hydro__seam_launch(reach_water_2[b] >> 1, reach_water_2[b]);
       let fl34 = clamp(reach_water_3[b] >> 1, 0, reach_water_3[b]);
