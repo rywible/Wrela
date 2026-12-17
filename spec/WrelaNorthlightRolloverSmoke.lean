@@ -371,7 +371,7 @@ private def checkAlcoveReflections (p : TypedDeclProg) (l : SoaLayout) : IO Unit
     return (← observe committed st args).asInt
   let reflected := fun closed => shade bounce
     ([.intV 0, .intV 0, .boolV closed] ++ ([0,40,0,-180,180,20] : List Int).map DeclVal.intV ++
-      [.boolV false,.intV 0,.intV 0,.intV 0])
+      [.boolV false,.intV 0,.intV 0,.intV 0,.intV 0,.intV 320,.intV 320])
   let openAir ← shade sky [ .intV 0,.intV 180,.intV 180,.intV 20 ]
   let openWater ← reflected false
   let closedWater ← reflected true
@@ -464,7 +464,8 @@ private def checkQuartzInterface (p : TypedDeclProg) (l : SoaLayout) (source : S
   -- the closed partition. Only the actual obstruction changes in this ablation.
   let args := ([80,24,30,256,0,0,-4096,0,0,256,20] : List Int).map DeclVal.intV
   let bounced := fun closed => eval "alcove_quartz_environment"
-    (.boolV closed :: args ++ [.boolV false,.intV 0,.intV 0,.intV 0])
+    (.boolV closed :: args ++ [.boolV false,.intV 0,.intV 0,.intV 0,
+      .intV 0,.intV 320,.intV 320,.intV 0])
   let openLight := (← bounced false).asInt
   let closedLight := (← bounced true).asInt
   let wallRay := fun closed => eval "alcove_scene_hit"
@@ -474,6 +475,146 @@ private def checkQuartzInterface (p : TypedDeclProg) (l : SoaLayout) (source : S
   demand (closedDistance > 0 && openDistance > closedDistance && closedLight != openLight)
     "quartz secondary ray ignored an actual nearer stone partition"
   IO.println "Northlight quartz: exact closed-world plate/basalt/gap classes, only quartz changes, secondary real wall occludes"
+
+private theorem primaryHitPacking (hit shard : Int)
+    (lo : -1 ≤ hit) (hi : hit ≤ 49152) (a : 0 ≤ shard) (b : shard ≤ 8) :
+    -16 ≤ 16*hit+shard ∧ 16*hit+shard ≤ 786440 ∧
+      (16*hit+shard)/16 = hit ∧ (16*hit+shard)%16 = shard := by omega
+
+private def checkCommonPrimaryHit (p : TypedDeclProg) (l : SoaLayout) : IO Unit := do
+  let initial := initDeclMem p l
+  let stage := fun closed => do
+    let input ← stageValues p l initial [("valley_cfg",if closed then 1 else 0)]
+    let output := (evalDeclStep p l input).1
+    demand ((evalLaws p l output).all (·.2) && readField l output "world_tick" == 1)
+      "primary witness did not start in a real checked world"
+    pure output
+  let types := p.raw.items.filterMap (fun | .typeDecl d => some d | _ => none)
+  let eval := fun (m : Mem) (name : String) (args : List DeclVal) => do
+    let some step := p.steps.find? (·.name == name) | throw (IO.userError name)
+    demand (step.params.length == args.length) "primary witness argument drift"
+    let locals := (step.params.map Prod.fst).zip args
+    let ctx : EvalCtx := {prog := p, types, lay := l, mPrev := m, locals}
+    let (v,out) := evalTypedExpr 512 ctx m step.body
+    demand (sameFrame m out) s!"first-hit route modified state at {name}"
+    pure v
+  let mut miss := false
+  let mut floor := false
+  let mut solid := false
+  let mut prism := false
+  let iv := List.map DeclVal.intV
+  for closed in [false,true] do
+    let m ← stage closed
+    let .fiber8V oblique ← eval m "alcove_camera_ray" (iv [0,1,0,0,179,149,320,320])
+      | throw (IO.userError "lost original real quartz direction")
+    let rays : List (List Int) :=
+      [[120,80,60,0,256,0],[120,80,60,0,-256,0],[120,80,60,-256,0,0],
+       [120,80,60] ++ oblique.take 3]
+    for ray in rays do
+      let scene ← eval m "alcove_scene_hit" (.boolV closed :: iv ray)
+      let .fiber8V oldRig ← eval m "alcove_rig_hit" (iv ([0,0] ++ ray ++ [scene.asInt]))
+        | throw (IO.userError "undecodable original rig")
+      let .fiber8V hit ← eval m "alcove_primary_hit" (iv ([0,0] ++ ray))
+        | throw (IO.userError "undecodable shared primary")
+      demand (hit.take 7 == oldRig.take 7 && hit[7]! / 16 == scene.asInt &&
+        hit[7]! % 16 == oldRig[7]!) "common primary changed original hit, material or prism"
+      miss := miss || scene.asInt == -1
+      floor := floor || scene.asInt >= 32768 && oldRig[0]! < 0
+      solid := solid || scene.asInt >= 0 && scene.asInt < 32768 && oldRig[0]! < 0
+      prism := prism || oldRig[0]! >= 2 && oldRig[1]! == 20
+  demand (miss && floor && solid && prism) "did not exercise every primary first-hit class"
+  IO.println "Northlight common primary: signed miss, real floor/shell/rim and quartz lanes exact in both wall states."
+
+private def checkAlcoveQuartzGround (p : TypedDeclProg) (l : SoaLayout)
+    (source : String) : IO Unit := do
+  let old ← replaceOnce source "let base = if ground >= 0 { ground } else { slate };"
+    "let base = slate;"
+  let (control,k) ← (sourceGraph old >>= compileWorld)
+  let evolve := fun model layout m pins => do
+    let staged ← stageValues model layout m (("valley_cfg",1) :: pins)
+    let committed := (evalDeclStep model layout staged).1
+    demand ((evalLaws model layout committed).length == 10 &&
+      (evalLaws model layout committed).all (·.2)) "quartz walk violated conservation"
+    pure committed
+  let motion := fun (x y z : Int) =>
+    [("visitor_motion_v1",1),("visitor_motion_x_mm_v1",32769+x),
+      ("visitor_motion_y_mm_v1",32769+y),("visitor_motion_z_mm_v1",32769+z)]
+  let prepare := fun model layout => do
+    let a ← evolve model layout (initDeclMem model layout)
+      (motion 4000 10000 4000 ++ [("agent_cmd0",3),("agent_cmd1",3)])
+    demand (readField layout a "visitor_motion_receipt_v1" == 1 &&
+      readField layout a "agent_x" 1 == 4 && readField layout a "agent_z" 1 == 3)
+      "Study-to-Reach motion did not reach a real outer site"
+    let b ← evolve model layout a (motion 7000 9300 4500 ++ [("agent_cmd0",3)])
+    demand (readField layout b "visitor_motion_receipt_v1" == 1 &&
+      readField layout b "visitor_pose_x_mm_v1" == 7000 &&
+      readField layout b "visitor_pose_y_mm_v1" == 9300 &&
+      readField layout b "visitor_pose_z_mm_v1" == 4500 &&
+      readField layout b "wall_present" == 1) "quartz observer bypassed accepted pose or partition"
+    let up ← evolve model layout b [("agent_cmd0",13)]
+    let downstream ← evolve model layout b [("agent_cmd1",13)]
+    let stock := fun m => (List.range 16).foldl (fun n j => n + readField layout m "weir_stone" j) 0
+    let budget := fun m => (List.range 3).foldl (fun n j => n + readField layout m "res_energy_mj" j) 0
+    demand (stock up == 1 && stock downstream == 1 &&
+      readField layout up "weir_applied_actor_v1" 1 == 1 &&
+      readField layout downstream "weir_applied_actor_v1" 2 == 2 &&
+      budget up == budget downstream) "quartz proof used an unpaid or unequal placement"
+    let settle := fun m => do
+      let a ← evolve model layout m []
+      let b ← evolve model layout a []
+      evolve model layout b []
+    return (← settle up, ← settle downstream)
+  let (up,current) ← prepare p l
+  let (oldUp,oldCurrent) ← prepare control k
+  demand (sameFrame up oldUp && sameFrame current oldCurrent &&
+    readField l up "cell_water" 28 < readField l current "cell_water" 28 &&
+    readField l up "soil" 28 > readField l current "soil" 28 &&
+    readField l up "wrack_load" 28 < readField l current "wrack_load" 28)
+    "paired optical change touched physical frames or lacked a real settled stock contrast"
+  let types := p.raw.items.filterMap (fun | .typeDecl d => some d | _ => none)
+  let probe := fun (m : Mem) (name : String) (args : List DeclVal) => do
+    let some st := p.steps.find? (·.name == name) | throw (IO.userError name)
+    demand (st.params.length == args.length) "ground proof route signature drift"
+    let ctx : EvalCtx := {prog := p, types, lay := l, mPrev := m, locals := st.params.map Prod.fst |>.zip args}
+    let (value, out) := evalTypedExpr 512 ctx m st.body
+    demand (sameFrame m out) "quartz route wrote the physical frame"
+    pure value
+  let iv := List.map DeclVal.intV
+  let some goodFilm := filmStep p "northlight_walled" | throw (IO.userError "live film missing")
+  let some coarseFilm := filmStep control "northlight_walled" | throw (IO.userError "quartz knockout missing")
+  let pose := WrelaBackends.eyePose 190 93 105 102 (-336) 63 544
+  let mut positives := 0
+  for (x,y) in ([(148,164),(150,165),(167,166),(152,168)] : List (Nat × Nat)) do
+    let .fiber8V ray ← probe up "alcove_camera_ray" (iv [102,-336,63,544,x,y,320,320])
+      | throw (IO.userError "no actual camera ray")
+    let head := [190,93,105]
+    let d := ray.take 3
+    let s := (← probe up "alcove_scene_hit" (.boolV true :: iv (head ++ d))).asInt
+    let .fiber8V rig ← probe up "alcove_rig_hit" (iv ([0,0] ++ head ++ d ++ [s]))
+      | throw (IO.userError "not actual quartz")
+    demand (rig[1]! == 20 && rig[0]! >= 2) "paid witness did not strike real quartz"
+    let t := rig[0]! * 10 / 256
+    let launch := (head.zip d).map (fun (o,v) => o + v*t/256)
+    let normals := (rig.drop 2).take 3
+    let dot := ((d.zip normals).map (fun (a,b) => a*b)).foldl (·+·) 0
+    let facing := min 256 (max 0 ((0-dot)/4096))
+    let .fiber8V reflect ← probe up "alcove_quartz_direction" (iv (d ++ normals ++ [facing]))
+      | throw (IO.userError "no actual secondary direction")
+    let rd := reflect.take 3
+    let hit := (← probe up "alcove_scene_hit" (.boolV true :: iv (launch ++ rd))).asInt
+    let ground := (launch.zip rd).map (fun (o,v) => o + v*(hit%32768)/256)
+    let id := (← probe up "northlight_floor_cell_id" (iv [ground[0]!,ground[2]!])).asInt
+    demand (hit >= 32768 && id == 28) "any change outside the actually hit registered Cell gets no credit"
+    let front ← probe up "northlight_ground_receipt"
+      (iv [190,93,105,102,-336,63,544,x,y,320,320,0,0,0])
+    demand (front.asInt == 0) "nearer quartz is first physical contact, not direct ground"
+    let a := filmWord p l up goodFilm pose 320 320 x y
+    let b := filmWord p l current goodFilm pose 320 320 x y
+    let beforeA := filmWord control k oldUp coarseFilm pose 320 320 x y
+    let beforeB := filmWord control k oldCurrent coarseFilm pose 320 320 x y
+    if a != b && beforeA == beforeB then positives := positives + 1
+  demand (positives ≥ 2) "equal-cost paid substrate did not causally enter the actual quartz reflection"
+  IO.println s!"Northlight quartz ground: same reached camera and equal paid stones, {positives} reflected points respond to only the correctly sampled committed ground."
 
 private def checkedSlateMaterial (p : TypedDeclProg) (l : SoaLayout)
     (closed occupied : Bool) (ray : List Int) : IO (Int × List Int) := do
@@ -997,8 +1138,8 @@ private def checkResidentLedger (p : TypedDeclProg) (l : SoaLayout) (rs : List W
   IO.println "Northlight resident ledger: exact reserve, work and acoustic posting; foreign quote, order and credit rejected"
 
 def main (args : List String) : IO Unit := do
-  demand (args.isEmpty || args == ["--rig-cast"] || args == ["--slate-chart"] || args == ["--floor-chart"] || args == ["--wall-chart"])
-    "usage: WrelaNorthlightRolloverSmoke.lean [--rig-cast | --slate-chart | --floor-chart | --wall-chart]"
+  demand (args.isEmpty || args == ["--rig-cast"] || args == ["--slate-chart"] || args == ["--floor-chart"] || args == ["--wall-chart"] || args == ["--quartz-ground"] || args == ["--primary-hit"])
+    "usage: WrelaNorthlightRolloverSmoke.lean [--rig-cast | --slate-chart | --floor-chart | --wall-chart | --quartz-ground | --primary-hit]"
   if args.isEmpty then checkNestedIndex
   let source ← IO.FS.readFile (cartridgeRoot / entry)
   let graph ← sourceGraph source
@@ -1012,6 +1153,16 @@ def main (args : List String) : IO Unit := do
   if args == ["--wall-chart"] then
     checkAlcovePlanarWall good l source
     return
+  if args == ["--quartz-ground"] then
+    checkAlcoveAir good l
+    checkAlcoveReflections good l
+    checkQuartzInterface good l source
+    checkAlcoveQuartzGround good l source
+    return
+  if args == ["--primary-hit"] then
+    checkCommonPrimaryHit good l
+    checkAlcoveQuartzGround good l source
+    return
   let regions ← checked "Northlight WordRegion lowering" (WordRegion.lowerProgram (lowerToParIR good l))
   if args == ["--rig-cast"] then
     checkNativeRigCast good l regions
@@ -1022,6 +1173,8 @@ def main (args : List String) : IO Unit := do
   checkAlcoveReflections good l
   checkNativeRigCast good l regions
   checkQuartzInterface good l source
+  checkCommonPrimaryHit good l
+  checkAlcoveQuartzGround good l source
   checkAlcoveSlateChart good l source
   checkAlcoveFloorChart good l source
   checkAlcovePlanarWall good l source

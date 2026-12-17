@@ -803,6 +803,27 @@ world NorthlightLiving {
     else { Cinema__hdr_scale(covered, gain, gain, gain) }
   }
 
+  // A primary or secondary optical path may see a registered ground
+  // patch. Use the same first-hit chart and only its committed inventory,
+  // never a default slate material for that patch on a reflected path.
+  step @snapshot alcove_committed_substrate(cell: idx<Cell>,
+      ox: i32, oy: i32, oz: i32, dx: i32, dy: i32, dz: i32,
+      scene_hit: i32, span: i32) -> i32 {
+    let t = scene_hit & 32767;
+    let hx = ox + ((dx * t) >> 8);
+    let hz = oz + ((dz * t) >> 8);
+    let id = northlight_floor_cell_id(hx, hz);
+    let site = scene_hit >= 32768 && id >= 0 && cell_to_site_id(id & 7, id >> 3) >= 0;
+    let seed = if site { id } else { -1 };
+    repeat(max: 1, sample = seed) {
+      if sample >= 0 {
+        let at_cell = index_at(cell, sample);
+        alcove_site_substrate_hdr(soil[at_cell], wrack_load[at_cell], conifer_duff[at_cell],
+          alcove_floor_matter_axis(ox, oy, dx, dy), alcove_floor_matter_axis(oz, oy, dz, dy), span)
+      } else { sample }
+    }
+  }
+
   step @snapshot alcove_hit_radiance(closed: bool, ox: i32, oy: i32, oz: i32,
       dx: i32, dy: i32, dz: i32, scene_hit: i32, wetness: i32, span: i32, substrate: i32,
       occupied: bool, ink: i32, mount_u: i32, mount_v: i32, basin: idx<Basin>,
@@ -954,13 +975,24 @@ world NorthlightLiving {
     if depth == depth_mask { 0 } else { Cinema__exp_neg_q8(12 * depth) }
   }
 
+  // One authoritative primary query for both shading and first-surface
+  // receipts. Keep the existing nearest-rig lanes (including its shard);
+  // only this internal packet combines them with the scene ceiling.
+  // Signed scene hit -1 or 0..49152, shard 0..8, so exact signed floor
+  // division by 16 recovers the scene hit even on miss. No state writes.
+  step @snapshot alcove_primary_hit(basin: idx<Basin>, anchor: idx<Agent>,
+      ox: i32, oy: i32, oz: i32, dx: i32, dy: i32, dz: i32) -> fiber8<i32> {
+    let scene = alcove_scene_hit(wall_present[basin] != 0, ox, oy, oz, dx, dy, dz);
+    let rig = alcove_rig_hit(basin, anchor, ox, oy, oz, dx, dy, dz, scene);
+    pack8_i32(lane8_i32(rig, 0), lane8_i32(rig, 1), lane8_i32(rig, 2), lane8_i32(rig, 3),
+      lane8_i32(rig, 4), lane8_i32(rig, 5), lane8_i32(rig, 6), scene * 16 + lane8_i32(rig, 7))
+  }
+
   // One dielectric interface ray for the first quartz hit only. It is
   // reflected around the actual facet normal and sees the same authored
   // shell/floor/mount as the primary camera, or unobstructed local sky.
   // The secondary matte shading is ambient-only, as in the water bounce.
-  step alcove_quartz_environment(closed: bool, hx: i32, hy: i32, hz: i32,
-      dx: i32, dy: i32, dz: i32, nx: i32, ny: i32, nz: i32, facing: i32,
-      extinction: i32, occupied: bool, ink: i32, mount_u: i32, mount_v: i32) -> i32 {
+  step alcove_quartz_direction(dx: i32, dy: i32, dz: i32, nx: i32, ny: i32, nz: i32, facing: i32) -> fiber8<i32> {
     let u = dx + ((2 * facing * nx) >> 12);
     let v = dy + ((2 * facing * ny) >> 12);
     let w = dz + ((2 * facing * nz) >> 12);
@@ -969,11 +1001,26 @@ world NorthlightLiving {
     let rx = alcove_ray_component_q8(u, length);
     let ry = alcove_ray_component_q8(v, length);
     let rz = alcove_ray_component_q8(w, length);
+    pack8_i32(rx, ry, rz, 0, 0, 0, 0, 0)
+  }
+
+  step @snapshot alcove_quartz_environment(closed: bool, hx: i32, hy: i32, hz: i32,
+      dx: i32, dy: i32, dz: i32, nx: i32, ny: i32, nz: i32, facing: i32,
+      extinction: i32, occupied: bool, ink: i32, mount_u: i32, mount_v: i32,
+      cell: idx<Cell>, w_px: i32, h_px: i32, primary_dm: i32) -> i32 {
+    let reflected = alcove_quartz_direction(dx, dy, dz, nx, ny, nz, facing);
+    let rx = lane8_i32(reflected, 0);
+    let ry = lane8_i32(reflected, 1);
+    let rz = lane8_i32(reflected, 2);
     let hit = alcove_scene_hit(closed, hx, hy, hz, rx, ry, rz);
     let air = alcove_air_hdr(rx, ry, rz, extinction);
     if hit < 0 { air } else {
       let mat = alcove_hit_material(closed, hx, hy, hz, rx, ry, rz, hit, occupied, ink, mount_u, mount_v);
-      let reflected = Cinema__hdr_scale(Cinema__rgb_to_hdr(lane8_i32(mat, 0)), 72, 76, 84);
+      let span = alcove_floor_span_q8((hit & 32767) + primary_dm, ry, w_px, h_px);
+      let ground = alcove_committed_substrate(cell, hx, hy, hz, rx, ry, rz, hit, span);
+      let slate = Cinema__rgb_to_hdr(lane8_i32(mat, 0));
+      let base = if ground >= 0 { ground } else { slate };
+      let reflected = Cinema__hdr_scale(base, 72, 76, 84);
       Cinema__hdr_mix(reflected, air, alcove_path_air_q8(hit & 32767, hy, lane8_i32(mat, 2), extinction))
     }
   }
@@ -981,9 +1028,9 @@ world NorthlightLiving {
   // One frosted-interface approximation through the nearest plate.
   // Mix actual path radiance with locally lit quartz by optical thickness;
   // basalt is opaque. Neither material creates its own light.
-  step alcove_rig_radiance(closed: bool, ox: i32, oy: i32, oz: i32,
+  step @snapshot alcove_rig_radiance(closed: bool, ox: i32, oy: i32, oz: i32,
       dx: i32, dy: i32, dz: i32, rig: fiber8<i32>, behind: i32, air: i32, extinction: i32,
-      primary: bool, occupied: bool, ink: i32, mount_u: i32, mount_v: i32) -> i32 {
+      primary: bool, occupied: bool, ink: i32, mount_u: i32, mount_v: i32, cell: idx<Cell>, w_px: i32, h_px: i32) -> i32 {
     if lane8_i32(rig, 0) < 0 { behind } else {
       let t = (lane8_i32(rig, 0) * 10) >> 8;
       let hx = ox + ((dx * t) >> 8);
@@ -1015,7 +1062,7 @@ world NorthlightLiving {
       let reflected = repeat(max: 1, query = seed) {
         if query >= 0 {
           let value = alcove_quartz_environment(closed, hx, hy, hz, dx, dy, dz, qx, qy, qz, facing,
-            extinction, occupied, ink, mount_u, mount_v);
+            extinction, occupied, ink, mount_u, mount_v, cell, w_px, h_px, t);
           Cinema__hdr_mix(value, air, view_air)
         } else { query }
       };
@@ -1030,7 +1077,7 @@ world NorthlightLiving {
   // horizontal floor the exact reflection flips only the normal component.
   step @snapshot alcove_water_reflection(basin: idx<Basin>, owner_anchor: idx<Agent>, closed: bool, hx: i32, hz: i32,
       dx: i32, dy: i32, dz: i32, extinction: i32,
-      occupied: bool, ink: i32, mount_u: i32, mount_v: i32) -> i32 {
+      occupied: bool, ink: i32, mount_u: i32, mount_v: i32, cell: idx<Cell>, w_px: i32, h_px: i32) -> i32 {
     let ry = 0 - dy;
     let t = alcove_ray(closed, hx, 0, hz, dx, ry, dz);
     let air = alcove_air_hdr(dx, ry, dz, extinction);
@@ -1047,7 +1094,7 @@ world NorthlightLiving {
     };
     let rig = alcove_rig_hit(basin, owner_anchor, hx, 0, hz, dx, ry, dz, t);
     alcove_rig_radiance(closed, hx, 0, hz, dx, ry, dz, rig, behind, air, extinction,
-      false, occupied, ink, mount_u, mount_v)
+      false, occupied, ink, mount_u, mount_v, cell, w_px, h_px)
   }
 
   // Human optical slice of the Living collision geometry. The movement
@@ -1066,7 +1113,8 @@ world NorthlightLiving {
     let rotor_sq = lane8_i32(ray, 5);
 
     let closed = wall_present[basin] != 0;
-    let scene_hit = alcove_scene_hit(closed, ox, oy, oz, dx, dy, dz);
+    let rig = alcove_primary_hit(basin, owner_anchor, ox, oy, oz, dx, dy, dz);
+    let scene_hit = lane8_i32(rig, 7) >> 4;
     let hit = scene_hit & 32767;
     let ink = scroll_word[basin];
     let occupied = mounted_scroll_occupied(ink, scroll_intact[basin], mounted_scroll_writer_v1[basin]);
@@ -1086,14 +1134,7 @@ world NorthlightLiving {
       let water = if floor && id >= 0 { cell_water[at_cell] } else { 0 };
       let coating = clamp(water, 0, 128) * 2;
       let span = alcove_floor_span_q8(hit, dy, w, h);
-      // Only the existing outdoor site support can expose its ground
-      // stock. The material cannot affect a closer wall, non-site slate,
-      // or an out-of-chart ray. Use the exact same hit as the ground receipt.
-      let site = floor && id >= 0 && cell_to_site_id(id & 7, id >> 3) >= 0;
-      let substrate = if site {
-        alcove_site_substrate_hdr(soil[at_cell], wrack_load[at_cell], conifer_duff[at_cell],
-          alcove_floor_matter_axis(ox, oy, dx, dy), alcove_floor_matter_axis(oz, oy, dz, dy), span)
-      } else { -1 };
+      let substrate = alcove_committed_substrate(cell, ox, oy, oz, dx, dy, dz, scene_hit, span);
       let lit = alcove_hit_radiance(closed, ox, oy, oz, dx, dy, dz, scene_hit, coating, span, substrate,
         occupied, ink, mount_u, mount_v, basin, owner_anchor);
       let weight = (Cinema__schlick_fresnel_q8(0 - dy, 5) * coating) >> 8;
@@ -1105,7 +1146,7 @@ world NorthlightLiving {
       let reflected = repeat(max: 1, query = seed) {
         if query >= 0 {
           let reflection = alcove_water_reflection(basin, owner_anchor, closed, hx, hz, dx, dy, dz, extinction,
-            occupied, ink, mount_u, mount_v);
+            occupied, ink, mount_u, mount_v, cell, w, h);
           Cinema__hdr_mix(lit, reflection, weight)
         } else { query }
       };
@@ -1113,9 +1154,8 @@ world NorthlightLiving {
       let path_air = alcove_path_air_q8(hit, oy, hy, extinction);
       Cinema__hdr_mix(surface, air, path_air)
     };
-    let rig = alcove_rig_hit(basin, owner_anchor, ox, oy, oz, dx, dy, dz, scene_hit);
     let seen = alcove_rig_radiance(closed, ox, oy, oz, dx, dy, dz, rig, behind, air, extinction,
-      true, occupied, ink, mount_u, mount_v);
+      true, occupied, ink, mount_u, mount_v, cell, w, h);
     if rotor_sq == 0 { 0 } else { Cinema__cinema_finish_rgb(seen, (u * 2) / 3, (v * 2) / 3, 0) }
   }
 
@@ -1137,7 +1177,9 @@ world NorthlightLiving {
   }
 
   // A nonvisual integration receipt for the SAME camera ray and committed
-  // scene as the live film. No new endpoint, render color, sensor lane,
+  // scene as the live film. A nearer quartz plate is still the first
+  // physical surface even if it transmits later ground radiance.
+  // No new endpoint, render color, sensor lane,
   // geometry, height conversion or second world. 0 = no visible local
   // ground; bits 0..6 = Cell+1, 7..15 = accepted incoming water units,
   // 16..23 = retained placed-stone units. They are counts, NOT lengths.
@@ -1148,8 +1190,8 @@ world NorthlightLiving {
     let dx = lane8_i32(ray, 0);
     let dy = lane8_i32(ray, 1);
     let dz = lane8_i32(ray, 2);
-    let hit = alcove_scene_hit(wall_present[basin] != 0, ox, oy, oz, dx, dy, dz);
-    let rig = alcove_rig_hit(basin, owner_anchor, ox, oy, oz, dx, dy, dz, hit);
+    let rig = alcove_primary_hit(basin, owner_anchor, ox, oy, oz, dx, dy, dz);
+    let hit = lane8_i32(rig, 7) >> 4;
     if lane8_i32(ray, 5) == 0 || hit < 32768 || lane8_i32(rig, 0) >= 0 { 0 } else {
       let t = hit & 32767;
       let id = northlight_floor_cell_id(ox + ((dx * t) >> 8), oz + ((dz * t) >> 8));
