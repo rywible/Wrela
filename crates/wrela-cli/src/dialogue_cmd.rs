@@ -23,7 +23,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::inspect::{AlcovePose, AlcoveWorker};
 
@@ -58,7 +58,8 @@ use wrela_web::dialogue_server::{
     ResidentTalkOutcomeDto, ScrollRequest, ScrollResponse, ScrollShelfSummaryDto, SessionStateDto,
     SleepReportDto, SleepRequest, SleepResponse, TalkRequest, TalkResponse, TokenDto,
     ValleyActionRequest, ValleyActionResponse, ValleyAgentSnapshotDto, ValleySiteSnapshotDto,
-    VillageInfoDto, VillageZoneDto, VisitorReplyDisposition, DIR_Q14_ONE,
+    VillageInfoDto, VillageZoneDto, VisitorReplyDisposition, ALCOVE_OBSERVE_HEIGHT, ALCOVE_OBSERVE_WIDTH,
+    DIR_Q14_ONE,
 };
 
 const DEFAULT_THETA_CHUNK_Q12: i32 = 10_240;
@@ -2736,6 +2737,111 @@ fn run_self_check(
     res
 }
 
+const REPL_ALCOVE_BMP_LEN: usize = 54 + ALCOVE_OBSERVE_WIDTH * ALCOVE_OBSERVE_HEIGHT * 3;
+const REPL_ALCOVE_RESPONSE_LIMIT: usize = REPL_ALCOVE_BMP_LEN + 4096;
+
+struct ReplAlcoveFrame {
+    session: u64,
+    tick: u64,
+    header_tick: u32,
+    position: [i32; 3],
+    look: [i32; 3],
+    bmp: Vec<u8>,
+}
+
+fn wait_repl_alcove_frame(addr: SocketAddr) -> Result<ReplAlcoveFrame, String> {
+    if !addr.ip().is_loopback() {
+        return Err("the checked Alcove observer requires loopback".into());
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("the checked frame did not finish in ten seconds".into());
+        }
+        let timeout = remaining.min(Duration::from_millis(750));
+        let mut stream = TcpStream::connect_timeout(&addr, timeout).map_err(|e| e.to_string())?;
+        stream.set_read_timeout(Some(timeout)).map_err(|e| e.to_string())?;
+        stream.set_write_timeout(Some(timeout)).map_err(|e| e.to_string())?;
+        write!(stream, "GET /api/alcove.bmp HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+            .map_err(|e| e.to_string())?;
+        let mut response = Vec::new();
+        stream.take(REPL_ALCOVE_RESPONSE_LIMIT as u64 + 1)
+            .read_to_end(&mut response).map_err(|e| e.to_string())?;
+        if response.len() > REPL_ALCOVE_RESPONSE_LIMIT {
+            return Err("the Alcove response exceeded its fixed transport limit".into());
+        }
+        let split = response.windows(4).position(|part| part == b"\r\n\r\n")
+            .filter(|pos| *pos <= 4096)
+            .ok_or("missing Alcove frame headers")?;
+        let head = std::str::from_utf8(&response[..split]).map_err(|e| e.to_string())?;
+        let status = head.lines().next().and_then(|line| line.split_ascii_whitespace().nth(1));
+        match status {
+            Some("202") if response.len() == split + 4 => {
+                thread::sleep(Duration::from_millis(80));
+                continue;
+            }
+            Some("503") => return Err("no checked frame at this pose; confirm --alcove-observer and move or try again".into()),
+            Some("200") => {}
+            Some(code) => return Err(format!("Alcove observer returned HTTP {code}")),
+            None => return Err("missing Alcove HTTP status".into()),
+        }
+        let get = |name: &str| {
+            head.lines()
+                .filter_map(|line| line.split_once(':'))
+                .find_map(|(key, val)| key.eq_ignore_ascii_case(name).then_some(val.trim()))
+        };
+        let bmp = &response[split + 4..];
+        if !matches!(get("Content-Type"), Some("image/bmp"))
+            || get("Content-Length").and_then(|n| n.parse::<usize>().ok()) != Some(REPL_ALCOVE_BMP_LEN)
+            || bmp.len() != REPL_ALCOVE_BMP_LEN
+            || &bmp[..2] != b"BM"
+            || &bmp[10..14] != 54u32.to_le_bytes().as_slice()
+            || &bmp[18..22] != (ALCOVE_OBSERVE_WIDTH as i32).to_le_bytes().as_slice()
+            || &bmp[22..26] != (-(ALCOVE_OBSERVE_HEIGHT as i32)).to_le_bytes().as_slice()
+            || &bmp[28..30] != 24u16.to_le_bytes().as_slice()
+        {
+            return Err("not the expected lossless checked Alcove frame".into());
+        }
+        let session = get("X-Wrela-Session")
+            .filter(|s| s.len() == 16)
+            .and_then(|s| u64::from_str_radix(s, 16).ok())
+            .ok_or("missing local session identity")?;
+        let tick = get("X-Wrela-World-Tick").and_then(|n| n.parse().ok()).ok_or("missing world tick")?;
+        let header_tick = get("X-Wrela-Header-Tick").and_then(|n| n.parse().ok()).ok_or("missing frame tick")?;
+        let position = parse_repl_triplet(get("X-Wrela-Position-MM").ok_or("missing committed position")?.split(','))
+            .ok_or("invalid committed position")?;
+        let look = parse_repl_triplet(get("X-Wrela-Look-Q14").ok_or("missing committed look")?.split(','))
+            .ok_or("invalid committed look")?;
+        return Ok(ReplAlcoveFrame { session, tick, header_tick, position, look, bmp: bmp.to_vec() });
+    }
+}
+
+fn parse_repl_triplet<'a>(mut words: impl Iterator<Item = &'a str>) -> Option<[i32; 3]> {
+    let result = [
+        words.next()?.parse().ok()?,
+        words.next()?.parse().ok()?,
+        words.next()?.parse().ok()?,
+    ];
+    words.next().is_none().then_some(result)
+}
+
+fn save_repl_alcove_frame(addr: SocketAddr, name: &str) -> Result<(u16, String), String> {
+    let path = Path::new(name);
+    if !path.extension().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("bmp")) {
+        return Err("use /frame <new-file.bmp>".into());
+    }
+    if path.try_exists().map_err(|e| e.to_string())? {
+        return Err("frame destination already exists; choose a new name".into());
+    }
+    let frame = wait_repl_alcove_frame(addr)?;
+    let file = fs::OpenOptions::new().write(true).create_new(true).open(path);
+    let mut file = file.map_err(|e| format!("create {}: {e}", path.display()))?;
+    file.write_all(&frame.bmp).map_err(|e| format!("write {}: {e}", path.display()))?;
+    Ok((200, format!("Saved {} · session {:016x} · world {} / frame {} · position {:?} mm · look {:?} Q14",
+        path.display(), frame.session, frame.tick, frame.header_tick, frame.position, frame.look)))
+}
+
 fn run_repl(addr: SocketAddr) {
     let stdin = io::stdin();
     let mut stdout = io::stdout();
@@ -2747,7 +2853,22 @@ fn run_repl(addr: SocketAddr) {
         if trimmed == "/quit" || trimmed == "/exit" {
             break;
         }
-        let res = if trimmed == "/valley" {
+        let res = if trimmed == "/frame" || trimmed.starts_with("/frame ") {
+            save_repl_alcove_frame(addr, trimmed.strip_prefix("/frame").unwrap_or("").trim())
+        } else if let Some((cmd, rest)) = trimmed.split_once(' ').filter(|(name, _)|
+            matches!(*name, "/move" | "/step" | "/look")) {
+            match parse_repl_triplet(rest.split_ascii_whitespace()) {
+                Some(v) => {
+                    let (route, body) = match cmd {
+                        "/move" => ("/api/move", serde_json::json!({"position_mm": v})),
+                        "/step" => ("/api/move", serde_json::json!({"delta_mm": v})),
+                        _ => ("/api/look", serde_json::json!({"dir_q14": v})),
+                    };
+                    http_json_request(addr, "POST", route, Some(&body.to_string()))
+                }
+                None => Err(format!("use {cmd} <x> <y> <z> (integers)")),
+            }
+        } else if trimmed == "/valley" {
             http_json_request(addr, "GET", "/api/valley", None)
         } else if trimmed == "/state" {
             http_json_request(addr, "GET", "/api/state", None)
@@ -2795,7 +2916,7 @@ fn run_repl(addr: SocketAddr) {
                 let body = serde_json::json!({"ticks":ticks}).to_string();
                 http_json_request(addr, "POST", "/api/sleep", Some(&body))
             } else {
-                Ok((200, "commands: /valley /walk-valley <x> <z> [id] /chop /mine /kindle /kiln /smelt /carburize /fire-clay /build-weir /chess /library /read <vol> [page] /sleep [ticks] /quit".to_string()))
+                Ok((200, "commands: /frame <new-file.bmp> /move <x> <y> <z> /step <dx> <dy> <dz> /look <dx> <dy> <dz> /valley /walk-valley <x> <z> [id] /chop /mine /kindle /kiln /smelt /carburize /fire-clay /build-weir /chess /library /read <vol> [page] /sleep [ticks] /quit".to_string()))
             }
         } else {
             let body = serde_json::json!({"text": trimmed}).to_string();
@@ -3026,5 +3147,26 @@ fn live_alcove_follows_the_session_pose_without_mutating_its_frame() {
     for (rgb, bgr) in images[1].chunks_exact(3).zip(bmp[54..].chunks_exact(3)) {
         assert_eq!(rgb, &[bgr[2], bgr[1], bgr[0]]);
     }
+    let frame = wait_repl_alcove_frame(server.local_addr()).unwrap();
+    assert_eq!(frame.position, position);
+    assert_eq!(frame.look, [-16384, 0, 0]);
+    assert_eq!(frame.bmp, bmp);
     server.shutdown();
+}
+
+#[test]
+fn repl_alcove_rejects_ambiguous_pose_and_existing_destination() {
+    assert_eq!(parse_repl_triplet("-16384 0 1".split_ascii_whitespace()), Some([-16384, 0, 1]));
+    for malformed in ["", "1 2", "1 2 3 4", "1 2 2147483648", "1 y 3"] {
+        assert!(parse_repl_triplet(malformed.split_ascii_whitespace()).is_none());
+    }
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .unwrap().as_nanos();
+    let path = std::env::temp_dir().join(format!("wrela-alcove-{}-{stamp}.bmp", std::process::id()));
+    fs::write(&path, b"do not overwrite").unwrap();
+    let addr = "127.0.0.1:1".parse().unwrap();
+    let error = save_repl_alcove_frame(addr, path.to_str().unwrap()).unwrap_err();
+    assert!(error.contains("already exists"), "{error}");
+    assert_eq!(fs::read(&path).unwrap(), b"do not overwrite");
+    fs::remove_file(path).unwrap();
 }
