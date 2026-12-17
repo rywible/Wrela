@@ -9,9 +9,52 @@ module PlanetSolarBoundary {
     if word<0 { 0-magnitude } else { magnitude }
   }
   step beam_x(interval: i32) -> i32 { direction_q8(Solar__level(interval)) }
-  step beam_z(interval: i32) -> i32 { direction_q8(0-Solar__sine(Solar__angle(interval))) }
+  // Match the reference sphere's +sin Z convention (Sky.sun_z).
+  // At +X the geographic east basis is -Z: positive hour angle advances
+  // west from noon, matching the signed local convention (Solar.vector).
+  step beam_z(interval: i32) -> i32 { direction_q8(Solar__sine(Solar__angle(interval))) }
   step insolation_at(face: i32,u: i32,v: i32,interval: i32) -> i32 {
     if interval<0 { -1 }
     else { Planet__face_incidence_q8(face,u,v,beam_x(interval),0,beam_z(interval)) }
+  }
+
+  // Signed local observational coordinates, not forcing coefficients.
+  // Packet lanes: status, actual radial Q8 incidence, east/up/north Q12,
+  // exact unrounded up dot Q24, and reserved zero lanes.
+  // Status: 0 invalid; 1 valid up/incidence at an exact pole, east/north
+  // undefined; 2 full geographic frame. The poles have no fabricated
+  // azimuth or arbitrary fallback depending on a cube face.
+  step observation_round_q12(value:i32)->i32 {
+    let positive=(abs(value)+2048)>>12;
+    if value<0 { 0-positive } else { positive }
+  }
+  step local_sun_at(face:i32,u:i32,v:i32,interval:i32)->fiber8<i32> {
+    let up=Planet__face_normal_q12(face,u,v);
+    let beam=Planet__direction_q12(beam_x(interval),0,beam_z(interval));
+    if interval<0 || lane8_i32(up,3)==0 || lane8_i32(beam,3)==0 {
+      pack8_i32(0,-1,0,0,0,0,0,0)
+    } else {
+      let raw_up=Planet__direction_dot_q24(up,beam);
+      let physical=Planet__exposure_from_dot_q24(raw_up);
+      let up_local=observation_round_q12(raw_up);
+      let x=Planet__face_x(face,u,v);
+      let z=Planet__face_z(face,u,v);
+      if x==0 && z==0 {
+        pack8_i32(1,physical,0,up_local,0,raw_up,0,0)
+      } else {
+        let east=Planet__direction_q12(z,0,0-x);
+        let ex=lane8_i32(east,0);
+        let ez=lane8_i32(east,2);
+        let ux=lane8_i32(up,0);
+        let uy=lane8_i32(up,1);
+        let uz=lane8_i32(up,2);
+        let north=pack8_i32(observation_round_q12(uy*ez),
+          observation_round_q12(uz*ex-ux*ez),
+          observation_round_q12(0-uy*ex),0,0,0,0,0);
+        let east_local=observation_round_q12(Planet__direction_dot_q24(east,beam));
+        let north_local=observation_round_q12(Planet__direction_dot_q24(north,beam));
+        pack8_i32(2,physical,east_local,up_local,north_local,raw_up,0,0)
+      }
+    }
   }
 }

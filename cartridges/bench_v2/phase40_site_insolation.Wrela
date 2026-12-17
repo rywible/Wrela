@@ -14,10 +14,10 @@ world SiteInsolation {
     for i:Point {
       let n = to_i32(i);
       let interval = n*64;
-      store east[i] = Boundary__insolation_at(0,128,32,interval);
-      store same_radial_edge[i] = Boundary__insolation_at(1,-128,32,interval);
-      store opposite[i] = Boundary__insolation_at(2,128,-32,interval);
-      store reversed_day[i] = Boundary__insolation_at(2,128,-32,interval+13500);
+      store east[i] = Boundary__insolation_at(0,-128,32,interval);
+      store same_radial_edge[i] = Boundary__insolation_at(3,128,32,interval);
+      store opposite[i] = Boundary__insolation_at(2,-128,-32,interval);
+      store reversed_day[i] = Boundary__insolation_at(2,-128,-32,interval+13500);
       store invalid[i] = if n==0 { Boundary__insolation_at(6,0,0,interval) }
         else { if n==1 { Boundary__insolation_at(0,129,0,interval) }
         else { Boundary__insolation_at(0,0,0,-1) } };

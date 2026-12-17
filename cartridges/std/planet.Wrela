@@ -99,6 +99,13 @@ module Planet {
     }
   }
 
+  // Both packets are Q12 directions. Caller owns support metadata.
+  step direction_dot_q24(a:fiber8<i32>, b:fiber8<i32>) -> i32 {
+    lane8_i32(a,0)*lane8_i32(b,0)+lane8_i32(a,1)*lane8_i32(b,1)
+      +lane8_i32(a,2)*lane8_i32(b,2)
+  }
+  step exposure_from_dot_q24(dot:i32)->i32 { clamp((dot+32768)>>16,0,256) }
+
   // Geometric, unobscured projected irradiance fraction. A no-sample
   // status (-1) must not be confused with night (0). No eclipse model,
   // atmosphere, apparent angular radius or tide calibration is implied.
@@ -106,9 +113,7 @@ module Planet {
     let n=face_normal_q12(f,u,v);
     let beam=direction_q12(sx,sy,sz);
     if lane8_i32(n,3)==0 || lane8_i32(beam,3)==0 { -1 } else {
-      let dot=lane8_i32(n,0)*lane8_i32(beam,0)+lane8_i32(n,1)*lane8_i32(beam,1)
-        +lane8_i32(n,2)*lane8_i32(beam,2);
-      clamp((dot+32768)>>16,0,256)
+      exposure_from_dot_q24(direction_dot_q24(n,beam))
     }
   }
 
