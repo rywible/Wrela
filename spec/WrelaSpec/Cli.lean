@@ -36,6 +36,7 @@ def cliMain (args : List String) : IO UInt32 :=
   | "compile-par-wgsl" :: rest => compileParWgslCmd rest
   | "compile-simd-loop" :: rest => compileSimdLoopCmd rest
   | "godel-check" :: rest => godelCheckCmd rest
+  | "godel-switch" :: rest => godelSwitchCmd rest
   | "export-rules" :: _ => exportRulesCmd
   | "export-rvsdg" :: rest => exportRvsdgCmd rest
   | "certify-candidate" :: rest => certifyCandidateCmd rest
@@ -48,7 +49,7 @@ def cliMain (args : List String) : IO UInt32 :=
   | "framed-worker" :: _ => framedWorker
   | "check" :: rest => inspectOnce 1 rest
   | "inspect" :: rest => inspectOnce 2 rest
-  | _ => usage "<gen|eval|parse-check|parse-decl|decl-gen-cov|check-decl|lower-decl|lower-bundle|decl-godel-check|verify|compile|compile-wgsl|compile-par-wgsl|compile-simd-loop|godel-check|export-rules|export-rvsdg|certify-candidate|promote-combinator|check-poly-tile|check-decl-abi|check-law-cert|prove-laws|lower-adjoint|check|inspect|framed-worker> [options]"
+  | _ => usage "<gen|eval|parse-check|parse-decl|decl-gen-cov|check-decl|lower-decl|lower-bundle|decl-godel-check|verify|compile|compile-wgsl|compile-par-wgsl|compile-simd-loop|godel-check|godel-switch|export-rules|export-rvsdg|certify-candidate|promote-combinator|check-poly-tile|check-decl-abi|check-law-cert|prove-laws|lower-adjoint|check|inspect|framed-worker> [options]"
 
 end WrelaSpec
 

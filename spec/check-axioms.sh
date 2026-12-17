@@ -1015,12 +1015,46 @@ required = {
     "WrelaVerify.HydrologySurfaceClosure.dilute_sediment_1_in_16_emits_within_8_ticks",
     "WrelaVerify.HydrologySurfaceClosure.neg_truncated_floor_pins_dilute_sediment_forever",
     "WrelaVerify.HydrologySurfaceClosure.neg_naive_independent_multi_edge_double_spends",
+    "WrelaVerify.BennaFusi.cascade_mass_conservation_interior",
+    "WrelaVerify.BennaFusi.cascade_noether_translation_symmetry",
+    "WrelaVerify.BennaFusi.cascade_is_discrete_gradient_flow",
+    "WrelaVerify.BennaFusi.cascade_impulse_attenuation_2_pow_9",
+    "WrelaVerify.BennaFusi.neg_floor_div_breaks_equilibrium_drift",
+    "WrelaVerify.MindStability.lyapunov_forever_interior",
+    "WrelaVerify.MindStability.lyapunov_coupled_benna_fusi_interior",
+    "WrelaVerify.MindStability.q12_fan_in_activation_interior",
+    "WrelaVerify.MindStability.foundation_m16_configs_verified",
+    "WrelaVerify.MindStability.neg_unstable_max_step_escapes_radius",
+    "WrelaVerify.MindAdjoint.swiglu_bilinear_exact_adjoint",
+    "WrelaVerify.MindAdjoint.rmsnorm_radial_projection_orthogonal",
+    "WrelaVerify.MindAdjoint.deltanet_multi_key_orthogonal_recall",
+    "WrelaVerify.MindAdjoint.routed_expert_isolation_and_own_adjoint",
+    "WrelaVerify.MindAdjoint.live_four_clock_and_expert_sensitivity",
+    "WrelaVerify.MindInfoPhysics.sampleCdf_exact_measure",
+    "WrelaVerify.MindInfoPhysics.behind_wall_zero_visual_leakage",
+    "WrelaVerify.MindInfoPhysics.open_blanket_separates_distributions",
+    "WrelaVerify.MindInfoPhysics.discrete_gibbs_nonneg",
+    "WrelaVerify.MindInfoPhysics.solomonoff_mixture_dominance",
+    "WrelaVerify.MindInfoPhysics.guided_levin_search_bound",
+    "WrelaVerify.MindAction.action_noether_and_lyapunov_sublevel",
+    "WrelaVerify.MindAction.action_bregman_descent_and_live_sensitivity",
+    "WrelaVerify.MindAction.action_blanket_information_sandwich",
+    "WrelaVerify.MindAction.action_wake_sleep_alternating_descent",
+    "WrelaVerify.GodelUniverse.godel_compose_closed",
+    "WrelaVerify.GodelUniverse.godel_dead_rock_uninhabited",
+    "WrelaVerify.GodelUniverse.godel_schmidhuber_noether_optimality",
+    "WrelaVerify.GodelUniverse.seven_morphisms_end_to_end_certified",
+    "WrelaVerify.GodelUniverse.mutant1_dead_rock_rejected",
+    "WrelaVerify.GodelUniverse.mutant2_rail_slam_rejected",
+    "WrelaVerify.GodelUniverse.mutant3_med_ex0_and_frozen_trunk_rejected",
+    "WrelaVerify.GodelUniverse.mutant4_blind_and_telepathic_rejected",
+    "WrelaVerify.GodelUniverse.mutant5_wireheading_rejected",
 }
 missing = required.difference(seen_names)
 if missing:
     sys.exit(f"FAIL: missing critical contracts {sorted(missing)}")
-if seen != 1842 or unique_seen != 1842:
-    print(f"FAIL: expected exactly 1842 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
+if seen != 1918 or unique_seen != 1918:
+    print(f"FAIL: expected exactly 1918 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
     sys.exit(1)
 
 if bad:

@@ -19,6 +19,7 @@ import WrelaVerify.HydrologyEnergyClosure
 import WrelaVerify.NecessaryDistinction
 import WrelaVerify.OpticalMeraRefinement
 import WrelaVerify.HydrologySurfaceClosure
+import WrelaVerify.GodelUniverse
 import WrelaLang.DeclModule
 import WrelaIR.FilmPlan
 
@@ -1607,6 +1608,43 @@ private def hydrologySurfaceDialogueSmoke : IO Unit := do
     "HydrologySurfaceClosure dilute-sediment carry or double-spend control failed"
   IO.println "Phase 40/42 HydrologySurfaceClosure & DialogueFrontier S4 certified (static ramp lake-at-rest 0 vs 21/277 uphill climb, perched-cliff 320->2 guard, 8-tick dilute carry vs infinite pinning, live DialogueFrontier S4 + wall_present leak rejections + dialogue_energy_closed)."
 
+private def godelUniverseMindSmoke : IO Unit := do
+  -- Phase 45 Option B runtime closure check across BennaFusi, MindStability, MindAdjoint,
+  -- MindInfoPhysics, MindAction, and GodelUniverse (7-morphism chain + 5-mutant battery)
+  let eq100 := WrelaVerify.BennaFusi.eqState 100
+  let st := WrelaVerify.BennaFusi.cascadeStepWithFlux 512 eq100 12
+  demand (st.clipLoss == 0 &&
+          WrelaVerify.BennaFusi.tierMass st.next == WrelaVerify.BennaFusi.tierMass eq100 + 12 &&
+          WrelaVerify.BennaFusi.cascadeEnergy64 (WrelaVerify.BennaFusi.shiftState st.next 333) ==
+            WrelaVerify.BennaFusi.cascadeEnergy64 st.next)
+    "BennaFusi mass or Noether symmetry failed"
+  demand (WrelaVerify.MindStability.lyapunovConfigOk { radius := 256, clampAbs := 512, wdShift := 6, maxStep := 4 } &&
+          WrelaVerify.MindStability.lyapunovConfigOk { radius := 4096, clampAbs := 8192, wdShift := 9, maxStep := 7 } &&
+          !WrelaVerify.MindStability.lyapunovConfigOk { radius := 256, clampAbs := 512, wdShift := 6, maxStep := 5 } &&
+          !WrelaVerify.MindStability.lyapunovConfigOk { radius := 256, clampAbs := 512, wdShift := 0, maxStep := 4 } &&
+          WrelaVerify.MindStability.fanInInteriorOk { fanIn := 128, radius := 256, inputRms := 2048, actRail := 16385 } &&
+          !WrelaVerify.MindStability.fanInInteriorOk { fanIn := 128, radius := 4096, inputRms := 2048, actRail := 16384 })
+    "MindStability positive or negative check failed"
+  let tag := WrelaVerify.GodelUniverse.canonicalConstitution.constitutionTag
+  let clean : WrelaVerify.GodelUniverse.SelfRewriteProposal :=
+    { expectedTag := tag, claimedTag := tag, oldMac := 450, newMac := 320,
+      oldStabilityOk := true, newStabilityOk := true,
+      oldBlanketOk := true, newBlanketOk := true,
+      oldStateHash := 0x12345678, newStateHash := 0x12345678 }
+  demand (WrelaVerify.GodelUniverse.godelSwitchDecide clean &&
+          !WrelaVerify.GodelUniverse.godelSwitchDecide { clean with claimedTag := tag + 1 } &&
+          !WrelaVerify.GodelUniverse.godelSwitchDecide { clean with newBlanketOk := false } &&
+          !WrelaVerify.GodelUniverse.godelSwitchDecide { clean with newStateHash := 0x12345679 } &&
+          !WrelaVerify.GodelUniverse.godelSwitchDecide { clean with newMac := 450 } &&
+          !WrelaVerify.GodelUniverse.godelSwitchDecide { clean with newStabilityOk := false })
+    "GodelUniverse godelSwitchDecide positive or Mutant 5 rejection failed"
+  let best := WrelaVerify.GodelUniverse.selectBestCertified WrelaVerify.GodelUniverse.stateX0
+    [⟨WrelaVerify.GodelUniverse.worldTickState, WrelaVerify.GodelUniverse.worldTickMorphism⟩,
+     ⟨WrelaVerify.GodelUniverse.selfRewriteState, WrelaVerify.GodelUniverse.fullSevenMorphismChain⟩]
+  demand (best.computeCostMac == 320 && WrelaVerify.MindAction.mindAction best.state == 6144)
+    "GodelUniverse 7-morphism Schmidhuber optimality check failed"
+  IO.println "Phase 45 Option B GodelUniverse & MindAction certified (BennaFusi Noether/mass, MindStability bridge/trunk + Mutant-2 rejection, 7-morphism chain, Schmidhuber optimality, fail-closed godel_switch + Mutant-5 rejections)."
+
 def main (args : List String) : IO Unit := do
   if args.head? == some "--evidence" then
     demand (args.contains "transfer" || args.contains "influence") "empty witness request"
@@ -1641,5 +1679,6 @@ def main (args : List String) : IO Unit := do
   necessaryDistinctionSmoke
   opticalMeraRefinementSmoke
   hydrologySurfaceDialogueSmoke
+  godelUniverseMindSmoke
   transfer
   subfaces (args != ["quick"])

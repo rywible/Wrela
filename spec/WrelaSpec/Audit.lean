@@ -1989,3 +1989,91 @@ import WrelaBackends.Scanout
 #print axioms WrelaVerify.HydrologySurfaceClosure.neg_naive_independent_multi_edge_double_spends
 #print axioms WrelaVerify.HydrologySurfaceClosure.neg_zero_flux_or_dry_cell_no_phantom_advection
 #print axioms WrelaVerify.HydrologySurfaceClosure.witness_hydrology_surface_and_sediment_closure
+
+-- WrelaVerify.BennaFusi
+#print axioms WrelaVerify.BennaFusi.tdiv_tmod_exact
+#print axioms WrelaVerify.BennaFusi.surpriseHomeostaticGainQ12_bounds
+#print axioms WrelaVerify.BennaFusi.cascade_range_and_i16_i32_safe
+#print axioms WrelaVerify.BennaFusi.cascade_interior_unclipped
+#print axioms WrelaVerify.BennaFusi.cascade_mass_conservation_exact_with_clip
+#print axioms WrelaVerify.BennaFusi.cascade_mass_conservation_interior
+#print axioms WrelaVerify.BennaFusi.cascade_interface_flux_balance
+#print axioms WrelaVerify.BennaFusi.cascade_equilibrium_fixed_point
+#print axioms WrelaVerify.BennaFusi.cascade_antisymmetry
+#print axioms WrelaVerify.BennaFusi.cascade_history_wf_and_mass
+#print axioms WrelaVerify.BennaFusi.cascade_micro_impulse_eventually_transfers
+#print axioms WrelaVerify.BennaFusi.neg_floor_div_breaks_equilibrium_drift
+#print axioms WrelaVerify.BennaFusi.neg_dropping_remainders_loses_flux_mass
+#print axioms WrelaVerify.BennaFusi.witness_benna_fusi_positive
+#print axioms WrelaVerify.BennaFusi.cascade_noether_translation_symmetry
+#print axioms WrelaVerify.BennaFusi.cascade_is_discrete_gradient_flow
+#print axioms WrelaVerify.BennaFusi.cascade_impulse_attenuation_2_pow_9
+#print axioms WrelaVerify.BennaFusi.cascade_sustained_signal_consolidates_u3
+
+-- WrelaVerify.MindStability
+#print axioms WrelaVerify.MindStability.lyapunov_one_step_contraction
+#print axioms WrelaVerify.MindStability.lyapunov_forever_interior
+#print axioms WrelaVerify.MindStability.lyapunov_history_preserve
+#print axioms WrelaVerify.MindStability.lyapunov_coupled_benna_fusi_interior
+#print axioms WrelaVerify.MindStability.q12_dot_bound
+#print axioms WrelaVerify.MindStability.q12_fan_in_activation_interior
+#print axioms WrelaVerify.MindStability.checkMindStability_sound_config
+#print axioms WrelaVerify.MindStability.foundation_m16_configs_verified
+#print axioms WrelaVerify.MindStability.neg_unstable_max_step_escapes_radius
+#print axioms WrelaVerify.MindStability.neg_zero_wd_shift_slams_rail
+#print axioms WrelaVerify.MindStability.neg_oversized_fan_in_saturates_rail
+#print axioms WrelaVerify.MindStability.witness_mind_stability_positive
+
+-- WrelaVerify.MindAdjoint
+#print axioms WrelaVerify.MindAdjoint.dense_vjp_exact_adjoint
+#print axioms WrelaVerify.MindAdjoint.conv8_tap_exact_adjoint
+#print axioms WrelaVerify.MindAdjoint.swiglu_bilinear_exact_adjoint
+#print axioms WrelaVerify.MindAdjoint.rmsnorm_radial_projection_orthogonal
+#print axioms WrelaVerify.MindAdjoint.chain_composition_exact_adjoint
+#print axioms WrelaVerify.MindAdjoint.deltanet_orthogonal_exact_recall
+#print axioms WrelaVerify.MindAdjoint.deltanet_multi_key_orthogonal_recall
+#print axioms WrelaVerify.MindAdjoint.routed_expert_isolation_and_own_adjoint
+#print axioms WrelaVerify.MindAdjoint.live_four_clock_and_expert_sensitivity
+#print axioms WrelaVerify.MindAdjoint.neg_med_ex0_corruption_breaks_adjoint
+#print axioms WrelaVerify.MindAdjoint.neg_frozen_trunk_breaks_single_graph_adjoint
+#print axioms WrelaVerify.MindAdjoint.neg_asymmetric_target_clamp_injects_phantom_gradient
+#print axioms WrelaVerify.MindAdjoint.witness_mind_adjoint_positive
+
+-- WrelaVerify.MindInfoPhysics
+#print axioms WrelaVerify.MindInfoPhysics.sampleCdf_total_and_valid
+#print axioms WrelaVerify.MindInfoPhysics.sampleCdf_deterministic
+#print axioms WrelaVerify.MindInfoPhysics.sampleCdf_hits_interval
+#print axioms WrelaVerify.MindInfoPhysics.sampleCdf_strict_support
+#print axioms WrelaVerify.MindInfoPhysics.sampleCdf_exact_measure
+#print axioms WrelaVerify.MindInfoPhysics.neg_greedy_argmax_zero_runner_up_support
+#print axioms WrelaVerify.MindInfoPhysics.behind_wall_zero_visual_leakage
+#print axioms WrelaVerify.MindInfoPhysics.behind_wall_impossible_to_distinguish
+#print axioms WrelaVerify.MindInfoPhysics.open_blanket_separates_distributions
+#print axioms WrelaVerify.MindInfoPhysics.neg_telepathic_policy_distinguishes_behind_wall
+#print axioms WrelaVerify.MindInfoPhysics.discrete_gibbs_nonneg
+#print axioms WrelaVerify.MindInfoPhysics.solomonoff_mixture_dominance
+#print axioms WrelaVerify.MindInfoPhysics.guided_levin_search_bound
+#print axioms WrelaVerify.MindInfoPhysics.neg_invalid_kraft_breaks_budget
+#print axioms WrelaVerify.MindInfoPhysics.witness_mind_info_physics_positive
+
+-- WrelaVerify.MindAction
+#print axioms WrelaVerify.MindAction.mindAction_nonneg
+#print axioms WrelaVerify.MindAction.action_noether_and_lyapunov_sublevel
+#print axioms WrelaVerify.MindAction.discrete_bregman_strict_descent
+#print axioms WrelaVerify.MindAction.action_bregman_descent_and_live_sensitivity
+#print axioms WrelaVerify.MindAction.action_blanket_information_sandwich
+#print axioms WrelaVerify.MindAction.action_memory_geometry
+#print axioms WrelaVerify.MindAction.action_wake_sleep_alternating_descent
+#print axioms WrelaVerify.MindAction.witness_mind_action_positive
+
+-- WrelaVerify.GodelUniverse
+#print axioms WrelaVerify.GodelUniverse.godel_compose_closed
+#print axioms WrelaVerify.GodelUniverse.progress_tierAB_implies_lexImproves
+#print axioms WrelaVerify.GodelUniverse.godel_dead_rock_uninhabited
+#print axioms WrelaVerify.GodelUniverse.godel_schmidhuber_noether_optimality
+#print axioms WrelaVerify.GodelUniverse.seven_morphisms_end_to_end_certified
+#print axioms WrelaVerify.GodelUniverse.mutant1_dead_rock_rejected
+#print axioms WrelaVerify.GodelUniverse.mutant2_rail_slam_rejected
+#print axioms WrelaVerify.GodelUniverse.mutant3_med_ex0_and_frozen_trunk_rejected
+#print axioms WrelaVerify.GodelUniverse.mutant4_blind_and_telepathic_rejected
+#print axioms WrelaVerify.GodelUniverse.mutant5_wireheading_rejected

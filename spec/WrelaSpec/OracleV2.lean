@@ -1,6 +1,7 @@
 import Lean.Data.Json
 import WrelaSpec.OracleDecl
 import WrelaVerify.ExecutionPlan
+import WrelaVerify.MindStability
 
 namespace WrelaSpec
 
@@ -56,6 +57,10 @@ def checkV2Cmd (args : List String) : IO UInt32 := do
               IO.println ("{\"ok\":false,\"stage\":\"elab\",\"diag\":" ++ diagJsonCli d ++ "}")
               return 1
           | .ok tp =>
+              if let some err := WrelaVerify.MindStability.checkDeclProgMindStability prog then
+                let d : WrelaCore.Diag := { code := "E9301", span := tp.span, message := err }
+                IO.println ("{\"ok\":false,\"stage\":\"mind-stability\",\"diag\":" ++ diagJsonCli d ++ "}")
+                return 1
               let topoJsons := tp.env.topologies.map topoEntryJsonCli
               IO.println ("{\"ok\":true,\"world\":\"" ++ escapeJson tp.name ++
                 "\",\"covMask\":" ++ toString cov.toNat ++
@@ -102,6 +107,10 @@ def checkModuleCmd (args : List String) : IO UInt32 := do
                   IO.println ("{\"ok\":false,\"stage\":\"elab\",\"diag\":" ++ diagJsonCli d ++ "}")
                   return 1
               | .ok tp =>
+                  if let some err := WrelaVerify.MindStability.checkDeclProgMindStability closedProg then
+                    let d : WrelaCore.Diag := { code := "E9301", span := tp.span, message := err }
+                    IO.println ("{\"ok\":false,\"stage\":\"mind-stability\",\"diag\":" ++ diagJsonCli d ++ "}")
+                    return 1
                   let topoJsons := tp.env.topologies.map topoEntryJsonCli
                   IO.println ("{\"ok\":true,\"world\":\"" ++ escapeJson tp.name ++
                     "\",\"covMask\":" ++ toString cov.toNat ++
