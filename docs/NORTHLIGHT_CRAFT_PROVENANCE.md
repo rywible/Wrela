@@ -1,0 +1,7 @@
+# Northlight stone-work evidence
+
+A paid placement moves one available rock unit from a co-located site's inventory into the stone structure. `record_weir_placement` observes the committed difference, not the input wish. `weir_applied_rock_v1` and `weir_applied_actor_v1` are per-site, one-tick receipts. Actor is the one-based body lane, not the designer; hosted command tapes can directly drive a body. Zero means no accepted placement. Only that local actor receives the contact result in `obs_weir_placed_v1`.
+
+The weir remains a hydraulic structure, not a programmable counter. No connected, driven pin machine is installed at these sites; the four legacy pin fields are retained by name and no longer written by the stone action. Raw payload bytes cannot create a program or simulate a paid contact. Rebuild observations against this revision's manifest and do not reuse an incompatible saved layout. The separate checked W8 fixture still tests two explicit programs with available drive and a disconnected control. It is evidence about the fixture, not a resident-built device.
+
+Next establish a conserved, persisted arrangement of materials and contacts that a resident can build one lawful Body21 action at a time. Read its behavior through ordinary local sensors, record author/teleoperator provenance before the tests, and use connected, disconnected, and matched sham arrangements before testing for transfer or resident discovery. No host-authored program, preset answer, or unsupported invention claim belongs in that path.

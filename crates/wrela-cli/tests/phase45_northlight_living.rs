@@ -11,7 +11,7 @@
 //!      Northlight `+Z` glass wall -> fell live tree (`tree_felled_mask` + `valley_tree_felled_bits` +
 //!      conserved wood) -> mine subterranean iron ore -> pyrolyze charcoal (`Matter__pyrolyze`) ->
 //!      smelt iron (`Matter__reduce_oxide`) -> carburize steel (`Matter__bind_carbon`) -> fire clay
-//!      ceramic (`Matter__kiln_fire`) -> build stone weir (`Asm__valve_open` + pin-drum counter)
+//!      ceramic (`Matter__kiln_fire`) -> build stone weir (`Asm__valve_open` and conserved placement attribution)
 //!      physically raising upstream Fold Valley river depth vs paired no-weir control — plus strict
 //!      proximity, cold-kiln, open-air, zero-energy, Zone-15, and behind-partition Alcove occlusion controls!
 //!   3. Live `wrela spatial --check cartridges/showcase/NorthlightLiving.Wrela`.
@@ -922,14 +922,21 @@ fn northlight_living_end_to_end_causal_chain_chop_charcoal_mine_smelt_steel_weir
 
     // --- PHASE D: Build Stone Weir at River Site 1 (3,3) Raising Upstream River Depth! ---
     // Agent 1 at Site 1 (3,3) executes cmd=13 three times on `vm` (resting on `vm_no_weir`):
-    for _ in 0..3 {
-        step_northlight(&mut vm, Some(&mut gpu_session), cfg_walled, [0, 13, 0], 0, 0, 0);
-        step_northlight(&mut vm_no_weir, None, cfg_walled, [0, 0, 0], 0, 0, 0);
+    for payload in [0, 0x3421, 0] {
+        step_northlight(&mut vm, Some(&mut gpu_session), cfg_walled, [0, 13, 0], payload, 0, 0);
+        step_northlight(&mut vm_no_weir, None, cfg_walled, [0, 0, 0], payload, 0, 0);
+        assert_eq!(vm.read_field::<i32>("weir_applied_actor_v1", 1).unwrap(), 2);
+        assert_eq!(vm.read_field::<i32>("weir_applied_rock_v1", 1).unwrap(), 1);
+        assert_eq!(vm.read_field::<i32>("obs_weir_placed_v1", 1).unwrap(), 1);
+        assert_eq!(vm_no_weir.read_field::<i32>("weir_applied_actor_v1", 1).unwrap(), 0);
+        assert_eq!(vm_no_weir.read_field::<i32>("weir_applied_rock_v1", 1).unwrap(), 0);
     }
     assert_eq!(vm.read_field::<i32>("weir_stone", 1).unwrap(), 3);
     assert_eq!(vm.read_field::<i32>("weir_height", 27).unwrap(), 3);
     assert_eq!(vm.read_field::<i32>("asm_weir_gate", 1).unwrap(), 1);
-    assert!(vm.read_field::<i32>("asm_counter_a", 1).unwrap() > 0, "Pin-drum counter must advance");
+    for name in ["asm_counter_a", "asm_counter_b", "asm_counter_pc", "asm_counter_halt"] {
+        assert_eq!(vm.read_field::<i32>(name, 1).unwrap(), 0, "Stone work must not invent pin contact");
+    }
 
     // Advance 10 ticks so river hydraulics equilibrate behind the stone weir:
     for _ in 0..10 {
@@ -1089,4 +1096,72 @@ fn northlight_living_spatial_check_cli() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+
+#[test]
+fn northlight_stone_receipt_tracks_paid_local_transfer_and_never_drives_pins() {
+    let src = NORTHLIGHT_LIVING_WORLD.as_bytes();
+    let mut w = OracleClient::discover(None).unwrap().spawn_worker().unwrap();
+    let linked = w.link_file(&northlight_living_path(), src).unwrap();
+    assert!(linked.accepted, "{}", linked.metadata);
+    let abi = w.request(Operation::Inspect, &linked.artifact, "abi").unwrap();
+    let wasm = w.request(Operation::Inspect, &linked.artifact, "wasm").unwrap();
+    let initial = World::load_checked(&mut w, &linked.artifact).unwrap();
+    let spawn = || {
+        let m = CartridgeManifest::parse(&abi.metadata).unwrap();
+        let mut vm = WrelaHost::with_layout(m.layout().into())
+            .unwrap()
+            .instantiate_cartridge(&wasm.artifact, &wasm.metadata, m)
+            .unwrap();
+        vm.state_mut().copy_from_slice(initial.state());
+        vm
+    };
+    let cfg = pack_valley_cfg(true, true, None);
+    let site = 2; // Terrace lane 1 walks south from (4,2) to (4,3).
+    let step = |vm: &mut WrelaInstance, cfg, actions| {
+        step_northlight(vm, None, cfg, actions, 0x3421, 0, 0);
+        for name in ["asm_counter_a", "asm_counter_b", "asm_counter_pc", "asm_counter_halt"] {
+            for st in 0..16 {
+                assert_eq!(vm.read_field::<i32>(name, st).unwrap(), 0, "{name}[{st}]");
+            }
+        }
+    };
+    let receipt = |vm: &WrelaInstance, actor, stones| {
+        assert_eq!(vm.read_field::<i32>("weir_applied_actor_v1", site).unwrap(), actor);
+        assert_eq!(vm.read_field::<i32>("weir_applied_rock_v1", site).unwrap(), stones);
+        for lane in 0..3 {
+            assert_eq!(vm.read_field::<i32>("obs_weir_placed_v1", lane).unwrap(), if lane == 1 { stones } else { 0 });
+        }
+    };
+
+    let mut vm = spawn();
+    step(&mut vm, cfg, [0, 0, 13]); // Remote Alcove cannot fabricate a receipt anywhere.
+    receipt(&vm, 0, 0);
+    for st in 0..16 {
+        assert_eq!(vm.read_field::<i32>("weir_applied_rock_v1", st).unwrap(), 0);
+    }
+    step(&mut vm, cfg, [0, 3, 0]);
+    assert_eq!(vm.read_field::<i32>("agent_site_id", 1).unwrap(), site as i32);
+    step(&mut vm, cfg, [0, 7, 0]); // Other paid, colocated action.
+    assert_eq!(vm.read_field::<i32>("agent_paid_cmd", 1).unwrap(), 7);
+    receipt(&vm, 0, 0);
+    for n in 1..=8 {
+        step(&mut vm, cfg, [0, 13, 0]);
+        receipt(&vm, 2, 1);
+        assert_eq!(vm.read_field::<i32>("rock", site).unwrap(), 8 - n);
+        assert_eq!(vm.read_field::<i32>("weir_stone", site).unwrap(), n);
+    }
+    step(&mut vm, cfg, [0, 13, 0]); // Paid attempt; no remaining rock means no material receipt.
+    assert_eq!(vm.read_field::<i32>("agent_paid_cmd", 1).unwrap(), 13);
+    receipt(&vm, 0, 0);
+
+    let mut empty_energy = spawn();
+    let low = pack_valley_cfg(true, true, Some(7));
+    step(&mut empty_energy, low, [0, 3, 0]); // Get there with 5 mJ, at Layer A floor.
+    assert_eq!(empty_energy.read_field::<i32>("agent_site_id", 1).unwrap(), site as i32);
+    step(&mut empty_energy, low, [0, 13, 0]);
+    assert_eq!(empty_energy.read_field::<i32>("agent_paid_cmd", 1).unwrap(), 0);
+    assert_eq!(empty_energy.read_field::<i32>("rock", site).unwrap(), 8);
+    receipt(&empty_energy, 0, 0);
 }
