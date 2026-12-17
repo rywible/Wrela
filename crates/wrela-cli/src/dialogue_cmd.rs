@@ -3101,6 +3101,166 @@ fn save_repl_alcove_frame(addr: SocketAddr, name: &str) -> Result<(u16, String),
         path.display(), frame.session, frame.tick, frame.header_tick, frame.position, frame.look)))
 }
 
+// Terminal I/O only. The server still decides every delivery, charge
+// and replay. Never prompt from a response DTO or expose private drafts.
+fn repl_voice_request(cmd: &str, rest: &str) -> Result<(&'static str, String), String> {
+    let fields: Vec<_> = rest.split_ascii_whitespace().take(3).collect();
+    let number = |v: &str, lo: u32, hi: u32| {
+        v.parse::<u32>()
+            .ok()
+            .filter(|&n| (lo..=hi).contains(&n))
+            .ok_or_else(|| format!("expected an integer in {lo}..{hi}"))
+    };
+    let owner = |v: &str| number(v, 0, RESIDENT_NAMES.len() as u32 - 1);
+    match cmd {
+        "say" if !rest.trim().is_empty() && rest.trim() != "?" => Ok((
+            "/api/talk",
+            serde_json::json!({"text":rest.trim()}).to_string(),
+        )),
+        "say" => Err("use /say <text>".into()),
+        "sleep" if fields.len() <= 2 => {
+            let ticks = fields
+                .first()
+                .map(|n| number(n, 1, 16))
+                .transpose()?
+                .unwrap_or(4);
+            let mut req = serde_json::json!({"ticks":ticks});
+            if let Some(id) = fields.get(1) {
+                req["resident_id"] = owner(id)?.into();
+            }
+            Ok(("/api/sleep", req.to_string()))
+        }
+        "sleep" => Err("use /sleep [ticks] [resident]".into()),
+        "chatter" if (1..=2).contains(&fields.len()) => {
+            let speaker = owner(fields[0])?;
+            let rounds = fields
+                .get(1)
+                .map(|n| number(n, 1, 4))
+                .transpose()?
+                .unwrap_or(1);
+            Ok((
+                "/api/chatter",
+                serde_json::json!({"speaker_resident_id":speaker,"rounds":rounds}).to_string(),
+            ))
+        }
+        _ => Err("use /chatter <speaker> [rounds]".into()),
+    }
+}
+
+fn repl_visitor_transcripts(ex: &ResidentExchangeDto) -> [(&str, &str); 2] {
+    [
+        (&ex.speaker_name, &ex.emitted_transcript),
+        (&ex.listener_name, &ex.listener_reply_transcript),
+    ]
+}
+
+#[test]
+fn repl_chatter_does_not_disclose_a_listener_receipt() {
+    let ex = ResidentExchangeDto {
+        speaker_name: "a".into(),
+        listener_name: "b".into(),
+        emitted_transcript: String::new(),
+        received_transcript: "only the listener heard this".into(),
+        listener_reply_transcript: "audible".into(),
+        tick: 1,
+        speaker_resident_id: 0,
+        listener_resident_id: 1,
+        distance_mm: 1000,
+        wall_transmission_permille: 1000,
+        received_energy_uj: 1,
+        heard: true,
+    };
+    assert_eq!(repl_visitor_transcripts(&ex), [("a", ""), ("b", "audible")]);
+}
+
+fn repl_voice(addr: SocketAddr, cmd: &str, rest: &str) -> Result<(u16, String), String> {
+    let (path, request) = repl_voice_request(cmd, rest)?;
+    let (status, body) = http_json_request(addr, "POST", path, Some(&request))?;
+    if status != 200 || cmd == "sleep" {
+        return Ok((status, body));
+    }
+    let mut lines = Vec::new();
+    let header = if cmd == "say" {
+        let talk: TalkResponse = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+        for outcome in talk.resident_outcomes {
+            if !outcome.response_tokens.is_empty() {
+                lines.push(format!(
+                    "{}: {}",
+                    outcome.resident_name.escape_debug(),
+                    outcome.response_transcript.escape_debug()
+                ));
+            }
+        }
+        format!(
+            "tick {} | visitor emitted {} bytes, spent {} mJ",
+            talk.tick,
+            talk.emitted_tokens.len(),
+            talk.speaker_energy_cost_mj
+        )
+    } else {
+        let heard: ChatterResponse = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+        for ex in heard.exchanges {
+            // The visitor may hear only one side. Do not infer a reply
+            // or read the listener's separate receipt.
+            for (name, text) in repl_visitor_transcripts(&ex) {
+                if !text.is_empty() {
+                    lines.push(format!("{}: {}", name.escape_debug(), text.escape_debug()));
+                }
+            }
+        }
+        format!("tick {} | requested peer exchange", heard.tick)
+    };
+    if lines.is_empty() {
+        lines.push("No resident speech reached you.".to_string());
+    }
+    Ok((status, format!("{header}\n{}", lines.join("\n"))))
+}
+
+#[test]
+fn repl_voice_keeps_owner_and_query_explicit_and_rejects_bad_controls() {
+    let parse = |command, tail| {
+        let (route, body) = repl_voice_request(command, tail).unwrap();
+        (
+            route,
+            serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+        )
+    };
+    assert_eq!(
+        parse("sleep", ""),
+        ("/api/sleep", serde_json::json!({"ticks":4}))
+    );
+    assert_eq!(
+        parse("sleep", "2 1"),
+        ("/api/sleep", serde_json::json!({"ticks":2,"resident_id":1}))
+    );
+    assert_eq!(
+        parse("say", "?Is it raining?"),
+        ("/api/talk", serde_json::json!({"text":"?Is it raining?"}))
+    );
+    assert_eq!(
+        parse("chatter", "2"),
+        (
+            "/api/chatter",
+            serde_json::json!({"speaker_resident_id":2,"rounds":1})
+        )
+    );
+    for (cmd, input) in [
+        ("sleep", "0"),
+        ("sleep", "17"),
+        ("sleep", "4 3"),
+        ("sleep", "x"),
+        ("sleep", "1 2 3"),
+        ("chatter", ""),
+        ("chatter", "-1"),
+        ("chatter", "1 5"),
+        ("chatter", "0 1 2"),
+        ("say", "?"),
+        ("say", "  "),
+    ] {
+        assert!(repl_voice_request(cmd, input).is_err(), "{cmd} {input}");
+    }
+}
+
 fn run_repl(addr: SocketAddr) {
     let stdin = io::stdin();
     let mut stdout = io::stdout();
@@ -3170,12 +3330,10 @@ fn run_repl(addr: SocketAddr) {
                 let rid: u32 = p.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
                 let body = serde_json::json!({"action":act,"site_id":site,"resident_id":rid,"auto_stoke":auto_stoke}).to_string();
                 http_json_request(addr, "POST", "/api/valley", Some(&body))
-            } else if cmd == "sleep" {
-                let ticks: u32 = rest.trim().parse().unwrap_or(4);
-                let body = serde_json::json!({"ticks":ticks}).to_string();
-                http_json_request(addr, "POST", "/api/sleep", Some(&body))
+            } else if matches!(cmd, "sleep" | "chatter" | "say") {
+                repl_voice(addr, cmd, rest)
             } else {
-                Ok((200, "commands: /frame <new-file.bmp> /move <x> <y> <z> /step <dx> <dy> <dz> /look <dx> <dy> <dz> /valley /walk-valley <x> <z> [id] /chop /mine /kindle /kiln /smelt /carburize /fire-clay /build-weir /chess /library /read <vol> [page] /sleep [ticks] /quit".to_string()))
+                Ok((200, "commands: /frame <new-file.bmp> /move <x> <y> <z> /step <dx> <dy> <dz> /look <dx> <dy> <dz> /valley /walk-valley <x> <z> [id] /chop /mine /kindle /kiln /smelt /carburize /fire-clay /build-weir /chess /library /read <vol> [page] /say <text> /sleep [ticks] [resident] /chatter <speaker> [rounds] /quit".to_string()))
             }
         } else {
             let body = serde_json::json!({"text": trimmed}).to_string();
