@@ -685,17 +685,35 @@ world NorthlightLiving {
     let albedo = if stock_face {
       mounted_ink_albedo(ink, hx, hy, mount_u, mount_v)
     } else { if floor || partition {
-      let su = if floor { hx } else { hx + hz };
-      let sv = if floor { hz } else { hy };
-      Cinema__study_slate_mortar_v10(110, 110, 110, 136, 224,
-        (su * 256) / 10, (sv * 256) / 10) & 16777215
+      // Retain the sub-decimetre ray components on the unchanged floor.
+      // The partition keeps the existing exact material chart.
+      let u = if floor { ((ox << 8) + dx * hit) / 10 } else { ((hx + hz) * 256) / 10 };
+      let v = if floor { ((oz << 8) + dz * hit) / 10 } else { (hy * 256) / 10 };
+      Cinema__study_slate_mortar_v10(110, 110, 110, 136, 224, u, v) & 16777215
     } else { Cinema__pack_rgb(196, 188, 174) } };
     pack8_i32(albedo, hx, hy, hz, if floor { 1 } else { 0 },
       if partition { 1 } else { 0 }, if stock_face { 1 } else { 0 }, 0)
   }
 
+  // A grazing pixel spans much more slate than a normal one. Approximate
+  // its major-axis footprint as 2*distance/(small dimension*abs(cos)).
+  // This is a bounded cone estimate, not exact integration of the tile.
+  step alcove_floor_bandlimit(fine: i32, dy: i32, hit: i32,
+      width: i32, height: i32) -> i32 {
+    let t = clamp(hit, 0, 16384);
+    let n = clamp(min(width, height), 1, 8192);
+    let grazing = max(16, 0 - dy);
+    let span = min(512, (t * 65536) / (n * grazing * 5));
+    // Unresolved slate approaches its mean diffuse albedo in linear light,
+    // not a flat tone in the film output. The wet and light responses are
+    // still evaluated later from the same state and surface.
+    let mean = Cinema__rgb_to_hdr(Cinema__pack_rgb(64, 68, 74));
+    let weight = 256 - Cinema__exp_neg_q8((span * span) >> 4);
+    Cinema__hdr_mix(fine, mean, weight)
+  }
+
   step alcove_hit_radiance(closed: bool, ox: i32, oy: i32, oz: i32,
-      dx: i32, dy: i32, dz: i32, scene_hit: i32, wetness: i32,
+      dx: i32, dy: i32, dz: i32, scene_hit: i32, wetness: i32, width: i32, height: i32,
       occupied: bool, ink: i32, mount_u: i32, mount_v: i32) -> i32 {
     let material = alcove_hit_material(closed, ox, oy, oz, dx, dy, dz, scene_hit,
       occupied, ink, mount_u, mount_v);
@@ -720,7 +738,10 @@ world NorthlightLiving {
     let g = 76 + ((key * 132 + top * 108) >> 8);
     let bl = 84 + ((key * 101 + top * 136) >> 8);
     let reflectance = if floor || partition || stock_face { 256 } else { alcove_rim_reflectance_q8(hx, hy, hz) };
-    let base = Cinema__rgb_to_hdr(albedo);
+    let fine = Cinema__rgb_to_hdr(albedo);
+    let base = if floor {
+      alcove_floor_bandlimit(fine, dy, scene_hit & 32767, width, height)
+    } else { fine };
     let coated = Cinema__hdr_pack(
       Cinema__wet_porous_albedo_q8(Cinema__hdr_r(base), wetness),
       Cinema__wet_porous_albedo_q8(Cinema__hdr_g(base), wetness),
@@ -786,7 +807,7 @@ world NorthlightLiving {
       // response. Its stored units are not a geometric water depth.
       let water = if floor && id >= 0 { cell_water[index_at(cell, max(0, id))] } else { 0 };
       let coating = clamp(water, 0, 128) * 2;
-      let lit = alcove_hit_radiance(closed, ox, oy, oz, dx, dy, dz, scene_hit, coating,
+      let lit = alcove_hit_radiance(closed, ox, oy, oz, dx, dy, dz, scene_hit, coating, w, h,
         occupied, ink, mount_u, mount_v);
       let weight = (Cinema__schlick_fresnel_q8(0 - dy, 5) * coating) >> 8;
       let surface = if weight > 0 {
