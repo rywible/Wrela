@@ -12,9 +12,10 @@
 //      `@foundation` M17 (`#623`) and `@semantics` `WrelaVerify.MindAction` (`#624`) so
 //      `WrelaBackends.ParADCode` compiles them 1:1 to BOTH Metal/Vulkan WGSL and Wasm32
 //      (`0-LSB` parity by construction, zero fields/dynamics leaked into importing worlds).
-//   2. `world ByteLatentMindWorld` is an executable, blanket-clean, statically proved
-//      4-clock mind cartridge verified directly by `wrela check`, `wrela prove --v2
-//      --require-all --require-integer`, and `0-LSB` Wasmtime == Vulkan/Metal WGSL parity.
+//   2. `world ByteLatentMindWorld` is a standalone fixture for four-clock dynamics,
+//      blanket isolation, conservation laws and backend parity. Its scalar diagnostics
+//      are NOT evidence of byte prediction, learning or role-swap performance. The
+//      batched trainer uses a separate learned 256-class head and softmax_ce_salient.
 import "std/mind_trainer.Wrela" as MindTrainer;
 
 module ByteLatentMind {
@@ -1155,7 +1156,10 @@ world ByteLatentMindWorld {
       let g_pre = clamp(x_norm + w_sym_shr(vis, 2), -16384, 16384);
       let u_pre = clamp(x_norm + w_sym_shr(conv_out, 1), -16384, 16384);
 
-      // Preliminary forward logit, exact CE loss & Q11 gradient (single-graph ParAD!)
+      // Scalar diagnostic, not normalized byte CE. The target offset is in
+      // [-2048, 6112], so the logit clamp never binds. Subtracting the offset
+      // leaves -abs(readout) as the exponent for every target. logit_pred
+      // includes the label; ce_loss_q12 and ce_grad_q11 are label-blind.
       let sw_fwd = w_swiglu_fwd_bwd(g_pre, u_pre, 0);
       let sw_y = lane8_i32(sw_fwd, 0);
       let readout = clamp(x_norm + sw_y, -16384, 16384);
@@ -1164,7 +1168,7 @@ world ByteLatentMindWorld {
       let ce_q12 = MindTrainer__neg_log2_q12(p_q15);
       let d_log_q11 = MindTrainer__ce_logit_grad_q11(p_q15, 1);
 
-      // Exact single-graph reverse VJP through SwiGLU & RMSNorm Jacobian!
+      // Exercise the backward path with the diagnostic signal, not a byte-loss VJP.
       let sw_bwd = w_swiglu_fwd_bwd(g_pre, u_pre, d_log_q11);
       let d_gate = lane8_i32(sw_bwd, 1);
       let d_up = lane8_i32(sw_bwd, 2);
@@ -1198,7 +1202,8 @@ world ByteLatentMindWorld {
       let e0_idx = index_at(routed_e0[a], r0_raw);
       let e1_idx = index_at(routed_e1[a], r1_raw);
 
-      // (g) Deterministic Pure-Integer Boltzmann CDF Multi-Draft + Role-Swap Clarity!
+      // (g) Fixed CDF fixture: subtracting max_z removes the shared readout.
+      // The seed varies the draw, not the weights. clar is a local proxy only.
       let z0 = readout;
       let z1 = readout - 512;
       let z2 = readout - 1024;
@@ -1407,6 +1412,7 @@ world ByteLatentMindWorld {
       res_energy_mj[a] + res_heat_mj[a] + res_acoustic_mj[a]) == 40000;
   }
 
+  // Legacy probe names preserve the ABI. Do not report these as bits/byte or listener scores.
   probe total_ce_q12 @fast { reduce(+, 0, for a: Agent => ce_loss_q12[a]); }
   probe total_clarity_q12 @fast { reduce(+, 0, for a: Agent => clarity_q12[a]); }
   probe total_expert_updates @fast { reduce(+, 0, for e: Expert => expert_updates[e]); }

@@ -3,7 +3,9 @@
 //! Width-Transfer (`d_fast in {128, 256, 384, 512, 2048}`) + `idx<Expert>` Sparse MoE +
 //! Single-Graph `ParAD` + Deterministic Boltzmann CDF Role-Swap Clarity.
 //!
-//! Verified 100% end-to-end against `cartridges/std/byte_latent_mind.Wrela`:
+//! Fixture and module checks for `cartridges/std/byte_latent_mind.Wrela`.
+//! Scalar fixture diagnostics are not byte CE; see the batched controls in
+//! `phase45_embodied_gpu_life` for the normalized training kernel.
 //! 1. `wrela check`, `wrela prove --v2 --require-all --require-integer` (3/3 static proofs:
 //!    `benna_fusi_mass_closed`, `lyapunov_envelope_closed`, `mind_energy_closed`), pure ASCII,
 //!    zero floats, `naga` WGSL audit (`sram <= 16,384 B`), BlanketScope breach rejection, and
@@ -571,6 +573,28 @@ fn m16_two_sided_blanket_scope_stone_wall_noninterference_and_grounding() {
         (b0_sw, b0_cl),
         "open-blanket Agent 0 readout/clarity failed to separate distinct visual stimuli!"
     );
+
+    // Negative control: replay the exact same frame with only the label changed.
+    // The fixture's scalar signal cannot establish byte prediction. Replace this
+    // characterization with the batched CE controls if it gains a learned head.
+    vm_b.state_mut().copy_from_slice(vm_a.state());
+    vm_b.input_mut().copy_from_slice(vm_a.input());
+    vm_b.output_mut().copy_from_slice(vm_a.output());
+    step_mind_world(&mut vm_a, &mut gpu_a, 65, 0, 0, cfg, 123);
+    step_mind_world(&mut vm_b, &mut gpu_b, 65, 255, 0, cfg, 123);
+    let pair = |field: &str| {
+        (
+            vm_a.read_field::<i32>(field, 1).unwrap(),
+            vm_b.read_field::<i32>(field, 1).unwrap(),
+        )
+    };
+    assert_eq!(pair("sens_target"), (0, 255));
+    let (a, b) = pair("logit_pred");
+    assert_ne!(a, b, "label failed to reach the scalar readout");
+    for field in ["ce_loss_q12", "ce_grad_q11"] {
+        let (a, b) = pair(field);
+        assert_eq!(a, b, "reassess the label-blind fixture contract for {field}");
+    }
 
     eprintln!(
         "[M16 CHECKED WRELA TEST 3 PASS] Two-Sided BlanketScope Sandwich: Stone-Wall Agent 1 0-LSB identical across +3200 vs -2800 vision | Sighted Agent 0 strictly separated: h_fast({a0_hf} vs {b0_hf}), swiglu({a0_sw} vs {b0_sw}), clarity({a0_cl} vs {b0_cl})!"

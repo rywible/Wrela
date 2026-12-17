@@ -14,7 +14,8 @@ use wrela_gpu::mind_gpu::{
 };
 use wrela_gpu::{validate_wgsl_zero_float, GpuContext};
 use wrela_host::wmind04_io::{
-    decode_wmind04_slabs, init_wmind04_tabula_rasa, Cascade4Slab, Wmind04Config, WMIND04_MAGIC,
+    decode_wmind04_slabs, init_wmind04_tabula_rasa, Cascade4Slab, Wmind04Config, BYTE_VOCAB,
+    WMIND04_MAGIC,
 };
 use wrela_tune::oracle::{Operation, OracleClient};
 
@@ -88,6 +89,51 @@ fn s4_reset_cuts_only_the_previous_episode() {
     assert_eq!(packed, separate);
     assert_eq!(packed.0, [1024, 2048, -2048, -2048]);
     assert_eq!(packed.1, [1024, 6144, -4096, -6144]);
+}
+
+// Exercise the emitted trainer kernel, not ByteLatentMindWorld's scalar probe.
+// These are synthetic logits, not measurements of any learned model.
+fn assert_byte_ce_controls(backend: &mut WrelaComputeBackend) -> (Vec<i32>, Vec<i32>) {
+    let mut low = [4352; BYTE_VOCAB];
+    low[0] = -4352;
+    let mut permuted = low;
+    permuted.swap(0, 255);
+    let mut high = [-4352; BYTE_VOCAB];
+    high[0] = 4352;
+    let rows = [[0; BYTE_VOCAB], low, low, permuted, low, high];
+    let meta = [0, 0, 1, 255, 1 << 8, 0];
+    let (grad, ce) = backend
+        .softmax_ce_salient(rows.as_flattened(), &meta, rows.len())
+        .unwrap();
+    let g = |i: usize| &grad[i * BYTE_VOCAB..(i + 1) * BYTE_VOCAB];
+
+    assert_eq!(ce[0], 8 << 12, "uniform byte loss must be eight bits");
+    // Gap -8704: target weight 3914 vs 255 weights of 32768. Normalizing
+    // gives p_q15 = 15; MindTrainer.neg_log2_q12(15) = 45441.
+    assert_eq!(ce[1], 45441, "low-target fixed-point witness");
+    assert!(ce[1] > ce[2] && ce[0] > ce[5]);
+    assert!(g(1)[0] < 0 && g(1)[1] > 0);
+    assert!(g(2)[0] > 0 && g(2)[1] < 0, "retargeting must move the gradient");
+
+    // Renaming byte classes and their target must commute with the kernel.
+    let mut renamed = g(1).to_vec();
+    renamed.swap(0, 255);
+    assert_eq!(ce[1], ce[3]);
+    assert_eq!(renamed, g(3));
+
+    // The salience bit doubles these unsaturated gradients, not the loss.
+    assert_eq!(ce[1], ce[4]);
+    for (&ordinary, &salient) in g(1).iter().zip(g(4)) {
+        assert_eq!(salient, 2 * ordinary);
+    }
+    (grad, ce)
+}
+
+#[test]
+fn batched_byte_ce_is_target_sensitive_and_class_equivariant() {
+    let (_, wasm) = compile_parad_wgsl_and_wasm();
+    let mut backend = WrelaComputeBackend::Wasm(ParADWasmRunner::new(&wasm).unwrap());
+    assert_byte_ce_controls(&mut backend);
 }
 
 #[test]
@@ -175,6 +221,7 @@ fn phase45_m18_all_kernels_zero_lsb_gpu_equals_wasm_and_2d_dispatch_past_65535()
     let (w_dl, w_ce) = wsm.softmax_ce_salient(&logits, &tgt_meta, 4).unwrap();
     assert_eq!(g_dl, w_dl, "softmax_ce_salient d_logit 0-LSB mismatch");
     assert_eq!(g_ce, w_ce, "softmax_ce_salient ce_q12 0-LSB mismatch");
+    assert_eq!(assert_byte_ce_controls(&mut gpu), assert_byte_ce_controls(&mut wsm));
 
     let mut gb = vec![12i16; 256];
     let mut wb = vec![12i16; 256];
