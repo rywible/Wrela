@@ -16,6 +16,13 @@ module MindTrainer {
     if x < 0 { 0 - mag } else { mag }
   }
 
+  // Sign-symmetric truncating-toward-zero division by positive `denom` (`0-LSB` with Rust `/` & Lean `Int.tdiv`).
+  step sym_div_trunc(num: i32, denom: i32) -> i32 {
+    let d = max(1, denom);
+    let q = abs(num) / d;
+    if num < 0 { 0 - q } else { q }
+  }
+
   // Forward ordered selective-SSM sequence step (delegates directly to PredLang).
   step bptt_step_forward(h_prev: i32, drv_q12: i32, a_q15: i32, b_q15: i32) -> i32 {
     PredLang.ssm_step_q15(h_prev, drv_q12, a_q15, b_q15)
@@ -265,10 +272,11 @@ module MindTrainer {
     r2: i32,
     delta_raw: i32,
     surprise_q12: i32,
-    clamp_abs: i32
+    clamp_abs: i32,
+    apply_gain: i32
   ) -> fiber8<i32> {
     let lim = max(1, clamp(clamp_abs, 1, 16384));
-    let gain = surprise_homeostatic_gain_q12(surprise_q12);
+    let gain = if apply_gain != 0 { surprise_homeostatic_gain_q12(surprise_q12) } else { 4096 };
     let delta_scaled = sym_shr(clamp(delta_raw, -65536, 65536) * gain, 12);
     let v0 = clamp(u0 + delta_scaled, 0 - lim, lim);
     let v1 = clamp(u1, 0 - lim, lim);
@@ -292,5 +300,140 @@ module MindTrainer {
     let nu2 = clamp(v2 + q1 - q2, 0 - lim, lim);
     let nu3 = clamp(v3 + q2, 0 - lim, lim);
     pack8_i32(nu0, nu1, nu2, nu3, nr0, nr1, nr2, delta_scaled)
+  }
+
+  // Lyapunov interior-contraction momentum step (Option B, WrelaVerify.MindAction):
+  // Enforces `|step| <= min(max_step, floor(clamp_abs / 2^wd_shift))` so `|w_t| <= R < M_clamp`
+  // holds inductively across lifelong timescales (zero rail slamming on Day 1, 16, or 100,000).
+  // Packed fiber8<i32> output lanes:
+  //   0: m_new, 1: delta_raw, 2: decay, 3: step_val, 4: eff_max, 5..7: 0
+  step lyapunov_momentum_step(
+    u0: i32,
+    mom_prev: i32,
+    grad: i32,
+    lr_q12: i32,
+    bt_tokens: i32,
+    wd_shift: i32,
+    max_step: i32,
+    clamp_abs: i32
+  ) -> fiber8<i32> {
+    let g = clamp(grad, -524288, 524287);
+    let mp = clamp(mom_prev, -524288, 524287);
+    let m_new = clamp(sym_shr(mp, 1) + g, -524288, 524287);
+    let lr = clamp(lr_q12, 1, 1024);
+    let bt = max(1, bt_tokens);
+    let denom = max(32, bt * 32);
+    let ws = clamp(wd_shift, 1, 15);
+    let r_bound = clamp(clamp_abs, 1, 16384);
+    let eff_max = min(clamp(max_step, 0, 16384), r_bound >> ws);
+    let step_val = clamp(sym_div_trunc(m_new * lr, denom), 0 - eff_max, eff_max);
+    let decay = sym_shr(clamp(u0, 0 - r_bound, r_bound), ws);
+    let delta_raw = (0 - step_val) - decay;
+    pack8_i32(m_new, delta_raw, decay, step_val, eff_max, 0, 0, 0)
+  }
+
+  // Exact byte-head bias addition (replaces hand-written `add_byte_bias_256_main`).
+  step add_byte_bias_256(logit: i32, bias: i32) -> i32 {
+    clamp(logit + bias, -32768, 32767)
+  }
+
+  // Exact pure-integer dense Q12 accumulation clamp (replaces hand-written `DENSE_Q12_BATCH_WGSL`).
+  step dense_q12_accum_clamp(acc_shifted: i32, bias: i32, lim: i32) -> i32 {
+    let lim_s = max(1, lim);
+    let pre_lim = max(65536, lim_s);
+    let pre = clamp(acc_shifted, 0 - pre_lim, pre_lim);
+    clamp(pre + bias, 0 - lim_s, lim_s)
+  }
+
+  // Exact pure-integer RMSNorm inverse-RMS scale in Q12 (zero floats via `isqrt`).
+  step rms_norm_scale_q12(mean_sq_q0: i32, target_rms: i32) -> i32 {
+    let rms = max(256, isqrt(max(1, mean_sq_q0)));
+    clamp((clamp(target_rms, 1, 16384) * 4096) / rms, 1, 65536)
+  }
+
+  // Exact pure-integer RMSNorm backward Jacobian element (projects out `<dy, y> * y`
+  // radial component so deep activations never collapse onto a rank-1 ray!).
+  // `dot_dy_y_q12 = ((sum_j dy_j * y_j) * 4096) / (D * target_rms^2)` in Q12.
+  step rms_norm_bwd_elem(
+    dy: i32,
+    y: i32,
+    inv_rms_q12: i32,
+    dot_dy_y_q12: i32,
+    target_rms: i32
+  ) -> i32 {
+    let yc = clamp(y, -32768, 32767);
+    let dc = clamp(dot_dy_y_q12, -65536, 65536);
+    let corr = sym_shr(yc * dc, 12);
+    let tang = clamp(clamp(dy, -32768, 32767) - corr, -32768, 32767);
+    let inv = clamp(inv_rms_q12, 1, 65536);
+    let _tr = clamp(target_rms, 1, 16384);
+    clamp(sym_shr(tang * inv, 12), -16384, 16384)
+  }
+
+  // Exact pure-integer gated bilinear FFN (ReGLU / SwiGLU) forward + exact VJP backward.
+  // Packed fiber8<i32> output lanes:
+  //   0: out, 1: d_gate, 2: d_up, 3..7: 0
+  step swiglu_fwd_bwd_step(g_val: i32, u_val: i32, dy: i32) -> fiber8<i32> {
+    let g = clamp(g_val, -4096, 4096);
+    let u = clamp(u_val, -4096, 4096);
+    let gp = max(0, g);
+    let out = clamp((gp * u) >> 11, -8192, 8192);
+    let dy_c = clamp(dy, -16384, 16384);
+    let d_gate = if g > 0 { clamp((dy_c * u) >> 11, -16384, 16384) } else { 0 };
+    let d_up = clamp((dy_c * gp) >> 11, -16384, 16384);
+    pack8_i32(out, d_gate, d_up, 0, 0, 0, 0, 0)
+  }
+
+  // Exact 8-tap causal byte-order Conv8 tap decay weights in Q12.
+  step conv8_tap_decay_q12(tap: i32) -> i32 {
+    match tap {
+      0 => 4096;
+      1 => 3072;
+      2 => 2304;
+      3 => 1728;
+      4 => 1296;
+      5 => 972;
+      6 => 729;
+      7 => 547;
+      _ => 0;
+    }
+  }
+
+  // Exact pure-integer 32x32 DeltaNet associative memory cell forward update.
+  // Packed fiber8<i32> output lanes:
+  //   0: s_new, 1: out_contrib, 2..7: 0
+  step deltanet_step_q12(
+    s_old: i32,
+    k_q12: i32,
+    v_q12: i32,
+    q_q12: i32,
+    beta_q12: i32
+  ) -> fiber8<i32> {
+    let sc = clamp(s_old, -8192, 8192);
+    let kc = clamp(k_q12, -4096, 4096);
+    let vc = clamp(v_q12, -4096, 4096);
+    let qc = clamp(q_q12, -4096, 4096);
+    let bc = clamp(beta_q12, 0, 4096);
+    let pred = sym_shr(sc * kc, 12);
+    let err = clamp(vc - pred, -8192, 8192);
+    let s_new = clamp(sc + sym_shr(bc * err, 12), -8192, 8192);
+    let out_c = sym_shr(s_new * qc, 12);
+    pack8_i32(s_new, out_c, 0, 0, 0, 0, 0, 0)
+  }
+
+  // Type-indexed SparseMoE expert isolation gate (WrelaVerify.MindAdjoint):
+  // Guarantees expert `active_e`'s update touches ONLY `slot_e == active_e`.
+  step sparse_moe_expert_gate(slot_e: i32, active_e: i32, val: i32) -> i32 {
+    if slot_e == active_e { val } else { 0 }
+  }
+
+  // Pure-integer Top-k Boltzmann CDF weight in Q15 (WrelaVerify.MindInfoPhysics):
+  // Strictly positive (`>= 1`) for every top-k candidate, 0-LSB deterministic across targets.
+  step boltzmann_cdf_weight_q15(z: i32, max_z: i32, inv_temp_q12: i32) -> i32 {
+    let diff = clamp(z - max_z, -65536, 0);
+    let it = clamp(inv_temp_q12, 256, 16384);
+    let dz = clamp(sym_shr(diff * it, 12), -65536, 0);
+    let dz_log2 = sym_shr(dz * 5909, 12);
+    max(1, exp2_nonpos_q15(dz_log2))
   }
 }

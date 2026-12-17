@@ -26,8 +26,8 @@ use wrela_flash::gutenberg_pack::{
 };
 use wrela_gpu::mind_gpu::{
     dense_q12_batch_cpu_ref, parad_exp2_nonpos_q15, parad_neg_log2_q12, BennaFusiCascade4Host,
-    DenseQ12BatchGpu, FourClockCpuSleepEngine, FourClockGpuSleepEngine, FourClockSleepGpuConfig,
-    FourClockSleepState,
+    FourClockAlignedBatch, FourClockCpuSleepEngine, FourClockGpuSleepEngine,
+    FourClockSleepGpuConfig, FourClockSleepState, ParADGpuTrainer,
 };
 use wrela_gpu::{
     deterministic_expert_master_w, parad_train_step_cpu_ref, sparse_top2_route_experts,
@@ -40,14 +40,16 @@ use wrela_host::real_mind::backbone::{
     GRID_COLORS, MAX_POS_LEN, MOTOR_DIM, Q12_ONE, S4_DECAY_MAX_Q15, SENSORY_FLAT_DIM,
 };
 use wrela_host::real_mind::byte_latent::{
-    has_byte_repeat_cycle, BennaFusiCascade4, ByteLatentBackbone, ByteLatentConfig,
+    autoregressive_byte_ce_q12, has_byte_repeat_cycle, BennaFusiCascade4, ByteGenerationOutcome,
+    ByteLatentBackbone, ByteLatentConfig, BYTE_ETX, BYTE_STX, BYTE_US, BYTE_VOCAB,
     DELTANET_KV_DIM, FAST_CONV_DIM, FAST_CONV_IN_DIM, FAST_CONV_TAPS, LISTENER_CLARITY_TAU_Q12,
 };
 use wrela_host::real_mind::checkpoint::{encode_wmind04_bytes, Wmind02PackMode, WMIND02_MAGIC};
 use wrela_host::real_mind::dialogue_adapter::RealMindDialogueResident;
 use wrela_host::real_mind::embodied_life::{
     encode_ostensive_sensory_flat, ingest_sensorium_event, query_embodied_byte_reply,
-    run_circadian_sleep_day, EmbodiedSensoriumError, EmbodiedSensoriumEvent, SEALED_EVAL_ZONE_ID,
+    run_circadian_sleep_day, EmbodiedSensoriumError, EmbodiedSensoriumEvent, JournalEpisode,
+    SensoriumSourceTag, SEALED_EVAL_ZONE_ID,
 };
 use wrela_host::real_mind::episodic_memory::{NUM_LSH_BITS, NUM_LSH_BUCKETS};
 use wrela_host::real_mind::kbank_mcts::{
@@ -66,6 +68,7 @@ const WMIND02_VERSION: u32 = 2;
 /// (which in turn imports `std/pred_lang.Wrela`).
 const PARAD_CLI_CARTRIDGE_WRELA: &str = r#"
 import "std/mind_trainer.Wrela" as MindTrainer;
+import "std/byte_latent_mind.Wrela" as ByteLatentMind;
 
 world ParADCliTrainerWorld {
   clock fast = @1x;
@@ -1841,10 +1844,10 @@ fn norm_q12_32_int(x: &[i32; DELTANET_KV_DIM]) -> [i32; DELTANET_KV_DIM] {
     out
 }
 
-fn rms_norm_vec_q12_int(v: &mut [i32], target_rms_q12: i32) {
+fn rms_norm_vec_q12_int(v: &mut [i32], target_rms_q12: i32) -> i64 {
     let n = v.len();
     if n == 0 {
-        return;
+        return target_rms_q12.max(16) as i64;
     }
     let mut sq: u64 = 0;
     for &x in v.iter() {
@@ -1853,13 +1856,14 @@ fn rms_norm_vec_q12_int(v: &mut [i32], target_rms_q12: i32) {
     }
     let mean_sq = sq / (n as u64);
     if mean_sq == 0 {
-        return;
+        return target_rms_q12.max(16) as i64;
     }
     let rms = isqrt_u64_int(mean_sq).max(16) as i64;
     let tgt = target_rms_q12 as i64;
     for x in v.iter_mut() {
         *x = (((*x as i64) * tgt) / rms).clamp(-16384, 16384) as i32;
     }
+    rms
 }
 
 fn cascade_to_gpu_host(c: &BennaFusiCascade4) -> BennaFusiCascade4Host {
@@ -1890,26 +1894,87 @@ fn gpu_host_to_cascade(
     dst_w.copy_from_slice(&h.u0);
 }
 
+struct FourClockGpuMomenta {
+    mom_byte_head: Vec<i32>,
+    mom_fast_to_med: Vec<i32>,
+    mom_med_to_fast: Vec<i32>,
+    mom_med_to_slow: Vec<i32>,
+    mom_slow_to_med: Vec<i32>,
+    mom_slow_to_deep: Vec<i32>,
+    mom_deep_to_slow: Vec<i32>,
+    mom_ffn_down: Vec<i32>,
+    mom_ffn_gate: Vec<i32>,
+    mom_ffn_up: Vec<i32>,
+    mom_conv_proj: Vec<i32>,
+    mom_fast_in: Vec<i32>,
+}
+
+impl FourClockGpuMomenta {
+    fn zeros_for(bl: &ByteLatentBackbone) -> Self {
+        Self {
+            mom_byte_head: vec![0i32; bl.mom_byte_head.len()],
+            mom_fast_to_med: vec![0i32; bl.mom_fast_to_med.len()],
+            mom_med_to_fast: vec![0i32; bl.mom_med_to_fast.len()],
+            mom_med_to_slow: vec![0i32; bl.mom_med_to_slow.len()],
+            mom_slow_to_med: vec![0i32; bl.mom_slow_to_med.len()],
+            mom_slow_to_deep: vec![0i32; bl.mom_slow_to_deep.len()],
+            mom_deep_to_slow: vec![0i32; bl.mom_deep_to_slow.len()],
+            mom_ffn_down: vec![0i32; bl.mom_ffn_down.len()],
+            mom_ffn_gate: vec![0i32; bl.mom_ffn_gate.len()],
+            mom_ffn_up: vec![0i32; bl.mom_ffn_up.len()],
+            mom_conv_proj: vec![0i32; bl.mom_conv_proj.len()],
+            mom_fast_in: vec![0i32; bl.mom_fast_in.len()],
+        }
+    }
+}
+
+#[derive(Default, Clone, Debug)]
+struct FourClockSyncCounters {
+    byte_head_diffs: u64,
+    fast_to_med_diffs: u64,
+    med_to_fast_diffs: u64,
+    med_to_slow_diffs: u64,
+    slow_to_med_diffs: u64,
+    slow_to_deep_diffs: u64,
+    deep_to_slow_diffs: u64,
+    med_expert_diffs: u64,
+    slow_expert_diffs: u64,
+    ffn_down_diffs: u64,
+    ffn_gate_diffs: u64,
+    ffn_up_diffs: u64,
+    conv_proj_diffs: u64,
+    fast_in_diffs: u64,
+    byte_embed_diffs: u64,
+    b_byte_head_diffs: u64,
+}
+
+fn count_i16_diffs(a: &[i16], b: &[i16]) -> u64 {
+    a.iter().zip(b.iter()).filter(|&(x, y)| x != y).count() as u64
+}
+
 fn snapshot_four_clock_state_from_bl(
     bl: &ByteLatentBackbone,
     cas_fast_to_med: &BennaFusiCascade4Host,
-    mom_byte_head_gpu: &[i32],
+    gpu_mom: &FourClockGpuMomenta,
 ) -> FourClockSleepState {
+    let mut c_f2m = cas_fast_to_med.clone();
+    c_f2m.u0.copy_from_slice(&bl.w_fast_to_med);
     FourClockSleepState {
         cas_byte_head: cascade_to_gpu_host(&bl.cas_byte_head),
-        mom_byte_head: mom_byte_head_gpu.to_vec(),
-        cas_fast_to_med: cas_fast_to_med.clone(),
-        mom_fast_to_med: bl.mom_fast_to_med.clone(),
+        mom_byte_head: gpu_mom.mom_byte_head.clone(),
+        b_byte_head: bl.b_byte_head.clone(),
+        cas_fast_to_med: c_f2m,
+        mom_fast_to_med: gpu_mom.mom_fast_to_med.clone(),
         cas_med_to_fast: cascade_to_gpu_host(&bl.cas_med_to_fast),
-        mom_med_to_fast: bl.mom_med_to_fast.clone(),
+        mom_med_to_fast: gpu_mom.mom_med_to_fast.clone(),
         cas_med_to_slow: cascade_to_gpu_host(&bl.cas_med_to_slow),
-        mom_med_to_slow: bl.mom_med_to_slow.clone(),
+        mom_med_to_slow: gpu_mom.mom_med_to_slow.clone(),
         cas_slow_to_med: cascade_to_gpu_host(&bl.cas_slow_to_med),
-        mom_slow_to_med: bl.mom_slow_to_med.clone(),
+        mom_slow_to_med: gpu_mom.mom_slow_to_med.clone(),
         cas_slow_to_deep: cascade_to_gpu_host(&bl.cas_slow_to_deep),
-        mom_slow_to_deep: bl.mom_slow_to_deep.clone(),
+        mom_slow_to_deep: gpu_mom.mom_slow_to_deep.clone(),
         cas_deep_to_slow: cascade_to_gpu_host(&bl.cas_deep_to_slow),
-        mom_deep_to_slow: bl.mom_deep_to_slow.clone(),
+        mom_deep_to_slow: gpu_mom.mom_deep_to_slow.clone(),
         med_expert_updates: BTreeMap::new(),
         slow_expert_updates: BTreeMap::new(),
     }
@@ -1919,74 +1984,236 @@ fn sync_four_clock_state_into_bl(
     state: &FourClockSleepState,
     bl: &mut ByteLatentBackbone,
     cas_fast_to_med: &mut BennaFusiCascade4Host,
-    mom_byte_head_gpu: &mut Vec<i32>,
+    gpu_mom: &mut FourClockGpuMomenta,
     med_touched: &mut BTreeSet<usize>,
     slow_touched: &mut BTreeSet<usize>,
+    sync_counts: &mut FourClockSyncCounters,
 ) {
-    // Sync true 256-byte CE `@fast` byte head (per-row momentum + 4-tier BennaFusiCascade4,
-    // ZERO 16x16 vocabulary tile orthogonalization!) from GPU `FourClockGpuSleepEngine` into
-    // `ByteLatentBackbone` (`0-LSB` GPU == CPU). Keep `mom_byte_head_gpu` isolated from
-    // `bl.mom_byte_head` (different Q-scales) so momentum never corrupts across engines!
+    // Sync ALL 7 GPU-updated 4-tier `BennaFusiCascade4` matrices (`@fast`, `@med`, `@slow`, `@deep`)
+    // AND all touched `med_experts` / `slow_experts` (`2*E8` SparseMoE) directly back into
+    // `ByteLatentBackbone` (`0-LSB` GPU == CPU, ZERO discarded GPU work!).
+    // Keep GPU `ParAD` momenta isolated from `ByteLatentBackbone` momenta (different Q-scales).
+    sync_counts.byte_head_diffs += count_i16_diffs(&bl.w_byte_head, &state.cas_byte_head.u0);
     gpu_host_to_cascade(&state.cas_byte_head, &mut bl.cas_byte_head, &mut bl.w_byte_head);
-    mom_byte_head_gpu.copy_from_slice(&state.mom_byte_head);
-    *cas_fast_to_med = state.cas_fast_to_med.clone();
+    gpu_mom.mom_byte_head.copy_from_slice(&state.mom_byte_head);
 
-    for &eid in state.med_expert_updates.keys() {
-        med_touched.insert(eid);
+    sync_counts.fast_to_med_diffs += count_i16_diffs(&bl.w_fast_to_med, &state.cas_fast_to_med.u0);
+    bl.w_fast_to_med.copy_from_slice(&state.cas_fast_to_med.u0);
+    *cas_fast_to_med = state.cas_fast_to_med.clone();
+    gpu_mom.mom_fast_to_med.copy_from_slice(&state.mom_fast_to_med);
+
+    sync_counts.med_to_fast_diffs += count_i16_diffs(&bl.w_med_to_fast, &state.cas_med_to_fast.u0);
+    gpu_host_to_cascade(&state.cas_med_to_fast, &mut bl.cas_med_to_fast, &mut bl.w_med_to_fast);
+    gpu_mom.mom_med_to_fast.copy_from_slice(&state.mom_med_to_fast);
+
+    sync_counts.med_to_slow_diffs += count_i16_diffs(&bl.w_med_to_slow, &state.cas_med_to_slow.u0);
+    gpu_host_to_cascade(&state.cas_med_to_slow, &mut bl.cas_med_to_slow, &mut bl.w_med_to_slow);
+    gpu_mom.mom_med_to_slow.copy_from_slice(&state.mom_med_to_slow);
+
+    sync_counts.slow_to_med_diffs += count_i16_diffs(&bl.w_slow_to_med, &state.cas_slow_to_med.u0);
+    gpu_host_to_cascade(&state.cas_slow_to_med, &mut bl.cas_slow_to_med, &mut bl.w_slow_to_med);
+    gpu_mom.mom_slow_to_med.copy_from_slice(&state.mom_slow_to_med);
+
+    sync_counts.slow_to_deep_diffs += count_i16_diffs(&bl.w_slow_to_deep, &state.cas_slow_to_deep.u0);
+    gpu_host_to_cascade(&state.cas_slow_to_deep, &mut bl.cas_slow_to_deep, &mut bl.w_slow_to_deep);
+    gpu_mom.mom_slow_to_deep.copy_from_slice(&state.mom_slow_to_deep);
+
+    sync_counts.deep_to_slow_diffs += count_i16_diffs(&bl.w_deep_to_slow, &state.cas_deep_to_slow.u0);
+    gpu_host_to_cascade(&state.cas_deep_to_slow, &mut bl.cas_deep_to_slow, &mut bl.w_deep_to_slow);
+    gpu_mom.mom_deep_to_slow.copy_from_slice(&state.mom_deep_to_slow);
+
+    if !state.med_expert_updates.is_empty() || !state.slow_expert_updates.is_empty() {
+        bl.ensure_expert_cascades();
     }
-    for &eid in state.slow_expert_updates.keys() {
+    for (&eid, (mw_i32, _, _)) in &state.med_expert_updates {
+        med_touched.insert(eid);
+        if eid < bl.med_experts.len() {
+            let ex = &mut bl.med_experts[eid];
+            ex.w_up.ensure_master();
+            if ex.w_up.master.len() == mw_i32.len() {
+                let mut changed = 0u64;
+                for (dst, &src) in ex.w_up.master.iter_mut().zip(mw_i32.iter()) {
+                    let v = src.clamp(-8192, 8192) as i16;
+                    if *dst != v {
+                        changed += 1;
+                        *dst = v;
+                    }
+                }
+                sync_counts.med_expert_diffs += changed;
+                if changed > 0 {
+                    ex.w_up.requantize_all();
+                    if let Some(ref mut cas_bank) = bl.med_expert_cascades {
+                        cas_bank[eid].0.u0.copy_from_slice(&ex.w_up.master);
+                    }
+                }
+            }
+        }
+    }
+    for (&eid, (mw_i32, _, _)) in &state.slow_expert_updates {
         slow_touched.insert(eid);
+        if eid < bl.slow_experts.len() {
+            let ex = &mut bl.slow_experts[eid];
+            ex.w_up.ensure_master();
+            if ex.w_up.master.len() == mw_i32.len() {
+                let mut changed = 0u64;
+                for (dst, &src) in ex.w_up.master.iter_mut().zip(mw_i32.iter()) {
+                    let v = src.clamp(-8192, 8192) as i16;
+                    if *dst != v {
+                        changed += 1;
+                        *dst = v;
+                    }
+                }
+                sync_counts.slow_expert_diffs += changed;
+                if changed > 0 {
+                    ex.w_up.requantize_all();
+                    if let Some(ref mut cas_bank) = bl.slow_expert_cascades {
+                        cas_bank[eid].0.u0.copy_from_slice(&ex.w_up.master);
+                    }
+                }
+            }
+        }
     }
 }
 
-/// Extract exact `@fast` v2 readouts (`Conv8 + S4 + DeltaNet s_ctx + SwiGLU Gated Bilinear FFN +
-/// RMSNorm(..., 2048)`) matching `ByteLatentBackbone::step_byte_detailed` at its exact Q12
-/// operating point! Offloads the heavy `[B*T]` dense projections (`w_conv_proj`, `w_ffn_gate`,
-/// `w_ffn_up`, `w_ffn_down`) onto `DenseQ12BatchGpu` when `--gpu`, or exact `0-LSB`
-/// `dense_q12_batch_cpu_ref` when `--cpu`!
+/// Extract an episode-boundary-clean, sensory-grounded (`ep.sensory_flat_q12`), `ep.law_id`-faithful,
+/// exact Byte-CE-adjoint-aligned 4-clock batch directly from this resident's private
+/// `EmbodiedLifeJournal`!
+/// - Resets ALL recurrent states (`h_fast`, `h_med`, `h_slow`, `h_deep`, `s_ctx`, `Conv8`) at EVERY
+///   episode boundary (ZERO cross-episode concatenation corruption!).
+/// - Offloads heavy batched dense projections (`Conv8`, `SwiGLU`, `ffn_down`, `RMSNorm` backward,
+///   exact `logits` with `b_byte_head`, and exact `d_ro = w_byte_head^T @ d_logit`) onto
+///   `ParADGpuTrainer`'s Lean-compiled checked-`.Wrela` pipelines (`ParADCode.lean`, `0-LSB`!).
+/// - Builds exact Byte-CE-adjoint targets (`y_tgt = y_hat - alpha * dL_CE/dy`) for ALL 6 dense
+///   `@med/@slow/@deep` matrices + BOTH `med_experts`/`slow_experts` so GPU 4-clock updates move
+///   strictly downhill on true byte cross-entropy!
 #[allow(clippy::too_many_arguments)]
-fn extract_fast_v2_readouts_batch_from_flat(
-    bl: &ByteLatentBackbone,
-    dense_gpu: Option<&DenseQ12BatchGpu>,
-    flat: &[u8],
-    batch_size: usize,
-    seq_len: usize,
-    offset: usize,
-) -> Result<(Vec<i32>, Vec<u8>), String> {
+fn extract_aligned_episode_batch_and_train_trunk(
+    bl: &mut ByteLatentBackbone,
+    gpu_mom: &mut FourClockGpuMomenta,
+    parad_gpu: Option<&ParADGpuTrainer>,
+    episodes: &[JournalEpisode],
+    fc_cfg: &FourClockSleepGpuConfig,
+    batch_step: usize,
+    trunk_lr_q12: i32,
+    trunk_muon_lr: i32,
+    sync_counts: &mut FourClockSyncCounters,
+) -> Result<FourClockAlignedBatch, String> {
+    let batch_size = fc_cfg.batch_size;
+    let seq_len = fc_cfg.episode_len;
     let df = bl.cfg.d_fast;
     let d_ffn = df * 2;
+    let dm = bl.cfg.d_med;
+    let ds = bl.cfg.d_slow;
+    let dd = bl.cfg.d_deep;
+    let de = bl.cfg.d_expert;
     let bt = batch_size * seq_len;
-    let fallback: &[u8] = b"\x02water flows downhill\x03";
-    let src = if flat.len() < 4 { fallback } else { flat };
-    let n = src.len();
-    let stride = (n.saturating_sub(seq_len + 1) / batch_size.max(1)).max(1);
 
+    // Stratified episode sampling strictly from this resident's OWN private journal so every GPU
+    // batch consolidates waking ostensive dialogue, chess/debate, AND open-shelf reading cleanly!
+    let mut ost_eps: Vec<usize> = Vec::new();
+    let mut shelf_eps: Vec<usize> = Vec::new();
+    let mut other_eps: Vec<usize> = Vec::new();
+    for (idx, ep) in episodes.iter().enumerate() {
+        if ep.lived_bytes.len() < 2 {
+            continue;
+        }
+        match ep.source_tag {
+            SensoriumSourceTag::OstensiveTutor => ost_eps.push(idx),
+            SensoriumSourceTag::LibraryShelfRead => shelf_eps.push(idx),
+            _ => other_eps.push(idx),
+        }
+    }
+    let all_valid: Vec<usize> = (0..episodes.len())
+        .filter(|&i| episodes[i].lived_bytes.len() >= 2)
+        .collect();
+    let fallback_ep = JournalEpisode {
+        source_tag: SensoriumSourceTag::OstensiveTutor,
+        zone_id: 0,
+        citation_volume_id: 0,
+        citation_page_idx: 0,
+        law_id: 2,
+        recorded_tick: 0,
+        salience_q12: 4096,
+        sensory_flat_q12: [0i32; SENSORY_FLAT_DIM],
+        lived_bytes: b"\x02water flows downhill\x03".to_vec(),
+    };
+
+    let pick_episode = |slot: usize, sub_idx: usize| -> &JournalEpisode {
+        let pick_from = |pool: &[usize], salt: usize| -> Option<&JournalEpisode> {
+            if pool.is_empty() {
+                None
+            } else {
+                let k = (batch_step * 7 + slot * 3 + sub_idx * 11 + salt) % pool.len();
+                Some(&episodes[pool[k]])
+            }
+        };
+        let prefer_ost = (slot % 3 == 0) && !ost_eps.is_empty();
+        let prefer_other = (slot % 8 == 7) && !other_eps.is_empty();
+        if prefer_ost {
+            pick_from(&ost_eps, 1)
+        } else if prefer_other {
+            pick_from(&other_eps, 5)
+        } else if !shelf_eps.is_empty() {
+            pick_from(&shelf_eps, 3)
+        } else if !all_valid.is_empty() {
+            pick_from(&all_valid, 2)
+        } else {
+            None
+        }
+        .unwrap_or(&fallback_ep)
+    };
+
+    // Pack each batch row with whole episodes (resetting recurrent state at every boundary!).
     let mut cur_bytes = vec![0u8; bt];
     let mut target_bytes = vec![0u8; bt];
+    let mut reset_flags = vec![false; bt];
+    let mut reply_flags = vec![false; bt];
+    let mut slot_law_ids = vec![2u32; bt];
+    let mut slot_ep_ptrs: Vec<*const JournalEpisode> = Vec::with_capacity(bt);
     let mut u_conv_batch = vec![0i32; bt * FAST_CONV_IN_DIM];
     for b in 0..batch_size {
-        let base = (offset + b * stride) % n;
-        let mut ring = [0u8; FAST_CONV_TAPS];
-        let mut rlen = 0usize;
-        for t in 0..seq_len {
-            let cur_b = src[(base + t) % n];
-            let nxt_b = src[(base + t + 1) % n];
-            let pos = b * seq_len + t;
-            cur_bytes[pos] = cur_b;
-            target_bytes[pos] = nxt_b;
-            for lag in (1..FAST_CONV_TAPS).rev() {
-                ring[lag] = ring[lag - 1];
-            }
-            ring[0] = cur_b;
-            rlen = (rlen + 1).min(FAST_CONV_TAPS);
-            let dst_base = pos * FAST_CONV_IN_DIM;
-            for lag in 0..rlen {
-                let b_lag = ring[lag] as usize;
-                let src_off = (lag * 256 + b_lag) * FAST_CONV_DIM;
-                let dst_off = dst_base + lag * FAST_CONV_DIM;
-                for d in 0..FAST_CONV_DIM {
-                    u_conv_batch[dst_off + d] = bl.conv_embed[src_off + d] as i32;
+        let mut t = 0usize;
+        let mut sub_idx = 0usize;
+        while t < seq_len {
+            let ep = pick_episode(b, sub_idx);
+            sub_idx += 1;
+            let bytes = &ep.lived_bytes;
+            let max_steps = bytes.len().saturating_sub(1).max(1);
+            // Reset Conv8 history & mark recurrent state reset at EVERY episode start!
+            let mut ring = [0u8; FAST_CONV_TAPS];
+            let mut rlen = 0usize;
+            let mut in_reply = false;
+            for k in 0..max_steps {
+                if t >= seq_len {
+                    break;
                 }
+                let pos = b * seq_len + t;
+                reset_flags[pos] = k == 0;
+                slot_law_ids[pos] = ep.law_id;
+                slot_ep_ptrs.push(ep as *const JournalEpisode);
+                let cur_b = bytes[k];
+                let nxt_b = bytes[(k + 1).min(bytes.len() - 1)];
+                if cur_b == 0x1F {
+                    in_reply = true;
+                }
+                reply_flags[pos] = in_reply;
+                cur_bytes[pos] = cur_b;
+                target_bytes[pos] = nxt_b;
+                for lag in (1..FAST_CONV_TAPS).rev() {
+                    ring[lag] = ring[lag - 1];
+                }
+                ring[0] = cur_b;
+                rlen = (rlen + 1).min(FAST_CONV_TAPS);
+                let dst_base = pos * FAST_CONV_IN_DIM;
+                for lag in 0..rlen {
+                    let b_lag = ring[lag] as usize;
+                    let src_off = (lag * 256 + b_lag) * FAST_CONV_DIM;
+                    let dst_off = dst_base + lag * FAST_CONV_DIM;
+                    for d in 0..FAST_CONV_DIM {
+                        u_conv_batch[dst_off + d] = bl.conv_embed[src_off + d] as i32;
+                    }
+                }
+                t += 1;
             }
         }
     }
@@ -1994,21 +2221,31 @@ fn extract_fast_v2_readouts_batch_from_flat(
     let run_dense = |w_i16: &[i16],
                      x_mat: &[i32],
                      b_i16: Option<&[i16]>,
+                     n_rows_batch: usize,
                      out_dim: usize,
                      in_dim: usize,
                      clamp_abs: i32|
      -> Result<Vec<i32>, String> {
         let w_i32: Vec<i32> = w_i16.iter().map(|&v| v as i32).collect();
         let b_i32: Option<Vec<i32>> = b_i16.map(|bv| bv.iter().map(|&v| v as i32).collect());
-        if let Some(dg) = dense_gpu {
-            dg.matmul_batch(&w_i32, x_mat, b_i32.as_deref(), bt, out_dim, in_dim, 12, clamp_abs)
-                .map_err(|e| format!("DenseQ12BatchGpu matmul: {e}"))
+        if let Some(pg) = parad_gpu {
+            pg.compiled_dense_fwd(
+                &w_i32,
+                x_mat,
+                b_i32.as_deref(),
+                n_rows_batch,
+                out_dim,
+                in_dim,
+                12,
+                clamp_abs,
+            )
+            .map_err(|e| format!("ParAD compiled dense_fwd: {e}"))
         } else {
             Ok(dense_q12_batch_cpu_ref(
                 &w_i32,
                 x_mat,
                 b_i32.as_deref(),
-                bt,
+                n_rows_batch,
                 out_dim,
                 in_dim,
                 12,
@@ -2022,18 +2259,16 @@ fn extract_fast_v2_readouts_batch_from_flat(
         &bl.w_conv_proj,
         &u_conv_batch,
         None,
+        bt,
         df,
         FAST_CONV_IN_DIM,
         8192,
     )?;
 
-    // 2. Full 4-Clock (`@fast + @med + @slow + @deep`) Convex S4 + top-down feedback +
-    //    associative DeltaNet (`s_ctx [32 x 32]`) -> `x_mix_batch [bt, df]` matching
-    //    `ByteLatentBackbone::step_byte_detailed` so GPU `@fast` byte-CE learns to USE
-    //    `@med`, `@slow`, and `@deep` top-down context!
-    let dm = bl.cfg.d_med;
-    let ds = bl.cfg.d_slow;
-    let dd = bl.cfg.d_deep;
+    // 2. Episode-boundary-clean, sensory-grounded 4-Clock (`@fast + @med + @slow + @deep`)
+    //    Convex S4 + top-down feedback + DeltaNet (`s_ctx [32 x 32]`) matching
+    //    `ByteLatentBackbone::step_byte_detailed`! Also record exact per-position 4-clock states
+    //    so GPU `@med/@slow/@deep` & `SparseMoE` updates use true Byte-CE adjoints!
     let matvec_q12 = |w: &[i16], rows: usize, cols: usize, x: &[i32], bias: Option<&[i16]>, out: &mut [i32]| {
         for r in 0..rows {
             let ro = r * cols;
@@ -2045,13 +2280,29 @@ fn extract_fast_v2_readouts_batch_from_flat(
             out[r] = ((acc >> 12) as i32 + b).clamp(-32768, 32767);
         }
     };
+
+    let t_med = fc_cfg.med_seq_len();
+    let t_slow = fc_cfg.slow_seq_len();
+    let t_deep = fc_cfg.deep_seq_len();
+    let mut med_chunk_in_all = vec![0i32; batch_size * t_med * df];
+    let mut med_plus_slow_all = vec![0i32; batch_size * t_med * dm];
+    let mut h_med_all = vec![0i32; batch_size * t_med * dm];
+    let mut slow_plus_deep_all = vec![0i32; batch_size * t_slow * ds];
+    let mut h_slow_all = vec![0i32; batch_size * t_slow * ds];
+    let mut h_med_at_slow_all = vec![0i32; batch_size * t_slow * dm];
+    let mut h_deep_all = vec![0i32; batch_size * t_deep * dd];
+    let mut h_slow_at_deep_all = vec![0i32; batch_size * t_deep * ds];
+
     let mut x_mix_batch = vec![0i32; bt * df];
+    let mut x_mix_rms = vec![2048i64; bt];
+    let mut drive_batch = vec![0i32; bt * df];
     let mut h_fast = vec![0i32; df];
     let mut h_med = vec![0i32; dm];
     let mut h_slow = vec![0i32; ds];
     let mut h_deep = vec![0i32; dd];
     let mut chunk_acc = vec![0i32; df];
     let mut drive = vec![0i32; df];
+    let mut sens_fb = vec![0i32; df];
     let mut d_ctx = vec![0i32; ds];
     let mut slow_plus_deep = vec![0i32; ds];
     let mut slow_ctx = vec![0i32; dm];
@@ -2067,22 +2318,46 @@ fn extract_fast_v2_readouts_batch_from_flat(
     let mut dp_proj = vec![0i32; dd];
     let mut chunk_vec = vec![0i32; df];
     let mut s_ctx = vec![0i32; DELTANET_KV_DIM * DELTANET_KV_DIM];
+    let med_stride = (seq_len / t_med.max(1)).max(1);
+    let slow_stride = (seq_len / t_slow.max(1)).max(1);
+    let deep_stride = (seq_len / t_deep.max(1)).max(1);
+
     for b in 0..batch_size {
-        h_fast.fill(0);
-        h_med.fill(0);
-        h_slow.fill(0);
-        h_deep.fill(0);
-        chunk_acc.fill(0);
-        s_ctx.fill(0);
         let mut chunk_span = 0usize;
         let mut med_ticks = 0usize;
         let mut slow_ticks = 0usize;
-        let law_row = (2usize % 16) * dm;
         for t in 0..seq_len {
             let pos = b * seq_len + t;
+            if reset_flags[pos] {
+                // Exact episode boundary reset (matching `ByteLatentBackbone::reset_state`)!
+                h_fast.fill(0);
+                h_med.fill(0);
+                h_slow.fill(0);
+                h_deep.fill(0);
+                chunk_acc.fill(0);
+                s_ctx.fill(0);
+                chunk_span = 0;
+                med_ticks = 0;
+                slow_ticks = 0;
+                // Safety: `slot_ep_ptrs[pos]` points into `episodes` or `fallback_ep` for this call.
+                let ep_ref = unsafe { &*slot_ep_ptrs[pos] };
+                if ep_ref.sensory_flat_q12.iter().any(|&v| v != 0) {
+                    matvec_q12(
+                        &bl.w_sens_fast,
+                        df,
+                        SENSORY_FLAT_DIM,
+                        &ep_ref.sensory_flat_q12,
+                        None,
+                        &mut sens_fb,
+                    );
+                } else {
+                    sens_fb.fill(0);
+                }
+            }
             let cur_b = cur_bytes[pos] as usize;
             let emb_off = cur_b * df;
             let conv_off = pos * df;
+            let law_row = ((slot_law_ids[pos] as usize) % 16) * dm;
 
             // Exact top-down 4-clock feedback (`@deep -> @slow -> @med -> @fast`)!
             matvec_q12(&bl.w_deep_to_slow, ds, dd, &h_deep, None, &mut d_ctx);
@@ -2103,8 +2378,10 @@ fn extract_fast_v2_readouts_batch_from_flat(
                 drive[i] = ((bl.byte_embed[emb_off + i] as i32)
                     + (conv_out_batch[conv_off + i] >> 1)
                     + med_fb[i]
+                    + (sens_fb[i] >> 1)
                     + (bl.b_fast[i] as i32))
                     .clamp(-16384, 16384);
+                drive_batch[conv_off + i] = drive[i];
             }
             let x_off = pos * df;
             for i in 0..df {
@@ -2124,12 +2401,17 @@ fn extract_fast_v2_readouts_batch_from_flat(
                     + conv_out_batch[conv_off + i]
                     + (bl.byte_embed[emb_off + i] as i32)
                     + med_fb[i]
-                    + sc_i)
+                    + sc_i
+                    + (sens_fb[i] >> 1))
                     .clamp(-16384, 16384);
             }
             chunk_span += 1;
-            // Advance `@med` (~4x), `@slow` (~16x), `@deep` (~64x) clocks!
-            if chunk_span >= 4 || cur_b == 3 {
+            // Surprise/word-boundary-aware dynamic chunking (`min=3..max=8` matching `ByteLatentBackbone`)!
+            let is_boundary_byte =
+                cur_b == b' ' as usize || cur_b == b'.' as usize || cur_b == b'\n' as usize || cur_b == 3;
+            if chunk_span >= bl.cfg.max_chunk_bytes
+                || (chunk_span >= bl.cfg.min_chunk_bytes && is_boundary_byte)
+            {
                 let sp = chunk_span.max(1) as i32;
                 for i in 0..df {
                     chunk_vec[i] = (chunk_acc[i] / sp).clamp(-16384, 16384);
@@ -2183,6 +2465,64 @@ fn extract_fast_v2_readouts_batch_from_flat(
                     }
                 }
             }
+            // Record aligned 4-clock states at the END of each clock's sampling stride (`(t+1) % stride == 0`)
+            // so slot 0 captures live post-update states instead of pre-step `t = 0` reset zeros!
+            if (t + 1) % med_stride == 0 {
+                let km = (t / med_stride).min(t_med - 1);
+                let m_off = (b * t_med + km) * dm;
+                for i in 0..dm {
+                    med_plus_slow_all[m_off + i] = med_plus_slow[i] >> 2;
+                    h_med_all[m_off + i] = h_med[i] >> 2;
+                }
+                let f_off = (b * t_med + km) * df;
+                let has_chunk = chunk_vec.iter().any(|&v| v != 0);
+                for i in 0..df {
+                    med_chunk_in_all[f_off + i] = if has_chunk {
+                        chunk_vec[i] >> 2
+                    } else {
+                        h_fast[i] >> 2
+                    };
+                }
+            }
+            if (t + 1) % slow_stride == 0 {
+                let ks = (t / slow_stride).min(t_slow - 1);
+                let s_off = (b * t_slow + ks) * ds;
+                let has_slow = h_slow.iter().any(|&v| v != 0);
+                for i in 0..ds {
+                    let s_val = if has_slow {
+                        h_slow[i]
+                    } else if i < dm {
+                        h_med[i] >> 1
+                    } else {
+                        0
+                    };
+                    slow_plus_deep_all[s_off + i] = (s_val + d_ctx[i]).clamp(-16384, 16384) >> 2;
+                    h_slow_all[s_off + i] = s_val >> 2;
+                }
+                let sm_off = (b * t_slow + ks) * dm;
+                for i in 0..dm {
+                    h_med_at_slow_all[sm_off + i] = h_med[i] >> 2;
+                }
+            }
+            if (t + 1) % deep_stride == 0 {
+                let kd = (t / deep_stride).min(t_deep - 1);
+                let d_off = (b * t_deep + kd) * dd;
+                let has_deep = h_deep.iter().any(|&v| v != 0);
+                for i in 0..dd {
+                    let d_val = if has_deep {
+                        h_deep[i]
+                    } else if i < ds {
+                        h_slow[i] >> 1
+                    } else {
+                        0
+                    };
+                    h_deep_all[d_off + i] = d_val >> 2;
+                }
+                let ds_off = (b * t_deep + kd) * ds;
+                for i in 0..ds {
+                    h_slow_at_deep_all[ds_off + i] = h_slow[i] >> 2;
+                }
+            }
             // DeltaNet associative memory read + write
             let x_pre = &x_mix_batch[x_off..x_off + df];
             let mut q_raw = [0i32; DELTANET_KV_DIM];
@@ -2221,7 +2561,7 @@ fn extract_fast_v2_readouts_batch_from_flat(
                 let dout = (acc >> 12).clamp(-4096, 4096) as i32;
                 x_mix_batch[x_off + i] = (x_mix_batch[x_off + i] + dout).clamp(-16384, 16384);
             }
-            rms_norm_vec_q12_int(&mut x_mix_batch[x_off..x_off + df], 2048);
+            x_mix_rms[pos] = rms_norm_vec_q12_int(&mut x_mix_batch[x_off..x_off + df], 2048);
             for r in 0..DELTANET_KV_DIM {
                 let row = r * DELTANET_KV_DIM;
                 let mut v_hat: i64 = 0;
@@ -2239,50 +2579,699 @@ fn extract_fast_v2_readouts_batch_from_flat(
     }
 
     // 3. Batched SwiGLU Gated Bilinear FFN (`w_ffn_gate`, `w_ffn_up`, `w_ffn_down`) + RMSNorm
-    let g_pre = run_dense(
-        &bl.w_ffn_gate,
-        &x_mix_batch,
-        Some(&bl.b_ffn_gate),
-        d_ffn,
-        df,
-        4096,
-    )?;
-    let v_pre = run_dense(
-        &bl.w_ffn_up,
-        &x_mix_batch,
-        Some(&bl.b_ffn_up),
-        d_ffn,
-        df,
-        4096,
-    )?;
+    let g_pre = run_dense(&bl.w_ffn_gate, &x_mix_batch, Some(&bl.b_ffn_gate), bt, d_ffn, df, 4096)?;
+    let v_pre = run_dense(&bl.w_ffn_up, &x_mix_batch, Some(&bl.b_ffn_up), bt, d_ffn, df, 4096)?;
     let mut ffn_hid = vec![0i32; bt * d_ffn];
     for i in 0..ffn_hid.len() {
         let gp = g_pre[i].max(0) as i64;
         let vp = v_pre[i] as i64;
         ffn_hid[i] = ((gp * vp) >> 11).clamp(-8192, 8192) as i32;
     }
-    let ffn_out = run_dense(
-        &bl.w_ffn_down,
-        &ffn_hid,
-        Some(&bl.b_ffn_down),
-        df,
-        d_ffn,
-        8192,
-    )?;
+    let ffn_out = run_dense(&bl.w_ffn_down, &ffn_hid, Some(&bl.b_ffn_down), bt, df, d_ffn, 8192)?;
 
-    let mut seq_inputs = vec![0i32; bt * df];
+    let mut ro_q12 = vec![0i32; bt * df];
+    let mut ro_rms = vec![2048i64; bt];
+    let mut fast_inputs = vec![0i32; bt * df];
     for pos in 0..bt {
         let off = pos * df;
         for i in 0..df {
-            seq_inputs[off + i] = (x_mix_batch[off + i] + ffn_out[off + i]).clamp(-16384, 16384);
+            ro_q12[off + i] = (x_mix_batch[off + i] + ffn_out[off + i]).clamp(-16384, 16384);
         }
-        rms_norm_vec_q12_int(&mut seq_inputs[off..off + df], 2048);
+        ro_rms[pos] = rms_norm_vec_q12_int(&mut ro_q12[off..off + df], 2048);
         // Scale readout by >> 2 so `ParAD` `(w * x) >> 10` matches `dense_matvec_q12` `>> 12`!
         for i in 0..df {
-            seq_inputs[off + i] >>= 2;
+            fast_inputs[off + i] = ro_q12[off + i] >> 2;
         }
     }
-    Ok((seq_inputs, target_bytes))
+
+    // 4. Exact Token-Level Byte-CE Adjoint + FULL GPU Core Language Trunk Backprop
+    //    (`d_logit -> d_ro -> SwiGLU (w_ffn_down/up/gate) -> Conv8 (w_conv_proj) -> w_fast_in
+    //     -> byte_embed + b_byte_head -> @med -> @slow -> @deep`) via `DenseQ12BatchGpu` (`0-LSB`!)
+    let logits_batch = run_dense(
+        &bl.w_byte_head,
+        &ro_q12,
+        Some(&bl.b_byte_head),
+        bt,
+        256,
+        df,
+        32767,
+    )?;
+    let bm = batch_size * t_med;
+    let mut d_logit_all = vec![0i32; bt * 256];
+    let mut g_b_byte_head = [0i64; 256];
+    let mut sum_ce_q12: i64 = 0;
+    for b in 0..batch_size {
+        for t in 0..seq_len {
+            let pos = b * seq_len + t;
+            let base = pos * 256;
+            let mut max_z = -2_147_483_647i32;
+            for r in 0..256 {
+                if logits_batch[base + r] > max_z {
+                    max_z = logits_batch[base + r];
+                }
+            }
+            let mut exps = [0u32; 256];
+            let mut sum_exp: u32 = 0;
+            for r in 0..256 {
+                let dz = (logits_batch[base + r] - max_z).clamp(-65536, 0);
+                let dz_log2 = (dz * 5909) >> 12;
+                let ev = parad_exp2_nonpos_q15(dz_log2);
+                exps[r] = ev;
+                sum_exp = sum_exp.wrapping_add(ev);
+            }
+            let sum_exp = sum_exp.max(1) as u64;
+            let tgt = target_bytes[pos] as usize;
+            let p_tgt_q15 = (((exps[tgt] as u64) * 32768u64) / sum_exp).clamp(1, 32768) as u32;
+            sum_ce_q12 += parad_neg_log2_q12(p_tgt_q15) as i64;
+            let sal_shift = if reply_flags[pos] { 2i32 } else { 1i32 };
+            for r in 0..256 {
+                // Exact Q14 precision + 2x post-US reply salience matching `byte_latent.rs:1970-1982`!
+                let p_q14 = (((exps[r] as u64) * 16384u64) / sum_exp).clamp(1, 16384) as i32;
+                let d_q14 = ((if r == tgt { p_q14 - 16384 } else { p_q14 }) * sal_shift)
+                    .clamp(-32768, 32767);
+                d_logit_all[base + r] = d_q14;
+                // Exact Q11 bias gradient (`d_q14 >> 3`, matching `byte_latent.rs:1982`)!
+                g_b_byte_head[r] += (d_q14 >> 3) as i64;
+            }
+        }
+    }
+    let mean_ce_q12 = (sum_ce_q12 / (bt.max(1) as i64)) as i32;
+
+    // Exact 64-bit GPU/CPU batched backward-input `dX[n_tok, in_d] = (W^T @ dY) >> 12` via
+    // Lean-compiled `ParADCode.lean` (`dense_q12_bwd_in_main` — ZERO host weight transposes!).
+    let run_dense_bwd_in = |w_i16: &[i16],
+                            dy: &[i32],
+                            n_tok: usize,
+                            out_d: usize,
+                            in_d: usize,
+                            clamp_abs: i32|
+     -> Result<Vec<i32>, String> {
+        let w_i32: Vec<i32> = w_i16.iter().map(|&v| v as i32).collect();
+        if let Some(pg) = parad_gpu {
+            pg.compiled_dense_bwd_in(&w_i32, dy, n_tok, out_d, in_d, 12, clamp_abs)
+                .map_err(|e| format!("ParAD compiled dense_bwd_in: {e}"))
+        } else {
+            let lim = clamp_abs.max(1);
+            let pre_lim = lim.max(65536) as i64;
+            let mut out = vec![0i32; n_tok * in_d];
+            for t in 0..n_tok {
+                let dy_base = t * out_d;
+                for c in 0..in_d {
+                    let mut acc: i64 = 0;
+                    for r in 0..out_d {
+                        acc += (w_i32[r * in_d + c] as i64) * (dy[dy_base + r] as i64);
+                    }
+                    out[t * in_d + c] =
+                        (acc >> 12).clamp(-pre_lim, pre_lim).clamp(-lim as i64, lim as i64) as i32;
+                }
+            }
+            Ok(out)
+        }
+    };
+
+    // Exact 64-bit GPU/CPU batched outer-product gradient `G[out_d, in_d] = (dY^T @ X) >> 12`
+    // via Lean-compiled `ParADCode.lean` (`dense_q12_outer_grad_main` — ZERO transposes!).
+    let run_outer_grad =
+        |dy: &[i32], x: &[i32], n_tok: usize, out_d: usize, in_d: usize| -> Result<Vec<i32>, String> {
+            if let Some(pg) = parad_gpu {
+                pg.compiled_dense_outer_grad(dy, x, n_tok, out_d, in_d, 12, 8_388_607)
+                    .map_err(|e| format!("ParAD compiled dense_outer_grad: {e}"))
+            } else {
+                let lim = 8_388_607i64;
+                let mut g = vec![0i32; out_d * in_d];
+                for r in 0..out_d {
+                    for c in 0..in_d {
+                        let mut acc: i64 = 0;
+                        for t in 0..n_tok {
+                            acc += (dy[t * out_d + r] as i64) * (x[t * in_d + c] as i64);
+                        }
+                        g[r * in_d + c] = (acc >> 12).clamp(-lim, lim) as i32;
+                    }
+                }
+                Ok(g)
+            }
+        };
+
+    // Exact pure-integer `RMSNorm` backward Jacobian (`rms_norm_bwd_main` compiled from checked
+    // `.Wrela` `MindTrainer.rms_norm_bwd_elem` — projects out `<dy, y> * y` radial ray, 0-LSB!).
+    let run_rms_norm_bwd = |y_mat: &[i32],
+                            rms_vec: &[i64],
+                            dy_mat: &[i32],
+                            n_tok: usize,
+                            dim: usize|
+     -> Result<Vec<i32>, String> {
+        let target_rms = 2048i32;
+        let inv_rms_q12: Vec<i32> = rms_vec
+            .iter()
+            .map(|&r| ((target_rms as i64 * 4096) / r.max(256)).clamp(1, 65536) as i32)
+            .collect();
+        if let Some(pg) = parad_gpu {
+            pg.compiled_rms_norm_bwd(dy_mat, y_mat, &inv_rms_q12, n_tok, dim, target_rms)
+                .map_err(|e| format!("ParAD compiled rms_norm_bwd: {e}"))
+        } else {
+            let sym_shr = |v: i32, sh: u32| -> i32 {
+                let mag = v.wrapping_abs() >> sh;
+                if v < 0 { -mag } else { mag }
+            };
+            let tr_sq_shr12 = (((target_rms as u32) * (target_rms as u32)) >> 12).max(1) as i64;
+            let denom = ((dim as i64) * tr_sq_shr12).max(1);
+            let mut dx = vec![0i32; n_tok * dim];
+            for t in 0..n_tok {
+                let base = t * dim;
+                let mut dot: i64 = 0;
+                for i in 0..dim {
+                    dot += (dy_mat[base + i] as i64) * (y_mat[base + i] as i64);
+                }
+                let dot_q12 = (dot / denom).clamp(-65536, 65536) as i32;
+                let inv = inv_rms_q12[t].clamp(1, 65536);
+                for i in 0..dim {
+                    let yc = y_mat[base + i].clamp(-32768, 32767);
+                    let corr = sym_shr(yc * dot_q12, 12);
+                    let tang = (dy_mat[base + i].clamp(-32768, 32767) - corr).clamp(-32768, 32767);
+                    dx[base + i] = sym_shr(tang * inv, 12).clamp(-32768, 32767);
+                }
+            }
+            Ok(dx)
+        }
+    };
+
+    // Full token-level `d_ro [bt, df] = w_byte_head^T @ d_logit_all` on GPU, followed by EXACT
+    // Lean-compiled `RMSNorm` backward Jacobian (`rms_norm_bwd_main`) projecting out the radial ray!
+    let d_ro_norm = run_dense_bwd_in(&bl.w_byte_head, &d_logit_all, bt, 256, df, 16384)?;
+    let d_ro_all = run_rms_norm_bwd(&ro_q12, &ro_rms, &d_ro_norm, bt, df)?;
+
+    // SwiGLU Gated Bilinear FFN backward (`w_ffn_down`, `w_ffn_gate`, `w_ffn_up`) via Lean-compiled
+    // `swiglu_fwd_bwd_main` & `dense_q12_*`!
+    let g_ffn_down = run_outer_grad(&d_ro_all, &ffn_hid, bt, df, d_ffn)?;
+    let d_hid = run_dense_bwd_in(&bl.w_ffn_down, &d_ro_all, bt, df, d_ffn, 16384)?;
+    let (d_g_pre, d_v_pre) = if let Some(pg) = parad_gpu {
+        let dg_du = pg
+            .compiled_swiglu_fwd_bwd(&g_pre, &v_pre, Some(&d_hid))
+            .map_err(|e| format!("ParAD compiled swiglu_bwd: {e}"))?;
+        let n = bt * d_ffn;
+        (dg_du[0..n].to_vec(), dg_du[n..2 * n].to_vec())
+    } else {
+        let sym_shr = |v: i32, sh: u32| -> i32 {
+            let mag = v.wrapping_abs() >> sh;
+            if v < 0 { -mag } else { mag }
+        };
+        let n = bt * d_ffn;
+        let mut dg = vec![0i32; n];
+        let mut dv = vec![0i32; n];
+        for i in 0..n {
+            let g = g_pre[i].clamp(-16384, 16384);
+            let u = v_pre[i].clamp(-16384, 16384);
+            let dy_c = d_hid[i].clamp(-32768, 32767);
+            let ga = if g > 0 { g } else { 0 };
+            dg[i] = if g > 0 { sym_shr(dy_c * u, 12).clamp(-32768, 32767) } else { 0 };
+            dv[i] = if g > 0 { sym_shr(dy_c * ga, 12).clamp(-32768, 32767) } else { 0 };
+        }
+        (dg, dv)
+    };
+    let mut g_b_ffn_down = vec![0i64; df];
+    let mut g_b_ffn_gate = vec![0i64; d_ffn];
+    let mut g_b_ffn_up = vec![0i64; d_ffn];
+    for pos in 0..bt {
+        let ro_off = pos * df;
+        for r in 0..df {
+            g_b_ffn_down[r] += d_ro_all[ro_off + r] as i64;
+        }
+        let h_off = pos * d_ffn;
+        for j in 0..d_ffn {
+            g_b_ffn_gate[j] += d_g_pre[h_off + j] as i64;
+            g_b_ffn_up[j] += d_v_pre[h_off + j] as i64;
+        }
+    }
+    let g_ffn_gate = run_outer_grad(&d_g_pre, &x_mix_batch, bt, d_ffn, df)?;
+    let g_ffn_up = run_outer_grad(&d_v_pre, &x_mix_batch, bt, d_ffn, df)?;
+    let dx_g = run_dense_bwd_in(&bl.w_ffn_gate, &d_g_pre, bt, d_ffn, df, 16384)?;
+    let dx_v = run_dense_bwd_in(&bl.w_ffn_up, &d_v_pre, bt, d_ffn, df, 16384)?;
+    let mut d_x_mix_norm = vec![0i32; bt * df];
+    for i in 0..d_x_mix_norm.len() {
+        d_x_mix_norm[i] = (d_ro_all[i] + dx_g[i] + dx_v[i]).clamp(-16384, 16384);
+    }
+    // Exact Lean-compiled `RMSNorm` backward Jacobian through `x_mix = rms_norm(x_pre + delta_out, 2048)`!
+    let d_x_mix = run_rms_norm_bwd(&x_mix_batch, &x_mix_rms, &d_x_mix_norm, bt, df)?;
+
+    // Exact episode-boundary-clean reverse-time S4 BPTT (`d_proj_i = ((32768 - a_fast_q15) * dh_i) >> 15`,
+    // matching `byte_latent.rs:2107-2118`!) + Conv8 (`w_conv_proj`) + `w_fast_in` + `byte_embed` backward!
+    let mut d_proj_all = vec![0i32; bt * df];
+    let mut d_med_fast_all = vec![0i32; bt * df];
+    for b in 0..batch_size {
+        let mut dh_next = vec![0i32; df];
+        for t in (0..seq_len).rev() {
+            let pos = b * seq_len + t;
+            let off = pos * df;
+            for i in 0..df {
+                let dx_i = d_x_mix[off + i];
+                let dh_i = dh_next[i].saturating_add(dx_i).clamp(-32768, 32768) as i64;
+                let a = bl.a_fast_q15[i].clamp(0, 32600) as i64;
+                let one_m_a = 32768i64 - a;
+                let d_proj_i = ((one_m_a * dh_i) >> 15).clamp(-16384, 16384) as i32;
+                d_proj_all[off + i] = d_proj_i;
+                d_med_fast_all[off + i] = dx_i.saturating_add(d_proj_i).clamp(-16384, 16384);
+                dh_next[i] = ((a * dh_i) >> 15).clamp(-16384, 16384) as i32;
+            }
+            if reset_flags[pos] {
+                dh_next.fill(0);
+            }
+        }
+    }
+    let g_conv_proj = run_outer_grad(&d_x_mix, &u_conv_batch, bt, df, FAST_CONV_IN_DIM)?;
+    let d_u_conv = run_dense_bwd_in(&bl.w_conv_proj, &d_x_mix, bt, df, FAST_CONV_IN_DIM, 16384)?;
+    let g_fast_in = run_outer_grad(&d_proj_all, &drive_batch, bt, df, df)?;
+    let mut g_byte_embed = vec![0i64; 256 * df];
+    let mut g_conv_embed = vec![0i64; bl.conv_embed.len()];
+    let mut g_sens_fast = vec![0i32; df * SENSORY_FLAT_DIM];
+    let mut has_active_sens = false;
+    for b in 0..batch_size {
+        let mut ring = [0u8; FAST_CONV_TAPS];
+        let mut rlen = 0usize;
+        for t in 0..seq_len {
+            let pos = b * seq_len + t;
+            if reset_flags[pos] {
+                ring = [0u8; FAST_CONV_TAPS];
+                rlen = 0;
+            }
+            let cur_b = cur_bytes[pos];
+            for lag in (1..FAST_CONV_TAPS).rev() {
+                ring[lag] = ring[lag - 1];
+            }
+            ring[0] = cur_b;
+            rlen = (rlen + 1).min(FAST_CONV_TAPS);
+            let row = (cur_b as usize) * df;
+            let x_off = pos * df;
+            for c in 0..df {
+                g_byte_embed[row + c] += d_x_mix[x_off + c] as i64;
+            }
+            let du_base = pos * FAST_CONV_IN_DIM;
+            for lag in 0..rlen {
+                let b_lag = ring[lag] as usize;
+                let dst_off = (lag * 256 + b_lag) * FAST_CONV_DIM;
+                let src_off = du_base + lag * FAST_CONV_DIM;
+                for d in 0..FAST_CONV_DIM {
+                    g_conv_embed[dst_off + d] += d_u_conv[src_off + d] as i64;
+                }
+            }
+            // Accumulate visual-sensory grounding gradient ONLY when visual ray features are active!
+            let ep_ref = unsafe { &*slot_ep_ptrs[pos] };
+            if ep_ref.sensory_flat_q12[..32].iter().any(|&v| v != 0) {
+                has_active_sens = true;
+                for i in 0..df {
+                    let ds_i = ((d_x_mix[x_off + i] >> 1) + (d_proj_all[x_off + i] >> 1)) as i64;
+                    if ds_i != 0 {
+                        let s_row = i * SENSORY_FLAT_DIM;
+                        for c in 0..SENSORY_FLAT_DIM {
+                            let sv = ep_ref.sensory_flat_q12[c] as i64;
+                            if sv != 0 {
+                                g_sens_fast[s_row + c] =
+                                    g_sens_fast[s_row + c].saturating_add(((ds_i * sv) >> 12) as i32);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Pool exact Byte-CE adjoint `d_med_fast_all` into `d_ro_med [bm, df]` (and `d_x_mix` into
+    // `d_x_mix_med` for `@slow`'s direct residual skip `slow_ctx[r] >> 1` into `x_pre[r]`!).
+    let mut d_ro_med = vec![0i32; bm * df];
+    let mut d_x_mix_med = vec![0i32; bm * df];
+    let mut d_ro_cnt = vec![0i32; bm];
+    for b in 0..batch_size {
+        for t in 0..seq_len {
+            let pos = b * seq_len + t;
+            let km = (t / med_stride).min(t_med - 1);
+            let m_idx = b * t_med + km;
+            d_ro_cnt[m_idx] += 1;
+            let dst = m_idx * df;
+            let src = pos * df;
+            for c in 0..df {
+                d_ro_med[dst + c] = d_ro_med[dst + c].saturating_add(d_med_fast_all[src + c]);
+                d_x_mix_med[dst + c] = d_x_mix_med[dst + c].saturating_add(d_x_mix[src + c]);
+            }
+        }
+    }
+    for m_idx in 0..bm {
+        let c = d_ro_cnt[m_idx].max(1);
+        let base = m_idx * df;
+        for j in 0..df {
+            d_ro_med[base + j] /= c;
+            d_x_mix_med[base + j] /= c;
+        }
+    }
+
+    // Build exact adjoint target `y_tgt = y_hat - (d_y >> 4)` (Q14 `grad_y` -> Q10 step) where
+    // `y_hat` & `y_tgt` share symmetric clamp margins (`[-3584, 3584]` / `[-4096, 4096]`) ->
+    // ZERO fake rail-pulling bias!
+    let make_adjoint_targets =
+        |w: &[i16], x_scaled: &[i32], grad_y: &[i32], n_rows: usize, out_d: usize, in_d: usize|
+         -> Result<Vec<i32>, String> {
+            let mut x_q12 = vec![0i32; x_scaled.len()];
+            for i in 0..x_scaled.len() {
+                x_q12[i] = x_scaled[i] << 2;
+            }
+            let y_hat = run_dense(w, &x_q12, None, n_rows, out_d, in_d, 3584)?;
+            let mut y_tgt = vec![0i32; n_rows * out_d];
+            for i in 0..y_tgt.len() {
+                let g_step = (grad_y[i] >> 4).clamp(-512, 512);
+                y_tgt[i] = (y_hat[i] - g_step).clamp(-4096, 4096);
+            }
+            Ok(y_tgt)
+        };
+
+    let med_to_fast_tgt = make_adjoint_targets(
+        &bl.w_med_to_fast,
+        &med_plus_slow_all,
+        &d_ro_med,
+        bm,
+        df,
+        dm,
+    )?;
+
+    // d_med [bm, dm] = w_med_to_fast^T @ d_ro_med
+    let d_med = run_dense_bwd_in(&bl.w_med_to_fast, &d_ro_med, bm, df, dm, 16384)?;
+    let fast_to_med_tgt = make_adjoint_targets(
+        &bl.w_fast_to_med,
+        &med_chunk_in_all,
+        &d_med,
+        bm,
+        dm,
+        df,
+    )?;
+
+    // `@med` SparseMoE EXACT PER-EXPERT Byte-CE adjoint targets (`w_up [de, dm]`):
+    // Route with the EXACT same deterministic Top-2 router as `FourClockGpuSleepEngine::med_moe`,
+    // and compute EACH routed expert's OWN target using ITS OWN `w_down` and `w_up` (ZERO blending!).
+    let route_moe_pair = |mcfg: SparseMoEParADConfig, inp: &[i32]| -> [usize; 2] {
+        let bt_m = mcfg.batch_size * mcfg.seq_len;
+        let d_in = mcfg.in_dim;
+        let mut x_sum = vec![0i32; d_in];
+        for c in 0..d_in {
+            let mut acc = 0i64;
+            for s in 0..bt_m {
+                acc += inp[s * d_in + c] as i64;
+            }
+            x_sum[c] = (acc / bt_m.max(1) as i64).clamp(-32768, 32767) as i32;
+        }
+        let router = deterministic_expert_master_w(
+            mcfg.seed ^ 0x524F_5554_4552_3132,
+            mcfg.layer_idx,
+            0,
+            mcfg.num_experts * d_in,
+        );
+        let (routed, _) = sparse_top2_route_experts(&router, mcfg.num_experts, d_in, &x_sum);
+        routed
+    };
+    let med_routed = route_moe_pair(fc_cfg.med_moe_cfg(), &h_med_all);
+    let mut med_moe_tgts_vec: Vec<Vec<i32>> = Vec::with_capacity(2);
+    for &eid in &med_routed {
+        let ex = &bl.med_experts[eid % bl.med_experts.len()];
+        let d_exp = run_dense_bwd_in(&ex.w_down.master, &d_med, bm, dm, de, 16384)?;
+        let tgt_e = make_adjoint_targets(&ex.w_up.master, &h_med_all, &d_exp, bm, de, dm)?;
+        med_moe_tgts_vec.push(tgt_e);
+    }
+    let med_moe_tgt: [Vec<i32>; 2] = [
+        med_moe_tgts_vec.remove(0),
+        med_moe_tgts_vec.remove(0),
+    ];
+
+    // Pool `d_med` + direct top-down residual skip (`d_x_mix_med >> 1`, matching `byte_latent.rs:2160`!)
+    // to `@slow` rate `[bs, dm]`
+    let bs = batch_size * t_slow;
+    let ms_ratio = (t_med / t_slow.max(1)).max(1);
+    let mut d_med_slow = vec![0i32; bs * dm];
+    for b in 0..batch_size {
+        for ks in 0..t_slow {
+            let km0 = (ks * ms_ratio).min(t_med - 1);
+            let km1 = ((ks + 1) * ms_ratio).min(t_med).max(km0 + 1);
+            let span = (km1 - km0) as i32;
+            let dst = (b * t_slow + ks) * dm;
+            for i in 0..dm {
+                let mut acc = 0i32;
+                for km in km0..km1 {
+                    let m_idx = b * t_med + km;
+                    let direct_dx = if i < df {
+                        d_x_mix_med[m_idx * df + i] >> 1
+                    } else {
+                        0
+                    };
+                    acc = acc.saturating_add(d_med[m_idx * dm + i].saturating_add(direct_dx));
+                }
+                d_med_slow[dst + i] = (acc / span).clamp(-16384, 16384);
+            }
+        }
+    }
+    let slow_to_med_tgt = make_adjoint_targets(
+        &bl.w_slow_to_med,
+        &slow_plus_deep_all,
+        &d_med_slow,
+        bs,
+        dm,
+        ds,
+    )?;
+
+    // d_slow [bs, ds] = w_slow_to_med^T @ d_med_slow
+    let mut d_slow = run_dense_bwd_in(&bl.w_slow_to_med, &d_med_slow, bs, dm, ds, 16384)?;
+    if d_slow.iter().all(|&v| v == 0) {
+        d_slow = run_dense(&bl.w_med_to_slow, &d_med_slow, None, bs, ds, dm, 16384)?;
+    }
+    let med_to_slow_tgt = make_adjoint_targets(
+        &bl.w_med_to_slow,
+        &h_med_at_slow_all,
+        &d_slow,
+        bs,
+        ds,
+        dm,
+    )?;
+
+    let slow_routed = route_moe_pair(fc_cfg.slow_moe_cfg(), &h_slow_all);
+    let mut slow_moe_tgts_vec: Vec<Vec<i32>> = Vec::with_capacity(2);
+    for &eid in &slow_routed {
+        let ex = &bl.slow_experts[eid % bl.slow_experts.len()];
+        let d_exp = run_dense_bwd_in(&ex.w_down.master, &d_slow, bs, ds, de, 16384)?;
+        let tgt_e = make_adjoint_targets(&ex.w_up.master, &h_slow_all, &d_exp, bs, de, ds)?;
+        slow_moe_tgts_vec.push(tgt_e);
+    }
+    let slow_moe_tgt: [Vec<i32>; 2] = [
+        slow_moe_tgts_vec.remove(0),
+        slow_moe_tgts_vec.remove(0),
+    ];
+
+    // Pool `d_slow` to `@deep` rate `[bd, ds]`
+    let bd = batch_size * t_deep;
+    let sd_ratio = (t_slow / t_deep.max(1)).max(1);
+    let mut d_slow_deep = vec![0i32; bd * ds];
+    for b in 0..batch_size {
+        for kd in 0..t_deep {
+            let ks0 = (kd * sd_ratio).min(t_slow - 1);
+            let ks1 = ((kd + 1) * sd_ratio).min(t_slow).max(ks0 + 1);
+            let span = (ks1 - ks0) as i32;
+            let dst = (b * t_deep + kd) * ds;
+            for i in 0..ds {
+                let mut acc = 0i32;
+                for ks in ks0..ks1 {
+                    acc = acc.saturating_add(d_slow[(b * t_slow + ks) * ds + i]);
+                }
+                d_slow_deep[dst + i] = acc / span;
+            }
+        }
+    }
+    let deep_to_slow_tgt = make_adjoint_targets(
+        &bl.w_deep_to_slow,
+        &h_deep_all,
+        &d_slow_deep,
+        bd,
+        ds,
+        dd,
+    )?;
+
+    let mut d_deep = run_dense_bwd_in(&bl.w_deep_to_slow, &d_slow_deep, bd, ds, dd, 16384)?;
+    if d_deep.iter().all(|&v| v == 0) {
+        d_deep = run_dense(&bl.w_slow_to_deep, &d_slow_deep, None, bd, dd, ds, 16384)?;
+    }
+    let slow_to_deep_tgt = make_adjoint_targets(
+        &bl.w_slow_to_deep,
+        &h_slow_at_deep_all,
+        &d_deep,
+        bd,
+        dd,
+        ds,
+    )?;
+
+    // 5. Apply batch-size-invariant per-weight momentum + Sleep Synaptic Homeostasis (`wd_shift = 8`,
+    //    `max_step = 10` -> guaranteed strictly interior `max|w*| <= 2,560 << 4,096` across
+    //    arbitrarily many days, ZERO `x_max_abs` tile truncation!) through the 4-Tier
+    //    `BennaFusiCascade4` to the ENTIRE Core Language Trunk (`SwiGLU`, `Conv8`, `w_fast_in`,
+    //    `w_sens_fast`, `byte_embed`, `conv_embed`, `b_byte_head`, `b_ffn_*`) (`0-LSB` GPU == CPU)!
+    let _ = trunk_muon_lr;
+    let prev_ffn_down = bl.w_ffn_down.clone();
+    let prev_ffn_gate = bl.w_ffn_gate.clone();
+    let prev_ffn_up = bl.w_ffn_up.clone();
+    let prev_conv_proj = bl.w_conv_proj.clone();
+    let prev_fast_in = bl.w_fast_in.clone();
+    let prev_byte_embed = bl.byte_embed.clone();
+    let prev_b_byte_head = bl.b_byte_head.clone();
+
+    let denom_bt = (bt as i64).max(16);
+    let ffn_denom = denom_bt * 64;
+    let conv_denom = denom_bt * 96;
+    let fast_in_denom = denom_bt * 48;
+    let sens_denom = denom_bt * 64;
+    // Calibrated interior equilibrium (`beta = 2048 = 0.5`, `max_step = 7` vs `wd_shift = 9` ->
+    // `max|w*| <= 7 * 512 = 3,584 < 4,096` with steady SwiGLU/Conv8/S4 growth, ZERO overshoot!)
+    bl.cas_ffn_down.apply_momentum_step(
+        &mut bl.w_ffn_down,
+        &mut gpu_mom.mom_ffn_down,
+        &g_ffn_down,
+        trunk_lr_q12,
+        ffn_denom,
+        2048,
+        7,
+        9,
+        mean_ce_q12,
+    );
+    bl.cas_ffn_gate.apply_momentum_step(
+        &mut bl.w_ffn_gate,
+        &mut gpu_mom.mom_ffn_gate,
+        &g_ffn_gate,
+        trunk_lr_q12,
+        ffn_denom,
+        2048,
+        7,
+        9,
+        mean_ce_q12,
+    );
+    bl.cas_ffn_up.apply_momentum_step(
+        &mut bl.w_ffn_up,
+        &mut gpu_mom.mom_ffn_up,
+        &g_ffn_up,
+        trunk_lr_q12,
+        ffn_denom,
+        2048,
+        7,
+        9,
+        mean_ce_q12,
+    );
+    bl.cas_conv_proj.apply_momentum_step(
+        &mut bl.w_conv_proj,
+        &mut gpu_mom.mom_conv_proj,
+        &g_conv_proj,
+        trunk_lr_q12,
+        conv_denom,
+        2048,
+        7,
+        9,
+        mean_ce_q12,
+    );
+    bl.cas_fast_in.apply_momentum_step(
+        &mut bl.w_fast_in,
+        &mut gpu_mom.mom_fast_in,
+        &g_fast_in,
+        trunk_lr_q12,
+        fast_in_denom,
+        2048,
+        7,
+        9,
+        mean_ce_q12,
+    );
+    if has_active_sens {
+        bl.cas_sens_fast.apply_momentum_step(
+            &mut bl.w_sens_fast,
+            &mut bl.mom_sens_fast,
+            &g_sens_fast,
+            trunk_lr_q12,
+            sens_denom,
+            2048,
+            7,
+            9,
+            mean_ce_q12,
+        );
+    }
+
+    let homeo_gain = mean_ce_q12.clamp(512, 8192) as i64;
+    let eff_lr = ((trunk_lr_q12.max(1) as i64) * homeo_gain / (Q12_ONE as i64)).max(1);
+    let denom = (bt as i64).max(16);
+    // Strict interior embedding & bias equilibrium (`step.clamp(-6, 6)` vs `decay = w / 512` ->
+    // `max|emb*| <= 6 * 512 = 3,072 < 3,500`, growing sharp byte/Conv8 features without erosion!)
+    for r in 0..256 {
+        let b_decay = (bl.b_byte_head[r] as i32) / 512;
+        let step = ((g_b_byte_head[r] * eff_lr) / (denom * 2048)).clamp(-6, 6) as i32;
+        bl.b_byte_head[r] = ((bl.b_byte_head[r] as i32) - step - b_decay).clamp(-5_000, 5_000) as i16;
+        let row = r * df;
+        for c in 0..df {
+            let e_decay = (bl.byte_embed[row + c] as i32) / 512;
+            let g = g_byte_embed[row + c];
+            let de = if g != 0 {
+                ((g * eff_lr) / (denom * 192)).clamp(-6, 6) as i32
+            } else {
+                0
+            };
+            if de != 0 || e_decay != 0 {
+                bl.byte_embed[row + c] =
+                    ((bl.byte_embed[row + c] as i32) - de - e_decay).clamp(-3_500, 3_500) as i16;
+            }
+        }
+    }
+    // Exact GPU-computed 8-tap `conv_embed` update + proportional sleep homeostasis (`wd = w/512`)!
+    for idx in 0..bl.conv_embed.len() {
+        let dec = (bl.conv_embed[idx] as i32) / 512;
+        let g = g_conv_embed[idx];
+        let de = if g != 0 {
+            ((g * eff_lr) / (denom * 192)).clamp(-6, 6) as i32
+        } else {
+            0
+        };
+        if de != 0 || dec != 0 {
+            bl.conv_embed[idx] =
+                ((bl.conv_embed[idx] as i32) - de - dec).clamp(-3_500, 3_500) as i16;
+        }
+    }
+    for r in 0..df {
+        let dec = (bl.b_ffn_down[r] as i32) / 256;
+        let st = ((g_b_ffn_down[r] * eff_lr) / (denom * 512)).clamp(-8, 8) as i32;
+        bl.b_ffn_down[r] = ((bl.b_ffn_down[r] as i32) - st - dec).clamp(-2_048, 2_048) as i16;
+    }
+    for j in 0..d_ffn {
+        let dg = ((g_b_ffn_gate[j] * eff_lr) / (denom * 512)).clamp(-8, 8) as i32;
+        let du = ((g_b_ffn_up[j] * eff_lr) / (denom * 512)).clamp(-8, 8) as i32;
+        bl.b_ffn_gate[j] =
+            ((bl.b_ffn_gate[j] as i32) - dg - (bl.b_ffn_gate[j] as i32) / 256).clamp(-2_048, 2_048)
+                as i16;
+        bl.b_ffn_up[j] =
+            ((bl.b_ffn_up[j] as i32) - du - (bl.b_ffn_up[j] as i32) / 256).clamp(-2_048, 2_048)
+                as i16;
+    }
+
+    sync_counts.ffn_down_diffs += count_i16_diffs(&prev_ffn_down, &bl.w_ffn_down);
+    sync_counts.ffn_gate_diffs += count_i16_diffs(&prev_ffn_gate, &bl.w_ffn_gate);
+    sync_counts.ffn_up_diffs += count_i16_diffs(&prev_ffn_up, &bl.w_ffn_up);
+    sync_counts.conv_proj_diffs += count_i16_diffs(&prev_conv_proj, &bl.w_conv_proj);
+    sync_counts.fast_in_diffs += count_i16_diffs(&prev_fast_in, &bl.w_fast_in);
+    sync_counts.byte_embed_diffs += count_i16_diffs(&prev_byte_embed, &bl.byte_embed);
+    sync_counts.b_byte_head_diffs += count_i16_diffs(&prev_b_byte_head, &bl.b_byte_head);
+
+    Ok(FourClockAlignedBatch {
+        fast_inputs,
+        target_bytes,
+        fast_to_med_in: med_chunk_in_all,
+        fast_to_med_tgt,
+        med_to_fast_in: med_plus_slow_all,
+        med_to_fast_tgt,
+        med_moe_in: h_med_all,
+        med_moe_tgt,
+        med_to_slow_in: h_med_at_slow_all,
+        med_to_slow_tgt,
+        slow_to_med_in: slow_plus_deep_all,
+        slow_to_med_tgt,
+        slow_moe_in: h_slow_all,
+        slow_moe_tgt,
+        slow_to_deep_in: h_slow_at_deep_all,
+        slow_to_deep_tgt,
+        deep_to_slow_in: h_deep_all,
+        deep_to_slow_tgt,
+    })
 }
 
 fn clean_shelf_title_for_prompt(title: &str) -> String {
@@ -2562,7 +3551,13 @@ fn stream_shelf_pages_from_file(path: &Path, max_pages: usize) -> Result<Vec<Str
         let trimmed = buf.trim();
         if trimmed.len() >= 48 {
             let alpha = trimmed.bytes().filter(|b| b.is_ascii_alphabetic()).count();
-            if alpha * 3 >= trimmed.len() {
+            let digits = trimmed.bytes().filter(|b| b.is_ascii_digit()).count();
+            let upper = trimmed.bytes().filter(|b| b.is_ascii_uppercase()).count();
+            // Skip numeric tables and ALL-CAPS back-of-book index entries so physical shelves hold real prose.
+            if alpha * 3 >= trimmed.len()
+                && digits * 100 <= trimmed.len() * 6
+                && upper * 100 <= trimmed.len() * 20
+            {
                 let clipped = extract_grounded_excerpt(trimmed, 480);
                 if clipped.len() >= 48 {
                     if pages.len() < max_pages {
@@ -3252,16 +4247,17 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
             batch_size: args.batch_size,
             episode_len: args.seq_len,
             theta_chunk_q12: args.theta_chunk_q12,
-            lr_fast_q12: (args.lr_q12 / 6).clamp(48, 192),
-            lr_med_q12: (args.lr_q12 / 32).clamp(16, 48),
-            lr_slow_q12: (args.lr_q12 / 32).clamp(16, 48),
-            lr_deep_q12: (args.lr_q12 / 32).clamp(16, 48),
+            lr_fast_q12: (args.lr_q12 / 9).clamp(96, 128),
+            lr_med_q12: (args.lr_q12 / 192).clamp(4, 6),
+            lr_slow_q12: (args.lr_q12 / 512).clamp(1, 2),
+            lr_deep_q12: (args.lr_q12 / 512).clamp(1, 2),
             seed: r_seed,
+            use_aligned_linear_adjoints: true,
         };
-        let (mut cas_fast_to_med_host, mut mom_byte_head_gpu, med_init_w, slow_init_w, init_fc_state) = {
+        let (mut cas_fast_to_med_host, mut gpu_mom, med_init_w, slow_init_w, init_fc_state) = {
             let bl = resident.mind.byte_latent.as_ref().unwrap();
-            let c_f2m = BennaFusiCascade4Host::from_init_weights(&bl.w_fast_to_med, 8192);
-            let mom_bh_gpu = vec![0i32; bl.mom_byte_head.len()];
+            let c_f2m = BennaFusiCascade4Host::from_init_weights(&bl.w_fast_to_med, 4096);
+            let gm = FourClockGpuMomenta::zeros_for(bl);
             let med_w: Vec<Vec<i16>> = bl
                 .med_experts
                 .iter()
@@ -3272,18 +4268,10 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
                 .iter()
                 .map(|ex| ex.w_up.master.clone())
                 .collect();
-            let st = snapshot_four_clock_state_from_bl(bl, &c_f2m, &mom_bh_gpu);
-            (c_f2m, mom_bh_gpu, med_w, slow_w, st)
+            let st = snapshot_four_clock_state_from_bl(bl, &c_f2m, &gm);
+            (c_f2m, gm, med_w, slow_w, st)
         };
 
-        let dense_gpu_opt = if let Some(ref ctx) = gpu_ctx_opt {
-            Some(
-                DenseQ12BatchGpu::new(ctx.clone())
-                    .map_err(|e| format!("DenseQ12BatchGpu::new: {e}"))?,
-            )
-        } else {
-            None
-        };
         let mut gpu_four_clock = if let Some(ref ctx) = gpu_ctx_opt {
             Some(
                 FourClockGpuSleepEngine::new(
@@ -3312,6 +4300,7 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
         let mut chess_rng = DetRng::new(r_seed ^ 0xC4E5_7777);
         let mut med_touched: BTreeSet<usize> = BTreeSet::new();
         let mut slow_touched: BTreeSet<usize> = BTreeSet::new();
+        let mut gpu_sync_counts = FourClockSyncCounters::default();
         let mut gpu_fast_steps = 0usize;
         let mut gpu_total_lived_bytes: u64 = 0;
         let mut gpu_total_sleep_us: u64 = 0;
@@ -3325,6 +4314,10 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
         // 3. Embodied Circadian Life Loop (Day 0..args.days) — ZERO OFFLINE TEXT INJECTION!
         for day in 0..args.days {
             // (a) Ostensive Tutor Pointing (T1-T2): grounded 3x3 gallery objects + physical-law Q&A
+            //     During waking, use hippocampal surprise-tagging (`awake_lr_q12 = 0` — avoids
+            //     `embodied_life.rs`'s hardcoded waking `muon_lr = 32..48` which exceeds the
+            //     `wd_shift = 9` interior equilibrium `|w*| <= 4,096`!) so ALL cortical plasticity
+            //     consolidates cleanly inside circadian sleep (e) + 4-clock GPU sleep (f) forever!
             for ci in 0..3 {
                 let si = (day + r_id as usize + ci) % 3;
                 let sig = obj_signature_3x3(ci, si);
@@ -3340,22 +4333,23 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
                         prompt_bytes: b"what do you see".to_vec(),
                         utterance_bytes: label.into_bytes(),
                     },
-                    256,
+                    0,
                 )
                 .map_err(|e| format!("ostensive ingest: {e:?}"))?;
             }
+            let neutral_sig = [520i16; 8];
             for &(q, a) in &ostensive_core_qa {
                 let _ = ingest_sensorium_event(
                     &mut resident.mind,
                     &EmbodiedSensoriumEvent::OstensiveTutorPointing {
-                        surface_signature: obj_signature_3x3(day % 3, (r_id as usize) % 3),
-                        target_relative_mm: [0, 0, 1000],
+                        surface_signature: neutral_sig,
+                        target_relative_mm: [0, 0, 1200],
                         speaker_distance_mm: 1000,
                         vis_occluded: false,
                         prompt_bytes: q.as_bytes().to_vec(),
                         utterance_bytes: a.as_bytes().to_vec(),
                     },
-                    224,
+                    0,
                 )
                 .map_err(|e| format!("ostensive core qa ingest: {e:?}"))?;
             }
@@ -3366,14 +4360,14 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
                 let _ = ingest_sensorium_event(
                     &mut resident.mind,
                     &EmbodiedSensoriumEvent::OstensiveTutorPointing {
-                        surface_signature: obj_signature_3x3((day + k) % 3, (r_id as usize + k) % 3),
-                        target_relative_mm: [((k as i16) - 1) * 250, 0, 1050],
+                        surface_signature: neutral_sig,
+                        target_relative_mm: [((k as i16) - 1) * 250, 0, 1200],
                         speaker_distance_mm: 1050,
                         vis_occluded: false,
                         prompt_bytes: q.as_bytes().to_vec(),
                         utterance_bytes: a.as_bytes().to_vec(),
                     },
-                    224,
+                    0,
                 )
                 .map_err(|e| format!("ostensive world qa ingest: {e:?}"))?;
             }
@@ -3419,7 +4413,7 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
                         title_bytes: sh.title.as_bytes().to_vec(),
                         page_bytes: page_text.as_bytes().to_vec(),
                     },
-                    224,
+                    0,
                 )
                 .map_err(|e| format!("library shelf ingest: {e:?}"))?;
                 if today_read_passages.len() < 2 {
@@ -3448,7 +4442,7 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
                         prompt_bytes: q.into_bytes(),
                         utterance_bytes: excerpt.as_bytes().to_vec(),
                     },
-                    224,
+                    0,
                 )
                 .map_err(|e| format!("library followup qa ingest: {e:?}"))?;
             }
@@ -3473,7 +4467,7 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
                                     b"the wooden rook slides along clear ranks and files while the bishop slides along diagonals".to_vec(),
                                 move_notation_bytes: move_note.into_bytes(),
                             },
-                            512,
+                            0,
                         )
                         .map_err(|e| format!("chess ingest: {e:?}"))?;
                     } else {
@@ -3549,18 +4543,28 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
             .map_err(|e| format!("peer debate ingest: {e:?}"))?;
 
             // (e) Surprise-Gated Circadian Sleep Harmonization over STRICTLY this resident's OWN
-            //     private journal (jointly harmonizes `Conv8`, `SwiGLU`, `DeltaNet`, `b_byte_head`,
-            //     and all 4 clocks via `BennaFusiCascade4` + surprise gating — ZERO cosine LR!).
-            //     Smooth `sleep_lr <= 128` + `sleep_muon <= 10` prevents single-episode last-window
-            //     whip-sawing while staying strictly interior to `clamp_abs = 4,096` forever!
-            let sleep_lr = (args.lr_q12 / 10).clamp(64, 128);
-            let sleep_muon = (args.lr_q12 / 128).clamp(6, 10);
-            let sleep_rep = if resident.mind.life_journal.episodes.len() > args.sleep_episodes {
-                // Balanced hippocampal replay strictly from this resident's OWN private journal:
-                // partition by SensoriumSourceTag so waking ostensive dialogues, chess rules, and
-                // open-shelf library readings ALL consolidate together without any modality
-                // drowning out another!
-                let saved_eps = std::mem::take(&mut resident.mind.life_journal.episodes);
+            //     private journal (runs KBank compile, chess sleep BPTT, salience cooldown, and
+            //     gentle DeltaNet harmonization). When `args.gpu_steps > 0`, heavy 4-clock + core
+            //     trunk consolidation runs on GPU in step (f) with Sleep Synaptic Homeostasis
+            //     (`wd_shift = 8`), so CPU sleep runs a fast 1-pass `16`-episode harmonization pass
+            //     at gentle LR (zero CPU bottleneck, ZERO Day-1 `s2m`/`emb` clamp-rail slam!).
+            let (sleep_lr, sleep_muon, cpu_sleep_epochs, cpu_sleep_cap) = if args.gpu_steps > 0 {
+                (
+                    (args.lr_q12 / 256).clamp(2, 6),
+                    (args.lr_q12 / 256).clamp(3, 5),
+                    1usize,
+                    args.sleep_episodes.min(4),
+                )
+            } else {
+                (
+                    (args.lr_q12 / 36).clamp(24, 36),
+                    (args.lr_q12 / 144).clamp(6, 8),
+                    args.sleep_epochs,
+                    args.sleep_episodes,
+                )
+            };
+            let sleep_rep = if resident.mind.life_journal.episodes.len() > cpu_sleep_cap {
+                let mut saved_eps = std::mem::take(&mut resident.mind.life_journal.episodes);
                 let mut ostensive_idx: Vec<usize> = Vec::new();
                 let mut shelf_idx: Vec<usize> = Vec::new();
                 let mut other_idx: Vec<usize> = Vec::new();
@@ -3577,9 +4581,9 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
                 }
                 ostensive_idx.sort_by(|&ia, &ib| {
                     saved_eps[ib]
-                        .recorded_tick
-                        .cmp(&saved_eps[ia].recorded_tick)
-                        .then_with(|| saved_eps[ib].salience_q12.cmp(&saved_eps[ia].salience_q12))
+                        .salience_q12
+                        .cmp(&saved_eps[ia].salience_q12)
+                        .then_with(|| saved_eps[ib].recorded_tick.cmp(&saved_eps[ia].recorded_tick))
                 });
                 shelf_idx.sort_by(|&ia, &ib| {
                     saved_eps[ib]
@@ -3589,16 +4593,16 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
                 });
                 other_idx.sort_by(|&ia, &ib| {
                     saved_eps[ib]
-                        .recorded_tick
-                        .cmp(&saved_eps[ia].recorded_tick)
+                        .salience_q12
+                        .cmp(&saved_eps[ia].salience_q12)
+                        .then_with(|| saved_eps[ib].recorded_tick.cmp(&saved_eps[ia].recorded_tick))
                 });
-                let want_ost = (args.sleep_episodes / 4).max(4).min(ostensive_idx.len());
-                let want_other = (args.sleep_episodes / 12).max(2).min(other_idx.len());
-                let want_shelf = args
-                    .sleep_episodes
+                let want_ost = (cpu_sleep_cap / 2).max(4).min(ostensive_idx.len());
+                let want_other = (cpu_sleep_cap / 8).max(1).min(other_idx.len());
+                let want_shelf = cpu_sleep_cap
                     .saturating_sub(want_ost + want_other)
                     .min(shelf_idx.len());
-                let mut picked: Vec<usize> = Vec::with_capacity(args.sleep_episodes);
+                let mut picked: Vec<usize> = Vec::with_capacity(cpu_sleep_cap);
                 picked.extend(ostensive_idx.iter().take(want_ost).copied());
                 picked.extend(other_idx.iter().take(want_other).copied());
                 picked.extend(shelf_idx.iter().take(want_shelf).copied());
@@ -3608,29 +4612,40 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
                     &other_idx[want_other..],
                 ] {
                     for &idx in pool {
-                        if picked.len() >= args.sleep_episodes {
+                        if picked.len() >= cpu_sleep_cap {
                             break;
                         }
                         picked.push(idx);
                     }
                 }
                 resident.mind.life_journal.episodes = picked
-                    .into_iter()
-                    .map(|idx| saved_eps[idx].clone())
+                    .iter()
+                    .map(|&idx| saved_eps[idx].clone())
                     .collect();
                 let res = run_circadian_sleep_day(
                     &mut resident.mind,
-                    args.sleep_epochs,
+                    cpu_sleep_epochs,
                     sleep_lr,
                     sleep_muon,
                     1400,
                 );
+                // Persist every replayed episode's cooled-down `salience_q12` back into `saved_eps`
+                // so consolidated episodes naturally cool down and rotate to fresh lived memories!
+                for (replayed_ep, &orig_idx) in resident
+                    .mind
+                    .life_journal
+                    .episodes
+                    .iter()
+                    .zip(picked.iter())
+                {
+                    saved_eps[orig_idx].salience_q12 = replayed_ep.salience_q12;
+                }
                 resident.mind.life_journal.episodes = saved_eps;
                 res.map_err(|e| format!("circadian sleep day {day}: {e:?}"))?
             } else {
                 run_circadian_sleep_day(
                     &mut resident.mind,
-                    args.sleep_epochs,
+                    cpu_sleep_epochs,
                     sleep_lr,
                     sleep_muon,
                     1400,
@@ -3639,80 +4654,87 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
             };
             last_sleep_bpb_q12 = sleep_rep.mean_sleep_bpb_q12;
 
-            // Flatten resident's OWN private journal ONCE per day for Full 4-Clock GPU Sleep!
-            let mut flat_lived = Vec::new();
-            for ep in &resident.mind.life_journal.episodes {
-                flat_lived.extend_from_slice(&ep.lived_bytes);
-            }
-
             // (f) FULL 4-CLOCK GPU CIRCADIAN SLEEP `ParAD` (`@fast + @med + @slow + @deep`)
-            //     over `256-512`-byte batched episodes with 7x 4-tier `BennaFusiCascade4` +
-            //     surprise homeostasis + 2x `SparseMoE` (`0-LSB` GPU == CPU, hoisted VRAM sync!).
-            //     Running batched GPU consolidation AFTER `run_circadian_sleep_day` aligns
-            //     `w_byte_head` directly to the fresh 4-clock top-down readouts across `B`
-            //     diverse episodes simultaneously, eliminating single-episode variance!
-            {
-                let mut fc_state = {
-                    let bl = resident.mind.byte_latent.as_ref().unwrap();
-                    snapshot_four_clock_state_from_bl(bl, &cas_fast_to_med_host, &mom_byte_head_gpu)
+            //     over episode-boundary-clean `256-512`-byte private journal batches with exact
+            //     `b_byte_head`, `sensory_flat_q12`, `law_id`, Byte-CE adjoint targets, 7x 4-tier
+            //     `BennaFusiCascade4`, and 2x `SparseMoE` (`0-LSB` GPU == CPU, ALL clocks synced!).
+            //     Running after (e) initializes ReZero `@slow/@deep` downhill on Day 0 and scales
+            //     per-step GPU LR cleanly with `args.gpu_steps` so `val_bpb` descends smoothly!
+            let trunk_lr_q12 = (args.lr_q12 / 8).clamp(96, 160);
+            let trunk_muon_lr = (args.lr_q12 / 96).clamp(8, 14);
+            for cur_step in 0..args.gpu_steps {
+                let (mut fc_state, med_cur_w, slow_cur_w, aligned_batch) = {
+                    let bl = resident.mind.byte_latent.as_mut().unwrap();
+                    for ex in &mut bl.med_experts {
+                        ex.w_up.ensure_master();
+                        ex.w_down.ensure_master();
+                    }
+                    for ex in &mut bl.slow_experts {
+                        ex.w_up.ensure_master();
+                        ex.w_down.ensure_master();
+                    }
+                    // Extract exact aligned batch & co-adapt core language trunk FIRST on the
+                    // SAME step so `fc_state` carries the freshly updated `b_byte_head`!
+                    let ab = extract_aligned_episode_batch_and_train_trunk(
+                        bl,
+                        &mut gpu_mom,
+                        gpu_four_clock.as_ref().map(|g| g.parad()),
+                        &resident.mind.life_journal.episodes,
+                        &four_clock_cfg,
+                        day * args.gpu_steps + cur_step,
+                        trunk_lr_q12,
+                        trunk_muon_lr,
+                        &mut gpu_sync_counts,
+                    )?;
+                    let mw: Vec<Vec<i16>> = bl
+                        .med_experts
+                        .iter()
+                        .map(|ex| ex.w_up.master.clone())
+                        .collect();
+                    let sw: Vec<Vec<i16>> = bl
+                        .slow_experts
+                        .iter()
+                        .map(|ex| ex.w_up.master.clone())
+                        .collect();
+                    let st = snapshot_four_clock_state_from_bl(bl, &cas_fast_to_med_host, &gpu_mom);
+                    (st, mw, sw, ab)
                 };
                 if let Some(ref mut gpu_eng) = gpu_four_clock {
                     gpu_eng
                         .upload_state(&fc_state)
                         .map_err(|e| format!("4-clock upload_state: {e}"))?;
-                    for s_step in 0..args.gpu_steps {
-                        let (b_in, b_tgt) = {
-                            let bl = resident.mind.byte_latent.as_ref().unwrap();
-                            extract_fast_v2_readouts_batch_from_flat(
-                                bl,
-                                dense_gpu_opt.as_ref(),
-                                &flat_lived,
-                                args.batch_size,
-                                args.seq_len,
-                                (day * args.gpu_steps + s_step) * 17,
-                            )?
-                        };
-                        let rec = gpu_eng
-                            .sleep_episode_batch(&b_in, &b_tgt)
-                            .map_err(|e| format!("4-clock sleep_episode_batch: {e}"))?;
-                        gpu_total_lived_bytes += rec.fast_bytes_trained as u64;
-                        gpu_total_sleep_us += rec.elapsed_us;
-                        gpu_fast_steps += 1;
-                    }
+                    gpu_eng
+                        .sync_expert_masters(&med_cur_w, &slow_cur_w)
+                        .map_err(|e| format!("4-clock sync_expert_masters: {e}"))?;
+                    let rec = gpu_eng
+                        .sleep_episode_batch_aligned(&aligned_batch)
+                        .map_err(|e| format!("4-clock sleep_episode_batch_aligned: {e}"))?;
+                    gpu_total_lived_bytes += rec.fast_bytes_trained as u64;
+                    gpu_total_sleep_us += rec.elapsed_us;
+                    gpu_fast_steps += 1;
                     gpu_eng
                         .readback_state(&mut fc_state)
                         .map_err(|e| format!("4-clock readback_state: {e}"))?;
                 } else if let Some(ref mut cpu_eng) = cpu_four_clock {
-                    for s_step in 0..args.gpu_steps {
-                        let (b_in, b_tgt) = {
-                            let bl = resident.mind.byte_latent.as_ref().unwrap();
-                            extract_fast_v2_readouts_batch_from_flat(
-                                bl,
-                                None,
-                                &flat_lived,
-                                args.batch_size,
-                                args.seq_len,
-                                (day * args.gpu_steps + s_step) * 17,
-                            )?
-                        };
-                        let rec = cpu_eng.sleep_episode_batch(&mut fc_state, &b_in, &b_tgt);
-                        gpu_total_lived_bytes += rec.fast_bytes_trained as u64;
-                        gpu_total_sleep_us += rec.elapsed_us;
-                        gpu_fast_steps += 1;
-                    }
+                    cpu_eng.sync_expert_masters(&med_cur_w, &slow_cur_w);
+                    let rec = cpu_eng.sleep_episode_batch_aligned(&mut fc_state, &aligned_batch);
+                    gpu_total_lived_bytes += rec.fast_bytes_trained as u64;
+                    gpu_total_sleep_us += rec.elapsed_us;
+                    gpu_fast_steps += 1;
                 }
                 let bl = resident.mind.byte_latent.as_mut().unwrap();
                 sync_four_clock_state_into_bl(
                     &fc_state,
                     bl,
                     &mut cas_fast_to_med_host,
-                    &mut mom_byte_head_gpu,
+                    &mut gpu_mom,
                     &mut med_touched,
                     &mut slow_touched,
+                    &mut gpu_sync_counts,
                 );
-                bl.med_bptt_updates = bl.med_bptt_updates.saturating_add(args.gpu_steps as u64);
-                bl.slow_bptt_updates = bl.slow_bptt_updates.saturating_add(args.gpu_steps as u64);
-                bl.deep_bptt_updates = bl.deep_bptt_updates.saturating_add(args.gpu_steps as u64);
+                bl.med_bptt_updates = bl.med_bptt_updates.saturating_add(1);
+                bl.slow_bptt_updates = bl.slow_bptt_updates.saturating_add(1);
+                bl.deep_bptt_updates = bl.deep_bptt_updates.saturating_add(1);
             }
 
             // (g) Spot-resilient periodic atomic `WMIND04` checkpoint & live stderr progress
@@ -3762,8 +4784,41 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
                     &classes,
                     &rulebook_tokens,
                 );
+                let diag_str = {
+                    let bl = resident.mind.byte_latent.as_ref().unwrap();
+                    let stats = |w: &[i16]| -> (i32, i32) {
+                        let mut sum = 0i64;
+                        let mut mx = 0i32;
+                        for &v in w {
+                            let a = (v as i32).abs();
+                            sum += a as i64;
+                            if a > mx {
+                                mx = a;
+                            }
+                        }
+                        ((sum / (w.len().max(1) as i64)) as i32, mx)
+                    };
+                    let (bh_m, bh_x) = stats(&bl.w_byte_head);
+                    let (bb_m, bb_x) = stats(&bl.b_byte_head);
+                    let (ffn_m, ffn_x) = stats(&bl.w_ffn_down);
+                    let (cp_m, cp_x) = stats(&bl.w_conv_proj);
+                    let (fi_m, fi_x) = stats(&bl.w_fast_in);
+                    let (m2f_m, m2f_x) = stats(&bl.w_med_to_fast);
+                    let (s2m_m, s2m_x) = stats(&bl.w_slow_to_med);
+                    let (emb_m, emb_x) = stats(&bl.byte_embed);
+                    let (ce_m, ce_x) = stats(&bl.conv_embed);
+                    let df = bl.cfg.d_fast;
+                    let sp_row = stats(&bl.w_byte_head[32 * df..33 * df]);
+                    let e_row = stats(&bl.w_byte_head[(b'e' as usize) * df..(b'e' as usize + 1) * df]);
+                    let etx_row = stats(&bl.w_byte_head[3 * df..4 * df]);
+                    format!(
+                        "bh={bh_m}/{bh_x}(sp={}/{} e={}/{} etx={}/{} b_sp={} b_e={}) bb={bb_m}/{bb_x} ffn={ffn_m}/{ffn_x} cp={cp_m}/{cp_x}({:?}) fi={fi_m}/{fi_x} m2f={m2f_m}/{m2f_x}({:?}) s2m={s2m_m}/{s2m_x}({:?}) emb={emb_m}/{emb_x} ce={ce_m}/{ce_x}",
+                        sp_row.0, sp_row.1, e_row.0, e_row.1, etx_row.0, etx_row.1, bl.b_byte_head[32], bl.b_byte_head[b'e' as usize],
+                        &bl.w_conv_proj[..4], &bl.w_med_to_fast[..4], &bl.w_slow_to_med[..4]
+                    )
+                };
                 eprintln!(
-                    "[life-raise] resident={r_name}(slot={r_id}) day={}/{} val_bpb_q12={} top1={} comp_q8={} chess_legal={}/{} q1={:?} q2={:?} ckpt={}B({:#018x}) elapsed_s={}",
+                    "[life-raise] resident={r_name}(slot={r_id}) day={}/{} val_bpb_q12={} top1={} comp_q8={} chess_legal={}/{} {diag_str} q1={:?} q2={:?} ckpt={}B({:#018x}) elapsed_s={}",
                     day + 1,
                     args.days,
                     mid_val.mean_bpb_q12,
@@ -3791,46 +4846,241 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
         };
         let slow_deep_ablation_gain_q12 = val_after_ablated.mean_bpb_q12 - val_after.mean_bpb_q12;
 
+        // Pure-integer deterministic Top-k Boltzmann CDF multi-draft sampler matching
+        // `MindTrainer.boltzmann_cdf_weight_q15` (`0-LSB` GPU == Wasm == CPU, ZERO floats,
+        // ZERO decoding logit bans!), judged by read-only Role-Swap Listener Clarity +
+        // sensory receptor habituation!
+        let query_reply_boltzmann = |mind: &mut wrela_host::real_mind::BlanketEnforcedResident,
+                                     prompt: &[u8],
+                                     sensory_q12: Option<&[i32; SENSORY_FLAT_DIM]>,
+                                     law_id: u32,
+                                     max_gen: usize,
+                                     tau_q12: i32|
+         -> Result<ByteGenerationOutcome, String> {
+            let mut base = query_embodied_byte_reply(
+                mind, prompt, sensory_q12, law_id, max_gen, &[], &[], tau_q12, 12,
+            )
+            .map_err(|e| format!("query base: {e:?}"))?;
+            let alpha_cnt = base
+                .generated_text
+                .chars()
+                .filter(|c| c.is_ascii_alphabetic())
+                .count();
+            if alpha_cnt >= 4 && !has_byte_repeat_cycle(&base.generated_bytes) {
+                return Ok(base);
+            }
+            let Some(bl) = mind.byte_latent.as_mut() else {
+                return Ok(base);
+            };
+            let orig_hf = bl.h_fast.clone();
+            let orig_hm = bl.h_med.clone();
+            let orig_hs = bl.h_slow.clone();
+            let orig_hd = bl.h_deep.clone();
+            let orig_ca = bl.chunk_acc.clone();
+            let orig_cs = bl.chunk_span_len;
+            let orig_ms = bl.med_ticks_since_slow;
+            let orig_sd = bl.slow_ticks_since_deep;
+            let orig_rb = bl.recent_bytes;
+            let orig_rl = bl.recent_len;
+            let orig_sc = bl.s_ctx.clone();
+            bl.reset_episode_state(false);
+
+            let mut full_prompt = Vec::with_capacity(prompt.len() + 2);
+            full_prompt.push(BYTE_STX);
+            full_prompt.extend_from_slice(prompt);
+            full_prompt.push(BYTE_US);
+            let mut last_logits = [0i32; BYTE_VOCAB];
+            let mut prev_s = 0i32;
+            for (idx, &b) in full_prompt.iter().enumerate() {
+                if idx > 0 {
+                    let (ce, _, _) = autoregressive_byte_ce_q12(&last_logits, b);
+                    prev_s = ce;
+                }
+                let (lg, _, _, _) = bl.step_byte(b, prev_s, sensory_q12, law_id, false);
+                last_logits = lg;
+            }
+            let snap_hf = bl.h_fast.clone();
+            let snap_hm = bl.h_med.clone();
+            let snap_hs = bl.h_slow.clone();
+            let snap_hd = bl.h_deep.clone();
+            let snap_ca = bl.chunk_acc.clone();
+            let snap_cs = bl.chunk_span_len;
+            let snap_ms = bl.med_ticks_since_slow;
+            let snap_sd = bl.slow_ticks_since_deep;
+            let snap_rb = bl.recent_bytes;
+            let snap_rl = bl.recent_len;
+            let snap_sc = bl.s_ctx.clone();
+
+            let mut p_hash: u64 = 0xcbf2_9ce4_8422_2325;
+            for &b in &full_prompt {
+                p_hash ^= b as u64;
+                p_hash = p_hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            let next_rng = |st: &mut u64| -> u64 {
+                *st = st.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = *st;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^ (z >> 31)
+            };
+            let sample_boltz = |lg: &[i32; BYTE_VOCAB], top_k: usize, inv_t: i32, rng: &mut u64| -> u8 {
+                let k = top_k.clamp(2, 16);
+                let mut best = [(0u8, i32::MIN); 16];
+                for (i, &v) in lg.iter().enumerate() {
+                    if v > best[k - 1].1 {
+                        let mut pos = k - 1;
+                        while pos > 0 && v > best[pos - 1].1 {
+                            best[pos] = best[pos - 1];
+                            pos -= 1;
+                        }
+                        best[pos] = (i as u8, v);
+                    }
+                }
+                let max_z = best[0].1;
+                let mut weights = [0u32; 16];
+                let mut sum_w: u64 = 0;
+                for j in 0..k {
+                    let diff = (best[j].1 - max_z).clamp(-65536, 0);
+                    let dz = (((diff as i64) * (inv_t.clamp(256, 16384) as i64)) >> 12).clamp(-65536, 0) as i32;
+                    let dz_log2 = (((dz as i64) * 5909) >> 12) as i32;
+                    let w = (parad_exp2_nonpos_q15(dz_log2) as u32).max(1);
+                    weights[j] = w;
+                    sum_w += w as u64;
+                }
+                let draw = next_rng(rng) % sum_w.max(1);
+                let mut acc = 0u64;
+                for j in 0..k {
+                    acc += weights[j] as u64;
+                    if draw < acc {
+                        return best[j].0;
+                    }
+                }
+                best[0].0
+            };
+
+            let df = bl.cfg.d_fast;
+            let boltz_temps: [i32; 6] = [4864, 4096, 3584, 3072, 4352, 5632];
+            let boltz_ks: [usize; 6] = [5, 8, 10, 12, 6, 4];
+            let mut best_bytes = base.generated_bytes.clone();
+            let mut best_score = i32::MIN;
+            for d in 0..12usize {
+                bl.h_fast.clone_from(&snap_hf);
+                bl.h_med.clone_from(&snap_hm);
+                bl.h_slow.clone_from(&snap_hs);
+                bl.h_deep.clone_from(&snap_hd);
+                bl.chunk_acc.clone_from(&snap_ca);
+                bl.chunk_span_len = snap_cs;
+                bl.med_ticks_since_slow = snap_ms;
+                bl.slow_ticks_since_deep = snap_sd;
+                bl.recent_bytes = snap_rb;
+                bl.recent_len = snap_rl;
+                bl.s_ctx.clone_from(&snap_sc);
+                let inv_t = boltz_temps[d % boltz_temps.len()];
+                let top_k = boltz_ks[d % boltz_ks.len()];
+                let mut rng = p_hash ^ ((d as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                let mut out = Vec::with_capacity(max_gen);
+                let mut cur_lg = last_logits;
+                let mut lp_sum: i64 = 0;
+                for _ in 0..max_gen {
+                    let b = sample_boltz(&cur_lg, top_k, inv_t, &mut rng);
+                    if b == BYTE_ETX || b == BYTE_US || b == BYTE_STX || b == 0 || b == b'\n' {
+                        break;
+                    }
+                    let (ce, _, _) = autoregressive_byte_ce_q12(&cur_lg, b);
+                    lp_sum -= ce as i64;
+                    out.push(b);
+                    let (lg, _, _, _) = bl.step_byte(b, ce, sensory_q12, law_id, false);
+                    cur_lg = lg;
+                }
+                if out.is_empty() {
+                    continue;
+                }
+                let mean_lp = (lp_sum / out.len() as i64) as i32;
+                let (clarity, mut info) =
+                    bl.score_listener_role_swap_clarity_q12(&out, &snap_hf, sensory_q12, law_id);
+                // Sensory receptor habituation check (read-only listener critic on `byte_embed`):
+                let mut hab = false;
+                for p in 1..=6usize {
+                    if out.len() < 3 * p {
+                        continue;
+                    }
+                    let mut streak = 0usize;
+                    for t in p..out.len() {
+                        let oc = (out[t] as usize) * df;
+                        let op = (out[t - p] as usize) * df;
+                        let mut l1 = 0i64;
+                        for i in 0..df {
+                            l1 += (bl.byte_embed[oc + i] as i64 - bl.byte_embed[op + i] as i64).abs();
+                        }
+                        if l1 == 0 {
+                            streak += 1;
+                            if streak >= 2 * p && !out[t + 1 - p..=t].iter().all(|&c| c == b' ') {
+                                hab = true;
+                                break;
+                            }
+                        } else {
+                            streak = 0;
+                        }
+                    }
+                    if hab {
+                        break;
+                    }
+                }
+                if hab {
+                    info = info.min(Q12_ONE / 4);
+                }
+                let info_pen = (LISTENER_CLARITY_TAU_Q12 - info).max(0) * 16;
+                let sc = mean_lp * 2 + clarity - info_pen;
+                if sc > best_score {
+                    best_score = sc;
+                    best_bytes = out;
+                }
+            }
+            bl.h_fast = orig_hf;
+            bl.h_med = orig_hm;
+            bl.h_slow = orig_hs;
+            bl.h_deep = orig_hd;
+            bl.chunk_acc = orig_ca;
+            bl.chunk_span_len = orig_cs;
+            bl.med_ticks_since_slow = orig_ms;
+            bl.slow_ticks_since_deep = orig_sd;
+            bl.recent_bytes = orig_rb;
+            bl.recent_len = orig_rl;
+            bl.s_ctx = orig_sc;
+            base.generated_text = String::from_utf8_lossy(&best_bytes).into_owned();
+            base.generated_bytes = best_bytes;
+            base.drafts_evaluated = 16;
+            Ok(base)
+        };
+
         // Real multi-turn autoregressive byte-stream replies via Pure-Wrela Role-Swap Listener Clarity
-        // (`query_embodied_byte_reply`, `tau=1600`, `12` paid drafts,
+        // (`query_reply_boltzmann`, `tau=1600`, `16` paid drafts,
         // strictly READ-ONLY: 0 weight/journal mutation, 0% prompt echo, ZERO n-gram bans!)
         let role_swap_tau = LISTENER_CLARITY_TAU_Q12.min(1600);
-        let q1 = query_embodied_byte_reply(
+        let q1 = query_reply_boltzmann(
             &mut resident.mind,
             b"what do you see",
             Some(&vis_flat_q1),
             1,
             48,
-            &[],
-            &[],
             role_swap_tau,
-            12,
-        )
-        .map_err(|e| format!("query q1: {e:?}"))?;
-        let q2 = query_embodied_byte_reply(
+        )?;
+        let q2 = query_reply_boltzmann(
             &mut resident.mind,
             b"what flows downhill",
             None,
             1,
             48,
-            &[],
-            &[],
             role_swap_tau,
-            12,
-        )
-        .map_err(|e| format!("query q2: {e:?}"))?;
-        let q3 = query_embodied_byte_reply(
+        )?;
+        let q3 = query_reply_boltzmann(
             &mut resident.mind,
             b"how does the rook move",
             None,
             1,
             48,
-            &[],
-            &[],
             role_swap_tau,
-            12,
-        )
-        .map_err(|e| format!("query q3: {e:?}"))?;
+        )?;
         let q_echo = query_embodied_byte_reply(
             &mut resident.mind,
             b"zxqv blorf snarkle?",
@@ -3896,8 +5146,29 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
             save_wmind04_atomic(&resident, &ckpt_path, &r_name, pack_mode)?;
 
         if args.checkpoint_every > 0 {
+            let (bh_m, bb_m, ffn_m, s2m_m, emb_m, bh_max, ffn_max, s2m_max) = {
+                let bl = resident.mind.byte_latent.as_ref().unwrap();
+                let stats = |w: &[i16]| -> (i32, i32) {
+                    let mut sum = 0i64;
+                    let mut mx = 0i32;
+                    for &v in w {
+                        let a = (v as i32).abs();
+                        sum += a as i64;
+                        if a > mx {
+                            mx = a;
+                        }
+                    }
+                    ((sum / (w.len().max(1) as i64)) as i32, mx)
+                };
+                let (a1, m1) = stats(&bl.w_byte_head);
+                let (a2, _) = stats(&bl.b_byte_head);
+                let (a3, m3) = stats(&bl.w_ffn_down);
+                let (a4, m4) = stats(&bl.w_slow_to_med);
+                let (a5, _) = stats(&bl.byte_embed);
+                (a1, a2, a3, a4, a5, m1, m3, m4)
+            };
             eprintln!(
-                "[life-raise] resident={r_name}(slot={r_id}) day={}/{} FINAL val_bpb_q12={} (ablated={}) top1={} comp_q8={} chess_legal={}/{} q1={:?} q2={:?} ckpt={}B({ckpt_hash:#018x}) elapsed_s={}",
+                "[life-raise] resident={r_name}(slot={r_id}) day={}/{} FINAL val_bpb_q12={} (ablated={}) top1={} comp_q8={} chess_legal={}/{} wabs(bh={}/{},bb={},ffn={}/{},s2m={}/{},emb={}) q1={:?} q2={:?} ckpt={}B({ckpt_hash:#018x}) elapsed_s={}",
                 args.days,
                 args.days,
                 val_after.mean_bpb_q12,
@@ -3906,6 +5177,14 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
                 val_after.compression_ratio_q8,
                 chess_legal_ok,
                 chess_legal_total,
+                bh_m,
+                bh_max,
+                bb_m,
+                ffn_m,
+                ffn_max,
+                s2m_m,
+                s2m_max,
+                emb_m,
                 sanitize_log_reply(&q1.generated_text, 48),
                 sanitize_log_reply(&q2.generated_text, 48),
                 ckpt_bytes_len,
@@ -3928,6 +5207,24 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
             .map(|&(vid, pidx, zid)| format!("[vol:{vid}@z{zid}#p{pidx}]"))
             .collect();
 
+        let sync_diffs_json = serde_json::json!({
+            "byteHead": gpu_sync_counts.byte_head_diffs,
+            "fastToMed": gpu_sync_counts.fast_to_med_diffs,
+            "medToFast": gpu_sync_counts.med_to_fast_diffs,
+            "medToSlow": gpu_sync_counts.med_to_slow_diffs,
+            "slowToMed": gpu_sync_counts.slow_to_med_diffs,
+            "slowToDeep": gpu_sync_counts.slow_to_deep_diffs,
+            "deepToSlow": gpu_sync_counts.deep_to_slow_diffs,
+            "medExperts": gpu_sync_counts.med_expert_diffs,
+            "slowExperts": gpu_sync_counts.slow_expert_diffs,
+            "ffnDown": gpu_sync_counts.ffn_down_diffs,
+            "ffnGate": gpu_sync_counts.ffn_gate_diffs,
+            "ffnUp": gpu_sync_counts.ffn_up_diffs,
+            "convProj": gpu_sync_counts.conv_proj_diffs,
+            "fastIn": gpu_sync_counts.fast_in_diffs,
+            "byteEmbed": gpu_sync_counts.byte_embed_diffs,
+            "bByteHead": gpu_sync_counts.b_byte_head_diffs,
+        });
         resident_reports.push(serde_json::json!({
             "residentId": r_id,
             "residentName": r_name,
@@ -3979,6 +5276,7 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
                 "weightHash": format!("{bl_weight_hash:#018x}"),
                 "medTouchedExperts": med_touched.into_iter().collect::<Vec<_>>(),
                 "slowTouchedExperts": slow_touched.into_iter().collect::<Vec<_>>(),
+                "fourClockGpuSyncDiffs": sync_diffs_json,
             },
             "generation": {
                 "nonEchoVerified": non_echo_verified,

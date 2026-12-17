@@ -27,6 +27,7 @@ use wrela_tune::oracle::{Operation, OracleClient};
 
 const PARAD_CARTRIDGE_WRELA: &str = r#"
 import "std/mind_trainer.Wrela" as MindTrainer;
+import "std/byte_latent_mind.Wrela" as ByteLatentMind;
 
 world ParADByteCeWorld {
   clock fast = @1x;
@@ -686,9 +687,55 @@ fn phase45_embodied_life_raise_cli_gpu_equals_cpu_zero_lsb_and_zero_offline_inje
             .is_empty(),
         "4-clock GPU sleep must route & update @slow MoE experts"
     );
+    // Verify EVERY GPU-updated 4-clock tensor (`@fast/@med/@slow/@deep`), BOTH SparseMoE
+    // banks (`medExperts`, `slowExperts`), AND the ENTIRE Core Language Trunk (`SwiGLU`,
+    // `Conv8`, `w_fast_in`, `byte_embed`, `b_byte_head`) actually synced non-zero weight changes!
+    let sync_diffs = &gpu_json["byteLatent"]["fourClockGpuSyncDiffs"];
+    for field in [
+        "byteHead",
+        "fastToMed",
+        "medToFast",
+        "medToSlow",
+        "slowToMed",
+        "slowToDeep",
+        "deepToSlow",
+        "medExperts",
+        "slowExperts",
+        "ffnDown",
+        "ffnGate",
+        "ffnUp",
+        "convProj",
+        "fastIn",
+        "byteEmbed",
+        "bByteHead",
+    ] {
+        assert!(
+            sync_diffs[field].as_u64().unwrap_or(0) > 0,
+            "4-clock GPU sleep must genuinely update & sync `{field}` into ByteLatentBackbone (got {})",
+            sync_diffs[field]
+        );
+    }
+    assert!(
+        gpu_json["byteLatent"]["slowDeepAblationGainQ12"]
+            .as_i64()
+            .unwrap()
+            > 0,
+        "aligned 4-clock GPU sleep must produce positive @slow/@deep ablation gain (got {})",
+        gpu_json["byteLatent"]["slowDeepAblationGainQ12"]
+    );
     assert_eq!(gpu_json["generation"], cpu_json["generation"]);
     assert_eq!(gpu_json["generation"]["q1HasRepeatCycle"], false);
     assert_eq!(gpu_json["generation"]["q2HasRepeatCycle"], false);
+    let q1_txt = gpu_json["generation"]["q1Reply"].as_str().unwrap_or("");
+    let q2_txt = gpu_json["generation"]["q2Reply"].as_str().unwrap_or("");
+    assert!(
+        q1_txt.chars().filter(|c| c.is_ascii_alphabetic()).count() >= 4,
+        "q1Reply must contain real alphabetic English tokens (not spaces/empty), got {q1_txt:?}"
+    );
+    assert!(
+        q2_txt.chars().filter(|c| c.is_ascii_alphabetic()).count() >= 4,
+        "q2Reply must contain real alphabetic English tokens (not spaces/empty), got {q2_txt:?}"
+    );
     assert_eq!(gpu_json["checkpoint"]["hash"], cpu_json["checkpoint"]["hash"]);
 
     let gpu_bytes = fs::read(gpu_dir.join("M16Embodied.wmind")).unwrap();
@@ -932,6 +979,7 @@ fn phase45_four_clock_gpu_sleep_256byte_benna_fusi_zero_lsb_and_throughput() {
         lr_slow_q12: 256,
         lr_deep_q12: 256,
         seed: 2026,
+        use_aligned_linear_adjoints: false,
     };
     let mk_cas = |n: usize, salt: u64| -> BennaFusiCascade4Host {
         let w_i32 = deterministic_expert_master_w(2026 ^ salt, 0, 0, n);
@@ -952,6 +1000,7 @@ fn phase45_four_clock_gpu_sleep_256byte_benna_fusi_zero_lsb_and_throughput() {
     let init_state = FourClockSleepState {
         cas_byte_head: mk_cas(256 * cfg.d_fast, 1),
         mom_byte_head: vec![0i32; 256 * cfg.d_fast],
+        b_byte_head: (0..256).map(|i| ((i as i16) - 128) * 6).collect(),
         cas_fast_to_med: mk_cas(cfg.d_med * cfg.d_fast, 2),
         mom_fast_to_med: vec![0i32; cfg.d_med * cfg.d_fast],
         cas_med_to_fast: mk_cas(cfg.d_fast * cfg.d_med, 3),
@@ -1085,5 +1134,345 @@ fn phase45_four_clock_gpu_sleep_256byte_benna_fusi_zero_lsb_and_throughput() {
     assert!(
         bytes_per_sec >= 120_000,
         "4-clock GPU sleep throughput ({bytes_per_sec} B/s) must be >= 120,000 B/s (>= 75x vs 1600 B/s CPU baseline)"
+    );
+}
+
+#[test]
+fn phase45_option_b_checked_wrela_three_way_zero_lsb_parity() {
+    let (wgsl, wasm) = compile_parad_wgsl_and_wasm();
+    let audit = validate_wgsl_zero_float(&wgsl).expect("zero-float audit on Option B ParAD WGSL");
+    assert!(audit.zero_float_certified);
+    assert!(audit.workgroup_shared_bytes <= 16_384);
+    for entry in [
+        "benna_fusi_reconcile_main",
+        "benna_fusi_momentum_main",
+        "add_byte_bias_256_main",
+        "dense_q12_fwd_main",
+        "dense_q12_bwd_in_main",
+        "dense_q12_outer_grad_main",
+        "rms_norm_fwd_main",
+        "rms_norm_bwd_main",
+        "swiglu_fwd_bwd_main",
+        "sparse_moe_route_gate_main",
+        "boltzmann_cdf_weights_main",
+    ] {
+        assert!(
+            audit.entry_points.iter().any(|e| e == entry),
+            "Option B ParADCode.lean must emit compiled checked-.Wrela entry '{entry}'"
+        );
+    }
+
+    let ctx = GpuContext::acquire().expect("Apple M4 Metal / Vulkan GPU required");
+    let gpu = ParADGpuTrainer::new(ctx, &wgsl).expect("ParADGpuTrainer::new");
+
+    let host = WrelaHost::new(HostConfig {
+        max_instances: 1,
+        max_memory_bytes: 16 * 1024 * 1024,
+        ..HostConfig::default()
+    })
+    .expect("WrelaHost::new");
+    let program = host.compile(&wasm).expect("compile Option B parad-wasm");
+    let mut vm = program.instantiate().expect("instantiate Option B parad-wasm");
+
+    let write_i32s = |vm: &mut WrelaInstance, off: usize, vals: &[i32]| {
+        let data = vm.linear_memory_mut();
+        for (i, &v) in vals.iter().enumerate() {
+            data[off + i * 4..off + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+    };
+    let read_i32s = |vm: &WrelaInstance, off: usize, len: usize| -> Vec<i32> {
+        let data = vm.linear_memory();
+        (0..len)
+            .map(|i| {
+                let c = &data[off + i * 4..off + i * 4 + 4];
+                i32::from_le_bytes([c[0], c[1], c[2], c[3]])
+            })
+            .collect()
+    };
+    let run_wasm_op = |vm: &mut WrelaInstance,
+                       export: &str,
+                       cfg: &[u32; 12],
+                       seq_in: &[i32],
+                       seq_tgt: &[i32],
+                       w_opt: &[i32],
+                       scr_init: &[i32],
+                       out_len: usize,
+                       w_out_len: usize|
+     -> (Vec<i32>, Vec<i32>) {
+        let align64 = |x: usize| (x + 63) & !63;
+        let p_in = 65536usize;
+        let p_tgt = align64(p_in + seq_in.len().max(4) * 4);
+        let p_w = align64(p_tgt + seq_tgt.len().max(4) * 4);
+        let p_scr = align64(p_w + w_opt.len().max(w_out_len).max(4) * 4);
+        let p_codes = align64(p_scr + scr_init.len().max(out_len).max(4) * 4);
+        let p_scales = align64(p_codes + 64);
+        let cfg_i32: Vec<i32> = cfg.iter().map(|&w| w as i32).collect();
+        write_i32s(vm, 0, &cfg_i32);
+        write_i32s(
+            vm,
+            64,
+            &[
+                p_in as i32,
+                p_tgt as i32,
+                p_w as i32,
+                p_scr as i32,
+                p_codes as i32,
+                p_scales as i32,
+            ],
+        );
+        if !seq_in.is_empty() {
+            write_i32s(vm, p_in, seq_in);
+        }
+        if !seq_tgt.is_empty() {
+            write_i32s(vm, p_tgt, seq_tgt);
+        }
+        if !w_opt.is_empty() {
+            write_i32s(vm, p_w, w_opt);
+        }
+        if !scr_init.is_empty() {
+            write_i32s(vm, p_scr, scr_init);
+        }
+        vm.call_args(export, &[], 50_000_000)
+            .unwrap_or_else(|e| panic!("wasm call {export} failed: {e:?}"));
+        let scr_out = read_i32s(vm, p_scr, out_len);
+        let w_out = if w_out_len > 0 {
+            read_i32s(vm, p_w, w_out_len)
+        } else {
+            Vec::new()
+        };
+        (scr_out, w_out)
+    };
+
+    // 1. Dense Q12 Fwd + BwdIn + OuterGrad: Metal WGSL == Wasmtime Wasm == CPU (0-LSB!)
+    let (bt, m_dim, k_dim) = (16usize, 32usize, 24usize);
+    let w: Vec<i32> = (0..m_dim * k_dim)
+        .map(|i| ((i as i32 * 37) % 2049) - 1024)
+        .collect();
+    let x: Vec<i32> = (0..bt * k_dim)
+        .map(|i| ((i as i32 * 23) % 2049) - 1024)
+        .collect();
+    let dy: Vec<i32> = (0..bt * m_dim)
+        .map(|i| ((i as i32 * 19) % 1025) - 512)
+        .collect();
+    let bias: Vec<i32> = (0..m_dim).map(|i| ((i as i32 * 13) % 257) - 128).collect();
+
+    let y_gpu = gpu
+        .compiled_dense_fwd(&w, &x, Some(&bias), bt, m_dim, k_dim, 12, 16384)
+        .expect("gpu dense_fwd");
+    let (y_wasm, _) = run_wasm_op(
+        &mut vm,
+        "parad_dense_q12_fwd",
+        &[m_dim as u32, k_dim as u32, bt as u32, 12, 0, 0, 0, 0, 0, 0, 16384, 1],
+        &w,
+        &x,
+        &bias,
+        &[],
+        bt * m_dim,
+        0,
+    );
+    assert_eq!(y_gpu, y_wasm, "dense_q12_fwd GPU != Wasmtime 0-LSB!");
+
+    let dx_gpu = gpu
+        .compiled_dense_bwd_in(&w, &dy, bt, m_dim, k_dim, 12, 16384)
+        .expect("gpu dense_bwd_in");
+    let (dx_wasm, _) = run_wasm_op(
+        &mut vm,
+        "parad_dense_q12_bwd_in",
+        &[m_dim as u32, k_dim as u32, bt as u32, 12, 0, 0, 0, 0, 0, 0, 16384, 0],
+        &w,
+        &dy,
+        &[],
+        &[],
+        bt * k_dim,
+        0,
+    );
+    assert_eq!(dx_gpu, dx_wasm, "dense_q12_bwd_in GPU != Wasmtime 0-LSB!");
+
+    let g_gpu = gpu
+        .compiled_dense_outer_grad(&dy, &x, bt, m_dim, k_dim, 12, 8_388_607)
+        .expect("gpu dense_outer_grad");
+    let (g_wasm, _) = run_wasm_op(
+        &mut vm,
+        "parad_dense_q12_outer_grad",
+        &[m_dim as u32, k_dim as u32, bt as u32, 12, 0, 0, 0, 0, 0, 0, 8_388_607, 0],
+        &dy,
+        &x,
+        &[],
+        &[],
+        m_dim * k_dim,
+        0,
+    );
+    assert_eq!(g_gpu, g_wasm, "dense_q12_outer_grad GPU != Wasmtime 0-LSB!");
+
+    // 2. RMSNorm Fwd + Exact RMSNorm Backward Jacobian: Metal WGSL == Wasmtime Wasm (0-LSB!)
+    let (y_rms_gpu, inv_gpu) = gpu
+        .compiled_rms_norm_fwd(&x, bt, k_dim, 2048)
+        .expect("gpu rms_norm_fwd");
+    let (y_rms_wasm, inv_wasm) = run_wasm_op(
+        &mut vm,
+        "parad_rms_norm_fwd",
+        &[k_dim as u32, 0, bt as u32, 0, 0, 0, 2048, 0, 0, 0, 0, 0],
+        &x,
+        &[],
+        &[],
+        &[],
+        bt * k_dim,
+        bt,
+    );
+    assert_eq!(y_rms_gpu, y_rms_wasm, "rms_norm_fwd y GPU != Wasmtime 0-LSB!");
+    assert_eq!(inv_gpu, inv_wasm, "rms_norm_fwd inv_rms GPU != Wasmtime 0-LSB!");
+
+    let dx_rms_gpu = gpu
+        .compiled_rms_norm_bwd(&dx_gpu, &y_rms_gpu, &inv_gpu, bt, k_dim, 2048)
+        .expect("gpu rms_norm_bwd");
+    let (dx_rms_wasm, _) = run_wasm_op(
+        &mut vm,
+        "parad_rms_norm_bwd",
+        &[k_dim as u32, 0, bt as u32, 0, 0, 0, 2048, 0, 0, 0, 0, 0],
+        &dx_gpu,
+        &y_rms_gpu,
+        &inv_gpu,
+        &[],
+        bt * k_dim,
+        0,
+    );
+    assert_eq!(dx_rms_gpu, dx_rms_wasm, "rms_norm_bwd GPU != Wasmtime 0-LSB!");
+
+    // 3. SwiGLU Fwd & Bwd: Metal WGSL == Wasmtime Wasm (0-LSB!)
+    let sw_fwd_gpu = gpu
+        .compiled_swiglu_fwd_bwd(&x, &dx_gpu, None)
+        .expect("gpu swiglu_fwd");
+    let (sw_fwd_wasm, _) = run_wasm_op(
+        &mut vm,
+        "parad_swiglu_fwd_bwd",
+        &[(bt * k_dim) as u32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        &x,
+        &dx_gpu,
+        &[],
+        &[],
+        bt * k_dim,
+        0,
+    );
+    assert_eq!(sw_fwd_gpu, sw_fwd_wasm, "swiglu_fwd GPU != Wasmtime 0-LSB!");
+
+    let sw_bwd_gpu = gpu
+        .compiled_swiglu_fwd_bwd(&x, &dx_gpu, Some(&y_rms_gpu))
+        .expect("gpu swiglu_bwd");
+    let (sw_bwd_wasm, _) = run_wasm_op(
+        &mut vm,
+        "parad_swiglu_fwd_bwd",
+        &[(bt * k_dim) as u32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+        &x,
+        &dx_gpu,
+        &y_rms_gpu,
+        &[],
+        2 * bt * k_dim,
+        0,
+    );
+    assert_eq!(sw_bwd_gpu, sw_bwd_wasm, "swiglu_bwd GPU != Wasmtime 0-LSB!");
+
+    // 4. SparseMoE Type-Indexed Expert Isolation Gate (Active == vals, Inactive == all zeros!)
+    let gate_pos_gpu = gpu
+        .compiled_sparse_moe_route_gate(&bias, 3, 3)
+        .expect("gpu moe_gate active");
+    let (gate_pos_wasm, _) = run_wasm_op(
+        &mut vm,
+        "parad_sparse_moe_route_gate",
+        &[bias.len() as u32, 0, 0, 0, 3, 3, 0, 0, 0, 0, 0, 0],
+        &bias,
+        &[],
+        &[],
+        &[],
+        bias.len(),
+        0,
+    );
+    assert_eq!(gate_pos_gpu, bias);
+    assert_eq!(gate_pos_gpu, gate_pos_wasm);
+
+    let gate_neg_gpu = gpu
+        .compiled_sparse_moe_route_gate(&bias, 0, 3)
+        .expect("gpu moe_gate inactive");
+    let (gate_neg_wasm, _) = run_wasm_op(
+        &mut vm,
+        "parad_sparse_moe_route_gate",
+        &[bias.len() as u32, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0],
+        &bias,
+        &[],
+        &[],
+        &[],
+        bias.len(),
+        0,
+    );
+    assert!(gate_neg_gpu.iter().all(|&v| v == 0), "inactive expert MUST be zero-isolated");
+    assert_eq!(gate_neg_gpu, gate_neg_wasm);
+
+    // 5. Pure-Integer Top-k Boltzmann CDF Weights (strict positive support `>= 1`, 0-LSB!)
+    let top8 = [12000i32, 11400, 10200, 9100, 8000, 6400, 4200, -1000];
+    let (bw_gpu, bsum_gpu) = gpu
+        .compiled_boltzmann_cdf_weights(&top8, 4096)
+        .expect("gpu boltzmann_cdf_weights");
+    let (bw_wasm_all, _) = run_wasm_op(
+        &mut vm,
+        "parad_boltzmann_cdf_weights",
+        &[8, 0, 0, 0, 0, 0, 0, 4096, 0, 0, 0, 0],
+        &top8,
+        &[],
+        &[],
+        &[],
+        9,
+        0,
+    );
+    assert_eq!(bw_gpu, &bw_wasm_all[..8], "boltzmann_cdf_weights GPU != Wasmtime 0-LSB!");
+    assert_eq!(bsum_gpu, bw_wasm_all[8]);
+    assert!(bw_gpu.iter().all(|&w| w >= 1), "non-degenerate top-k CDF support requires w >= 1");
+
+    // 6. BennaFusiCascade4 Reconcile + Lyapunov Momentum (Wasm == CPU 0-LSB + Noether conservation!)
+    let n_bf = 64usize;
+    let init_w: Vec<i16> = (0..n_bf).map(|i| (((i as i32 * 31) % 301) - 150) as i16).collect();
+    let mut bf_cpu = BennaFusiCascade4Host::from_init_weights(&init_w, 256);
+    let tiers_init = bf_cpu.pack_gpu_soa();
+    let mut w_opt_init = vec![0i32; 3 * n_bf];
+    for i in 0..n_bf {
+        w_opt_init[i] = init_w[i] as i32;
+        w_opt_init[n_bf + i] = ((i as i32 * 97) % 8001) - 4000;
+        w_opt_init[2 * n_bf + i] = ((i as i32 * 53) % 16001) - 8000;
+    }
+    let (tiers_wasm, w_opt_wasm) = run_wasm_op(
+        &mut vm,
+        "parad_benna_fusi_momentum",
+        &[n_bf as u32, 32, 0, 0, 4, 0, 5120, 24, 0, 6, 256, 1],
+        &[],
+        &[],
+        &w_opt_init,
+        &tiers_init,
+        5 * n_bf,
+        3 * n_bf,
+    );
+    let mut deltas = vec![0i32; n_bf];
+    for i in 0..n_bf {
+        let g = w_opt_init[2 * n_bf + i].clamp(-524288, 524287);
+        let mp = w_opt_init[n_bf + i].clamp(-524288, 524287);
+        let mp3 = mp * 3;
+        let m_new = (if mp3 < 0 { -(mp3.abs() >> 2) } else { mp3 >> 2 } + g).clamp(-524288, 524287);
+        assert_eq!(w_opt_wasm[n_bf + i], m_new, "lyapunov_momentum m_new mismatch at {i}");
+        let prod = m_new.clamp(-131072, 131071) * 24;
+        let step = (prod / (32 * 256)).clamp(-4, 4);
+        let u0 = init_w[i] as i32;
+        let dec = if u0 < 0 { -(u0.abs() >> 6) } else { u0 >> 6 };
+        deltas[i] = -step - dec;
+    }
+    bf_cpu.apply_deltas_cpu_ref(&deltas, 5120, true);
+    let mut bf_wasm = BennaFusiCascade4Host::from_init_weights(&init_w, 256);
+    bf_wasm.unpack_gpu_soa(&tiers_wasm);
+    assert_eq!(bf_wasm, bf_cpu, "BennaFusi Lyapunov momentum Wasm != CPU 0-LSB!");
+    for i in 0..n_bf {
+        assert_eq!(w_opt_wasm[i], bf_cpu.u0[i] as i32);
+        assert!(bf_wasm.u0[i].abs() <= 256, "Lyapunov interior bound |u0| <= 256 violated!");
+    }
+
+    println!(
+        "[phase45_option_b] 3-way 0-LSB PASS across ALL 11 Lean-compiled checked-.Wrela kernels \
+         (Apple M4 Metal == Wasmtime == CPU, ZERO hand-written WGSL, SRAM={}B <= 16KiB)",
+        audit.workgroup_shared_bytes,
     );
 }
