@@ -1,0 +1,22 @@
+# Northlight visitor speech transport v1
+
+This is an executable development path, not a language-learning or embodied intelligence result. It connects the dialogue HTTP service to the checked Northlight acoustic cartridge in both directions. The separate film preview does not yet share this session.
+
+## Wire contract
+
+- The visitor sends text to `POST /api/talk` from their current server-side position. v1 accepts at most 128 UTF-8 bytes; text is trimmed. A leading `?` bypasses learning journals, not the simulation. It still advances world ticks and pays for delivered or undelivered sound. Override fields for intensity, tokens and pointing are rejected before speech starts.
+- The new four checked input channels are `visitor_speech_v1` and `visitor_speech_{x,y,z}_mm_v1`. Speech words 1–256 encode one byte plus one; 0 is idle; −1 requests a listening frame. Out-of-chart origins cannot emit or decode. The chart covers x = −20…28 m, y = 0…16 m, z = −12…32 m in Northlight coordinates, quantized to decimetres by Wrela.
+- The world must debit 8 mJ to radiate a visitor pulse: 4 mJ to heat and 4 mJ to the acoustic ledger. Position, wall and inverse-square coupling determine each arrival separately. The near-field coupling caps each sampled intensity at the emitted pulse; it does not model multipath, re-radiation, or noise. The decoder compares the received pulse with its 40 µJ threshold. Ordinary stone passes attenuated sound; a visual occlusion is not a soundproof boundary.
+- Each resident's dialogue model and replay journal receive only that resident's `obs_visitor_byte_v1` receipts. Replay contains received bytes, with no copied target reply or salience label. A software-scheduled draft is not speech; the visitor receives only decoded bytes from paid resident actuator pulses.
+- Existing HTTP transcript fields show UTF-8 with replacement for invalid sequences. Token symbols contain exact hex bytes, one pulse per token. `pitch_q8` and `snr_q12` are zero because this route does not measure them. Response energy covers only the explicit resident speech acts, not basal resident costs during the turn. Pointing receipts are unavailable in v1. `/api/chatter` is explicitly visitor-initiated: a resident with lived context may draft an utterance, and a second resident may draft a reply only after its peer sensor decodes the paid speech. An untrained mind or missing context may yield no exchange. The API shows only pulses the visitor also decoded, never a hidden peer transcript or its private draft.
+- The v1 channels and fields change the compiled world layout/ABI hash. Rebuild the world artifact; do not reinterpret old raw state bytes as the new layout. The dialogue service's on-disk checkpoints contain resident `WMIND04` slabs, not this world, and retain their existing format. This change does not add cold restore of the world or persistent speech queues.
+
+## Required controls
+
+`northlight_causal_speech` exercises freshly compiled physical receipts: no pulse without payment; raw zero distinct from no byte; distance attenuation; ordinary versus soundproof stone; same soundproof partition from the opposite side; invalid-chart and stale-receipt rejection; open versus blocked resident-to-visitor egress; and unchanged downstream resident state when only an unavailable byte changes. `live_dialogue_e2e` checks the HTTP path and CPU/GPU agreement when a device is present.
+
+Still open: shared film/session state; pulse travel time; multiple concurrent sources; independent sound/noise validation; unscripted initiative; a checked multi-resident policy selecting and paying for drafts; genuine learned response quality and long-lived archive.
+
+## Development telemetry
+
+Resident state reports actual successful WMIND04 sleep requests, and a sleep report counts distinct journal episodes presented in its completed training batches. The legacy `associations_consolidated` field aliases `trainer_batches_completed`; it does not count learned associations. Unmeasured quantities such as role-swap clarity, compression, learned parameter count, heard vocabulary and prototype clusters are omitted rather than reported as measurements. `byte_params` is model capacity. The standalone ByteLatentMindWorld still has separate law and backend tests; its state does not back live resident telemetry. The unauthenticated local development dashboard contains checkpoint digests, paths and journal counts; do not expose it to untrusted clients.

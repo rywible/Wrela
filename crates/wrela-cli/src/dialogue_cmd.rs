@@ -9,7 +9,7 @@
 //! Permanent TCB-Only Rust Lock (`AGENTS.md` Principle 2):
 //! - ZERO `wrela_host::real_mind::*` imports
 //! - ZERO `wrela_host::dialogue_channel::*` imports
-//! - ZERO `wrela_gpu::mind_gpu::*` imports
+//! - Shared compiled WMIND04 dispatcher, with no separate host mind dynamics
 //! - ZERO floating-point arithmetic
 //! - ZERO Rust physics, raycasting, acoustic attenuation, neural forward/backward/update,
 //!   KBank/MCTS, or lexicon simulation — ALL dynamics run strictly inside the compiled
@@ -32,7 +32,7 @@ use wrela_flash::gutenberg_pack::{
 };
 use wrela_flash::{OpfsMemorySlabStore, FLASH_SLAB_MIN_BYTES};
 use wrela_gpu::mind_gpu::{
-    generate_compiled_boltzmann_reply, run_compiled_mup_sleep_step, ParADGpuTrainer,
+    generate_compiled_boltzmann_reply_bytes, run_compiled_mup_sleep_step, ParADGpuTrainer,
     ParADWasmRunner, WrelaComputeBackend, WrelaTrunkMomenta,
 };
 use wrela_gpu::{validate_wgsl_zero_float, GpuContext, WrelaGpuSession};
@@ -104,6 +104,7 @@ pub struct CompiledWrelaCartridge {
     pub wgsl_meta: serde_json::Value,
     pub wgsl_sram_bytes: u32,
     pub init_state: Vec<u8>,
+    pub certified_integer_laws: usize,
 }
 
 impl CompiledWrelaCartridge {
@@ -144,6 +145,17 @@ impl CompiledWrelaCartridge {
                 audit.workgroup_shared_bytes
             ));
         }
+        let law_rep = worker
+            .request(Operation::Inspect, &linked.artifact, "laws")
+            .map_err(|e| format!("inspect laws {}: {e}", path.display()))?;
+        if !law_rep.accepted {
+            return Err(format!("law inspection {} rejected: {}", path.display(), law_rep.metadata));
+        }
+        let certified_integer_laws = law_rep.metadata["laws"].as_array()
+            .ok_or_else(|| format!("missing law receipts for {}", path.display()))?
+            .iter()
+            .filter(|law| law["proved"] == true && law["integerConservation"] == true)
+            .count();
         let init_state = World::load_checked(worker, &linked.artifact)
             .map_err(|e| format!("World::load_checked {}: {e}", path.display()))?
             .state()
@@ -161,6 +173,7 @@ impl CompiledWrelaCartridge {
             wgsl_meta: wgsl_rep.metadata,
             wgsl_sram_bytes: audit.workgroup_shared_bytes,
             init_state,
+            certified_integer_laws,
         })
     }
 
@@ -230,14 +243,12 @@ impl CompiledNorthlightBundle {
     }
 }
 
-/// Pure-I/O TCB session backend driving compiled `NorthlightLiving.Wrela` +
-/// compiled `byte_latent_mind.Wrela` + Lean-compiled `ParAD` `WMIND04` minds
+/// Pure-I/O TCB session backend driving compiled `NorthlightLiving.Wrela` and
+/// Lean-compiled `ParAD` `WMIND04` minds
 /// through generic Wasmtime + generic `wgpu` WGSL.
 pub struct NorthlightWrelaBackend {
     world_vm: WrelaInstance,
     world_gpu: Option<WrelaGpuSession>,
-    mind_vm: WrelaInstance,
-    mind_gpu: Option<WrelaGpuSession>,
     compute_backend: WrelaComputeBackend,
     wmind_residents: Vec<Wmind04Checkpoint>,
     wmind_momenta: Vec<WrelaTrunkMomenta>,
@@ -266,6 +277,19 @@ pub struct NorthlightWrelaBackend {
     recent_exchanges: Vec<ResidentExchangeDto>,
 }
 
+#[derive(Default)]
+struct ResidentSpeechReceipt {
+    visitor_bytes: Vec<u8>,
+    visitor_tokens: Vec<TokenDto>,
+    peer_bytes: Vec<u8>,
+    jointly_heard_bytes: Vec<u8>,
+    peer_distance_mm: i64,
+    peer_wall_permille: u32,
+    peer_energy_uj: u64,
+    cost_mj: u64,
+    rejected: bool,
+}
+
 impl NorthlightWrelaBackend {
     pub fn new(
         bundle: &CompiledNorthlightBundle,
@@ -282,19 +306,17 @@ impl NorthlightWrelaBackend {
         mind_path: Option<&Path>,
     ) -> Result<Self, String> {
         let world_vm = bundle.world.spawn_vm()?;
-        let mind_vm = bundle.mind.spawn_vm()?;
-        let (world_gpu, mind_gpu, compute_backend, gpu_adapter_name) = if use_gpu {
+        let (world_gpu, compute_backend, gpu_adapter_name) = if use_gpu {
             let ctx = GpuContext::acquire().map_err(|e| format!("acquire GPU context: {e}"))?;
             let adapter = ctx.info.name.clone();
             let wg = bundle.world.spawn_gpu(&ctx)?;
-            let mg = bundle.mind.spawn_gpu(&ctx)?;
             let trainer = ParADGpuTrainer::new(ctx, &bundle.parad_wgsl)
                 .map_err(|e| format!("ParADGpuTrainer::new: {e}"))?;
-            (Some(wg), Some(mg), WrelaComputeBackend::Gpu(trainer), Some(adapter))
+            (Some(wg), WrelaComputeBackend::Gpu(trainer), Some(adapter))
         } else {
             let runner = ParADWasmRunner::new(&bundle.parad_wasm)
                 .map_err(|e| format!("ParADWasmRunner::new: {e}"))?;
-            (None, None, WrelaComputeBackend::Wasm(runner), None)
+            (None, WrelaComputeBackend::Wasm(runner), None)
         };
 
         let mut wmind_residents = Vec::with_capacity(3);
@@ -351,8 +373,6 @@ impl NorthlightWrelaBackend {
         let mut me = Self {
             world_vm,
             world_gpu,
-            mind_vm,
-            mind_gpu,
             compute_backend,
             wmind_residents,
             wmind_momenta,
@@ -385,6 +405,13 @@ impl NorthlightWrelaBackend {
         Ok(me)
     }
 
+    /// Opt in to a physically soundproof Alcove. Ordinary stone still
+    /// attenuates rather than mutes speech.
+    pub fn with_soundproof_wall(mut self, soundproof: bool) -> Self {
+        self.soundproof_wall = soundproof;
+        self
+    }
+
     pub fn gpu_adapter_name(&self) -> Option<&str> {
         self.gpu_adapter_name.as_deref()
     }
@@ -395,10 +422,6 @@ impl NorthlightWrelaBackend {
 
     pub fn world_state_hash(&self) -> u64 {
         fnv1a64(self.world_vm.state())
-    }
-
-    pub fn mind_state_hash(&self) -> u64 {
-        fnv1a64(self.mind_vm.state())
     }
 
     fn pack_valley_cfg(&self, extra_flags: i32) -> i32 {
@@ -413,28 +436,64 @@ impl NorthlightWrelaBackend {
         library_cmd: i32,
         extra_cfg: i32,
     ) -> Result<(), String> {
+        self.step_world_with_visitor(agent_cmds, payload, chess_cmd, library_cmd, extra_cfg, 0)
+    }
+
+    fn step_world_with_visitor(
+        &mut self,
+        agent_cmds: [i32; 3],
+        payload: i32,
+        chess_cmd: i32,
+        library_cmd: i32,
+        extra_cfg: i32,
+        speech_word: i32,
+    ) -> Result<(), String> {
+        // Commit one world frame atomically. An enqueue rejection, Wasm trap,
+        // device failure, mismatch or ledger error cannot leave a receipt or
+        // half frame available to the next request.
+        let previous_state = self.world_vm.state().to_vec();
+        let previous_input = self.world_vm.input().to_vec();
+        let previous_output = self.world_vm.output().to_vec();
+        let result = self.try_world_frame(agent_cmds, payload, chess_cmd, library_cmd, extra_cfg, speech_word);
+        if result.is_err() {
+            self.world_vm.state_mut().copy_from_slice(&previous_state);
+            self.world_vm.input_mut().copy_from_slice(&previous_input);
+            self.world_vm.output_mut().copy_from_slice(&previous_output);
+        }
+        result
+    }
+
+    fn try_world_frame(
+        &mut self,
+        agent_cmds: [i32; 3],
+        payload: i32,
+        chess_cmd: i32,
+        library_cmd: i32,
+        extra_cfg: i32,
+        speech_word: i32,
+    ) -> Result<(), String> {
         let cfg = self.pack_valley_cfg(extra_cfg);
-        self.world_vm
-            .push_channel("valley_cfg", &cfg.to_le_bytes())
-            .map_err(|e| format!("push valley_cfg: {e}"))?;
-        self.world_vm
-            .push_channel("agent_cmd0", &agent_cmds[0].to_le_bytes())
-            .map_err(|e| format!("push agent_cmd0: {e}"))?;
-        self.world_vm
-            .push_channel("agent_cmd1", &agent_cmds[1].to_le_bytes())
-            .map_err(|e| format!("push agent_cmd1: {e}"))?;
-        self.world_vm
-            .push_channel("agent_cmd2", &agent_cmds[2].to_le_bytes())
-            .map_err(|e| format!("push agent_cmd2: {e}"))?;
-        self.world_vm
-            .push_channel("shared_payload", &payload.to_le_bytes())
-            .map_err(|e| format!("push shared_payload: {e}"))?;
-        self.world_vm
-            .push_channel("chess_cmd", &chess_cmd.to_le_bytes())
-            .map_err(|e| format!("push chess_cmd: {e}"))?;
-        self.world_vm
-            .push_channel("library_cmd", &library_cmd.to_le_bytes())
-            .map_err(|e| format!("push library_cmd: {e}"))?;
+        let [x, y, z] = self.human_pos_mm;
+        let inputs = [
+            ("valley_cfg", cfg),
+            ("agent_cmd0", agent_cmds[0]),
+            ("agent_cmd1", agent_cmds[1]),
+            ("agent_cmd2", agent_cmds[2]),
+            ("shared_payload", payload),
+            ("chess_cmd", chess_cmd),
+            ("library_cmd", library_cmd),
+            ("visitor_speech_v1", speech_word),
+            ("visitor_speech_x_mm_v1", x),
+            ("visitor_speech_y_mm_v1", y),
+            ("visitor_speech_z_mm_v1", z),
+        ];
+        for (channel, word) in inputs {
+            if !self.world_vm.push_channel(channel, &word.to_le_bytes())
+                .map_err(|err| format!("push {channel}: {err}"))?
+            {
+                return Err(format!("input channel {channel} full"));
+            }
+        }
 
         if let Some(gpu) = self.world_gpu.as_mut() {
             gpu.write_frame(
@@ -453,70 +512,79 @@ impl NorthlightWrelaBackend {
             if gpu_state.as_slice() != self.world_vm.state() {
                 return Err("0-LSB divergence on NorthlightLiving.Wrela (GPU != Wasmtime)".into());
             }
-            self.gpu_steps_verified_0lsb += 1;
         } else {
             self.world_vm
                 .step_v2(200_000_000)
                 .map_err(|e| format!("world step_v2: {e}"))?;
         }
-        verify_northlight_conservation(&self.world_vm)
+        verify_northlight_conservation(&self.world_vm)?;
+        if self.world_gpu.is_some() {
+            self.gpu_steps_verified_0lsb += 1;
+        }
+        Ok(())
     }
 
-    fn step_mind(
+    fn speak_resident(
         &mut self,
-        in_byte: i32,
-        in_target: i32,
-        in_visual: i32,
-        train_en: bool,
-        lr_q12: i32,
-        ablate_sd: bool,
-        seed: i32,
-    ) -> Result<(), String> {
-        let occ_mask = if self.wall_present { 2 } else { 0 };
-        let cfg = i32::from(train_en)
-            | ((lr_q12.clamp(0, 4095)) << 1)
-            | (i32::from(ablate_sd) << 13)
-            | (occ_mask << 14);
-        self.mind_vm
-            .push_channel("in_byte", &(in_byte & 255).to_le_bytes())
-            .map_err(|e| format!("push in_byte: {e}"))?;
-        self.mind_vm
-            .push_channel("in_target_byte", &(in_target & 255).to_le_bytes())
-            .map_err(|e| format!("push in_target_byte: {e}"))?;
-        self.mind_vm
-            .push_channel("in_world_visual", &in_visual.clamp(-4096, 4096).to_le_bytes())
-            .map_err(|e| format!("push in_world_visual: {e}"))?;
-        self.mind_vm
-            .push_channel("in_train_cfg", &cfg.to_le_bytes())
-            .map_err(|e| format!("push in_train_cfg: {e}"))?;
-        self.mind_vm
-            .push_channel("in_draft_seed", &(seed & 32767).to_le_bytes())
-            .map_err(|e| format!("push in_draft_seed: {e}"))?;
-
-        if let Some(gpu) = self.mind_gpu.as_mut() {
-            gpu.write_frame(
-                self.mind_vm.state(),
-                self.mind_vm.input(),
-                self.mind_vm.output(),
-            )
-            .map_err(|e| format!("mind gpu.write_frame: {e}"))?;
-            self.mind_vm
-                .step_v2(200_000_000)
-                .map_err(|e| format!("mind step_v2: {e}"))?;
-            gpu.run(1);
-            let gpu_state = gpu
-                .read_state()
-                .map_err(|e| format!("mind gpu.read_state: {e}"))?;
-            if gpu_state.as_slice() != self.mind_vm.state() {
-                return Err("0-LSB divergence on ByteLatentMindWorld (GPU != Wasmtime)".into());
+        speaker: usize,
+        peer: Option<usize>,
+        bytes: &[u8],
+    ) -> Result<ResidentSpeechReceipt, ApiError> {
+        let mut receipt = ResidentSpeechReceipt::default();
+        for (pos, byte) in bytes.iter().copied().enumerate() {
+            let mut cmds = [0; 3];
+            cmds[speaker] = 6;
+            self.step_world_with_visitor(cmds, i32::from(byte), 0, 0, 0, -1)
+                .map_err(ApiError::BadRequest)?;
+            if self.world_receipt("agent_spoke_ok", speaker)? == 0 {
+                receipt.rejected = true;
+                break;
             }
-            self.gpu_steps_verified_0lsb += 1;
-        } else {
-            self.mind_vm
-                .step_v2(200_000_000)
-                .map_err(|e| format!("mind step_v2: {e}"))?;
+            receipt.cost_mj += u64::try_from(self.world_receipt("pending_r_spent", speaker)?)
+                .map_err(|_| ApiError::BadRequest("invalid resident debit receipt".into()))?;
+            let visitor = speech_receipt_byte(self.world_receipt("visitor_heard_byte_v1", 0)?)?;
+            if let Some(observed) = visitor {
+                receipt.visitor_bytes.push(observed);
+                receipt.visitor_tokens.push(speech_byte_token(
+                    (pos + 1) as u32, observed, self.world_receipt("pending_r_rad", speaker)?,
+                ));
+            }
+            if let Some(peer) = peer {
+                if let Some(observed) = speech_receipt_byte(self.world_receipt("obs_peer_byte_v1", peer)?)? {
+                    receipt.peer_bytes.push(observed);
+                    if visitor == Some(observed) {
+                        receipt.jointly_heard_bytes.push(observed);
+                        receipt.peer_distance_mm = i64::from(self.world_receipt("peer_dist_dm", peer)?) * 100;
+                        receipt.peer_wall_permille = self.world_receipt("peer_wall_trans", peer)? as u32;
+                        receipt.peer_energy_uj = self.world_receipt("obs_peer_recv_uj", peer)? as u64;
+                    }
+                }
+            }
         }
-        verify_mind_conservation(&self.mind_vm)
+        Ok(receipt)
+    }
+
+    fn remember_heard(&mut self, resident: usize, heard: &[u8]) {
+        if heard.is_empty() {
+            return;
+        }
+        if self.lived_ring[resident].len() >= 64 {
+            self.lived_ring[resident].remove(0);
+        }
+        self.lived_ring[resident].push(heard.to_vec());
+    }
+
+    fn draft_for(&mut self, resident: usize, heard: &[u8], tick: u64) -> Result<String, ApiError> {
+        let seed = resident_reply_seed(tick, resident);
+        generate_compiled_boltzmann_reply_bytes(
+            &mut self.compute_backend, &self.wmind_residents[resident], heard, 24, 4, seed,
+        )
+        .map_err(|e| ApiError::BadRequest(format!("compiled boltzmann reply: {e}")))
+    }
+
+    fn world_receipt(&self, field: &str, index: usize) -> Result<i32, ApiError> {
+        self.world_vm.read_field::<i32>(field, index)
+            .map_err(ApiError::BadRequest)
     }
 
     fn current_tick(&self) -> u64 {
@@ -555,18 +623,6 @@ impl NorthlightWrelaBackend {
             total_spent_mj: spent,
             drift_mj: drift,
         }
-    }
-
-    fn world_visual_signal(&self) -> i32 {
-        let ax = self.world_vm.read_field::<i32>("obs_cell_x", 0).unwrap_or(3);
-        let az = self.world_vm.read_field::<i32>("obs_cell_z", 0).unwrap_or(1);
-        let felled = self.world_vm.read_field::<i32>("valley_tree_felled_bits", 0).unwrap_or(0);
-        let water = self.world_vm.read_field::<i32>("reach_water_0", 0).unwrap_or(0);
-        let pt_hash = self
-            .last_point_mm
-            .map(|p| ((p[0] / 256) ^ (p[2] / 256)) & 511)
-            .unwrap_or(0);
-        ((ax * 257 + az * 131 + felled * 17 + water * 13 + pt_hash) % 3000) - 1000
     }
 
     fn walk_resident_to_cell(&mut self, idx: usize, tx: i32, tz: i32) -> Result<u32, String> {
@@ -834,11 +890,6 @@ impl NorthlightWrelaBackend {
     fn resident_summaries(&self) -> Vec<ResidentCheckpointSummaryDto> {
         let mut out = Vec::with_capacity(3);
         for (idx, name) in RESIDENT_NAMES.iter().enumerate() {
-            let mind_idx = if idx == 2 { 1 } else { 0 };
-            let clarity = self
-                .mind_vm
-                .read_field::<i32>("clarity_q12", mind_idx)
-                .unwrap_or(0);
             let ckpt = &self.wmind_residents[idx];
             let encoded = encode_wmind04_slabs(ckpt);
             let state_hash = fnv1a64(&encoded);
@@ -858,8 +909,10 @@ impl NorthlightWrelaBackend {
                     encoded.len()
                 },
                 state_hash_hex: format!("{state_hash:016x}"),
-                learned_params: params,
-                heard_vocab_size: 256,
+                // Capacity is reported separately; neither speech nor optimizer
+                // drift identifies how many parameters or byte types were learned.
+                learned_params: 0,
+                heard_vocab_size: 0,
                 teaching_turns: self.wmind_teach_turns[idx],
                 sleep_cycles: self.wmind_sleep_cycles[idx],
                 kbank_active_concepts: 0,
@@ -869,10 +922,7 @@ impl NorthlightWrelaBackend {
                     has_byte_latent: true,
                     byte_params: params,
                     journal_episodes: self.lived_ring[idx].len(),
-                    library_citations: 0,
-                    chunk_compression_q8: 256,
-                    last_epistemic_gap_q12: clarity,
-                    last_drafts_used: 4,
+                    ..ByteLatentTelemetryDto::default()
                 },
             });
         }
@@ -886,7 +936,6 @@ impl DialogueSessionBackend for NorthlightWrelaBackend {
         for (idx, name) in RESIDENT_NAMES.iter().enumerate() {
             let wx = self.world_vm.read_field::<i32>("obs_world_x_q8", idx).unwrap_or(0);
             let wz = self.world_vm.read_field::<i32>("obs_world_z_q8", idx).unwrap_or(0);
-            let mind_idx = if idx == 2 { 1 } else { 0 };
             residents.push(ResidentPublicStateDto {
                 resident_id: idx as u32,
                 name: (*name).to_string(),
@@ -898,16 +947,8 @@ impl DialogueSessionBackend for NorthlightWrelaBackend {
                 last_pointing_dir_q14: None,
                 last_heard_token_count: 0,
                 last_saw_pointing: false,
-                sleep_cycles: self
-                    .mind_vm
-                    .read_field::<i32>("deep_updates", mind_idx)
-                    .unwrap_or(0)
-                    .max(0) as u64,
-                episodes_consolidated: self
-                    .mind_vm
-                    .read_field::<i32>("chunks_emitted", mind_idx)
-                    .unwrap_or(0)
-                    .max(0) as usize,
+                sleep_cycles: self.wmind_sleep_cycles[idx],
+                episodes_consolidated: 0,
                 learned_associations_count: 0,
             });
         }
@@ -982,154 +1023,105 @@ impl DialogueSessionBackend for NorthlightWrelaBackend {
     }
 
     fn talk(&mut self, req: TalkRequest) -> Result<TalkResponse, ApiError> {
-        if let Some(pt) = req.point_target_mm {
-            self.last_point_mm = Some(pt);
+        let text = req.text.as_deref().unwrap_or("").trim();
+        if req.tokens.is_some()
+            || req.intensity_per_token_mj.is_some()
+            || req.point_dir_q14.is_some()
+            || req.point_target_mm.is_some()
+            || req.use_last_point == Some(true)
+        {
+            return Err(ApiError::BadRequest(
+                "visitor speech v1 supports text at the world tariff, not token, intensity or pointing overrides".into(),
+            ));
         }
-        let text = req.text.unwrap_or_default().trim().to_string();
-        let is_readonly_query = text.starts_with('?') || text.is_empty();
-        let prompt = text.trim_start_matches('?').trim();
-        let bytes: Vec<u8> = if text.is_empty() {
-            b".".to_vec()
-        } else {
-            text.as_bytes().iter().copied().take(32).collect()
-        };
-        let visual = self.world_visual_signal();
-
-        // Snapshot ByteLatentMindWorld state for strictly read-only '?' queries (0-LSB immutability).
-        let mind_snapshot_pre = if is_readonly_query {
-            Some(self.mind_vm.state().to_vec())
-        } else {
-            None
-        };
-
-        // Feed raw bytes directly into compiled ByteLatentMindWorld (0-LSB GPU == Wasmtime).
-        for (i, &b) in bytes.iter().enumerate() {
-            let tgt = bytes.get(i + 1).copied().unwrap_or(b'\n');
-            self.step_mind(
-                i32::from(b),
-                i32::from(tgt),
-                visual,
-                !is_readonly_query,
-                512,
-                false,
-                (self.current_tick() as i32).wrapping_add(i as i32),
-            )
-            .map_err(ApiError::BadRequest)?;
+        let query = text.starts_with('?');
+        let prompt = text.strip_prefix('?').unwrap_or(text).trim();
+        if prompt.len() > 128 {
+            return Err(ApiError::BadRequest("visitor speech v1 accepts up to 128 UTF-8 bytes".into()));
         }
+        let speaker_spent_before = self.human_ledger_dto().total_spent_mj;
+        let mut emitted_bytes = Vec::new();
+        let mut emitted_tokens = Vec::new();
+        let mut heard_bytes = [Vec::new(), Vec::new(), Vec::new()];
+        let mut arrivals: [AcousticArrivalDto; 3] = std::array::from_fn(|_| AcousticArrivalDto {
+            distance_mm: 0,
+            inv_square_gain_q16: 0,
+            wall_transmission_permille: 0,
+            occluded_by_wall: false,
+            out_of_range: false,
+            received_tokens: Vec::new(),
+            received_transcript: String::new(),
+        });
 
-        // Restore ByteLatentMindWorld state on strictly read-only '?' queries (0-LSB immutable).
-        if let Some(pre) = mind_snapshot_pre {
-            self.mind_vm.state_mut().copy_from_slice(&pre);
+        for byte in prompt.bytes() {
+            self.step_world_with_visitor([0; 3], 0, 0, 0, 0, i32::from(byte) + 1)
+                .map_err(ApiError::BadRequest)?;
+            if self.world_receipt("visitor_speech_paid_v1", 0)? == 0 {
+                break;
+            }
+            emitted_bytes.push(byte);
+            let pulse = speech_byte_token(
+                emitted_bytes.len() as u32, byte, self.world_receipt("pending_h_rad", 0)?,
+            );
+            for (idx, arrival) in arrivals.iter_mut().enumerate() {
+                arrival.distance_mm = i64::from(self.world_receipt("peer_dist_dm", idx)?) * 100;
+                arrival.inv_square_gain_q16 = self.world_receipt("peer_gain_q16", idx)? as u32;
+                arrival.wall_transmission_permille = self.world_receipt("peer_wall_trans", idx)? as u32;
+                arrival.occluded_by_wall = self.world_receipt("obs_peer_sees_spk", idx)? == 0;
+                arrival.out_of_range = self.world_receipt("peer_below_range", idx)? != 0;
+                if let Some(observed) = speech_receipt_byte(self.world_receipt("obs_visitor_byte_v1", idx)?)? {
+                    heard_bytes[idx].push(observed);
+                    arrival.received_tokens.push(ReceivedTokenDto {
+                        token: speech_byte_token(pulse.token_id, observed, pulse.intensity_mj as i32),
+                        received_energy_uj: self.world_receipt("obs_peer_recv_uj", idx)? as u64,
+                        // V1 models signal coupling and a decoder threshold, not noise.
+                        snr_q12: 0,
+                    });
+                }
+            }
+            emitted_tokens.push(pulse);
         }
-
-        // Step NorthlightLiving.Wrela acoustic peer-token physics channel (`cmd=6`).
-        let payload = bytes.first().copied().unwrap_or(0) as i32;
-        self.step_world([6, 0, 0], payload, 0, 0, 0)
-            .map_err(ApiError::BadRequest)?;
-
-        let emitted_tokens: Vec<TokenDto> = text
-            .split_whitespace()
-            .enumerate()
-            .map(|(i, w)| TokenDto {
-                token_id: (i + 1) as u32,
-                symbol: w.to_string(),
-                intensity_mj: 4,
-                duration_ms: 120,
-                pitch_q8: 256,
-            })
-            .collect();
-
-        let tick_now = self.current_tick();
+        let end_of_ingress = self.current_tick();
         let mut resident_outcomes = Vec::with_capacity(3);
-        for idx in 0..3 {
-            let occluded = self.wall_present && idx == 2;
-            let recv_uj = self
-                .world_vm
-                .read_field::<i32>("obs_peer_recv_uj", idx)
-                .unwrap_or(0)
-                .max(0) as u64;
-            let received_tokens = if occluded {
-                Vec::new()
+        for (idx, mut arrival) in arrivals.into_iter().enumerate() {
+            let heard = &heard_bytes[idx];
+            arrival.received_transcript = String::from_utf8_lossy(heard).into_owned();
+            let response = if heard.is_empty() {
+                ResidentSpeechReceipt::default()
             } else {
-                emitted_tokens
-                    .iter()
-                    .map(|t| ReceivedTokenDto {
-                        token: t.clone(),
-                        received_energy_uj: recv_uj.max(40),
-                        snr_q12: 4096,
-                    })
-                    .collect()
-            };
-
-            // Strictly non-occluded residents generate real raw-byte replies via Lean-compiled
-            // `.Wrela` `generate_compiled_boltzmann_reply` (0-LSB GPU == Wasmtime, ZERO hardcoded
-            // fallback strings, ZERO Rust neural math!). Occluded residents receive 0 bytes & emit "".
-            let reply_str = if occluded {
-                String::new()
-            } else {
-                let seed = resident_reply_seed(tick_now, idx);
-                let reply = generate_compiled_boltzmann_reply(
-                    &mut self.compute_backend,
-                    &self.wmind_residents[idx],
-                    prompt,
-                    24,
-                    4,
-                    seed,
-                )
-                .map_err(|e| ApiError::BadRequest(format!("compiled boltzmann reply: {e}")))?;
-
-                // On awake teaching turns (not read-only '?'), log framed lived episode strictly
-                // into this non-occluded resident's private replay ring buffer for circadian /sleep.
-                if !is_readonly_query {
-                    let mut framed = Vec::with_capacity(text.len() + 4);
-                    framed.push(0x02u8);
-                    framed.extend_from_slice(text.as_bytes());
-                    framed.push(0x1Fu8);
-                    framed.extend_from_slice(text.as_bytes());
-                    framed.push(0x03u8);
-                    if self.lived_ring[idx].len() >= 64 {
-                        self.lived_ring[idx].remove(0);
-                    }
-                    self.lived_ring[idx].push(framed);
+                // Condition only on this resident's receipts; no fabricated reply labels.
+                let draft = self.draft_for(idx, heard, end_of_ingress)?;
+                if !query {
+                    self.remember_heard(idx, heard);
                     self.wmind_teach_turns[idx] += 1;
                 }
-                reply
+                self.speak_resident(idx, None, draft.as_bytes())?
             };
-
             resident_outcomes.push(ResidentTalkOutcomeDto {
                 resident_id: idx as u32,
                 resident_name: RESIDENT_NAMES[idx].to_string(),
-                acoustic_arrival: AcousticArrivalDto {
-                    distance_mm: if occluded { 10_000 } else { 2_000 },
-                    inv_square_gain_q16: 65_536,
-                    wall_transmission_permille: if occluded { 0 } else { 1_000 },
-                    occluded_by_wall: occluded,
-                    out_of_range: false,
-                    received_tokens,
-                    received_transcript: if occluded { String::new() } else { text.clone() },
-                },
-                pointing_los: Some(ListenerPointingLosDto {
-                    resident_id: idx as u32,
-                    sees_speaker_gesture: !occluded,
-                    sees_referent: !occluded,
-                    dual_los_clear: !occluded,
-                }),
-                response_tokens: Vec::new(),
-                response_transcript: reply_str,
-                response_energy_cost_mj: if occluded { 0 } else { 3 },
-                response_energy_rejected: false,
+                acoustic_arrival: arrival,
+                pointing_los: None,
+                response_tokens: response.visitor_tokens,
+                response_transcript: String::from_utf8_lossy(&response.visitor_bytes).into_owned(),
+                response_energy_cost_mj: response.cost_mj,
+                response_energy_rejected: response.rejected,
                 response_pointing_hit: None,
                 resident_energy_ledger: self.resident_ledger_dto(idx),
             });
         }
+        for (idx, outcome) in resident_outcomes.iter_mut().enumerate() {
+            outcome.resident_energy_ledger = self.resident_ledger_dto(idx);
+        }
+        let speaker_energy_ledger = self.human_ledger_dto();
         Ok(TalkResponse {
             ok: true,
             error: None,
             tick: self.current_tick(),
-            emitted_transcript: text,
+            emitted_transcript: String::from_utf8_lossy(&emitted_bytes).into_owned(),
             emitted_tokens,
-            speaker_energy_cost_mj: 8,
-            speaker_energy_ledger: self.human_ledger_dto(),
+            speaker_energy_cost_mj: speaker_energy_ledger.total_spent_mj - speaker_spent_before,
+            speaker_energy_ledger,
             pointing_hit: PointingHitDto::none(),
             resident_outcomes,
         })
@@ -1137,7 +1129,6 @@ impl DialogueSessionBackend for NorthlightWrelaBackend {
 
     fn sleep(&mut self, req: SleepRequest) -> Result<SleepResponse, ApiError> {
         let ticks = req.ticks.unwrap_or(2).clamp(1, 16);
-        let visual = self.world_visual_signal();
         let target_res = req.resident_id.map(|id| (id as usize).min(2));
         let mut reports = Vec::with_capacity(3);
 
@@ -1154,20 +1145,16 @@ impl DialogueSessionBackend for NorthlightWrelaBackend {
                     sleep_ticks: ticks,
                     episodes_replayed: 0,
                     associations_consolidated: 0,
+                    trainer_batches_completed: 0,
                     prototype_clusters: 0,
                 });
                 continue;
             }
             let seq_len = 32usize;
             let mut steps_done = 0usize;
+            let mut episodes_used = vec![false; eps.len()];
             for step in 0..(ticks as usize) {
-                let (token_meta, tgt_sal_meta) = pack_lived_ring_batch(&eps, seq_len, step);
-                // Step ByteLatentMindWorld with lived bytes (never a hardcoded constant string!)
-                let ep = &eps[step % eps.len()];
-                let b0 = ep.first().copied().unwrap_or(0x02);
-                let b1 = ep.get(1).copied().unwrap_or(0x03);
-                self.step_mind(i32::from(b0), i32::from(b1), visual, true, 1024, false, step as i32)
-                    .map_err(ApiError::BadRequest)?;
+                let (token_meta, tgt_sal_meta) = pack_lived_ring_batch(&eps, seq_len, step, &mut episodes_used);
                 // Consolidate this resident's WMIND04 slabs strictly via Lean-compiled `.Wrela`
                 // `run_compiled_mup_sleep_step` (0-LSB GPU == Wasmtime)!
                 let _rec = run_compiled_mup_sleep_step(
@@ -1187,9 +1174,10 @@ impl DialogueSessionBackend for NorthlightWrelaBackend {
             reports.push(SleepReportDto {
                 resident_id: idx as u32,
                 sleep_ticks: ticks,
-                episodes_replayed: eps.len(),
+                episodes_replayed: episodes_used.into_iter().filter(|used| *used).count(),
                 associations_consolidated: steps_done,
-                prototype_clusters: eps.len(),
+                trainer_batches_completed: steps_done,
+                prototype_clusters: 0,
             });
         }
         Ok(SleepResponse {
@@ -1214,7 +1202,7 @@ impl DialogueSessionBackend for NorthlightWrelaBackend {
         VillageInfoDto {
             ok: true,
             mode: "northlight_living_wrela".to_string(),
-            cartridge: "NorthlightLiving.Wrela + byte_latent_mind.Wrela".to_string(),
+            cartridge: "NorthlightLiving.Wrela + ParAD/WMIND04".to_string(),
             tick: self.current_tick(),
             human_zone: if self.human_pos_mm[0] <= -4_900 {
                 "alcove".to_string()
@@ -1240,39 +1228,57 @@ impl DialogueSessionBackend for NorthlightWrelaBackend {
     }
 
     fn chatter(&mut self, req: ChatterRequest) -> Result<ChatterResponse, ApiError> {
-        let idx = (req.speaker_resident_id.unwrap_or(0) as usize).min(2);
+        let speaker = req.speaker_resident_id.unwrap_or(0) as usize;
+        if speaker >= RESIDENT_NAMES.len() {
+            return Err(ApiError::BadRequest("unknown resident speaker".into()));
+        }
+        let listener = (speaker + 1) % RESIDENT_NAMES.len();
         let rounds = req.rounds.unwrap_or(1).clamp(1, 4);
         let mut exchanges = Vec::new();
-        for r in 0..rounds {
-            let mut cmds = [0i32; 3];
-            cmds[idx] = 6;
-            self.step_world(cmds, (b'a' as i32) + (r as i32), 0, 0, 0)
-                .map_err(ApiError::BadRequest)?;
+        for _ in 0..rounds {
+            let Some(context) = self.lived_ring[speaker].last().cloned() else { break };
+            let draft = self.draft_for(speaker, &context, self.current_tick())?;
+            if draft.is_empty() {
+                break;
+            }
+            let sent = self.speak_resident(speaker, Some(listener), draft.as_bytes())?;
+            self.remember_heard(listener, &sent.peer_bytes);
+            let reply = if sent.peer_bytes.is_empty() {
+                ResidentSpeechReceipt::default()
+            } else {
+                let draft = self.draft_for(listener, &sent.peer_bytes, self.current_tick())?;
+                let answer = self.speak_resident(listener, Some(speaker), draft.as_bytes())?;
+                self.remember_heard(speaker, &answer.peer_bytes);
+                answer
+            };
+            if sent.visitor_bytes.is_empty() && reply.visitor_bytes.is_empty() {
+                // The visitor did not decode any part of this exchange.
+                continue;
+            }
             let ex = ResidentExchangeDto {
                 tick: self.current_tick(),
-                speaker_resident_id: idx as u32,
-                speaker_name: RESIDENT_NAMES[idx].to_string(),
-                listener_resident_id: ((idx + 1) % 3) as u32,
-                listener_name: RESIDENT_NAMES[(idx + 1) % 3].to_string(),
-                emitted_transcript: "tok".to_string(),
-                received_transcript: "tok".to_string(),
-                distance_mm: 2_000,
-                wall_transmission_permille: 1_000,
-                received_energy_uj: self
-                    .world_vm
-                    .read_field::<i32>("obs_peer_recv_uj", (idx + 1) % 3)
-                    .unwrap_or(0)
-                    .max(0) as u64,
-                heard: true,
-                listener_reply_transcript: String::new(),
+                speaker_resident_id: speaker as u32,
+                speaker_name: RESIDENT_NAMES[speaker].to_string(),
+                listener_resident_id: listener as u32,
+                listener_name: RESIDENT_NAMES[listener].to_string(),
+                emitted_transcript: String::from_utf8_lossy(&sent.visitor_bytes).into_owned(),
+                received_transcript: String::from_utf8_lossy(&sent.jointly_heard_bytes).into_owned(),
+                distance_mm: sent.peer_distance_mm,
+                wall_transmission_permille: sent.peer_wall_permille,
+                received_energy_uj: sent.peer_energy_uj,
+                heard: !sent.jointly_heard_bytes.is_empty(),
+                listener_reply_transcript: String::from_utf8_lossy(&reply.visitor_bytes).into_owned(),
             };
+            if self.recent_exchanges.len() >= 64 {
+                self.recent_exchanges.remove(0);
+            }
             self.recent_exchanges.push(ex.clone());
             exchanges.push(ex);
         }
         Ok(ChatterResponse {
             ok: true,
             tick: self.current_tick(),
-            rounds_executed: rounds,
+            rounds_executed: exchanges.len() as u32,
             exchanges,
             residents: self.get_state().residents,
         })
@@ -1987,6 +1993,47 @@ pub fn verify_mind_conservation(vm: &WrelaInstance) -> Result<(), String> {
     Ok(())
 }
 
+#[test]
+fn northlight_rejects_full_speech_input_without_partial_frame() {
+    let bundle = CompiledNorthlightBundle::compile(None).expect("Northlight checked bundle");
+    let mut backend = NorthlightWrelaBackend::new(&bundle, false, None).expect("northlight");
+    let empty_input = backend.world_vm.input().to_vec();
+    let channel = "visitor_speech_z_mm_v1";
+    for _ in 0..8 {
+        assert!(backend.world_vm.push_channel(channel, &0_i32.to_le_bytes()).unwrap());
+    }
+    let before = (
+        backend.world_vm.state().to_vec(),
+        backend.world_vm.input().to_vec(),
+        backend.world_vm.output().to_vec(),
+    );
+    let err = backend.step_world_with_visitor([0; 3], 0, 0, 0, 0, 66).unwrap_err();
+    assert!(err.contains("visitor_speech_z_mm_v1 full"), "{err}");
+    assert_eq!(backend.world_vm.state(), before.0.as_slice());
+    assert_eq!(backend.world_vm.input(), before.1.as_slice());
+    assert_eq!(backend.world_vm.output(), before.2.as_slice());
+    backend.world_vm.input_mut().copy_from_slice(&empty_input);
+    backend.step_world_with_visitor([0; 3], 0, 0, 0, 0, 66).unwrap();
+    assert_eq!(backend.world_receipt("obs_visitor_byte_v1", 0).unwrap(), 66);
+    // The cold HTTP chatter transport has no scripted text or source context.
+    let cold = backend.chatter(ChatterRequest::default()).unwrap();
+    assert_eq!(cold.rounds_executed, 0);
+    assert!(cold.exchanges.is_empty());
+    let audible = backend.speak_resident(0, Some(1), &[0, b'B']).unwrap();
+    assert_eq!(audible.peer_bytes, [0, b'B']);
+    assert_eq!(audible.visitor_bytes, [0, b'B']);
+    assert_eq!(audible.jointly_heard_bytes, [0, b'B']);
+    assert_eq!(audible.cost_mj, 16);
+
+    backend.human_pos_mm = [28000, 8000, 32000];
+    let private = backend.speak_resident(0, Some(1), b"C").unwrap();
+    assert_eq!(private.peer_bytes, b"C");
+    assert!(private.visitor_bytes.is_empty());
+    assert!(private.jointly_heard_bytes.is_empty());
+    assert_eq!(private.peer_energy_uj, 0);
+
+}
+
 fn resident_reply_seed(tick: u64, slot: usize) -> u64 {
     tick.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (slot as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9)
 }
@@ -2070,31 +2117,51 @@ fn find_resident_wmind_in_dir(dir: &Path, slot: usize) -> Option<PathBuf> {
     None
 }
 
+fn speech_byte_token(token_id: u32, byte: u8, intensity_mj: i32) -> TokenDto {
+    TokenDto {
+        token_id,
+        // One pulse transports one byte. Hex keeps partial UTF-8 reversible;
+        // transcript is a lossy display view only.
+        symbol: format!("{byte:02x}"),
+        intensity_mj: intensity_mj as u32,
+        duration_ms: (wrela_host::time_bridge::BASE_US / 1000) as u16,
+        pitch_q8: 0,
+    }
+}
+
+fn speech_receipt_byte(word: i32) -> Result<Option<u8>, ApiError> {
+    match word {
+        0 => Ok(None),
+        1..=256 => Ok(Some((word - 1) as u8)),
+        _ => Err(ApiError::BadRequest("invalid compiled speech receipt".into())),
+    }
+}
+
 fn pack_lived_ring_batch(
     episodes: &[Vec<u8>],
     seq_len: usize,
     step_idx: usize,
+    episodes_used: &mut [bool],
 ) -> (Vec<i32>, Vec<i32>) {
     let mut token_meta = vec![256i32; seq_len];
     let mut tgt_sal_meta = vec![0i32; seq_len];
     let mut t = 0usize;
     let mut sub = 0usize;
     while t < seq_len {
-        let ep = &episodes[(step_idx + sub) % episodes.len()];
+        let ep = (step_idx + sub) % episodes.len();
+        let heard = &episodes[ep];
+        episodes_used[ep] = true;
         sub += 1;
-        let max_steps = ep.len().saturating_sub(1).max(1);
-        let mut in_reply = false;
-        for k in 0..max_steps {
+        // Framing belongs to the trainer ABI, not the physical signal.
+        // No salience bit: that would label a reply that was never supervised.
+        let framed = std::iter::once(0x02).chain(heard.iter().copied()).chain([0x03]);
+        let targets = heard.iter().copied().chain([0x03]);
+        for (k, (cur, next)) in framed.zip(targets).enumerate() {
             if t >= seq_len {
                 break;
             }
-            let cur_b = ep[k];
-            let nxt_b = ep[(k + 1).min(ep.len() - 1)];
-            if cur_b == 0x1F {
-                in_reply = true;
-            }
-            token_meta[t] = (cur_b as i32) | if k == 0 { 256 } else { 0 };
-            tgt_sal_meta[t] = (nxt_b as i32) | if in_reply { 256 } else { 0 };
+            token_meta[t] = i32::from(cur) | if k == 0 { 256 } else { 0 };
+            tgt_sal_meta[t] = i32::from(next);
             t += 1;
         }
     }
@@ -2174,7 +2241,8 @@ fn run_self_check(
     let _ = fs::remove_dir_all(&tmp_dir);
     fs::create_dir_all(&tmp_dir).map_err(|e| format!("mkdir {}: {e}", tmp_dir.display()))?;
 
-    let backend = NorthlightWrelaBackend::new(bundle, use_gpu, Some(tmp_dir.clone()))?;
+    let backend = NorthlightWrelaBackend::new(bundle, use_gpu, Some(tmp_dir.clone()))?
+        .with_soundproof_wall(true);
     let adapter = backend.gpu_adapter_name().unwrap_or("wasmtime-cpu").to_string();
     let server = DialogueSessionServer::start("127.0.0.1:0", Box::new(backend))
         .map_err(|e| format!("start server: {e}"))?;
@@ -2191,7 +2259,9 @@ fn run_self_check(
         }
         let v0: NorthlightLiveSnapshotDto =
             serde_json::from_str(&v0_raw).map_err(|e| format!("parse /api/valley: {e}"))?;
-        if !v0.conservation_laws_verified || v0.conservation_laws_count != 10 {
+        if !v0.conservation_laws_verified || v0.conservation_laws_count != 10
+            || bundle.world.certified_integer_laws != 10 || bundle.mind.certified_integer_laws != 3
+        {
             return Err("NorthlightLiving 10/10 conservation laws failed".into());
         }
 
@@ -2276,10 +2346,10 @@ fn run_self_check(
         let tk: TalkResponse =
             serde_json::from_str(&tk_raw).map_err(|e| format!("parse talk: {e}"))?;
         if st_t != 200
-            || tk.resident_outcomes[2].response_transcript != ""
-            || tk.resident_outcomes[0]
-                .response_transcript
-                .starts_with("wrela:h=")
+            || tk.resident_outcomes[0].response_transcript.starts_with("wrela:h=")
+            || !tk.resident_outcomes[2].acoustic_arrival.received_tokens.is_empty()
+            || !tk.resident_outcomes[2].response_transcript.is_empty()
+            || tk.resident_outcomes[0].acoustic_arrival.received_transcript != "river stone"
         {
             return Err("BlanketScope behind-wall silence or compiled reply check failed".into());
         }
@@ -2313,18 +2383,18 @@ fn run_self_check(
             "mind_sram_bytes": bundle.mind.wgsl_sram_bytes,
             "gpu": use_gpu,
             "adapter": adapter,
-            "zero_rust_sim": true,
             "wmind04_params_per_resident": Wmind04Config::scale_default(2026, DEFAULT_THETA_CHUNK_Q12).total_params(),
             "compiled_reply_hearth": tk.resident_outcomes[0].response_transcript,
-            "world_laws_proved": 10,
-            "mind_laws_proved": 3,
+            "world_laws_proved": bundle.world.certified_integer_laws,
+            "mind_laws_proved": bundle.mind.certified_integer_laws,
+            "mind_laws_subject": "standalone ByteLatentMindWorld fixture, not live WMIND04",
             "felled_bits": chop.snapshot.valley_tree_felled_bits,
             "mine_depth_site5": mine.snapshot.mine_depth[5],
             "chunk_pager_drift": mine.snapshot.chunk_pager.mass_conservation_drift,
             "weir_height_site1": weir.snapshot.weir_height[1],
             "chess_pieces_closed": ch.state.pieces_closed_total,
             "zone15_denied_403": true,
-            "alcove_silent": true,
+            "soundproof_alcove_silent": true,
             "checkpoint_roundtrip_ok": true
         }))
     })();
@@ -2535,7 +2605,7 @@ pub fn run_dialogue_cli(args: &[String]) -> ExitCode {
             "mind_cartridge": bundle.mind.name,
             "gpu": use_gpu,
             "adapter": adapter,
-            "zero_rust_sim": true
+            "runtime_mind": "ParAD/WMIND04"
         })
     );
 

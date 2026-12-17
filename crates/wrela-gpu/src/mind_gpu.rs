@@ -2279,12 +2279,25 @@ pub fn generate_compiled_boltzmann_reply(
     num_drafts: usize,
     seed: u64,
 ) -> Result<String, GpuError> {
+    generate_compiled_boltzmann_reply_bytes(backend, ckpt, prompt.as_bytes(), max_bytes, num_drafts, seed)
+}
+
+/// Same decoder on exact sensor bytes. Never inserts replacement characters
+/// into the model's context if a physical channel drops part of a UTF-8 sequence.
+pub fn generate_compiled_boltzmann_reply_bytes(
+    backend: &mut WrelaComputeBackend,
+    ckpt: &Wmind04Checkpoint,
+    prompt: &[u8],
+    max_bytes: usize,
+    num_drafts: usize,
+    seed: u64,
+) -> Result<String, GpuError> {
     let mut best_reply = String::new();
     let mut best_score = i32::MAX;
     let drafts = num_drafts.clamp(1, 8);
     let base_prefix: Vec<u8> = {
         let mut v = vec![0x02u8];
-        v.extend_from_slice(prompt.as_bytes());
+        v.extend_from_slice(prompt);
         v.push(0x1Fu8);
         v
     };

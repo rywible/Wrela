@@ -14,7 +14,7 @@ use wrela_cli::dialogue_cmd::{
 };
 use wrela_gpu::GpuContext;
 use wrela_web::dialogue_server::{
-    ChessActionResponse, DialogueSessionServer, NorthlightLiveSnapshotDto, SleepResponse,
+    ChessActionResponse, DialogueSessionServer, NorthlightLiveSnapshotDto, SessionStateDto, SleepResponse,
     TalkResponse, ValleyActionResponse, VillageInfoDto,
 };
 
@@ -45,9 +45,11 @@ fn northlight_living_and_byte_latent_mind_http_metal_0lsb_e2e() {
     std::fs::create_dir_all(&tmp_dir).unwrap();
 
     let cpu_backend = NorthlightWrelaBackend::new(&bundle, false, Some(tmp_dir.clone()))
-        .expect("cpu NorthlightWrelaBackend");
+        .expect("cpu NorthlightWrelaBackend")
+        .with_soundproof_wall(true);
     let gpu_backend = NorthlightWrelaBackend::new(&bundle, gpu_available, Some(tmp_dir.clone()))
-        .expect("gpu NorthlightWrelaBackend");
+        .expect("gpu NorthlightWrelaBackend")
+        .with_soundproof_wall(true);
     let ctrl_backend =
         NorthlightWrelaBackend::new(&bundle, false, None).expect("no-weir control backend");
     let adapter = gpu_backend
@@ -129,7 +131,7 @@ fn northlight_living_and_byte_latent_mind_http_metal_0lsb_e2e() {
         assert_eq!(ch.state.pieces_conservation_drift, 0);
     }
 
-    // 4. Read-only '?' query (0-LSB mind invariance) + awake talk + circadian sleep on ByteLatentMindWorld!
+    // 4. '?' sends actual sound but leaves the WMIND04 journal/slabs unchanged.
     let (_, vb_raw) = http_json_request(srv_gpu.local_addr(), "GET", "/api/village", None).unwrap();
     let vb: VillageInfoDto = serde_json::from_str(&vb_raw).unwrap();
 
@@ -151,27 +153,52 @@ fn northlight_living_and_byte_latent_mind_http_metal_0lsb_e2e() {
     assert_eq!(st_qg, 200);
     let tc: TalkResponse = serde_json::from_str(&raw_qc).unwrap();
     let tg: TalkResponse = serde_json::from_str(&raw_qg).unwrap();
-    assert_eq!(tg.resident_outcomes[0].response_transcript, tc.resident_outcomes[0].response_transcript);
-    assert!(
-        !tg.resident_outcomes[0].response_transcript.starts_with("wrela:h="),
-        "must NOT emit temporary placeholder reply: {:?}",
-        tg.resident_outcomes[0].response_transcript
-    );
-    assert_eq!(
-        tg.resident_outcomes[2].response_transcript, "",
-        "Stone-Wall occluded Alcove resident must remain strictly silent"
-    );
+    assert_eq!(tc, tg, "identical CPU/GPU actions and receipts");
+    let utterance = "what is near the river";
+    assert_eq!(tg.emitted_transcript, utterance);
+    assert_eq!(tg.emitted_tokens.len(), utterance.len());
+    assert_eq!(tg.speaker_energy_cost_mj, 8 * utterance.len() as u64);
+    let hearth = &tg.resident_outcomes[0];
+    assert_eq!(hearth.acoustic_arrival.received_transcript, utterance);
+    assert_eq!(hearth.acoustic_arrival.received_tokens.len(), utterance.len());
+    for pulse in &hearth.acoustic_arrival.received_tokens {
+        assert!((40..=4000).contains(&pulse.received_energy_uj));
+    }
+    // Don't require untrained residents to invent a reply. If a reply arrives,
+    // the visitor must have decoded a paid pulse for every displayed byte.
+    assert!(!hearth.response_transcript.starts_with("wrela:h="), "placeholder reply");
+    assert_eq!(hearth.response_tokens.len(), hearth.response_transcript.len());
+    assert!(hearth.response_energy_cost_mj >= 8 * hearth.response_tokens.len() as u64);
+    let alcove = &tg.resident_outcomes[2];
+    assert!(alcove.acoustic_arrival.occluded_by_wall);
+    assert_eq!(alcove.acoustic_arrival.wall_transmission_permille, 0);
+    assert!(alcove.acoustic_arrival.received_tokens.is_empty());
+    assert!(alcove.response_transcript.is_empty());
+    assert_eq!(alcove.response_energy_cost_mj, 0);
 
     let (_, va_raw) = http_json_request(srv_gpu.local_addr(), "GET", "/api/village", None).unwrap();
     let va: VillageInfoDto = serde_json::from_str(&va_raw).unwrap();
     assert_eq!(va.checkpoints[0].byte_latent.byte_params, 1_451_904);
     assert_eq!(
+        va.checkpoints[0].byte_latent.journal_episodes,
+        vb.checkpoints[0].byte_latent.journal_episodes,
+        "the journal-read-only query must not add an episode"
+    );
+    let public: serde_json::Value = serde_json::from_str(&va_raw).unwrap();
+    for metric in ["learned_params", "heard_vocab_size"] {
+        assert!(public["checkpoints"][0].get(metric).is_none(), "{metric} is unmeasured");
+    }
+    for metric in ["last_epistemic_gap_q12", "last_drafts_used", "chunk_compression_q8"] {
+        assert!(public["checkpoints"][0]["byte_latent"].get(metric).is_none(), "{metric} is unmeasured");
+    }
+
+    assert_eq!(
         va.checkpoints[0].state_hash_hex, vb.checkpoints[0].state_hash_hex,
         "read-only '?' query must leave WMIND04 state 0-LSB immutable"
     );
 
-    // Awake talk + sleep consolidate lived ring buffer via Lean-compiled `.Wrela` GPU == CPU!
-    // Behind-wall Alcove (2) receives 0 lived episodes & stays 0-LSB untouched!
+    // Awake talk + sleep replay the physically received bytes, never a copied reply.
+    // Soundproof Alcove (2) receives no lived episodes & stays 0-LSB untouched.
     for addr in [srv_cpu.local_addr(), srv_gpu.local_addr()] {
         let (st_t, _) = http_json_request(
             addr,
@@ -187,6 +214,15 @@ fn northlight_living_and_byte_latent_mind_http_metal_0lsb_e2e() {
         let slp: SleepResponse = serde_json::from_str(&raw_s).unwrap();
         assert_eq!(slp.reports[0].episodes_replayed, 1);
         assert_eq!(slp.reports[0].associations_consolidated, 2);
+        assert_eq!(slp.reports[0].trainer_batches_completed, 2);
+        let public: serde_json::Value = serde_json::from_str(&raw_s).unwrap();
+        assert!(public["reports"][0].get("prototype_clusters").is_none());
+        let (status, raw_state) = http_json_request(addr, "GET", "/api/state", None).unwrap();
+        assert_eq!(status, 200);
+        let session: SessionStateDto = serde_json::from_str(&raw_state).unwrap();
+        assert_eq!(session.residents[0].sleep_cycles, 1, "live state must report actual WMIND04 sleep");
+        assert_eq!(session.residents[2].sleep_cycles, 0);
+
         assert_eq!(slp.reports[2].episodes_replayed, 0, "occluded Alcove must replay 0 episodes");
     }
     let (_, vc_post_raw) = http_json_request(srv_cpu.local_addr(), "GET", "/api/village", None).unwrap();
@@ -281,7 +317,7 @@ fn northlight_living_and_byte_latent_mind_http_metal_0lsb_e2e() {
                 cur.upstream_river_depth
             );
             eprintln!(
-                "[M19 TCB PURE-WRELA E2E PASS] gpu={gpu_available} ({adapter}) | world_laws=10/10 mind_laws=3/3 | felled={:#06x} mine=4 (drift=0) iron=8 steel=1 cer=1 T={}K | upstream_river_weir={} vs no_weir={} | alcove_silent=true",
+                "[M19 TCB PURE-WRELA E2E PASS] gpu={gpu_available} ({adapter}) | world_ledger_laws=10/10 | felled={:#06x} mine=4 (drift=0) iron=8 steel=1 cer=1 T={}K | upstream_river_weir={} vs no_weir={} | alcove_silent=true",
                 snap_weir.valley_tree_felled_bits,
                 snap_weir.site_temp_k[5],
                 snap_weir.upstream_river_depth,

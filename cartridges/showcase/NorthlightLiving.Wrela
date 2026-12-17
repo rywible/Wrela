@@ -74,6 +74,12 @@ world NorthlightLiving {
   channel shared_payload[cap: 8] : i32 @input;
   channel chess_cmd[cap: 8] : i32 @input;
   channel library_cmd[cap: 8] : i32 @input;
+  // Visitor speech ABI v1: byte + 1 emits; -1 listens for paid resident speech; 0 is idle.
+  // Positions are Northlight world millimetres, not local SDF coordinates.
+  channel visitor_speech_v1[cap: 8] : i32 @input;
+  channel visitor_speech_x_mm_v1[cap: 8] : i32 @input;
+  channel visitor_speech_y_mm_v1[cap: 8] : i32 @input;
+  channel visitor_speech_z_mm_v1[cap: 8] : i32 @input;
 
   // --- Basin Links, Config & Anchors (@world, hidden from blanket(a)) ---
   field agent_basin[Agent] : idx<Basin> = 0 @world;
@@ -147,6 +153,15 @@ world NorthlightLiving {
   field pending_h_hold[Basin] : i32 = 0 @world;
   field pending_h_spent[Basin] : i32 = 0 @world;
   field pending_h_rad[Basin] : i32 = 0 @world;
+  field visitor_speech_word_v1[Basin] : i32 = 0 @world;
+  field visitor_speech_x_dm_v1[Basin] : i32 = 0 @world;
+  field visitor_speech_y_dm_v1[Basin] : i32 = 0 @world;
+  field visitor_speech_z_dm_v1[Basin] : i32 = 0 @world;
+  field visitor_speech_paid_v1[Basin] : i32 = 0 @world;
+  field visitor_listening_v1[Basin] : i32 = 0 @world;
+  field visitor_heard_byte_v1[Basin] : i32 = 0 @world;
+  field visitor_heard_uj_v1[Basin] : i32 = 0 @world;
+  field visitor_reply_paid_v1[Basin] : i32 = 0 @world;
 
   // Conserved Fold Valley River-Reach Water Ledger (`water_closed == 320`):
   //   reach_water_0 -> cell (2,3) idx 26 (upstream pool above weir!)
@@ -270,6 +285,10 @@ world NorthlightLiving {
   field peer_recv_uj[Agent] : i32 = 0 @world;
   field peer_wall_trans[Agent] : i32 = 1000 @world;
   field peer_heard_tok[Agent] : i32 = 0 @world;
+  field peer_dist_dm[Agent] : i32 = 0 @world;
+  field peer_gain_q16[Agent] : i32 = 0 @world;
+  field peer_open_uj[Agent] : i32 = 0 @world;
+  field peer_below_range[Agent] : i32 = 0 @world;
 
   // --- Strictly Permitted BlanketScope Observation Boundary (@sensorium) ---
   field obs_cell_x[Agent] : i32 = 0 @sensorium;
@@ -291,6 +310,8 @@ world NorthlightLiving {
   field obs_site_temp_k[Agent] : i32 = 0 @sensorium;
   field obs_site_mine_depth[Agent] : i32 = 0 @sensorium;
   field obs_peer_tok[Agent] : i32 = 0 @sensorium;
+  field obs_visitor_byte_v1[Agent] : i32 = 0 @sensorium;
+  field obs_peer_byte_v1[Agent] : i32 = 0 @sensorium;
   field obs_peer_recv_uj[Agent] : i32 = 0 @sensorium;
   field obs_peer_sees_spk[Agent] : i32 = 0 @sensorium;
   field obs_scroll_out[Agent] : i32 = 0 @sensorium;
@@ -361,6 +382,49 @@ world NorthlightLiving {
     }
   }
 
+  step acoustic_sqrt_bit(n: i32, root: i32, bit: i32) -> i32 {
+    let b = root | bit;
+    if b * b <= n { b } else { root }
+  }
+
+  // Exact floor square root on the bounded visitor chart (d2 < 2^20).
+  step acoustic_distance_dm(d2: i32) -> i32 {
+    let n = clamp(d2, 0, 1048575);
+    let r9 = acoustic_sqrt_bit(n, 0, 512);
+    let r8 = acoustic_sqrt_bit(n, r9, 256);
+    let r7 = acoustic_sqrt_bit(n, r8, 128);
+    let r6 = acoustic_sqrt_bit(n, r7, 64);
+    let r5 = acoustic_sqrt_bit(n, r6, 32);
+    let r4 = acoustic_sqrt_bit(n, r5, 16);
+    let r3 = acoustic_sqrt_bit(n, r4, 8);
+    let r2 = acoustic_sqrt_bit(n, r3, 4);
+    let r1 = acoustic_sqrt_bit(n, r2, 2);
+    acoustic_sqrt_bit(n, r1, 1)
+  }
+
+  // Shared physical path for inbound and outbound visitor pulses. The legacy
+  // peer path retains its existing coupling; both visitor directions cap it.
+  step acoustic_path(wp: i32, sp: i32, ax: i32, ay: i32, az: i32,
+                     sx: i32, sy: i32, sz: i32, bounded: i32) -> fiber8<i32> {
+    let dx = sx - ax;
+    let dy = sy - ay;
+    let dz = sz - az;
+    let d2 = dx * dx + dy * dy + dz * dz;
+    let dist = if bounded != 0 { acoustic_distance_dm(d2) } else { isqrt_dm(max(1, d2)) };
+    let ux = if d2 > 0 { (dx * 256) / dist } else { 0 };
+    let uy = if d2 > 0 { (dy * 256) / dist } else { 0 };
+    let uz = if d2 > 0 { (dz * 256) / dist } else { 256 };
+    let h_open = sdf_raymarch(northlight_open, vec3(to_fix16(ax), to_fix16(ay), to_fix16(az)),
+      vec3(clamp(to_fix16(ux), -256, 256), clamp(to_fix16(uy), -256, 256), clamp(to_fix16(uz), -256, 256)), 32);
+    let h_wall = sdf_raymarch(northlight_walled, vec3(to_fix16(ax), to_fix16(ay), to_fix16(az)),
+      vec3(clamp(to_fix16(ux), -256, 256), clamp(to_fix16(uy), -256, 256), clamp(to_fix16(uz), -256, 256)), 32);
+    let hit = if wp == 0 { h_open } else { h_wall };
+    let los = if d2 == 0 || to_i32(hit) >= max(1, dist - 8) { 1 } else { 0 };
+    let trans = if wp == 0 || los == 1 { 1000 } else { if sp != 0 { 0 } else { 800 } };
+    let denom = max(if bounded != 0 { 400 } else { 100 }, d2);
+    pack8_i32(dist, los, trans, denom, 0, 0, 0, 0)
+  }
+
   step chess_sq_hash(sq: i32, kind: i32) -> i32 {
     if kind <= 0 { 0 } else { (((sq + 1) * 977) ^ (kind * 65537)) & 2147483647 }
   }
@@ -386,6 +450,10 @@ world NorthlightLiving {
     pop pay = shared_payload;
     pop ccmd = chess_cmd;
     pop lcmd = library_cmd;
+    pop word = visitor_speech_v1;
+    pop vx = visitor_speech_x_mm_v1;
+    pop vy = visitor_speech_y_mm_v1;
+    pop vz = visitor_speech_z_mm_v1;
     for b: Basin {
       store cfg_latched[b] = cfg;
       store cmd0_latched[b] = c0;
@@ -394,6 +462,14 @@ world NorthlightLiving {
       store payload_latched[b] = pay;
       store chess_cmd_latched[b] = ccmd;
       store library_cmd_latched[b] = lcmd;
+      let in_chart = vx >= -20000 && vx <= 28000 &&
+        vy >= 0 && vy <= 16000 && vz >= -12000 && vz <= 32000;
+      store visitor_listening_v1[b] = if in_chart && word == -1 { 1 } else { 0 };
+      store visitor_speech_word_v1[b] = if in_chart && word >= 1 && word <= 256 { word } else { 0 };
+      // Inverse of cell_world_{x,z}_q8 into local decimetres, within one dm.
+      store visitor_speech_x_dm_v1[b] = clamp(vx, -20000, 28000) / 100 + 120;
+      store visitor_speech_y_dm_v1[b] = clamp(vy, 0, 16000) / 100;
+      store visitor_speech_z_dm_v1[b] = clamp(vz, -12000, 32000) / 100 + 60;
     }
   }
 
@@ -493,8 +569,12 @@ world NorthlightLiving {
       store chess_human_ok[b] = h_c_ok;
       store chess_board_digest[b] = if start { chess_init_digest() } else { chess_board_digest[b] };
       store pending_h_hold[b] = h_held;
-      store pending_h_spent[b] = l_spent + h_c_spent;
-      store pending_h_rad[b] = 0;
+      let resident_speech_requested = cmd0_latched[b] == 6 || cmd1_latched[b] == 6 || cmd2_latched[b] == 6;
+      let voice_paid = visitor_speech_word_v1[b] != 0 && !resident_speech_requested &&
+        h_rem - h_c_spent >= 8;
+      store visitor_speech_paid_v1[b] = if voice_paid { 1 } else { 0 };
+      store pending_h_spent[b] = l_spent + h_c_spent + if voice_paid { 8 } else { 0 };
+      store pending_h_rad[b] = if voice_paid { 4 } else { 0 };
     }
   }
 
@@ -1115,44 +1195,75 @@ world NorthlightLiving {
       let spk0 = agent_spoke_ok[index_at(a, 0)] == 1;
       let spk1 = agent_spoke_ok[index_at(a, 1)] == 1;
       let spk2 = agent_spoke_ok[index_at(a, 2)] == 1;
-      let has_spk = spk0 || spk1 || spk2;
+      let visitor = visitor_speech_paid_v1[b] != 0;
+      let has_spk = visitor || spk0 || spk1 || spk2;
       let spk_id = if spk0 { 0 } else { if spk1 { 1 } else { 2 } };
-      let is_self = has_spk && id == spk_id;
-
-      let sx = if spk0 { agent_x[index_at(a, 0)] * 40 } else {
-        if spk1 { agent_x[index_at(a, 1)] * 40 } else { agent_x[index_at(a, 2)] * 40 }
+      let is_self = has_spk && !visitor && id == spk_id;
+      let sx = if visitor { visitor_speech_x_dm_v1[b] } else {
+        if spk0 { agent_x[index_at(a, 0)] * 40 } else {
+          if spk1 { agent_x[index_at(a, 1)] * 40 } else { agent_x[index_at(a, 2)] * 40 }
+        }
       };
-      let sz = if spk0 { agent_z[index_at(a, 0)] * 40 } else {
-        if spk1 { agent_z[index_at(a, 1)] * 40 } else { agent_z[index_at(a, 2)] * 40 }
+      let sy = if visitor { visitor_speech_y_dm_v1[b] } else { 80 };
+      let sz = if visitor { visitor_speech_z_dm_v1[b] } else {
+        if spk0 { agent_z[index_at(a, 0)] * 40 } else {
+          if spk1 { agent_z[index_at(a, 1)] * 40 } else { agent_z[index_at(a, 2)] * 40 }
+        }
       };
       let ax = agent_x[a] * 40;
       let az = agent_z[a] * 40;
-      let dx = sx - ax;
-      let dz = sz - az;
-      let d2 = dx * dx + dz * dz;
-      let dist = isqrt_dm(max(1, d2));
-      let ux = if d2 > 0 { (dx * 256) / dist } else { 0 };
-      let uz = if d2 > 0 { (dz * 256) / dist } else { 256 };
-
-      let h_open = sdf_raymarch(northlight_open, vec3(to_fix16(ax), to_fix16(80), to_fix16(az)),
-        vec3(clamp(to_fix16(ux), -256, 256), 0, clamp(to_fix16(uz), -256, 256)), 32);
-      let h_wall = sdf_raymarch(northlight_walled, vec3(to_fix16(ax), to_fix16(80), to_fix16(az)),
-        vec3(clamp(to_fix16(ux), -256, 256), 0, clamp(to_fix16(uz), -256, 256)), 32);
-      let h_use = if wp == 0 { h_open } else { h_wall };
-      let ok_los = if !has_spk || is_self {
-        0
+      let path = if has_spk && !is_self {
+        acoustic_path(wp, sp, ax, 80, az, sx, sy, sz, if visitor { 1 } else { 0 })
       } else {
-        if d2 == 0 || to_i32(h_use) >= max(1, dist - 8) { 1 } else { 0 }
+        // No pulse: preserve the legacy idle/self transmittance convention.
+        let trans = if wp == 0 { 1000 } else { if sp != 0 { 0 } else { 800 } };
+        pack8_i32(0, 0, trans, 100, 0, 0, 0, 0)
       };
-      let trans = if wp == 0 || ok_los == 1 { 1000 } else { if sp != 0 { 0 } else { 800 } };
-      let open_uj = 1600000 / max(100, d2);
-      let recv_uj = if has_spk && !is_self { (open_uj * trans) / 1000 } else { 0 };
-      let heard = if recv_uj >= 40 { payload_latched[b] } else { 0 };
+      let dist = lane8_i32(path, 0);
+      let ok_los = lane8_i32(path, 1);
+      let trans = lane8_i32(path, 2);
+      let denom = lane8_i32(path, 3);
+      let open_uj = if has_spk && !is_self { 1600000 / denom } else { 0 };
+      let recv_uj = (open_uj * trans) / 1000;
+      let word = if visitor { visitor_speech_word_v1[b] - 1 } else { payload_latched[b] };
+      let heard = if recv_uj >= 40 { word } else { 0 };
 
+      store peer_dist_dm[a] = if has_spk && !is_self { dist } else { 0 };
+      store peer_gain_q16[a] = if has_spk && !is_self { 26214400 / denom } else { 0 };
+      store peer_open_uj[a] = open_uj;
+      store peer_below_range[a] = if has_spk && !is_self && open_uj < 40 { 1 } else { 0 };
       store peer_sees_spk[a] = ok_los;
       store peer_wall_trans[a] = trans;
       store peer_recv_uj[a] = recv_uj;
       store peer_heard_tok[a] = heard;
+    }
+  }
+
+  // A visitor gets a byte only from a paid resident speech act with a
+  // decodable pulse. Listening cannot expose any resident's private state.
+  dynamics listen_visitor @fast (locality: 0, rewind: none) {
+    for b: Basin {
+      let anchor = agent_anchor[b];
+      let spk0 = agent_spoke_ok[index_at(anchor, 0)] == 1;
+      let spk1 = agent_spoke_ok[index_at(anchor, 1)] == 1;
+      let spk2 = agent_spoke_ok[index_at(anchor, 2)] == 1;
+      let word = payload_latched[b];
+      let paid = visitor_listening_v1[b] != 0 && (spk0 || spk1 || spk2) && word >= 0 && word <= 255;
+      let recv = if paid {
+        let sx = if spk0 { agent_x[index_at(anchor, 0)] * 40 } else {
+          if spk1 { agent_x[index_at(anchor, 1)] * 40 } else { agent_x[index_at(anchor, 2)] * 40 }
+        };
+        let sz = if spk0 { agent_z[index_at(anchor, 0)] * 40 } else {
+          if spk1 { agent_z[index_at(anchor, 1)] * 40 } else { agent_z[index_at(anchor, 2)] * 40 }
+        };
+        let path = acoustic_path(wall_present[b], soundproof_wall[b],
+          visitor_speech_x_dm_v1[b], visitor_speech_y_dm_v1[b], visitor_speech_z_dm_v1[b],
+          sx, 80, sz, 1);
+        ((1600000 / lane8_i32(path, 3)) * lane8_i32(path, 2)) / 1000
+      } else { 0 };
+      store visitor_reply_paid_v1[b] = if paid { 1 } else { 0 };
+      store visitor_heard_byte_v1[b] = if recv >= 40 { word + 1 } else { 0 };
+      store visitor_heard_uj_v1[b] = recv;
     }
   }
 
@@ -1239,6 +1350,13 @@ world NorthlightLiving {
       store obs_site_temp_k[a] = s_tk;
       store obs_site_mine_depth[a] = s_md;
       store obs_peer_tok[a] = peer_heard_tok[a];
+      store obs_visitor_byte_v1[a] = if visitor_speech_paid_v1[b] != 0 && peer_recv_uj[a] >= 40 {
+        peer_heard_tok[a] + 1
+      } else { 0 };
+      store obs_peer_byte_v1[a] = if visitor_speech_paid_v1[b] == 0 && peer_recv_uj[a] >= 40 &&
+        peer_heard_tok[a] >= 0 && peer_heard_tok[a] <= 255 {
+        peer_heard_tok[a] + 1
+      } else { 0 };
       store obs_peer_recv_uj[a] = peer_recv_uj[a];
       store obs_peer_sees_spk[a] = peer_sees_spk[a];
       store obs_scroll_out[a] = sc_out;

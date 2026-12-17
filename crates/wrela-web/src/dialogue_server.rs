@@ -36,6 +36,10 @@ pub const DIR_Q14_ONE: i32 = 16_384;
 /// Maximum tokens per utterance.
 pub const MAX_UTTERANCE_TOKENS: usize = 64;
 
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    value == &T::default()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnergyLedgerDto {
     pub initial_total_mj: u64,
@@ -142,7 +146,9 @@ pub struct ResidentPublicStateDto {
     pub last_heard_token_count: usize,
     pub last_saw_pointing: bool,
     pub sleep_cycles: u64,
+    #[serde(default, skip_serializing_if = "is_default")]
     pub episodes_consolidated: usize,
+    #[serde(default, skip_serializing_if = "is_default")]
     pub learned_associations_count: usize,
 }
 
@@ -267,7 +273,11 @@ pub struct SleepReportDto {
     pub resident_id: u32,
     pub sleep_ticks: u32,
     pub episodes_replayed: usize,
+    /// Legacy alias for completed training batches, not counted associations.
     pub associations_consolidated: usize,
+    #[serde(default)]
+    pub trainer_batches_completed: usize,
+    #[serde(default, skip_serializing_if = "is_default")]
     pub prototype_clusters: usize,
 }
 
@@ -315,24 +325,27 @@ pub struct ByteLatentTelemetryDto {
     pub byte_params: usize,
     #[serde(default)]
     pub journal_episodes: usize,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub library_citations: usize,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub chunk_compression_q8: u32,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub last_epistemic_gap_q12: i32,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub last_drafts_used: usize,
 }
 
-/// Strictly non-privileged checkpoint persistence & KBank summary (zero weights or private beliefs).
+/// Local development checkpoint metadata. Digests and paths are not public
+/// gameplay observables; never expose this endpoint to untrusted clients.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResidentCheckpointSummaryDto {
     pub resident_id: u32,
     pub resident_name: String,
     pub path: String,
     pub loaded_from_disk: bool,
+    #[serde(default, skip_serializing_if = "is_default")]
     pub learned_params: usize,
+    #[serde(default, skip_serializing_if = "is_default")]
     pub heard_vocab_size: usize,
     pub teaching_turns: usize,
     pub sleep_cycles: u64,
@@ -370,7 +383,7 @@ pub struct ScrollShelfSummaryDto {
     pub last_event: String,
 }
 
-/// Strictly non-privileged village overview returned by `GET /api/village`.
+/// Local development village overview returned by `GET /api/village`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VillageInfoDto {
     pub ok: bool,
