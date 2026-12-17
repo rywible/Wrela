@@ -2195,3 +2195,4 @@ import WrelaBackends.Scanout
 #print axioms WrelaVerify.StepChoice.source_choice
 #print axioms WrelaVerify.StepChoice.word_choice
 #print axioms WrelaVerify.StepChoice.splice_dispatch
+#print axioms WrelaVerify.StepChoice.preserves_refresh

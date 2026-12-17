@@ -100,8 +100,8 @@ theorem splice_dispatch {r q out : WordRegion} (h : splice r q = some out) :
       subst out; simp [Bool.and_eq_true] at cond; simp_all
     · contradiction
 
-def specialize? (p : ParProg) (rs : List WordRegion) : Option (List WordRegion) := do
-  guard (p.layout.holdSlots.isEmpty && rs.all (·.blocks.isEmpty))
+private def proposal? (p : ParProg) (rs : List WordRegion) : Option (List WordRegion) := do
+  guard (rs.all (·.blocks.isEmpty))
 
   let steps := p.prog.steps
   guard (steps.any fun step => (body? step).isSome)
@@ -112,9 +112,42 @@ def specialize? (p : ParProg) (rs : List WordRegion) : Option (List WordRegion) 
   let q := {p with prog := {p.prog with steps := selected}}
   let proposed ← (WordRegion.lowerProgram q).toOption
   guard (rs.length == proposed.length)
-  let out ← (rs.zip proposed).mapM (fun (r,c) => splice r c)
-  guard ((out.map (·.ops.length)).sum < (rs.map (·.ops.length)).sum)
-  return out
+  -- Each hold (including law slots) has one final refresh region. Use the
+  -- original suffix verbatim, never a proposal for any refresh instruction.
+  let n := rs.length - p.layout.holdSlots.length
+  ((rs.take n).zip proposed).mapM (fun (r,c) => splice r c)
+
+def specialize? (p : ParProg) (rs : List WordRegion) : Option (List WordRegion) :=
+  match proposal? p rs with
+  | none => none
+  | some chosen =>
+    let n := rs.length - p.layout.holdSlots.length
+    let out := chosen ++ rs.drop n
+    if chosen.length == n && (out.map (·.ops.length)).sum < (rs.map (·.ops.length)).sum
+    then some out else none
+
+/-- The original refresh instructions remain at exactly their former
+    indices. Fewer word operations is not a runtime or energy claim. -/
+theorem preserves_refresh {p : ParProg} {rs out : List WordRegion}
+    (h : specialize? p rs = some out) :
+    out.length = rs.length ∧
+    out.drop (rs.length - p.layout.holdSlots.length) =
+      rs.drop (rs.length - p.layout.holdSlots.length) ∧
+    (out.map (·.ops.length)).sum < (rs.map (·.ops.length)).sum := by
+  unfold specialize? at h
+  cases e : proposal? p rs with
+  | none => simp [e] at h
+  | some chosen =>
+    simp only [e] at h
+    split at h
+    · rename_i cond
+      simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at cond
+      injection h with he
+      subst out
+      refine ⟨?_,?_,cond.2⟩
+      · rw [List.length_append, List.length_drop]; omega
+      · rw [← cond.1, List.drop_left]
+    · contradiction
 
 /-- Backend-only proposal. The accepted source program, lane certificates,
     comparison baseline, reference schedule and AD still see the original

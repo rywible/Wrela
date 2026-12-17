@@ -87,7 +87,9 @@ counts continue to use the full, unspecialized program. No runtime flag,
 mutable literal, cache hit or faster hardware is assumed.
 
 [StepChoice](../spec/WrelaVerify/StepChoice.lean) proves the source guard,
-the word equality and preservation of dispatch and destinations. These are
+the word equality and preservation of dispatch and destinations. In a mixed
+clock program the original refresh suffix stays at the same indices, and a
+changed region that reads a hold forces fallback. These are
 local laws, not a whole-backend correctness theorem. [The focused test](../spec/WrelaStepChoiceSmoke.lean)
 replays eight steps of each branch and a dynamic control, compares all six
 memory segments between emitted arms, and rejects a malformed dead arm.

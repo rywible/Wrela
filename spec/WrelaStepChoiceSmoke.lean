@@ -32,8 +32,18 @@ private def allBytes (a b : Mem) : Bool :=
   a.state == b.state && a.input == b.input && a.output == b.output &&
   a.table == b.table && a.evalSeg == b.evalSeg && a.scratch == b.scratch
 
-private def verify (condition : String) (changed : Bool) : IO (ByteArray × ByteArray) := do
-  let plan ← checked "compile" (ExecutionPlan.compileSource (source.replace "0==0" condition).toUTF8)
+private def verify (condition : String) (changed : Bool) (mixed := false) (touch := false) : IO (ByteArray × ByteArray) := do
+  let text := if mixed then
+    let relay := r#"
+  clock slow = @4x;
+  field echo[Lane] : i32 = 0 @world;
+  dynamics slow_tick @slow (locality: 0, rewind: none) {
+    for l:Lane { store echo[l] = hold(amount[l])<tap>; }
+  }
+  probe utility"#
+    source.replace "  probe utility" (relay.replace "<tap>" (if touch then " + calc(3)" else ""))
+  else source
+  let plan ← checked "compile" (ExecutionPlan.compileSource (text.replace "0==0" condition).toUTF8)
   demand (plan.route == .wordRegions) "fixture did not use the word path"
   let p := plan.program
   let rs ← checked "full graph" (WordRegion.lowerProgram p)
@@ -47,6 +57,10 @@ private def verify (condition : String) (changed : Bool) : IO (ByteArray × Byte
   demand (StepChoice.body? {step with snapshot := true}).isNone "snapshot unexpectedly eligible"
   let some out := selected.getD rs |>.head? | throw (IO.userError "no selected region")
   let some before := rs.head? | throw (IO.userError "no full region")
+  if mixed then
+    let n := rs.length - p.layout.holdSlots.length
+    demand (p.layout.holdSlots.length == 1 && shape (rs.drop n) == shape ((selected.getD rs).drop n))
+      "proposal touched the hold refresh suffix"
   if changed then
     demand ((StepChoice.splice before {out with period := out.period+1}).isNone &&
       (StepChoice.splice before {out with effect := {out.effect with serial := true}}).isNone &&
@@ -83,6 +97,8 @@ def main : IO Unit := do
   let no ← verify "0==1" true
   demand (yes.1 != no.1 && yes.2 != no.2) "literal edit reused its old selected artifact or state"
   let _ ← verify "i==0" false
+  let _ ← verify "0==0" true true
+  let _ ← verify "0==0" false true true
   let invalid := source.replace "(i*7+13)/(2+(i&7))" "missing(i)"
   demand (!(ExecutionPlan.compileSource invalid.toUTF8).isOk) "inadmissible dead arm accepted"
-  IO.println "Configured pure step: both branches, dynamic fallback, dead-arm rejection and full-memory audit parity."
+  IO.println "Configured pure step: both branches, clock isolation, dynamic fallback, dead-arm rejection and full-memory audit parity."
