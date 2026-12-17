@@ -247,7 +247,29 @@ def check(code, *, admitted=True):
         return row
     assert p.returncode == 1 and row["ok"] is False, row
     return row
-assert check(body)["actuatorEgress"]["fields"] == ["hand_pulse"]
+actuator_history = check(body)
+assert actuator_history["actuatorEgress"]["fields"] == ["hand_pulse"]
+assert actuator_history["privateHistoryScope"] == "privateStateAndActuatorHistory"
+# A recurrent mind can preserve private history without a motor. At the
+# same output word it must respond to prior private state and local packets.
+mind_only = body.replace("hand_pulse", "memory_word").replace("@actuator", "@mind").replace(
+    "store memory_word[a] = own_contact[a];", "store memory_word[a] = (memory_word[a] * 17) ^ own_contact[a];")
+mind = check(mind_only)
+assert mind["privateHistory"] and mind["actuatorEgress"]["fields"] == [], mind
+assert mind["privateHistoryScope"] == "actuatorlessPrivateRecurrenceHistory", mind
+assert mind["privateHistoryProof"].endswith(".certifyMindHistory_sound"), mind
+for mutant in (
+    mind_only.replace("(memory_word[a] * 17) ^ own_contact[a]", "own_contact[a]"),
+    mind_only.replace("(memory_word[a] * 17) ^ own_contact[a]", "memory_word[a] + 1"),
+    mind_only.replace("(memory_word[a] * 17) ^ own_contact[a]", "memory_word[a] ^ (own_contact[a] ^ own_contact[a])"),
+    mind_only.replace("store memory_word[a] = (memory_word[a] * 17) ^ own_contact[a];",
+                      "let sensed = own_contact[a];"),
+):
+    rejected = check(mutant)
+    assert not rejected["privateHistory"] and rejected["privateHistoryScope"] is None, rejected
+    assert rejected["actuatorEgress"]["fields"] == [], rejected
+world_leak = check(mind_only.replace(" ^ own_contact[a]", " ^ external_trace[a]"), admitted=False)
+assert world_leak["code"] == "E3005", world_leak
 renamed = body.replace("hand_pulse", "choose").replace("own_contact", "observation")
 assert check(renamed)["actuatorEgress"]["fields"] == ["choose"]
 # Solo writer with duplicated own-lane stores can preserve privacy, but is not a single-shot egress.

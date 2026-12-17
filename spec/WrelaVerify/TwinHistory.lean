@@ -22,8 +22,8 @@ theorem transition (p q : TypedDeclProg) (lay : SoaLayout) (k i : Nat)
   obtain ⟨len,dyn⟩ := same
   split at dyn <;> try contradiction
   rename_i d _ e _ sched sched'
-  simp only [privateKernel,sched,Bool.and_eq_true] at left
-  simp only [privateKernel,sched',Bool.and_eq_true,← view] at right
+  simp only [privateKernel,privateKernelWith,sched,Bool.and_eq_true] at left
+  simp only [privateKernel,privateKernelWith,sched',Bool.and_eq_true,← view] at right
   obtain ⟨prev,post⟩ := surround_sound _ _ _ _ _ _ a sched left.1
   obtain ⟨prev',post'⟩ := surround_sound _ _ _ _ _ _ b sched' right.1
   have together : Agrees (personal p lay i) (atEntry p lay k a) (atEntry q lay k b) :=

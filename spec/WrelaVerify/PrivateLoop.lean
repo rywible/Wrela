@@ -22,8 +22,7 @@ def owned (p : TypedDeclProg) (lay : SoaLayout) := fieldView p lay privateField
 def personal (p : TypedDeclProg) (lay : SoaLayout) (i : Nat) :=
   owned p lay i ++ packets p lay i
 
-def coveredFields (p : TypedDeclProg) (lay : SoaLayout) (dom : String) : Bool :=
-  p.env.fields.any packetField && p.env.fields.any (·.blanket == .actuator) &&
+def coveredLayout (p : TypedDeclProg) (lay : SoaLayout) (dom : String) : Bool :=
   p.env.fields.all fun f =>
     if privateField f || packetField f then
       f.dom == dom && leaf f.ty &&
@@ -32,6 +31,10 @@ def coveredFields (p : TypedDeclProg) (lay : SoaLayout) (dom : String) : Bool :=
         c.card == extent p lay dom && c.elemBytes > 0 && 4 ≤ c.off &&
         c.off + c.elemBytes * c.card ≤ lay.memLayout.stateBytes
     else true
+
+def coveredFields (p : TypedDeclProg) (lay : SoaLayout) (dom : String) : Bool :=
+  p.env.fields.any packetField && p.env.fields.any (·.blanket == .actuator) &&
+  coveredLayout p lay dom
 
 theorem Agrees.left {v w : View} {a b : Mem} (h : Agrees (v ++ w) a b) :
     Agrees v a b := ⟨h.size,fun s mem => h.get s (List.mem_append_left _ mem)⟩
@@ -44,11 +47,12 @@ theorem Agrees.join {v w : View} {a b : Mem} (h : Agrees v a b) (g : Agrees w a 
   · exact h.get _ m
   · exact g.get _ m
 
-def checkPrivateLoop (p : TypedDeclProg) (lay : SoaLayout) (owner : Nat) :
+def checkPrivateLoopWith (p : TypedDeclProg) (lay : SoaLayout) (owner : Nat)
+    (cover : String → Bool) :
     TypedDynStmt → Bool
   | .forEach _ _ (.agent name) x dom body =>
     let row := personal p lay owner
-    x == name && !body.isEmpty && coveredFields p lay dom &&
+    x == name && !body.isEmpty && cover dom &&
     (lay.pools.find? (·.poolName == dom)).isNone && owner < extent p lay dom &&
     (List.range (extent p lay dom)).all fun j =>
       let lane := personal p lay j
@@ -56,9 +60,13 @@ def checkPrivateLoop (p : TypedDeclProg) (lay : SoaLayout) (owner : Nat) :
       body.all (laneOp lane p lay (some (x,j)))
   | _ => false
 
-theorem privateLoop_sound (owner : Nat) (ctx : EvalCtx) (prior a b : Mem)
+def checkPrivateLoop (p : TypedDeclProg) (lay : SoaLayout) (owner : Nat) :=
+  checkPrivateLoopWith p lay owner (coveredFields p lay)
+
+theorem privateLoopWith_sound (owner : Nat) (ctx : EvalCtx) (prior a b : Mem)
+    (cover : String → Bool)
     (s : TypedDynStmt) (live : ctx.inPrev = false)
-    (ok : checkPrivateLoop ctx.prog ctx.lay owner s = true)
+    (ok : checkPrivateLoopWith ctx.prog ctx.lay owner cover s = true)
     (h : Agrees (personal ctx.prog ctx.lay owner) a b) :
     Agrees (personal ctx.prog ctx.lay owner) (evalTypedStmt 1024 ctx a s).2
       (evalTypedStmt 1024 {ctx with mPrev := prior} b s).2 := by
@@ -67,7 +75,7 @@ theorem privateLoop_sound (owner : Nat) (ctx : EvalCtx) (prior a b : Mem)
     cases scope with
     | world => cases ok
     | agent name =>
-      simp only [checkPrivateLoop,Bool.and_eq_true] at ok
+      simp only [checkPrivateLoopWith,Bool.and_eq_true] at ok
       obtain ⟨prev,lanes⟩ := ok
       have noPool := Option.isNone_iff_eq_none.mp prev.1.2
       let step := fun (c : EvalCtx) (mm : Mem) (i : Nat) =>
@@ -97,5 +105,13 @@ theorem privateLoop_sound (owner : Nat) (ctx : EvalCtx) (prior a b : Mem)
           body 0 (by decide) live bound localOps
         exact left.trans (same.trans right.symm)
   | _ => cases ok
+
+theorem privateLoop_sound (owner : Nat) (ctx : EvalCtx) (prior a b : Mem)
+    (s : TypedDynStmt) (live : ctx.inPrev = false)
+    (ok : checkPrivateLoop ctx.prog ctx.lay owner s = true)
+    (h : Agrees (personal ctx.prog ctx.lay owner) a b) :
+    Agrees (personal ctx.prog ctx.lay owner) (evalTypedStmt 1024 ctx a s).2
+      (evalTypedStmt 1024 {ctx with mPrev := prior} b s).2 :=
+  privateLoopWith_sound owner ctx prior a b _ s live ok h
 
 end WrelaVerify.Projection

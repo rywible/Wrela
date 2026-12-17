@@ -400,6 +400,21 @@ fn northlight_living_prove_ten_laws_isolation_six_path_and_negative_mutants() {
     let iso_json: serde_json::Value = serde_json::from_slice(&iso.stdout).unwrap();
     assert_eq!(iso_json["owners"], 3, "{iso_json}");
     assert_eq!(iso_json["privateHistory"], true, "{iso_json}");
+    assert_eq!(
+        iso_json["privateHistoryScope"],
+        "actuatorlessPrivateRecurrenceHistory",
+        "{iso_json}"
+    );
+    for projection in ["privateAndIntentFields", "packetFields"] {
+        for label in iso_json[projection].as_array().unwrap() {
+            let field = label.as_str().unwrap();
+            assert!(
+                !field.starts_with("visitor_motion_") && !field.starts_with("visitor_pose_")
+                    && !matches!(field, "Teleop__paid" | "Body__action" | "agent_x" | "agent_z"),
+                "{projection} unexpectedly includes raw world field {field}"
+            );
+        }
+    }
     assert_eq!(iso_json["physicalDependencies"], false, "{iso_json}");
     assert_eq!(
         iso_json["actuatorEgress"]["fields"],

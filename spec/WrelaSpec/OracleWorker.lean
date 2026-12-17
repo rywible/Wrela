@@ -382,6 +382,8 @@ private def inspectSource (w : CheckedV2) (stage : String) : OracleFrame := Id.r
   if stage == "wasm-size-shadow" then return inspectWasmSizeShadow w lay
   if stage == "isolation" then
     let k := WrelaVerify.Projection.policySlot tp
+    let actuatorHistory := WrelaVerify.Projection.certifyHistory tp lay
+    let mindOnly := !actuatorHistory && WrelaVerify.Projection.certifyMindHistory tp lay
     let fields := fun (select : WrelaLang.FieldInfo → Bool) =>
       toJson ((tp.env.fields.filter select).map (·.name))
     return result [
@@ -392,7 +394,13 @@ private def inspectSource (w : CheckedV2) (stage : String) : OracleFrame := Id.r
       ("privateTables", fields fun f => f.blanket == .mind && f.ty == .htable8),
       ("privateWords", fields fun f => f.blanket == .mind && f.ty == .i32),
       ("privateAndIntentFields", fields WrelaVerify.Projection.privateField),
-      ("privateHistory",toJson (WrelaVerify.Projection.certifyHistory tp lay)),
+      ("privateHistory",toJson (actuatorHistory || mindOnly)),
+      ("privateHistoryScope", if actuatorHistory then toJson "privateStateAndActuatorHistory"
+        else if mindOnly then toJson "actuatorlessPrivateRecurrenceHistory"
+        else Json.null),
+      ("privateHistoryProof", if actuatorHistory then toJson (toString ``WrelaVerify.Projection.certifyHistory_sound)
+        else if mindOnly then toJson (toString ``WrelaVerify.Projection.certifyMindHistory_sound)
+        else Json.null),
       ("actuatorEgress", Json.mkObj [
         ("fields", toJson (WrelaVerify.ActuatorEgress.listed tp lay)),
         ("proof", toJson (toString ``WrelaVerify.ActuatorEgress.custody_history)),
