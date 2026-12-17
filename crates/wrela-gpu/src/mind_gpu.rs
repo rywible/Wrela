@@ -2032,6 +2032,7 @@ impl ClockTape {
             ClockOp::Pool => ("clock_tape4_pool_main", "parad_clock_tape4_pool", true),
             ClockOp::Broadcast => ("clock_tape4_broadcast_main", "parad_clock_tape4_broadcast", false),
             ClockOp::Pullback => ("clock_tape4_pullback_main", "parad_clock_tape4_pullback", true),
+            ClockOp::PoolPullback => ("clock_tape4_pool_pullback_main", "parad_clock_tape4_pool_pullback", false),
         };
         let (from, to) = if up { (self.lower, self.upper) } else { (self.upper, self.lower) };
         if self.upper == 0 || shift > 15 || dim == 0 || src.len() != self.batches * from * dim {
@@ -2050,13 +2051,15 @@ impl ClockTape {
     }
 }
 
-enum ClockOp { Pool, Broadcast, Pullback }
+enum ClockOp { Pool, Broadcast, Pullback, PoolPullback }
 
 #[derive(PartialEq, Eq, Debug)]
 struct ClockLevel {
     tape: ClockTape,
     pooled: Vec<i32>,
-    state: Vec<i32>,
+    state: Vec<i32>, // the state actually sent to the downward projection
+    unconditioned: Option<Vec<i32>>,
+    inv_rms: Vec<i32>,
 }
 
 impl ClockLevel {
@@ -2069,7 +2072,7 @@ impl ClockLevel {
         let tape = ClockTape::plan(backend, meta, batches, width)?;
         let n = tape.rows();
         if n == 0 {
-            return Ok(Self { tape, pooled: vec![], state: vec![] });
+            return Ok(Self { tape, pooled: vec![], state: vec![], unconditioned: None, inv_rms: vec![] });
         }
         let pooled = tape.dispatch(backend, ClockOp::Pool, src, input_dim, 0)?;
         let pre = backend.dense_fwd(
@@ -2078,34 +2081,39 @@ impl ClockLevel {
         let raw = backend.s4_fast_episode_fwd(
             &pre, &tape.upper_meta, decay, batches, tape.upper, dim,
         )?;
-        let (state, _) = backend.rms_norm_fwd(&raw, n, dim, 2048)?;
-        Ok(Self { tape, pooled, state })
+        let (state, inv_rms) = backend.rms_norm_fwd(&raw, n, dim, 2048)?;
+        Ok(Self { tape, pooled, state, unconditioned: None, inv_rms })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn condition(
-        &self, backend: &mut WrelaComputeBackend, lower: &mut Vec<i32>,
+    fn feedback(
+        &self, backend: &mut WrelaComputeBackend,
         proj: &Cascade4Slab, lower_dim: usize, dim: usize, scale: i32, shift: u32,
     ) -> Result<Option<Vec<i32>>, GpuError> {
-        if self.tape.active != 0 {
-            let up = backend.dense_fwd(
-                &i16_to_i32(&proj.u0), &self.state, None, self.tape.rows(), lower_dim, dim,
-                10, scale, 4096,
-            )?;
-            let held = self.tape.dispatch(backend, ClockOp::Broadcast, &up, lower_dim, shift)?;
-            *lower = backend.vec_add_clamp(lower, &held, 0, 16384)?;
-            return Ok(Some(held));
+        if self.tape.active == 0 {
+            return Ok(None);
         }
-        Ok(None)
+        let up = backend.dense_fwd(
+            &i16_to_i32(&proj.u0), &self.state, None, self.tape.rows(), lower_dim, dim,
+            10, scale, 4096,
+        )?;
+        Ok(Some(self.tape.dispatch(backend, ClockOp::Broadcast, &up, lower_dim, shift)?))
+    }
+
+    fn add_feedback(&mut self, backend: &mut WrelaComputeBackend, held: &[i32]) -> Result<(), GpuError> {
+        // The upper ascent already consumed this original state. Keep it for
+        // that branch's VJP; the new state serves only the downward branch.
+        let conditioned = backend.vec_add_clamp(&self.state, held, 0, 16384)?;
+        self.unconditioned = Some(std::mem::replace(&mut self.state, conditioned));
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn return_edge(
+    fn return_feedback(
         &self, backend: &mut WrelaComputeBackend, lower_grad: &[i32],
         proj: &Cascade4Slab, lower_dim: usize, dim: usize, scale: i32, shift: u32, outer_shift: u32,
-    ) -> Result<ClockGrads, GpuError> {
+    ) -> Result<FeedbackGrads, GpuError> {
         if self.tape.active == 0 {
-            return Ok(ClockGrads::default());
+            return Ok(FeedbackGrads::default());
         }
         let n = self.tape.rows();
         let incoming = self.tape.dispatch(backend, ClockOp::Pullback, lower_grad, lower_dim, shift)?;
@@ -2115,23 +2123,54 @@ impl ClockLevel {
         let shared = backend.dense_bwd_in(
             &i16_to_i32(&proj.u0), &incoming, n, lower_dim, dim, 10, scale, 16384,
         )?;
-        let up = backend.dense_outer_grad(
-            &shared, &self.pooled, n, dim, lower_dim, outer_shift, 524_287,
+        Ok(FeedbackGrads { down, shared })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn return_ascent(
+        &self, backend: &mut WrelaComputeBackend, direct: &[i32], higher: &[i32],
+        proj: &Cascade4Slab, decay: &[i16], lower_dim: usize, dim: usize, scale: i32, outer_shift: u32,
+    ) -> Result<AscentGrads, GpuError> {
+        if self.tape.active == 0 {
+            return Ok(AscentGrads::default());
+        }
+        // At the normalized state, there are two uses: its own downward
+        // residual and the higher band's ascent. Merge *before* this band's
+        // RMS and temporal pullback so late errors reach earlier pool rows.
+        let merged = if higher.is_empty() {
+            Cow::Borrowed(direct)
+        } else {
+            Cow::Owned(backend.vec_add_clamp(direct, higher, 0, 16384)?)
+        };
+        let n = self.tape.rows();
+        let state = self.unconditioned.as_deref().unwrap_or(&self.state);
+        let d_state = backend.rms_norm_bwd(&merged, state, &self.inv_rms, n, dim, 2048)?;
+        let (d_pre, _) = backend.s4_fast_episode_bwd(
+            &d_state, &self.tape.upper_meta, decay, self.tape.batches, self.tape.upper, dim,
         )?;
-        Ok(ClockGrads { down, shared, up })
+        let up = backend.dense_outer_grad(&d_pre, &self.pooled, n, dim, lower_dim, outer_shift, 524_287)?;
+        let d_pool = backend.dense_bwd_in(&i16_to_i32(&proj.u0), &d_pre, n, dim, lower_dim, 10, scale, 16384)?;
+        let lower = self.tape.dispatch(backend, ClockOp::PoolPullback, &d_pool, lower_dim, 0)?;
+        Ok(AscentGrads { up, lower })
     }
 }
 
 #[derive(Default)]
-struct ClockGrads {
+struct FeedbackGrads {
     down: Vec<i32>,
     shared: Vec<i32>,
+}
+
+#[derive(Default)]
+struct AscentGrads {
     up: Vec<i32>,
+    lower: Vec<i32>,
 }
 
 struct Forward4 {
     u_conv: Vec<i32>,
     drive: Vec<i32>,
+    unconditioned_drive: Option<Vec<i32>>,
     med: ClockLevel,
     slow: ClockLevel,
     deep: ClockLevel,
@@ -2238,13 +2277,21 @@ fn run_compiled_forward_4clock(
         &ckpt.cas_slow_to_deep, &ckpt.a_deep_q15, ds, dd, sc_ds,
     )?;
     if !ablate_slow_deep {
-        deep.condition(backend, &mut slow.state, &ckpt.cas_deep_to_slow, ds, dd, sc_dd, 0)?;
-        slow.condition(backend, &mut med.state, &ckpt.cas_slow_to_med, dm, ds, sc_ds, 0)?;
+        if let Some(held) = deep.feedback(backend, &ckpt.cas_deep_to_slow, ds, dd, sc_dd, 0)? {
+            slow.add_feedback(backend, &held)?;
+        }
+        if let Some(held) = slow.feedback(backend, &ckpt.cas_slow_to_med, dm, ds, sc_ds, 0)? {
+            med.add_feedback(backend, &held)?;
+        }
     }
 
     // 3. Top-Down Conditioned @fast S4 + DeltaNet + RMSNorm
-    let mut drive = u_local;
-    let med_fb_fast = med.condition(backend, &mut drive, &ckpt.cas_med_to_fast, df, dm, sc_dm, 2)?;
+    let med_fb_fast = med.feedback(backend, &ckpt.cas_med_to_fast, df, dm, sc_dm, 2)?;
+    let (drive, unconditioned_drive) = if let Some(held) = &med_fb_fast {
+        (backend.vec_add_clamp(&u_local, held, 0, 16384)?, Some(u_local))
+    } else {
+        (u_local, None)
+    };
     let fast_proj = backend.dense_fwd(&w_fi, &drive, None, bt, df, df, 10, sc_df, 16384)?;
     let h_fast = backend.s4_fast_episode_fwd(
         &fast_proj,
@@ -2297,8 +2344,8 @@ fn run_compiled_forward_4clock(
     let logits = backend.dense_fwd(&w_bh, &ro_q12, Some(&b_bh), readout_n, BYTE_VOCAB, df, 10, sc_ro, 32767)?;
 
     Ok(Forward4 {
-        u_conv, drive, med, slow, deep, x_mix, x_mix_inv_rms, g_pre, v_pre,
-        ffn_hid, ro_q12, ro_inv_rms, logits,
+        u_conv, drive, unconditioned_drive, med, slow, deep, x_mix, x_mix_inv_rms,
+        g_pre, v_pre, ffn_hid, ro_q12, ro_inv_rms, logits,
     })
 }
 
@@ -2326,8 +2373,25 @@ fn conditioned_fast_residual_pullback(
     Ok((d_proj, shared))
 }
 
+// Shared @fast matrix: one widened outer reduction across both uses. The
+// shift/clamp happens once; sub-LSB contributions can combine.
+fn shared_fast_outer(
+    backend: &mut WrelaComputeBackend,
+    mut direct: Vec<i32>,
+    mut drive: Vec<i32>,
+    via_ascent: &[i32],
+    local: &[i32],
+    rows: usize,
+    dim: usize,
+) -> Result<Vec<i32>, GpuError> {
+    drive.extend_from_slice(local);
+    direct.extend_from_slice(via_ascent);
+    backend.dense_outer_grad(&direct, &drive, 2 * rows, dim, dim, 14, 524_287)
+}
+
 /// Execute one compiled four-clock forward, byte-CE pullback and muP/Benna-Fusi update.
-/// The current reverse graph is partial (not full DeltaNet and coarse-clock BPTT).
+/// Uses the emitted clock and S4 adjoints within the existing quantized
+/// straight-through conventions. The DeltaNet reverse path is still absent.
 #[allow(clippy::too_many_arguments)]
 pub fn run_compiled_mup_sleep_step(
     backend: &mut WrelaComputeBackend,
@@ -2371,8 +2435,8 @@ pub fn run_compiled_mup_sleep_step(
     let sc_ro = mup_readout_fwd_scale_q12(df);
 
     let Forward4 {
-        u_conv, drive, med, slow, deep, x_mix, x_mix_inv_rms, g_pre, v_pre,
-        ffn_hid, ro_q12, ro_inv_rms, logits,
+        u_conv, drive, unconditioned_drive, med, slow, deep, x_mix, x_mix_inv_rms,
+        g_pre, v_pre, ffn_hid, ro_q12, ro_inv_rms, logits,
     } = run_compiled_forward_4clock(backend, ckpt, token_meta, batch_size, seq_len, false, None)?;
 
     // Softmax CE + 2x reply salience gradient
@@ -2405,23 +2469,47 @@ pub fn run_compiled_mup_sleep_step(
     let d_x_mix_norm = backend.vec_add_clamp(&d_x_tmp, &dx_v, 0, 16384)?;
     let d_x_mix = backend.rms_norm_bwd(&d_x_mix_norm, &x_mix, &x_mix_inv_rms, bt, df, 2048)?;
 
-    // The fast drive and the explicit skip both see the same preprojection
-    // components. On the existing straight-through slice, Conv8, byte embed
-    // and medium broadcast all need this combined cotangent. This does not
-    // add the unimplemented DeltaNet or upper recurrence pullbacks.
+    // The fast drive and its explicit skip both see the preprojection
+    // components. Keep their straight-through cotangent separate from the
+    // second path through the unconditioned fast ascent. DeltaNet's reverse
+    // recurrence is not implemented by this slice.
+    let w_fi = i16_to_i32(&ckpt.cas_fast_in.u0);
     let (d_proj_all, d_fast_shared) = conditioned_fast_residual_pullback(
-        backend, &d_x_mix, token_meta, &ckpt.a_fast_q15, &i16_to_i32(&ckpt.cas_fast_in.u0),
+        backend, &d_x_mix, token_meta, &ckpt.a_fast_q15, &w_fi,
         batch_size, seq_len, df, sc_df,
     )?;
-    let g_conv_proj = backend.dense_outer_grad(&d_fast_shared, &u_conv, bt, df, FAST_CONV_IN_DIM, 14, 524_287)?;
-    let d_u_conv = backend.dense_bwd_in(&i16_to_i32(&ckpt.cas_conv_proj.u0), &d_fast_shared, bt, df, FAST_CONV_IN_DIM, 10, 4096, 16384)?;
-    let g_fast_in = backend.dense_outer_grad(&d_proj_all, &drive, bt, df, df, 14, 524_287)?;
 
-    // Transpose the exact broadcasts, including mixed-length rows and
-    // cold starts. This remains the existing partial coarse reverse graph.
-    let gm = med.return_edge(backend, &d_fast_shared, &ckpt.cas_med_to_fast, df, dm, sc_dm, 2, 13)?;
-    let gs = slow.return_edge(backend, &gm.shared, &ckpt.cas_slow_to_med, dm, ds, sc_ds, 0, 12)?;
-    let gd = deep.return_edge(backend, &gs.shared, &ckpt.cas_deep_to_slow, ds, dd, sc_dd, 0, 11)?;
+    // Reverse feedback in fast-to-deep order. Each conditioned state also
+    // feeds its own earlier normalized state through the local residual.
+    let gm = med.return_feedback(backend, &d_fast_shared, &ckpt.cas_med_to_fast, df, dm, sc_dm, 2, 13)?;
+    let gs = slow.return_feedback(backend, &gm.shared, &ckpt.cas_slow_to_med, dm, ds, sc_ds, 0, 12)?;
+    let gd = deep.return_feedback(backend, &gs.shared, &ckpt.cas_deep_to_slow, ds, dd, sc_dd, 0, 11)?;
+
+    // Reverse ascent in deep-to-fast order, reusing the emitted pool
+    // transpose on the exact forward tape. Do not use conditioned states
+    // for the ascent's RMS tangent or bypass earlier states at a scan.
+    let gd_in = deep.return_ascent(backend, &gd.shared, &[], &ckpt.cas_slow_to_deep,
+        &ckpt.a_deep_q15, ds, dd, sc_ds, 11)?;
+    let gs_in = slow.return_ascent(backend, &gs.shared, &gd_in.lower, &ckpt.cas_med_to_slow,
+        &ckpt.a_slow_q15, dm, ds, sc_dm, 12)?;
+    let gm_in = med.return_ascent(backend, &gm.shared, &gs_in.lower, &ckpt.cas_fast_to_med,
+        &ckpt.a_med_q15, df, dm, sc_df, 13)?;
+
+    let (g_fast_in, d_local) = if let Some(local) = unconditioned_drive {
+        let (d_fast0, _) = backend.s4_fast_episode_bwd(
+            &gm_in.lower, token_meta, &ckpt.a_fast_q15, batch_size, seq_len, df,
+        )?;
+        let d_via_ascend = backend.dense_bwd_in(&w_fi, &d_fast0, bt, df, df, 10, sc_df, 16384)?;
+        let d_local = backend.vec_add_clamp(&d_fast_shared, &d_via_ascend, 0, 16384)?;
+        // The two projections share weights. Accumulate both uses in one
+        // checked widened outer reduction before its shift/clamp; applying
+        // two rounded updates would change the objective and optimizer time.
+        (shared_fast_outer(backend, d_proj_all, drive, &d_fast0, &local, bt, df)?, d_local)
+    } else {
+        (backend.dense_outer_grad(&d_proj_all, &drive, bt, df, df, 14, 524_287)?, d_fast_shared)
+    };
+    let g_conv_proj = backend.dense_outer_grad(&d_local, &u_conv, bt, df, FAST_CONV_IN_DIM, 14, 524_287)?;
+    let d_u_conv = backend.dense_bwd_in(&i16_to_i32(&ckpt.cas_conv_proj.u0), &d_local, bt, df, FAST_CONV_IN_DIM, 10, 4096, 16384)?;
 
     // Exact Integer muP + Lyapunov Interior Contraction + 4-Tier BennaFusiCascade4 updates!
     let lr_ro = base_lr_q12.clamp(64, 4096);
@@ -2451,15 +2539,15 @@ pub fn run_compiled_mup_sleep_step(
     // Existing weight decay is event-based: even the final completion of
     // an episode can decay a matrix without a later broadcast consumer.
     if med.tape.active != 0 {
-        diffs.fast_to_med = backend.mup_benna_fusi_momentum(&mut ckpt.cas_fast_to_med, &mut mom.fast_to_med, &gm.up, lr_clk, med.tape.active, df, 8, 2, r_df, mean_ce_q12, true)?;
+        diffs.fast_to_med = backend.mup_benna_fusi_momentum(&mut ckpt.cas_fast_to_med, &mut mom.fast_to_med, &gm_in.up, lr_clk, med.tape.active, df, 8, 2, r_df, mean_ce_q12, true)?;
         diffs.med_to_fast = backend.mup_benna_fusi_momentum(&mut ckpt.cas_med_to_fast, &mut mom.med_to_fast, &gm.down, lr_clk, med.tape.active, dm, 8, 2, r_dm, mean_ce_q12, true)?;
     }
     if slow.tape.active != 0 {
-        diffs.med_to_slow = backend.mup_benna_fusi_momentum(&mut ckpt.cas_med_to_slow, &mut mom.med_to_slow, &gs.up, lr_clk, slow.tape.active, dm, 8, 2, r_dm, mean_ce_q12, true)?;
+        diffs.med_to_slow = backend.mup_benna_fusi_momentum(&mut ckpt.cas_med_to_slow, &mut mom.med_to_slow, &gs_in.up, lr_clk, slow.tape.active, dm, 8, 2, r_dm, mean_ce_q12, true)?;
         diffs.slow_to_med = backend.mup_benna_fusi_momentum(&mut ckpt.cas_slow_to_med, &mut mom.slow_to_med, &gs.down, lr_clk, slow.tape.active, ds, 7, 1, r_gate_s, mean_ce_q12, true)?;
     }
     if deep.tape.active != 0 {
-        diffs.slow_to_deep = backend.mup_benna_fusi_momentum(&mut ckpt.cas_slow_to_deep, &mut mom.slow_to_deep, &gd.up, lr_clk, deep.tape.active, ds, 8, 2, r_ds, mean_ce_q12, true)?;
+        diffs.slow_to_deep = backend.mup_benna_fusi_momentum(&mut ckpt.cas_slow_to_deep, &mut mom.slow_to_deep, &gd_in.up, lr_clk, deep.tape.active, ds, 8, 2, r_ds, mean_ce_q12, true)?;
         diffs.deep_to_slow = backend.mup_benna_fusi_momentum(&mut ckpt.cas_deep_to_slow, &mut mom.deep_to_slow, &gd.down, lr_clk, deep.tape.active, dd, 7, 1, r_gate_d, mean_ce_q12, true)?;
     }
 
@@ -2467,7 +2555,7 @@ pub fn run_compiled_mup_sleep_step(
     let _ = backend.bias_lyapunov_update(&mut ckpt.b_ffn_down, &d_ro_all, bt, 2, lr_bias, 8, 2, 512)?;
     let _ = backend.bias_lyapunov_update(&mut ckpt.b_ffn_gate, d_g_pre, bt, 2, lr_bias, 8, 2, 512)?;
     let _ = backend.bias_lyapunov_update(&mut ckpt.b_ffn_up, d_v_pre, bt, 2, lr_bias, 8, 2, 512)?;
-    diffs.byte_embed = backend.embed_scatter_update(&mut ckpt.byte_embed, &d_fast_shared, token_meta, bt, df, lr_emb, 9, 4, 2048)?;
+    diffs.byte_embed = backend.embed_scatter_update(&mut ckpt.byte_embed, &d_local, token_meta, bt, df, lr_emb, 9, 4, 2048)?;
     diffs.conv_embed = backend.conv8_scatter_update(&mut ckpt.conv_embed, &d_u_conv, token_meta, batch_size, seq_len, lr_emb, 9, 4, 2048)?;
 
     Ok(WrelaTrunkStepReceipt {
@@ -3380,5 +3468,78 @@ mod guarded_mature_tape_tests {
             assert!(p.x_mix == full.x_mix && g.x_mix == full.x_mix,
                 "projection must not alter recurrent history");
         }
+    }
+}
+
+#[cfg(test)]
+mod coarse_credit_tests {
+    use super::*;
+
+    fn backend() -> WrelaComputeBackend {
+        let path = std::env::var_os("WRELA_PARAD_TEST_WASM")
+            .expect("set WRELA_PARAD_TEST_WASM to the fresh emitted production ParAD Wasm");
+        WrelaComputeBackend::Wasm(ParADWasmRunner::new(&std::fs::read(path).unwrap()).unwrap())
+    }
+
+    #[test]
+    #[ignore = "requires a fresh production ParAD Wasm artifact; CPU only"]
+    fn late_hold_credits_earlier_pool_then_stops_at_a_real_reset() {
+        let mut cpu = backend();
+        let mut input = vec![0; 18];
+        for row in input[..8].chunks_exact_mut(2) {
+            row.copy_from_slice(&[-4096, 4096]);
+        }
+        let mut lower_loss = vec![0; 18];
+        lower_loss[16..].copy_from_slice(&[128, -128]);
+        let up = Cascade4Slab::from_init_weights(&[0, 1024, -1024, 0], 1024);
+        let down = Cascade4Slab::from_init_weights(&[1024, 0, 0, 1024], 1024);
+        let decay = [16384; 2];
+
+        for reset in [false, true] {
+            let mut meta = [0; 9];
+            meta[0] = 256;
+            if reset { meta[4] = 256; }
+            let mut level = ClockLevel::ascend(
+                &mut cpu, &input, &meta, 1, 9, &up, &decay, 2, 2, 4096,
+            ).unwrap();
+            assert_eq!(level.pooled, [-4096, 4096, 0, 0]);
+            assert_eq!(level.state, if reset { [2048, 2048, 0, 0] } else { [2048; 4] });
+            assert_eq!(level.inv_rms, if reset { [4096, 65536] } else { [4096, 8192] });
+            // The downward projection uses the conditioned state; RMS on
+            // the ascent must still use the original state, not this sum.
+            level.add_feedback(&mut cpu, &[0, 0, 128, -128]).unwrap();
+            assert_eq!(level.state, if reset { [2048, 2048, 128, -128] } else { [2048, 2048, 2176, 1920] });
+            let fb = level.return_feedback(&mut cpu, &lower_loss, &down, 2, 2, 4096, 0, 2).unwrap();
+            assert_eq!(fb.shared, [0, 0, 128, -128]);
+            assert_eq!(fb.down,
+                if reset { [4096, -4096, -4096, 4096] } else { [69632, 61440, -69632, -61440] });
+            // The old identity shortcut puts the late error on a zero pool
+            // and therefore sees no gradient for a real earlier weight use.
+            assert_eq!(cpu.dense_outer_grad(&fb.shared, &level.pooled, 2, 2, 2, 2, 524_287).unwrap(), [0; 4]);
+            let back = level.return_ascent(
+                &mut cpu, &fb.shared, &[], &up, &decay, 2, 2, 4096, 2,
+            ).unwrap();
+            if reset {
+                assert_eq!(back.up, [0; 4]);
+                assert_eq!(back.lower, [[0; 8], [256; 8]].concat().into_iter().chain([0, 0]).collect::<Vec<_>>());
+            } else {
+                assert_eq!(back.up, [-65536, 65536, 65536, -65536]);
+                assert_eq!(back.lower, [[16; 8], [32; 8]].concat().into_iter().chain([0, 0]).collect::<Vec<_>>());
+            }
+            let cancellation = level.return_ascent(
+                &mut cpu, &fb.shared, &[0, 0, -128, 128], &up, &decay, 2, 2, 4096, 2,
+            ).unwrap();
+            assert_eq!(cancellation.up, [0; 4]);
+            assert_eq!(cancellation.lower, [0; 18]);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a fresh production ParAD Wasm artifact; CPU only"]
+    fn two_fast_paths_share_one_outer_rounding() {
+        let mut cpu = backend();
+        let separately = cpu.dense_outer_grad(&[1], &[8192], 1, 1, 1, 14, 524_287).unwrap();
+        assert_eq!(separately, [0]);
+        assert_eq!(shared_fast_outer(&mut cpu, vec![1], vec![8192], &[1], &[8192], 1, 1).unwrap(), [1]);
     }
 }

@@ -142,3 +142,32 @@ silent skip. llvmpipe can count as actual software WGSL
 execution and exact parity, not as hardware throughput or M4 qualification.
 Both tests use only generated synthetic paid episodes; no user save,
 private transcript or official evaluation corpus is required.
+
+## Credit across bands
+
+The upward scan sees the unconditioned state at each level. The downward
+projection sees that state plus any feedback from above. Save both views
+when they differ. Reverse the feedback edges from fast to deep, then the
+ascent from deep to fast. At each normalized state, combine the direct
+and higher cotangents **before** the emitted RMS, episode-aware S4, dense
+and four-child pool pullbacks. The two uses of the fast projection share
+one widened outer reduction, one shift and one optimizer update.
+
+This fixes a concrete failure of the previous direct shortcut. In a
+two-event example the second pooled row is zero, yet its state retains
+the first row through time. A late error times the current input alone
+gave zero credit. The composed path gives a nonzero first-row update;
+introducing a real reset between the rows cuts that credit to zero.
+The paired diagnostic also checks that two individually sub-LSB
+contributions round together rather than disappearing independently.
+
+Run with the emitted WRELA_PARAD_TEST_WASM fixture described above:
+
+```sh
+cargo test -p wrela-gpu --lib coarse_credit_tests -- --ignored
+```
+
+These checks cover the existing fixed-point surrogate with its current
+rounding and clamp conventions, not derivatives of every discrete
+operation. They do not supply the missing DeltaNet reverse path, certify
+learning on a new task, or bill training compute to the world ledger.
