@@ -682,6 +682,38 @@ world NorthlightLiving {
     ((o << 8) + shift) / 10
   }
 
+  // A material chart may refine the already accepted lattice hit, but
+  // must not replace visibility, collision, pigment or occupancy. Here
+  // non-grazing incidence and an outward neighbour identify the face of
+  // the same authored integer-box union that produced the hit. At corners
+  // or if projection leaves this tangent cell, keep the original chart.
+  step alcove_wall_axis_q8dm(o: i32, v: i32, separation: i32, direction: i32) -> i32 {
+    (o << 8) + (v * clamp(separation, 0, 16384) * 256) / max(1, abs(direction))
+  }
+
+  step alcove_wall_matter_chart(ox: i32, oy: i32, oz: i32, dx: i32, dy: i32, dz: i32,
+      hx: i32, hy: i32, hz: i32, hit: i32) -> fiber8<i32> {
+    let sx = if dx > 0 { 1 } else { -1 };
+    let sz = if dz > 0 { 1 } else { -1 };
+    let sep_x = sx * (hx - ox);
+    let sep_z = sz * (hz - oz);
+    let xp = abs(dx) >= 64 && sep_x > 0 && sep_x <= 16384 &&
+      alcove_inside(true, hx - sx, hy, hz) == 0;
+    let zp = abs(dz) >= 64 && sep_z > 0 && sep_z <= 16384 &&
+      alcove_inside(true, hx, hy, hz - sz) == 0;
+    let pure_x = xp && !zp;
+    let pure_z = zp && !xp;
+    let sep = if pure_x { sep_x } else { sep_z };
+    let den = if pure_x { dx } else { dz };
+    let tx = if pure_x { hx << 8 } else { alcove_wall_axis_q8dm(ox, dx, sep, den) };
+    let ty = alcove_wall_axis_q8dm(oy, dy, sep, den);
+    let tz = if pure_z { hz << 8 } else { alcove_wall_axis_q8dm(oz, dz, sep, den) };
+    let refined = (pure_x || pure_z) && (tx >> 8) == hx && (ty >> 8) == hy && (tz >> 8) == hz;
+    let ux = if refined { tx + tz } else { ((ox + oz) << 8) + (dx + dz) * hit };
+    let vy = if refined { ty } else { (oy << 8) + dy * hit };
+    pack8_i32(ux / 10, vy / 10, if refined { 1 } else { 0 }, 0, 0, 0, 0, 0)
+  }
+
   // Primary and specular hits sample the same material and mount at
   // the actual collision intersection. No material is selected by pose.
   step alcove_hit_material(closed: bool, ox: i32, oy: i32, oz: i32,
@@ -695,17 +727,29 @@ world NorthlightLiving {
     let partition = closed && !floor && alcove_inside(false, hx, hy, hz) == 0;
     let stock_face = occupied && alcove_mount_first_hit(closed, scene_hit,
       ox, oy, oz, dx, dy, dz, mount_u, mount_v);
+    // Each selected wall coordinate lies in its accepted dm cell. The
+    // local envelope keeps (x+z,y) in signed 16-bit Q8 metres, including
+    // fractions. No atlas, format, extra memory or direction-dependent
+    // material involved. Keep full-width fallback outside the envelope.
+    let project = partition && !stock_face && abs(hx) <= 512 && abs(hy) <= 512 && abs(hz) <= 512;
+    // The rejected seed skips the point probes on the eager backend.
+    // Packed coordinates can be signed; only the seed controls the one step.
+    let seed = if project { 0 } else { -1 };
+    let packed = repeat(max: 1, word = seed) {
+      if word >= 0 {
+        let chart = alcove_wall_matter_chart(ox, oy, oz, dx, dy, dz, hx, hy, hz, hit);
+        (lane8_i32(chart, 0) << 16) | (lane8_i32(chart, 1) & 65535)
+      } else { word }
+    };
     let albedo = if stock_face {
       mounted_ink_albedo(ink, hx, hy, mount_u, mount_v)
     } else { if floor || partition {
-      // Project the same accepted hit into the existing material chart
-      // before rounding its coordinates to dm for geometry. Keep the
-      // partition's (x+z,y) projection and the floor's (x,z).
-      let x_q8dm = (ox << 8) + dx * hit;
-      let y_q8dm = (oy << 8) + dy * hit;
-      let z_q8dm = (oz << 8) + dz * hit;
-      let u = if floor { alcove_floor_matter_axis(ox, oy, dx, dy) } else { (x_q8dm + z_q8dm) / 10 };
-      let v = if floor { alcove_floor_matter_axis(oz, oy, dz, dy) } else { y_q8dm / 10 };
+      let u = if floor { alcove_floor_matter_axis(ox, oy, dx, dy) } else {
+        if project { packed >> 16 } else { (((ox + oz) << 8) + (dx + dz) * hit) / 10 }
+      };
+      let v = if floor { alcove_floor_matter_axis(oz, oy, dz, dy) } else {
+        if project { (packed << 16) >> 16 } else { ((oy << 8) + dy * hit) / 10 }
+      };
       Cinema__study_slate_mortar_v10(110, 110, 110, 136, 224, u, v) & 16777215
     } else { Cinema__pack_rgb(196, 188, 174) } };
     pack8_i32(albedo, hx, hy, hz, if floor { 1 } else { 0 },

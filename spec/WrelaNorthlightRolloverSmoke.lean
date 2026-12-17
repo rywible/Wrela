@@ -497,10 +497,10 @@ private def checkedSlateMaterial (p : TypedDeclProg) (l : SoaLayout)
 private def checkAlcoveSlateChart (p : TypedDeclProg) (l : SoaLayout)
     (source : String) : IO Unit := do
   let rounded ← replaceOnce source
-    "let u = if floor { alcove_floor_matter_axis(ox, oy, dx, dy) } else { (x_q8dm + z_q8dm) / 10 };"
-    "let u = if floor { alcove_floor_matter_axis(ox, oy, dx, dy) } else { ((hx + hz) * 256) / 10 };"
-  let rounded ← replaceOnce rounded "let v = if floor { alcove_floor_matter_axis(oz, oy, dz, dy) } else { y_q8dm / 10 };"
-    "let v = if floor { alcove_floor_matter_axis(oz, oy, dz, dy) } else { (hy * 256) / 10 };"
+    "let ux = if refined { tx + tz } else { ((ox + oz) << 8) + (dx + dz) * hit };"
+    "let ux = (hx + hz) * 256;"
+  let rounded ← replaceOnce rounded "let vy = if refined { ty } else { (oy << 8) + dy * hit };"
+    "let vy = hy * 256;"
   let (old, k) ← (sourceGraph rounded >>= compileWorld)
   let shape := "let alcove_stone = box(6, 160, 65) @ move(60, 80, 25);"
   let movedShape := "let alcove_stone = box(6, 160, 65) @ move(70, 80, 25);"
@@ -577,6 +577,51 @@ private def checkAlcoveFloorChart (p : TypedDeclProg) (l : SoaLayout) (source : 
   demand (wallBefore == wallNow && wallNow.1 == 14 && wallNow.2[5]! == 1)
     "floor tangent leaked to real partition optics"
   IO.println "Northlight floor: exact tangent texel shared across depths; geometry and opaque wall controls unchanged."
+
+-- Negative or positive fractional part of a signed coordinate is represented
+-- by its lower dm integer and a floor remainder in [0,255].
+private theorem planarChartPackBound (x y z fx fy fz : Int)
+    (hx : -512 ≤ x ∧ x ≤ 512) (hy : -512 ≤ y ∧ y ≤ 512)
+    (hz : -512 ≤ z ∧ z ≤ 512)
+    (sx : 0 ≤ fx ∧ fx < 256) (sy : 0 ≤ fy ∧ fy < 256) (sz : 0 ≤ fz ∧ fz < 256) :
+    -32768 ≤ ((x+z)*256+fx+fz)/10 ∧ ((x+z)*256+fx+fz)/10 < 32768 ∧
+      -32768 ≤ (y*256+fy)/10 ∧ (y*256+fy)/10 < 32768 := by omega
+
+private def checkAlcovePlanarWall (p : TypedDeclProg) (l : SoaLayout)
+    (source : String) : IO Unit := do
+  let old ← replaceOnce source
+    "let refined = (pure_x || pure_z) && (tx >> 8) == hx && (ty >> 8) == hy && (tz >> 8) == hz;"
+    "let refined = false;"
+  let (coarse,k) ← (sourceGraph old >>= compileWorld)
+  let initial := "let alcove_stone = box(6, 160, 65) @ move(60, 80, 25);"
+  let moved := "let alcove_stone = box(6, 160, 65) @ move(70, 80, 25);"
+  let shifted ← replaceOnce source initial moved
+  let shiftedOld ← replaceOnce old initial moved
+  let (other,h) ← (sourceGraph shifted >>= compileWorld)
+  let (otherCoarse,j) ← (sourceGraph shiftedOld >>= compileWorld)
+  let checkPair := fun model layout muted mutedLayout (a b : List Int) (lane : List Int) (da db : Int) => do
+    let (na,ma) ← checkedSlateMaterial model layout true false a
+    let (nb,mb) ← checkedSlateMaterial model layout true false b
+    let (oa,ba) ← checkedSlateMaterial muted mutedLayout true false a
+    let (ob,bb) ← checkedSlateMaterial muted mutedLayout true false b
+    demand (na == da && nb == db && oa == na && ob == nb &&
+      ma == mb && ma.drop 1 == lane && ba.drop 1 == lane && bb.drop 1 == lane &&
+      ba[0]! != bb[0]!) "the same rational wall point changed texel with distance or changed authority"
+  -- 21*14 = 7*42 (east-facing actual x=66/76 plane), and 27*14 = 9*42
+  -- (south-facing z=54 plane). This tests both signs of the plane denominator
+  -- and signed x on the second wall. The weak rival uses accepted integer t.
+  checkPair p l coarse k [80,24,26,-169,0,21] [108,24,26,-169,0,7] [66,24,27,0,1,0,0] 20 63
+  checkPair other h otherCoarse j [90,24,26,-169,0,21] [118,24,26,-169,0,7] [76,24,27,0,1,0,0] 20 63
+  checkPair p l coarse k [-26,24,40,27,0,169] [-26,24,12,9,0,169] [-24,24,54,0,1,0,0] 22 64
+  for (wall,stock,ray,tag) in [(false,false,[80,24,26,-169,0,21],[0,0,0]),
+      (true,false,[80,24,120,0,-256,0],[1,0,0]),
+      (true,true,[0,80,40,0,0,256],[0,1,1]),
+      (true,false,[80,24,26,-57,0,0],[0,1,0])] do
+    let (a,v) ← checkedSlateMaterial p l wall stock ray
+    let (b,z) ← checkedSlateMaterial coarse k wall stock ray
+    demand (a == b && v == z && (v.drop 4).take 3 == tag)
+      "wall projection reached open shell, physical floor, mounted pigment or grazing fallback"
+  IO.println "Northlight planar walls: same material at two directions/depths on both actual partitions, independent shifted wall, exact nonwall and paid pigment."
 
 private def checkOutdoorSubstrate (p : TypedDeclProg) (l : SoaLayout) : IO Unit := do
   let boot := initDeclMem p l
@@ -952,8 +997,8 @@ private def checkResidentLedger (p : TypedDeclProg) (l : SoaLayout) (rs : List W
   IO.println "Northlight resident ledger: exact reserve, work and acoustic posting; foreign quote, order and credit rejected"
 
 def main (args : List String) : IO Unit := do
-  demand (args.isEmpty || args == ["--rig-cast"] || args == ["--slate-chart"] || args == ["--floor-chart"])
-    "usage: WrelaNorthlightRolloverSmoke.lean [--rig-cast | --slate-chart | --floor-chart]"
+  demand (args.isEmpty || args == ["--rig-cast"] || args == ["--slate-chart"] || args == ["--floor-chart"] || args == ["--wall-chart"])
+    "usage: WrelaNorthlightRolloverSmoke.lean [--rig-cast | --slate-chart | --floor-chart | --wall-chart]"
   if args.isEmpty then checkNestedIndex
   let source ← IO.FS.readFile (cartridgeRoot / entry)
   let graph ← sourceGraph source
@@ -963,6 +1008,9 @@ def main (args : List String) : IO Unit := do
     return
   if args == ["--floor-chart"] then
     checkAlcoveFloorChart good l source
+    return
+  if args == ["--wall-chart"] then
+    checkAlcovePlanarWall good l source
     return
   let regions ← checked "Northlight WordRegion lowering" (WordRegion.lowerProgram (lowerToParIR good l))
   if args == ["--rig-cast"] then
@@ -976,6 +1024,7 @@ def main (args : List String) : IO Unit := do
   checkQuartzInterface good l source
   checkAlcoveSlateChart good l source
   checkAlcoveFloorChart good l source
+  checkAlcovePlanarWall good l source
   checkOutdoorSubstrate good l
   checkGroundJoin good l regions
   checkSiteArbitration good l regions
