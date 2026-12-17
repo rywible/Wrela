@@ -6,6 +6,40 @@ use super::{
 };
 use wrela_tune::world::tape::Event;
 
+/// Compare complete bytes but report only the public ABI location. An input,
+/// output or state column may all contain private data. Never log the values.
+pub(super) fn compare_segment(
+    manifest: &CartridgeManifest,
+    target: &str,
+    step: u32,
+    segment: &str,
+    actual: &[u8],
+    reference: &[u8],
+) -> Result<(), String> {
+    if actual.len() != reference.len() {
+        return Err(format!(
+            "{target} {segment} size mismatch at step {step}: got {} bytes, expected {}",
+            actual.len(), reference.len()
+        ));
+    }
+    if actual == reference {
+        return Ok(());
+    }
+    if let Some(i) = actual.iter().zip(reference).position(|(a, b)| a != b) {
+        let storage = match segment {
+            "midpoint" => "state",
+            "midpoint input" => "input",
+            "midpoint output" => "output",
+            name => name,
+        };
+        let field = manifest.describe_byte(storage, i);
+        return Err(format!(
+            "{target} diverged at step {step}, {segment}[{i}] ({field})"
+        ));
+    }
+    Err(format!("{target} {segment} mismatch at step {step}"))
+}
+
 pub(super) struct Replicas {
     cpu: wrela_host::WrelaInstance,
     gpu: WrelaGpuSession,
@@ -134,26 +168,8 @@ impl Replicas {
         }
         cpu.step_v2(u64::MAX)?;
         gpu.run(1);
-        let compare = |target, segment, actual: &[u8], reference: &[u8]| -> Result<(), String> {
-            if actual.len() != reference.len() {
-                return Err(format!("{target} {segment} size mismatch at step {step}"));
-            }
-            // Slice equality compares the full byte span on the normal
-            // path. Only a divergent replica needs the first failing owner.
-            if actual == reference {
-                return Ok(());
-            }
-            if let Some(i) = actual.iter().zip(reference).position(|(a, b)| a != b) {
-                let storage = match segment {
-                    "midpoint" => "state",
-                    "midpoint input" => "input",
-                    "midpoint output" => "output",
-                    name => name,
-                };
-                let field = world.manifest.describe_byte(storage, i);
-                return Err(format!("{target} diverged at step {step}, {segment}[{i}] was {:#04x}, expected {:#04x} ({field})",actual[i],reference[i]));
-            }
-            Ok(())
+        let compare = |target, segment, actual: &[u8], reference: &[u8]| {
+            compare_segment(&world.manifest, target, step, segment, actual, reference)
         };
         compare("Wasmtime", "state", cpu.state(), world.state())?;
         compare("Wasmtime", "input", cpu.input(), world.input())?;
@@ -237,7 +253,8 @@ fn changed_device_slot_reports_the_first_owner_and_preserves_last_commit() {
     assert!(
         err.contains("GPU diverged at step 2")
             && err.contains("field.signal[1] i32 +0")
-            && err.contains("was 0x02, expected 0x03"),
+            && !err.contains("0x02")
+            && !err.contains("0x03"),
         "{err}"
     );
     assert_eq!(live.tick(), 1);

@@ -152,7 +152,11 @@ ParIR schedule and decoded AuditWasm on the same entering frame. The
 independently. Tiled mode also dispatches two ticks together, preserving a
 checkable midpoint. Every transition compares state, input and output bytes.
 The two-tick path requires no external frame replacement between its steps.
-The verifier reports the first differing step, segment and byte.
+Operational mismatch reports retain the backend, boundary, segment, first
+differing byte offset and any public ABI location label. They reject the
+same mismatches without emitting either byte's value, including input and
+output ring payloads. Explicit local trace/export files are unchanged and
+can contain private state; keep them on an authorized debugging machine.
 
 The original fourteen ParIR constructors remain intact. A
 [scheduled program](../spec/WrelaIR/WordEval.lean) is either a gate program

@@ -39,6 +39,7 @@ fn hash_frame(state: &[u8], input: &[u8], output: &[u8]) -> u64 {
 fn verify_frame_parity(
     target: &str,
     manifest: &CartridgeManifest,
+    steps: u32,
     actual: (&[u8], &[u8], &[u8]),
     reference: (&[u8], &[u8], &[u8]),
 ) -> Result<(), String> {
@@ -47,22 +48,7 @@ fn verify_frame_parity(
         ("input", actual.1, reference.1),
         ("output", actual.2, reference.2),
     ] {
-        if got.len() != exp.len() {
-            return Err(format!(
-                "{target} {segment} size mismatch: got {}, expected {}",
-                got.len(),
-                exp.len()
-            ));
-        }
-        if got != exp {
-            if let Some(i) = got.iter().zip(exp).position(|(a, b)| a != b) {
-                let owner = manifest.describe_byte(segment, i);
-                return Err(format!(
-                    "{target} diverged at {segment}[{i}]: got {:#04x}, expected {:#04x} ({owner})",
-                    got[i], exp[i]
-                ));
-            }
-        }
+        super::replicas::compare_segment(manifest, target, steps, segment, got, exp)?;
     }
     Ok(())
 }
@@ -229,6 +215,7 @@ pub fn bench_v2(
     verify_frame_parity(
         "wasm-simd",
         &manifest,
+        ticks,
         (cpu_simd.state(), cpu_simd.input(), cpu_simd.output()),
         (&ref_state, &ref_input, &ref_output),
     )?;
@@ -281,6 +268,7 @@ pub fn bench_v2(
     verify_frame_parity(
         "metal-untiled",
         &manifest,
+        ticks,
         (gpu_frame.state(), gpu_frame.input(), gpu_frame.output()),
         (&ref_state, &ref_input, &ref_output),
     )?;
@@ -328,6 +316,7 @@ pub fn bench_v2(
         verify_frame_parity(
             "metal-sram",
             &manifest,
+            ticks,
             (sram_frame.state(), sram_frame.input(), sram_frame.output()),
             (&ref_state, &ref_input, &ref_output),
         )?;
@@ -551,6 +540,7 @@ mod tests {
         assert!(verify_frame_parity(
             "wasm-simd",
             &manifest,
+            19,
             (&base_s, &z, &z),
             (&base_s, &z, &z)
         )
@@ -558,15 +548,38 @@ mod tests {
         let err = verify_frame_parity(
             "wasm-simd",
             &manifest,
+            19,
             (&tampered_s, &z, &z),
             (&base_s, &z, &z),
         )
         .unwrap_err();
-        assert!(
-            err.contains("wasm-simd diverged at state[64]")
-                && err.contains("got 0x11, expected 0x10")
-                && err.contains("field.x[0]"),
-            "{err}"
+        assert_eq!(
+            err,
+            "wasm-simd diverged at step 19, state[64] (field.x[0] i32 +0)"
+        );
+        // Identical first mismatch location with completely different data.
+        base_s[64] = 0xcd;
+        tampered_s[64] = 0xfe;
+        assert_eq!(
+            verify_frame_parity(
+                "wasm-simd",
+                &manifest,
+                19,
+                (&tampered_s, &z, &z),
+                (&base_s, &z, &z),
+            )
+            .unwrap_err(),
+            err
+        );
+        // Ring bytes are private too, even when the ABI has no named column here.
+        let mut ring = z.clone();
+        ring[25] = 0xaf;
+        assert_eq!(
+            super::super::replicas::compare_segment(
+                &manifest, "SRAM", 20, "midpoint input", &ring, &z,
+            )
+            .unwrap_err(),
+            "SRAM diverged at step 20, midpoint input[25] (input header or padding)"
         );
     }
 }

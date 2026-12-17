@@ -705,16 +705,52 @@ private def compareRaw (raw : Thunk (Option (WrelaLang.TypedDeclProg × WrelaLan
     else Task.pure (some (WrelaLang.evalDeclStep tp lay before).1)
   rawChecks typed (WrelaIR.evalParIR p before)
 
-/-- Sample the committed successor on the clock of the entering state.
-    Keep endpoint queries separate from the interval monitor. -/
-private def mismatch (stage : String) (tick : Nat) (got want : WrelaCore.Mem) : OracleFrame := Id.run do
-  for (segment,a,b) in [("state",got.state,want.state), ("input",got.input,want.input), ("output",got.output,want.output)] do
-    if a.size != b.size then return failure s!"{stage} {segment} size mismatch at tick {tick}"
+/-- Fail a direct comparison with location data only. Ring payloads and
+    state bytes can contain private resident state; the compiler's public
+    layout names do not make any of the bytes public. -/
+private def mismatch (columns : List WrelaLang.SoaColumn) (backend : String) (tick : Nat)
+    (got want : WrelaCore.Mem) : OracleFrame := Id.run do
+  let report := fun (stage : String) (details : List (String × Json)) =>
+    (1, (Json.mkObj ([
+      ("ok", toJson false), ("stage", toJson stage), ("backend", toJson backend),
+      ("enteringTick", toJson tick)
+    ] ++ details)).compress.toUTF8, {})
+  for (name,seg) in [("state", WrelaCore.Segment.state), ("input", .input), ("output", .output)] do
+    let a := WrelaCore.getSeg got seg
+    let b := WrelaCore.getSeg want seg
+    if a.size != b.size then
+      return report s!"{backend} {name} size mismatch at tick {tick}" [
+        ("segment", toJson name), ("actualLength", toJson a.size), ("expectedLength", toJson b.size)]
     if a != b then
       for i in [:a.size] do
-        if a[i]! != b[i]! then return failure s!"{stage} mismatch at tick {tick}, {segment}[{i}] was {a[i]!}, expected {b[i]!}"
-  return failure s!"{stage} mismatch at tick {tick}"
+        if a[i]! != b[i]! then
+          let col := columns.find? (fun c => c.seg == seg && c.off ≤ i && i < c.off + c.bytes)
+          let location := if seg == .state && i < 4 then "tickWord"
+            else (col.map (·.colName)).getD "headerOrPadding"
+          let detail := col.map fun c => (i - c.off) / (c.elemBytes * c.elemMult)
+          return report s!"{backend} mismatch at tick {tick}, {name}[{i}] ({location})" [
+            ("segment", toJson name), ("byteOffset", toJson i), ("column", toJson location),
+            ("lane", toJson detail)]
+  return report s!"{backend} mismatch at tick {tick}" []
 
+-- Neither lane nor its metadata changes when the underlying payload changes
+-- at the same first mismatching byte. Preserve the rejection and its address.
+#guard
+  let column : WrelaLang.SoaColumn := ⟨"channel.test", .input, .i32, 4, 1, 2, 0, 8⟩
+  let m (b : UInt8) : WrelaCore.Mem := { WrelaCore.defaultMem with input := ⟨#[0,0,0,0,b]⟩ }
+  let a := mismatch [column] "AuditWasm" 42 (m 219) (m 47)
+  let b := mismatch [column] "AuditWasm" 42 (m 198) (m 132)
+  let j := jsonOf ((String.fromUTF8? a.2.1).getD "")
+  a.1 == 1 && a.2.2.isEmpty && a.2.1 == b.2.1 &&
+    (j.getObjValAs? Bool "ok").toOption == some false &&
+    (j.getObjValAs? Nat "enteringTick").toOption == some 42 &&
+    (j.getObjValAs? String "segment").toOption == some "input" &&
+    (j.getObjValAs? Nat "byteOffset").toOption == some 4 &&
+    (j.getObjValAs? String "column").toOption == some "channel.test" &&
+    (j.getObjValAs? Nat "lane").toOption == some 1
+
+/-- Sample the committed successor on the clock of the entering state.
+    Keep endpoint queries separate from the interval monitor. -/
 private def runV2 (w : CheckedV2) (data : ByteArray) (op : WrelaCore.OracleOp) :
     StateM (Option (WrelaVerify.ReductionRows.Memo w.tp w.layout.get)) OracleFrame := do
   let some (ticks, _) := WrelaCore.Codec.uint32.decode data 0 | return failure "ticks"
@@ -753,7 +789,7 @@ private def runV2 (w : CheckedV2) (data : ByteArray) (op : WrelaCore.OracleOp) :
     | some s, some wasm =>
       match WrelaVerify.ExecutionPlan.checkCommit tp lay s wasm budget before with
       | .error (.schedule reason) => return failure s!"Scheduled ParIR failed at tick {tick}, {reason}"
-      | .error (.divergence stage actual expected) => return mismatch stage tick actual expected
+      | .error (.divergence stage actual expected) => return mismatch lay.columns stage tick actual expected
       | .ok next => result := next
     | none, none =>
       if let some pp := par then
@@ -761,7 +797,7 @@ private def runV2 (w : CheckedV2) (data : ByteArray) (op : WrelaCore.OracleOp) :
         let some expected := typed | return failure "TypedDecl replay failed"
         let some (next, _) := actual | return failure "ParIR failed"
         result := expected
-        if !sameFrame next result then return mismatch "ParIR" tick next result
+        if !sameFrame next result then return mismatch lay.columns "ParIR" tick next result
       else
         result := (WrelaLang.evalDeclStep tp lay before).1
     | _, _ => return failure "Incomplete direct comparison"
