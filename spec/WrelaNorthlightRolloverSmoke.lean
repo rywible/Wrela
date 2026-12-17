@@ -1,6 +1,7 @@
 /- Northlight production-cartridge rollover and mounted-stock regressions. Run from spec/:
      lake env lean -j1 --run WrelaNorthlightRolloverSmoke.lean
-   Exercises DeclEval and the production WordRegion schedule, not generated Wasm/WGSL. -/
+   Exercises DeclEval and the production WordRegion schedule, not generated Wasm/WGSL.
+   Focus only the live NativeRig cast with the additional --rig-cast argument. -/
 import WrelaLang.DeclSpanParse
 import WrelaLang.DeclModule
 import WrelaLang.DeclEval
@@ -425,6 +426,55 @@ private def checkAlcoveReflections (p : TypedDeclProg) (l : SoaLayout) : IO Unit
   demand affected "the actual grazing film ignored committed water"
   IO.println "Northlight wet optics: wet/dry neighbours, real reflected partition, and a reached 320-wide grazing view with nonzero checked reflection."
 
+private def checkQuartzInterface (p : TypedDeclProg) (l : SoaLayout) (source : String) : IO Unit := do
+  let disabled ← replaceOnce source "let reflect_quartz = primary && quartz && lane8_i32(rig, 0) >= 2;"
+    "let reflect_quartz = false;"
+  let (control,k) ← (sourceGraph disabled >>= compileWorld)
+  let boot := initDeclMem p l
+  let m := (evalDeclStep p l (← stageValues p l boot [("valley_cfg",1)])).1
+  let other := (evalDeclStep control k (← stageValues control k (initDeclMem control k) [("valley_cfg",1)])).1
+  demand (sameFrame m other && (evalLaws p l m).all (·.2)) "quartz optical ablation changed real world"
+  let eval := fun name args => do
+    let some st := p.steps.find? (·.name == name) | throw (IO.userError name)
+    demand (st.params.length == args.length) s!"unexpected quartz witness signature: {name}"
+    let types := p.raw.items.filterMap (fun | .typeDecl d => some d | _ => none)
+    let ctx : EvalCtx := {prog := p, types, lay := l, mPrev := m, locals := (st.params.map Prod.fst).zip args}
+    let (v, after) := evalTypedExpr 512 ctx m st.body
+    demand (sameFrame m after) s!"quartz probe wrote state at {name}"
+    pure v
+  let some film := filmStep p "northlight_walled" | throw (IO.userError "live quartz film missing")
+  let some bare := filmStep control "northlight_walled" | throw (IO.userError "quartz ablation lost film")
+  let pose := WrelaBackends.eyePose 120 80 60 0 1 0 0
+  -- Actual initial visitor, straight north-chart-facing (towards -Z).
+  -- These are three independent primary observations in the same 320x180
+  -- crop: a verified quartz plate, a basalt plate, and an empty opening.
+  for (x,y,material) in ([(179,149,20),(162,104,21),(150,162,0)] : List (Nat × Nat × Int)) do
+    let .fiber8V ray ← eval "alcove_camera_ray"
+      (([0,1,0,0,x,y,320,320] : List Int).map DeclVal.intV)
+      | throw (IO.userError "quartz fixture lost camera ray")
+    let inputs : List Int := [120,80,60] ++ ray.take 3
+    let depth := (← eval "alcove_scene_hit" (.boolV true :: inputs.map DeclVal.intV)).asInt
+    let .fiber8V rig ← eval "alcove_rig_hit" (([0,0] ++ inputs ++ [depth]).map DeclVal.intV)
+      | throw (IO.userError "quartz fixture lost real prism")
+    let new := filmWord p l m film pose 320 320 x y
+    let old := filmWord control k other bare pose 320 320 x y
+    demand (rig[1]! == material && ((new != old) == (material == 20)))
+      s!"quartz-only reflection affected material {rig[1]!} at {x}/{y}: {old} vs {new}"
+  -- A separate facet is lit through a reflecting direction that crosses
+  -- the closed partition. Only the actual obstruction changes in this ablation.
+  let args := ([80,24,30,256,0,0,-4096,0,0,256,20] : List Int).map DeclVal.intV
+  let bounced := fun closed => eval "alcove_quartz_environment"
+    (.boolV closed :: args ++ [.boolV false,.intV 0,.intV 0,.intV 0])
+  let openLight := (← bounced false).asInt
+  let closedLight := (← bounced true).asInt
+  let wallRay := fun closed => eval "alcove_scene_hit"
+    (.boolV closed :: ([80,24,30,-256,0,0] : List Int).map DeclVal.intV)
+  let openDistance := (← wallRay false).asInt
+  let closedDistance := (← wallRay true).asInt
+  demand (closedDistance > 0 && openDistance > closedDistance && closedLight != openLight)
+    "quartz secondary ray ignored an actual nearer stone partition"
+  IO.println "Northlight quartz: exact closed-world plate/basalt/gap classes, only quartz changes, secondary real wall occludes"
+
 private def checkOutdoorSubstrate (p : TypedDeclProg) (l : SoaLayout) : IO Unit := do
   let boot := initDeclMem p l
   let sampleChange := fun (id : Nat) =>
@@ -500,6 +550,43 @@ private def readSnapshotWord (p : TypedDeclProg) (l : SoaLayout) (m : Mem)
 -- The raw receipt and the film share the checked camera projection and
 -- nearest-hit query. This exercises real paid material/transport, not a
 -- host-followed probe or a newly painted shape.
+private def checkNativeRigCast (p : TypedDeclProg) (l : SoaLayout) (rs : List WordRegion) : IO Unit := do
+  let boot := initDeclMem p l
+  let settle := fun (cmd : Int) => do
+    let staged ← stageValues p l boot [("valley_cfg", 0), ("agent_cmd0", cmd)]
+    let reference := (evalDeclStep p l staged).1
+    let .ok lowered := WordRegion.executeSchedule rs staged
+      | throw (IO.userError "NativeRig movement did not lower")
+    demand (sameFrame reference lowered && (evalLaws p l lowered).all (·.2)) "NativeRig motion changed lawful frame"
+    pure lowered
+  let home ← settle 0
+  let moved ← settle 2
+  demand (readField l home "agent_x" == 3 && readField l moved "agent_x" == 4 &&
+      readField l home "agent_z" == 1 && readField l moved "agent_z" == 1 &&
+      readField l home "res_energy_mj" == readField l moved "res_energy_mj" + 1)
+    "the body did not make its actual paid four-metre movement"
+  let cast := fun m (x z : Int) => readSnapshotWord p l m "alcove_floor_rig_transmission_q8"
+    [0,0,x * 256 / 10,z * 256 / 10]
+  -- A specific unobstructed front-to-light ray sees quartz, then an actual
+  -- opening, then basalt. Do not accredit a box/silhouette proxy as a caster.
+  for (x, expected) in ([(154,136),(156,256),(159,0)] : List (Int × Int)) do
+    let absent ← cast boot x 36
+    let before ← cast home x 36
+    let after ← cast moved (x+40) 36
+    let vacant ← cast moved x 36
+    demand (absent == 256 && before == expected && after == expected && vacant == 256)
+      s!"body shadow did not follow actual quartz/gap/basalt at {x}: {absent}/{before}/{after}/{vacant}"
+  let some film := filmStep p "northlight_walled"
+    | throw (IO.userError "NativeRig cast lost live observer")
+  -- The observer is below the rig and the straight-down camera ray hits
+  -- floor in both images; the independent upward key alone can see the body.
+  let down := fun (m : Mem) (x : Int) => filmWord p l m film (WrelaBackends.eyePose x 24 36 64 0 0 64) 9 9 4 4
+  let red := fun (m : Mem) (x : Int) => down m x &&& 255
+  demand (red home 159 < red moved 159 && red moved 199 < red home 199 &&
+      down home 156 == down moved 156)
+    s!"shadow not projected on the live floor, or gap filled: old {down home 159}/{down moved 159}, moved {down home 199}/{down moved 199}, gap {down home 156}/{down moved 156}"
+  IO.println "Northlight rig cast: quartz/gap/basalt transmit 136/256/0; still shadows follow one real paid four-metre move."
+
 private def checkGroundJoin (p : TypedDeclProg) (l : SoaLayout) (rs : List WordRegion) : IO Unit := do
   let tick := fun m cmd => do
     let staged ← stageValues p l m [("valley_cfg", 1), ("agent_cmd0", cmd)]
@@ -761,16 +848,22 @@ private def checkResidentLedger (p : TypedDeclProg) (l : SoaLayout) (rs : List W
       s!"exact live ledger admitted {name}"
   IO.println "Northlight resident ledger: exact reserve, work and acoustic posting; foreign quote, order and credit rejected"
 
-def main : IO Unit := do
-  checkNestedIndex
+def main (args : List String) : IO Unit := do
+  demand (args.isEmpty || args == ["--rig-cast"]) "usage: WrelaNorthlightRolloverSmoke.lean [--rig-cast]"
+  if args.isEmpty then checkNestedIndex
   let source ← IO.FS.readFile (cartridgeRoot / entry)
   let graph ← sourceGraph source
   let (good, l) ← compileWorld graph
   let regions ← checked "Northlight WordRegion lowering" (WordRegion.lowerProgram (lowerToParIR good l))
+  if args == ["--rig-cast"] then
+    checkNativeRigCast good l regions
+    return
   checkResidentLedger good l regions source graph
   checkMountedStock good l regions
   checkAlcoveAir good l
   checkAlcoveReflections good l
+  checkNativeRigCast good l regions
+  checkQuartzInterface good l source
   checkOutdoorSubstrate good l
   checkGroundJoin good l regions
   checkSiteArbitration good l regions

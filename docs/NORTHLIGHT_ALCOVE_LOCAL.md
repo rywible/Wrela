@@ -36,11 +36,18 @@ emitters. These directions are examples, not tracking controls. Walk a body
 and the same ray can miss. The checked observer places each initialized
 eight-plate NativeRig at its public acoustic center and uses the same prism
 intersections as the path tracer. A paid active pulse can perturb a plate;
-there is no live grip or gaze control. The local view uses a single frosted
-quartz layer over scene light, opaque basalt and one wet reflection. It
-does not trace inter-plate transmission or shadows cast by the rig. The
-central opening is real. A plate in front of the ground blocks the
-corresponding direct substrate receipt, even when translucent.
+there is no live grip or gaze control. Basalt is opaque. The first quartz
+facet can transmit light through its measured thickness and reflect the
+room, floor, mount or sky along its actual normal. Secondary rays use
+matte lighting and do not recurse through the other plates. A wet floor
+can separately reflect one view of a rig.
+
+Direct light reaching the floor now passes through the same moving
+prisms. Quartz attenuates that light, basalt blocks it and a ray through
+a gap keeps the original lighting. This does not add body shadows on
+the walls or an indirect-light solver. A plate in front of the ground
+still blocks the corresponding direct substrate receipt, even when
+translucent. The local sensor and the visitor remain separate observers.
 
 Type `/quit` to end the local session. Without `--repl`, the local HTTP dialogue session stays available. The observer route printed on startup is `GET /api/alcove.bmp`; it rejects pose overrides, query strings and request bodies. Requests must use the numeric loopback origin with its matching Host. This is a local-peer/Host restriction, not account authentication. An accepted render request returns 202 while pending, 200 with exact pixels and the session, committed world/frame ticks and pose headers, or 503 if no checked view is available. The controls above use existing POST routes: `/api/move`, `/api/look`, `/api/talk`, `/api/sleep` and `/api/chatter`.
 
