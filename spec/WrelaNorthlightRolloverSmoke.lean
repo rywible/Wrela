@@ -360,17 +360,59 @@ private def checkAlcoveReflections (p : TypedDeclProg) (l : SoaLayout) : IO Unit
   let some sky := p.steps.find? (·.name == "alcove_air_hdr")
     | throw (IO.userError "checked air source missing")
   let types := p.raw.items.filterMap fun | .typeDecl d => some d | _ => none
-  let shade := fun (st : TypedStepDecl) (args : List DeclVal) =>
+  let observe := fun (m : Mem) (st : TypedStepDecl) (args : List DeclVal) => do
     let locals := (st.params.map Prod.fst).zip args
-    let ctx : EvalCtx := {prog := p, types, lay := l, mPrev := committed, locals}
-    (evalTypedExpr 512 ctx committed st.body).1.asInt
+    let ctx : EvalCtx := {prog := p, types, lay := l, mPrev := m, locals}
+    let (value, after) := evalTypedExpr 512 ctx m st.body
+    demand (sameFrame m after) s!"wet observer changed the complete frame at {st.name}"
+    pure value
+  let shade := fun (st : TypedStepDecl) (args : List DeclVal) => do
+    return (← observe committed st args).asInt
   let reflected := fun closed => shade bounce
     ([.intV 0, .intV 0, .boolV closed] ++ ([0,40,0,-180,180,20] : List Int).map DeclVal.intV ++
       [.boolV false,.intV 0,.intV 0,.intV 0])
-  let openAir := shade sky [ .intV 0,.intV 180,.intV 180,.intV 20 ]
-  demand (reflected false == openAir && reflected true != openAir)
+  let openAir ← shade sky [ .intV 0,.intV 180,.intV 180,.intV 20 ]
+  let openWater ← reflected false
+  let closedWater ← reflected true
+  demand (openWater == openAir && closedWater != openAir)
     "water returned an always-sky reflection through the real partition"
-  IO.println "Northlight wet optics: committed/default-dry neighbouring pixels and real reflected partition vs unobstructed same ray."
+
+  -- Ask the ordinary movement channels for a real grazing view of Cell 26:
+  -- (-4000,2400,2000) mm maps to (80,24,80) dm. The fixed rotor is the
+  -- independently emitted camera for a (0,-8429,14048) Q14 request. Its two
+  -- center samples in the 320 padded square are rows 159/160 of the 180 crop.
+  let moved ← stageValues p l committed [("visitor_motion_v1",1),
+    ("visitor_motion_x_mm_v1",28769), ("visitor_motion_y_mm_v1",35169), ("visitor_motion_z_mm_v1",34769)]
+  let grazing := (evalDeclStep p l moved).1
+  demand ((evalLaws p l grazing).all (·.2) && readField l grazing "visitor_motion_receipt_v1" == 1 &&
+      readField l grazing "visitor_pose_x_mm_v1" == 4294963296 &&
+      readField l grazing "visitor_pose_y_mm_v1" == 2400 &&
+      readField l grazing "visitor_pose_z_mm_v1" == 2000)
+    "wet grazing camera never reached the committed point"
+  let some ray := p.steps.find? (·.name == "alcove_camera_ray")
+    | throw (IO.userError "wet aperture lost checked camera ray")
+  let some recv := p.steps.find? (·.name == "northlight_ground_receipt")
+    | throw (IO.userError "wet aperture lost checked ground receipt")
+  let some fresnel := p.steps.find? (·.name == "Cinema__schlick_fresnel_q8")
+    | throw (IO.userError "wet aperture lost checked Fresnel")
+  let water := readField l grazing "cell_water" 26
+  let dryGrazing := writeColU32 l grazing "field.cell_water" 26 0
+  let pose := WrelaBackends.eyePose 80 24 80 254 0 0 917
+  let mut affected := false
+  for n in [159,160] do
+    let params : List Int := [254,0,0,917,n,n,320,320]
+    let .fiber8V lanes ← observe grazing ray (params.map DeclVal.intV)
+      | throw (IO.userError "wet aperture missing film ray")
+    let cell := (← observe grazing recv (([80,24,80] ++ params ++ [0,0,0]).map DeclVal.intV)).asInt % 128
+    let gain := (← observe grazing fresnel [.intV (0 - (lanes[1]!)), .intV 5]).asInt
+    -- e.g. Q8 Fresnel 10 applied to wet coating 120 gives weight 4.
+    -- Do not pin the amount of water, radiance, sky color, or compiler work.
+    demand (cell == 27 && (gain * Int.ofNat (min 128 water * 2)) / 256 > 0)
+      "a supposed positive reflection control hit a dry cell, a wall, or a rig"
+    affected := affected || filmWord p l grazing film pose 320 320 n.toNat n.toNat !=
+      filmWord p l dryGrazing film pose 320 320 n.toNat n.toNat
+  demand affected "the actual grazing film ignored committed water"
+  IO.println "Northlight wet optics: wet/dry neighbours, real reflected partition, and a reached 320-wide grazing view with nonzero checked reflection."
 
 private def checkOutdoorSubstrate (p : TypedDeclProg) (l : SoaLayout) : IO Unit := do
   let boot := initDeclMem p l

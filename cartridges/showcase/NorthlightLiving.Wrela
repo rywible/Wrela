@@ -815,15 +815,21 @@ world NorthlightLiving {
       let candidate = agent_init[a] == 1 && near <= limit + 512 &&
         abs(x - ((dx * near) >> 8)) <= 512 && abs(y - ((dy * near) >> 8)) <= 512 &&
         abs(z - ((dz * near) >> 8)) <= 512;
-      let best = if candidate {
-        repeat(max: 8, acc = st & absent) {
+      // The candidate already carries the original conservative
+      // broad-phase check. Make rejection absorbing so even eager
+      // targets skip all eight prism intersections. A live accumulator
+      // has an ordinal in 0..8 above a 24-bit key, so it cannot be negative.
+      let first = if candidate { st & absent } else { -1 };
+      let hits = repeat(max: 8, acc = first) {
+        if acc >= 0 {
           let si = acc >> 24;
           let shard = Cinema__native_rig_shard_ray(ix, iy, iz, dx << 4, dy << 4, dz << 4, body, contact, si);
           let t = lane8_i32(shard, 0);
           let key = if t >= 2 && t < limit { (t << 5) | (owner << 3) | si } else { absent };
           ((si + 1) << 24) | min(acc & absent, key)
-        }
-      } else { st };
+        } else { acc }
+      };
+      let best = if candidate { hits } else { st };
       ((owner + 1) << 24) | (best & absent)
     };
     let winner = closest & absent;
@@ -933,11 +939,19 @@ world NorthlightLiving {
       let lit = alcove_hit_radiance(closed, ox, oy, oz, dx, dy, dz, scene_hit, coating, span, substrate,
         occupied, ink, mount_u, mount_v);
       let weight = (Cinema__schlick_fresnel_q8(0 - dy, 5) * coating) >> 8;
-      let surface = if weight > 0 {
-        let reflection = alcove_water_reflection(basin, owner_anchor, closed, hx, hz, dx, dy, dz, extinction,
-          occupied, ink, mount_u, mount_v);
-        Cinema__hdr_mix(lit, reflection, weight)
-      } else { lit };
+      // A select alone evaluates both arms. Use the checked absorbing
+      // recurrence to avoid tracing a second path at zero optical weight.
+      // Keep the final selection on weight: the payload is a packed word,
+      // not a signed validity flag.
+      let seed = if weight > 0 { 0 } else { -1 };
+      let reflected = repeat(max: 1, query = seed) {
+        if query >= 0 {
+          let reflection = alcove_water_reflection(basin, owner_anchor, closed, hx, hz, dx, dy, dz, extinction,
+            occupied, ink, mount_u, mount_v);
+          Cinema__hdr_mix(lit, reflection, weight)
+        } else { query }
+      };
+      let surface = if weight > 0 { reflected } else { lit };
       let path_air = alcove_path_air_q8(hit, oy, hy, extinction);
       Cinema__hdr_mix(surface, air, path_air)
     };
