@@ -2100,3 +2100,8 @@ import WrelaBackends.Scanout
 #print axioms WrelaVerify.GodelSearch.stage_sound
 #print axioms WrelaVerify.GodelSearch.stage_complete
 #print axioms WrelaVerify.GodelSearch.stage_examples
+
+-- Fold Valley same-boundary conserved reach seam.
+#print axioms WrelaVerify.ReachSeam.launch_conserves
+#print axioms WrelaVerify.ReachSeam.release_once
+#print axioms WrelaVerify.ReachSeam.empty_slot_refines_direct

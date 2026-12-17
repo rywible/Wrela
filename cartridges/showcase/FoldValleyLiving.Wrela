@@ -92,6 +92,12 @@ world FoldValleyLiving {
   field pending_rain[Basin] : i32 = 0 @world;
   field pending_infil[Basin] : i32 = 0 @world;
 
+  // V1 seam 2->3. The flight slot belongs to checked world state and is
+  // consumed in the same logical tick; the released amount is read-only
+  // observer provenance, not a second inventory or a host request.
+  field reach_seam_flight_v1[Basin] : i32 = 0 @world;
+  field reach_seam_released_v1[Basin] : i32 = 0 @world;
+
   // --- 2D grid2d(8, 8) Spatial Watershed Columns (@world) ---
   // Conserved 2D sheet-moisture field (statically proved `--require-integer` via Conduction flux == 1024).
   field sheet_water[Cell] : i32 = at(26, 1024) @world;
@@ -370,7 +376,7 @@ world FoldValleyLiving {
       // After berm breach: tick t+1 wets (3,3), tick t+2 wets (4,3), tick t+3 arrives at Agent 1 (5,3)!
       let fl01 = if breached == 1 { clamp(reach_water_0[b] >> 1, 0, reach_water_0[b]) } else { 0 };
       let fl12 = clamp(reach_water_1[b] >> 1, 0, reach_water_1[b]);
-      let fl23 = clamp(reach_water_2[b] >> 1, 0, reach_water_2[b]);
+      let fl23 = Hydro__seam_launch(reach_water_2[b] >> 1, reach_water_2[b]);
       let fl34 = clamp(reach_water_3[b] >> 1, 0, reach_water_3[b]);
 
       store bluff_present[b] = bp;
@@ -384,6 +390,8 @@ world FoldValleyLiving {
       store pending_q12[b] = fl12;
       store pending_q23[b] = fl23;
       store pending_q34[b] = fl34;
+      // Stage the recipient's retained water after its own paid outflow.
+      store reach_seam_released_v1[b] = reach_water_3[b] - fl34;
       store pending_rain[b] = 0;
       store pending_infil[b] = 0;
       store world_tick[b] = (world_tick[b] + 1) & 1073741823;
@@ -408,7 +416,7 @@ world FoldValleyLiving {
       store reach_water_4[b] = reach_water_4[b] + fl34;
       let fl23 = clamp(pending_q23[b], 0, reach_water_2[b]);
       store reach_water_2[b] = reach_water_2[b] - fl23;
-      store reach_water_3[b] = reach_water_3[b] + fl23;
+      store reach_seam_flight_v1[b] = reach_seam_flight_v1[b] + fl23;
       let fl12 = clamp(pending_q12[b], 0, reach_water_1[b]);
       store reach_water_1[b] = reach_water_1[b] - fl12;
       store reach_water_2[b] = reach_water_2[b] + fl12;
@@ -421,6 +429,18 @@ world FoldValleyLiving {
       let inf = clamp(pending_infil[b], 0, reach_water_4[b]);
       store reach_water_4[b] = reach_water_4[b] - inf;
       store basin_pore[b] = basin_pore[b] + inf;
+      let accepted = clamp(reach_seam_flight_v1[b], 0, reach_seam_flight_v1[b]);
+      store reach_seam_flight_v1[b] = reach_seam_flight_v1[b] - accepted;
+      store reach_water_3[b] = reach_water_3[b] + accepted;
+    }
+  }
+
+  // 3c. Read the accepted credit, not the proposed flow. Subtract the
+  // recipient's retained water staged before accounting. This is an
+  // observation of one checked frame, not a durable mailbox.
+  dynamics observe_water_seam @fast (locality: 0, rewind: none) {
+    for b: Basin {
+      store reach_seam_released_v1[b] = reach_water_3[b] - reach_seam_released_v1[b];
     }
   }
 
@@ -456,7 +476,7 @@ world FoldValleyLiving {
           pending_q12[b]
         } else {
           if id == 29 {
-            pending_q23[b]
+            reach_seam_released_v1[b]
           } else {
             if id == 30 { pending_q34[b] } else { 0 }
           }
@@ -469,7 +489,7 @@ world FoldValleyLiving {
           pending_q12[b]
         } else {
           if id == 28 {
-            pending_q23[b]
+            reach_seam_released_v1[b]
           } else {
             if id == 29 { pending_q34[b] } else { 0 }
           }
@@ -752,7 +772,7 @@ world FoldValleyLiving {
   law water_closed {
     reduce(+, 0, for b: Basin =>
       reach_water_0[b] + reach_water_1[b] + reach_water_2[b] + reach_water_3[b] +
-      reach_water_4[b] + basin_vapour[b] + basin_pore[b]) == 320;
+      reach_water_4[b] + basin_vapour[b] + basin_pore[b] + reach_seam_flight_v1[b]) == 320;
   }
 
   law sheet_moisture_closed {

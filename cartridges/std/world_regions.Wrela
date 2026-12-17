@@ -155,6 +155,12 @@ module WorldRegions {
     if restricted { a+b+c+d } else { a }
   }
 
+  // W3 same-boundary launch: one owner debits the same nonnegative
+  // amount it puts in the flight slot. The slot itself has no host input.
+  step seam_launch(offer: i32, donor: i32) -> i32 {
+    clamp(offer, 0, donor)
+  }
+
   // One ordered flight slot per canonical subface, one payload kind.
   // A released ticket remains consumed across a change of representation.
   step receipt(units: i32, sequence: i32, consumed: i32, due: i32, now: i32) -> i32 {
