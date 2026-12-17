@@ -2929,10 +2929,54 @@ private def mkWasmEntryAddByteBias256 (idBias : Nat) : FuncDef :=
         .localGet 3, .i32Const 1, .i32Add, .localSet 3, .br 0]],
       .i32Const 0 ] }
 
+-- Byte strides from the ParAD six-buffer ABI. For contiguous elements an immediate
+-- offset covers the same address within the bounded Wasm allocation.
+private def wasmDotLoad (ptr : Nat) (stride : Option Nat) (tap : Nat) : List Op :=
+  match stride, tap with
+  | _, 0 => [.localGet ptr, .i32Load 2 0]
+  | none, n => [.localGet ptr, .i32Load 2 (n * 4)]
+  | some s, n =>
+    [.localGet ptr, .localGet s] ++
+    (if n == 1 then [] else [.i32Const (Int.ofNat n), .i32Mul]) ++
+    [.i32Add, .i32Load 2 0]
+
+private def wasmDotAdvance (ptr : Nat) (stride : Option Nat) (taps : Nat) : List Op :=
+  [.localGet ptr] ++ (match stride with
+    | none => [.i32Const (Int.ofNat (4 * taps))]
+    | some s =>
+      [.localGet s] ++ (if taps == 1 then [] else [.i32Const (Int.ofNat taps), .i32Mul])) ++
+    [.i32Add, .localSet ptr]
+
+-- Arithmetic used by the split below: a, b, c, d are already widened
+-- products, and every addition takes place in the Wasm i64 residue ring.
+example (even odd a b c d : BitVec 64) :
+    ((even + a) + c) + ((odd + b) + d) =
+    (((((even + odd) + a) + b) + c) + d) := by
+  ac_rfl
+
+/-- Widening dense dot product over two strided, exposed host intervals.
+The two accumulators only reassociate modulo-2^64 addition; all product widths,
+visited taps, and the downstream shift/clamp order stay unchanged. -/
+private def wasmDenseDot (n j pA pB sum0 sum1 : Nat) (sA sB : Option Nat) : List Op :=
+  let tap (offset accum : Nat) :=
+    wasmDotLoad pA sA offset ++ [.i64ExtendI32S] ++
+    wasmDotLoad pB sB offset ++ [.i64ExtendI32S, .i64Mul, .localGet accum, .i64Add, .localSet accum]
+  let advance (count : Nat) :=
+    wasmDotAdvance pA sA count ++ wasmDotAdvance pB sB count ++
+    [.localGet j, .i32Const (Int.ofNat count), .i32Add, .localSet j]
+  [.i64Const 0, .localSet sum0, .i64Const 0, .localSet sum1, .i32Const 0, .localSet j,
+   -- j is a multiple of 4 in this loop, so j+3 never overflows.
+   .block .empty [.loop .empty (
+     [.localGet j, .i32Const 3, .i32Add, .localGet n, .i32GeU, .brIf 1] ++
+     tap 0 sum0 ++ tap 1 sum1 ++ tap 2 sum0 ++ tap 3 sum1 ++ advance 4 ++ [.br 0])],
+   .block .empty [.loop .empty (
+     [.localGet j, .localGet n, .i32GeU, .brIf 1] ++ tap 0 sum0 ++ advance 1 ++ [.br 0])],
+   .localGet sum0, .localGet sum1, .i64Add, .localSet sum0]
+
 private def mkWasmEntryDenseFwd (idDense : Nat) : FuncDef :=
-  -- 0:m, 1:k, 2:n, 3:sh, 4:lim, 5:pre_lim, 6:use_bias, 7:p_in, 8:p_tgt, 9:p_w, 10:p_scr, 11:t, 12:r, 13:j, 14:b_val, 15:beta_q12, 16:shifted, 17:acc(i64), 18:tmp64(i64)
+  -- 0:m, 1:k, 2:n, 3:sh, 4:lim, 5:pre_lim, 6:use_bias, 7:p_in, 8:p_tgt, 9:p_w, 10:p_scr, 11:t, 12:r, 13:j, 14:b_val, 15:beta_q12, 16:shifted, 17:acc(i64), 18:tmp64(i64), 19:in_row, 20:w_row, 21:odd_acc(i64)
   { sig := { params := [], results := [.i32] }
-    locals := List.replicate 17 .i32 ++ [.i64, .i64]
+    locals := List.replicate 17 .i32 ++ [.i64, .i64, .i32, .i32, .i64]
     body := [
       .i32Const 0, .i32Load 2 0, .localSet 0,
       .i32Const 4, .i32Load 2 0, .localSet 1,
@@ -2952,14 +2996,9 @@ private def mkWasmEntryDenseFwd (idDense : Nat) : FuncDef :=
         .i32Const 0, .localSet 12,
         .block .empty [.loop .empty ([
           .localGet 12, .localGet 0, .i32GeU, .brIf 1,
-          .i64Const 0, .localSet 17,
-          .i32Const 0, .localSet 13,
-          .block .empty [.loop .empty [
-            .localGet 13, .localGet 1, .i32GeU, .brIf 1,
-            .localGet 7, .localGet 12, .localGet 1, .i32Mul, .localGet 13, .i32Add, .i32Const 2, .i32Shl, .i32Add, .i32Load 2 0, .i64ExtendI32S,
-            .localGet 8, .localGet 11, .localGet 1, .i32Mul, .localGet 13, .i32Add, .i32Const 2, .i32Shl, .i32Add, .i32Load 2 0, .i64ExtendI32S,
-            .i64Mul, .localGet 17, .i64Add, .localSet 17,
-            .localGet 13, .i32Const 1, .i32Add, .localSet 13, .br 0]],
+          .localGet 8, .localGet 11, .localGet 1, .i32Mul, .i32Const 2, .i32Shl, .i32Add, .localSet 19,
+          .localGet 7, .localGet 12, .localGet 1, .i32Mul, .i32Const 2, .i32Shl, .i32Add, .localSet 20] ++
+          wasmDenseDot 1 13 20 19 17 21 none none ++ [
           .localGet 6, .ifElse (.val .i32) [.localGet 9, .localGet 12, .i32Const 2, .i32Shl, .i32Add, .i32Load 2 0] [.i32Const 0], .localSet 14,
           .localGet 17] ++ opI64ShrClampDyn 18 3 5 ++ [.localSet 16,
           .localGet 15, .i32Const 0, .i32GtS, .ifElse .empty ([
@@ -2977,9 +3016,9 @@ private def mkWasmEntryDenseFwd (idDense : Nat) : FuncDef :=
       .i32Const 0 ] }
 
 private def mkWasmEntryDenseBwdIn (idDense : Nat) : FuncDef :=
-  -- 0:m, 1:k, 2:n, 3:sh, 4:lim, 5:pre_lim, 6:p_in, 7:p_tgt, 8:p_scr, 9:t, 10:c, 11:r, 12:beta_q12, 13:shifted, 14:acc(i64), 15:tmp64(i64)
+  -- 0:m, 1:k, 2:n, 3:sh, 4:lim, 5:pre_lim, 6:p_in, 7:p_tgt, 8:p_scr, 9:t, 10:c, 11:r, 12:beta_q12, 13:shifted, 14:acc(i64), 15:tmp64(i64), 16:w_col, 17:dy_row, 18:w_stride, 19:odd_acc(i64)
   { sig := { params := [], results := [.i32] }
-    locals := List.replicate 14 .i32 ++ [.i64, .i64]
+    locals := List.replicate 14 .i32 ++ [.i64, .i64, .i32, .i32, .i32, .i64]
     body := [
       .i32Const 0, .i32Load 2 0, .localSet 0,
       .i32Const 4, .i32Load 2 0, .localSet 1,
@@ -2991,20 +3030,16 @@ private def mkWasmEntryDenseBwdIn (idDense : Nat) : FuncDef :=
       .i32Const 68, .i32Load 2 0, .localSet 7,
       .i32Const 76, .i32Load 2 0, .localSet 8,
       .i32Const 32, .i32Load 2 0, .localSet 12,
+      .localGet 1, .i32Const 2, .i32Shl, .localSet 18,
       .i32Const 0, .localSet 9,
       .block .empty [.loop .empty [
         .localGet 9, .localGet 2, .i32GeU, .brIf 1,
         .i32Const 0, .localSet 10,
         .block .empty [.loop .empty ([
           .localGet 10, .localGet 1, .i32GeU, .brIf 1,
-          .i64Const 0, .localSet 14,
-          .i32Const 0, .localSet 11,
-          .block .empty [.loop .empty [
-            .localGet 11, .localGet 0, .i32GeU, .brIf 1,
-            .localGet 6, .localGet 11, .localGet 1, .i32Mul, .localGet 10, .i32Add, .i32Const 2, .i32Shl, .i32Add, .i32Load 2 0, .i64ExtendI32S,
-            .localGet 7, .localGet 9, .localGet 0, .i32Mul, .localGet 11, .i32Add, .i32Const 2, .i32Shl, .i32Add, .i32Load 2 0, .i64ExtendI32S,
-            .i64Mul, .localGet 14, .i64Add, .localSet 14,
-            .localGet 11, .i32Const 1, .i32Add, .localSet 11, .br 0]],
+          .localGet 6, .localGet 10, .i32Const 2, .i32Shl, .i32Add, .localSet 16,
+          .localGet 7, .localGet 9, .localGet 0, .i32Mul, .i32Const 2, .i32Shl, .i32Add, .localSet 17] ++
+          wasmDenseDot 0 11 16 17 14 19 (some 18) none ++ [
           .localGet 14] ++ opI64ShrClampDyn 15 3 5 ++ [.localSet 13,
           .localGet 12, .i32Const 0, .i32GtS, .ifElse .empty ([
             .localGet 13, .i64ExtendI32S, .localGet 12, .i64ExtendI32S, .i64Mul,
@@ -3021,9 +3056,9 @@ private def mkWasmEntryDenseBwdIn (idDense : Nat) : FuncDef :=
       .i32Const 0 ] }
 
 private def mkWasmEntryDenseOuterGrad (idDense : Nat) : FuncDef :=
-  -- 0:m, 1:k, 2:n, 3:sh, 4:lim, 5:pre_lim, 6:p_in, 7:p_tgt, 8:p_scr, 9:r, 10:c, 11:t, 12:acc(i64), 13:tmp64(i64)
+  -- 0:m, 1:k, 2:n, 3:sh, 4:lim, 5:pre_lim, 6:p_in, 7:p_tgt, 8:p_scr, 9:r, 10:c, 11:t, 12:acc(i64), 13:tmp64(i64), 14:dy_col, 15:x_col, 16:dy_stride, 17:x_stride, 18:odd_acc(i64)
   { sig := { params := [], results := [.i32] }
-    locals := List.replicate 12 .i32 ++ [.i64, .i64]
+    locals := List.replicate 12 .i32 ++ [.i64, .i64, .i32, .i32, .i32, .i32, .i64]
     body := [
       .i32Const 0, .i32Load 2 0, .localSet 0,
       .i32Const 4, .i32Load 2 0, .localSet 1,
@@ -3034,20 +3069,17 @@ private def mkWasmEntryDenseOuterGrad (idDense : Nat) : FuncDef :=
       .i32Const 64, .i32Load 2 0, .localSet 6,
       .i32Const 68, .i32Load 2 0, .localSet 7,
       .i32Const 76, .i32Load 2 0, .localSet 8,
+      .localGet 0, .i32Const 2, .i32Shl, .localSet 16,
+      .localGet 1, .i32Const 2, .i32Shl, .localSet 17,
       .i32Const 0, .localSet 9,
       .block .empty [.loop .empty [
         .localGet 9, .localGet 0, .i32GeU, .brIf 1,
         .i32Const 0, .localSet 10,
         .block .empty [.loop .empty ([
           .localGet 10, .localGet 1, .i32GeU, .brIf 1,
-          .i64Const 0, .localSet 12,
-          .i32Const 0, .localSet 11,
-          .block .empty [.loop .empty [
-            .localGet 11, .localGet 2, .i32GeU, .brIf 1,
-            .localGet 6, .localGet 11, .localGet 0, .i32Mul, .localGet 9, .i32Add, .i32Const 2, .i32Shl, .i32Add, .i32Load 2 0, .i64ExtendI32S,
-            .localGet 7, .localGet 11, .localGet 1, .i32Mul, .localGet 10, .i32Add, .i32Const 2, .i32Shl, .i32Add, .i32Load 2 0, .i64ExtendI32S,
-            .i64Mul, .localGet 12, .i64Add, .localSet 12,
-            .localGet 11, .i32Const 1, .i32Add, .localSet 11, .br 0]],
+          .localGet 6, .localGet 9, .i32Const 2, .i32Shl, .i32Add, .localSet 14,
+          .localGet 7, .localGet 10, .i32Const 2, .i32Shl, .i32Add, .localSet 15] ++
+          wasmDenseDot 2 11 14 15 12 18 (some 16) (some 17) ++ [
           .localGet 8, .localGet 9, .localGet 1, .i32Mul, .localGet 10, .i32Add, .i32Const 2, .i32Shl, .i32Add,
           .localGet 12] ++ opI64ShrClampDyn 13 3 5 ++ [.i32Const 0, .localGet 4, .call idDense, .i32Store 2 0,
           .localGet 10, .i32Const 1, .i32Add, .localSet 10, .br 0])],

@@ -2726,3 +2726,77 @@ mod readout_projection_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod dense_replay_tests {
+    use super::*;
+    use wrela_host::wmind04_io::{Wmind04Config, init_wmind04_tabula_rasa};
+
+    fn backend(variable: &str) -> WrelaComputeBackend {
+        let path = std::env::var_os(variable).unwrap_or_else(|| panic!("set {variable} to the fresh oracle Wasm artifact"));
+        WrelaComputeBackend::Wasm(ParADWasmRunner::new(&std::fs::read(path).unwrap()).unwrap())
+    }
+
+    fn episode(t: usize, salt: usize) -> (Vec<i32>, Vec<i32>) {
+        let mut meta = vec![256; 2 * t];
+        let mut target = vec![0; 2 * t];
+        for b in 0..2 {
+            let len = t - if b == 0 { 0 } else { t.min(5) - 1 };
+            for i in 0..len {
+                let byte = ((i * 53 + b * 71 + salt * 37) & 255) as i32;
+                let reset = if i == 0 || i == 11 || i == 37 { 256 } else { 0 };
+                meta[b * t + i] = byte | reset;
+                let salience = if (i + b) % 3 == 0 { 256 } else { 0 };
+                target[b * t + i] = ((byte + 53) & 255) | salience;
+            }
+        }
+        (meta, target)
+    }
+
+    fn planes(m: &WrelaTrunkMomenta) -> [&[i32]; 12] {
+        [&m.conv_proj, &m.fast_in, &m.ffn_gate, &m.ffn_up, &m.ffn_down, &m.byte_head,
+         &m.fast_to_med, &m.med_to_fast, &m.med_to_slow, &m.slow_to_med, &m.slow_to_deep, &m.deep_to_slow]
+    }
+
+    fn count_diffs(d: &WrelaTrunkSyncDiffs) -> [u64; 15] {
+        [d.byte_head, d.b_byte_head, d.ffn_down, d.ffn_gate, d.ffn_up, d.conv_proj, d.fast_in,
+         d.byte_embed, d.conv_embed, d.fast_to_med, d.med_to_fast, d.med_to_slow, d.slow_to_med,
+         d.slow_to_deep, d.deep_to_slow]
+    }
+
+    #[test]
+    #[ignore = "requires freshly emitted ParAD baseline and candidate Wasm artifacts"]
+    fn dense_unroll_preserves_complete_learned_replay() {
+        let mut runners = [backend("WRELA_PARAD_BASELINE_WASM"), backend("WRELA_PARAD_TEST_WASM")];
+        let mut trained = init_wmind04_tabula_rasa(0, "Dense replay control", Wmind04Config::scale_default(0x781, 1024));
+        let mut momentum = WrelaTrunkMomenta::zeros_for(&trained);
+        let (meta, target) = episode(31, 7);
+        for _ in 0..2 {
+            run_compiled_mup_sleep_step(&mut runners[0], &mut trained, &mut momentum, &meta, &target, 2, 31, 1024).unwrap();
+        }
+        assert!(trained.cas_byte_head.u0.iter().any(|&v| v != 0));
+        assert!(planes(&momentum).iter().any(|m| m.iter().any(|&v| v != 0)));
+
+        let mut ckpts = [trained.clone(), trained];
+        let mut mom = [momentum.clone(), momentum];
+        for (i, t) in [31, 65, 128, 17, 3, 65, 31, 128, 31, 65, 17, 3].into_iter().enumerate() {
+            let (meta, target) = episode(t, i);
+            let mut results = [None, None];
+            for arm in [i & 1, 1 - (i & 1)] {
+                let f = run_compiled_forward_4clock(&mut runners[arm], &ckpts[arm], &meta, 2, t, false, None).unwrap();
+                let arrays = [f.0, f.1, f.2, f.3, f.4, f.5, f.6, f.7, f.8, f.9, f.10, f.11, f.12, f.13, f.14, f.15];
+                let receipt = run_compiled_mup_sleep_step(&mut runners[arm], &mut ckpts[arm], &mut mom[arm], &meta, &target, 2, t, 1024).unwrap();
+                results[arm] = Some((arrays, receipt));
+            }
+            let [(a, ra), (b, rb)] = results.map(Option::unwrap);
+            assert!(a[15].windows(2).any(|w| w[0] != w[1]));
+            assert_eq!(a, b, "all forward histories at t={t}");
+            assert_eq!(ckpts[0], ckpts[1], "full WMIND at t={t}");
+            assert_eq!(planes(&mom[0]), planes(&mom[1]), "all momenta at t={t}");
+            assert_eq!((ra.mean_ce_q12, ra.bytes_trained, count_diffs(&ra.diffs)),
+                (rb.mean_ce_q12, rb.bytes_trained, count_diffs(&rb.diffs)));
+            // Report paired observations only; never gate correctness on noisy timing.
+            eprintln!("dense replay b=2 t={t}: baseline={} us, candidate={} us", ra.elapsed_us, rb.elapsed_us);
+        }
+    }
+}
