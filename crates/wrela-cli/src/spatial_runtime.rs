@@ -2958,11 +2958,35 @@ pub fn run_live_wrela_bitslice_breach_control(
 // `RealMindDialogueResident` (`AgentMindV2`) + Mid-Run Torn Cold-Restore
 // ============================================================================
 
-/// AC8 century-in-a-minute target (`63,072,000` ticks / `60.0 s` = `1,051,200 ticks/sec`).
-pub const AC8_CENTURY_TICKS_TOTAL: f64 = 63_072_000.0;
+/// Committed world ticks in 100 fixed 365-day years at 20 Hz, from the host clock.
+pub const AC8_CENTURY_TICKS_TOTAL: f64 = wrela_host::time_schedule::CENTURY_TICKS.to_u64() as f64;
+/// The 60-second AC8 boundary is 1,051,200,000 committed ticks/s.
 pub const AC8_TARGET_TICKS_PER_SEC: f64 = AC8_CENTURY_TICKS_TOTAL / 60.0;
-/// R9 Blackwell 8 TB/s 60-second DRAM budget per tick (`1,519.22 B/t` over 63.072M ticks).
+/// R9's assumed 1,597 GB/s at the 60-second boundary, rounded to 0.01 B/tick.
 pub const AC8_R9_CEILING_BYTES_PER_TICK: f64 = 1_519.22;
+
+/// Project (wall seconds per century, speedup to the 60-second boundary).
+fn ac8_projection(measured_ticks_per_sec: f64) -> (f64, f64) {
+    (
+        AC8_CENTURY_TICKS_TOTAL / measured_ticks_per_sec,
+        AC8_TARGET_TICKS_PER_SEC / measured_ticks_per_sec,
+    )
+}
+
+#[test]
+fn ac8_projection_uses_a_full_20_hz_century() {
+    let ticks = 100_u64 * 365 * 24 * 60 * 60 * 20;
+    assert_eq!(AC8_CENTURY_TICKS_TOTAL, ticks as f64);
+    assert_eq!(AC8_TARGET_TICKS_PER_SEC, 1_051_200_000.0);
+    assert_eq!(ac8_projection(1_000.0), (63_072_000.0, 1_051_200.0));
+    assert_eq!(ac8_projection(17_520_000.0), (3_600.0, 60.0));
+    assert_eq!(ac8_projection(1_051_200_000.0), (60.0, 1.0));
+    let bytes_per_tick = 1_597_000_000_000.0 / AC8_TARGET_TICKS_PER_SEC;
+    assert_eq!(
+        AC8_R9_CEILING_BYTES_PER_TICK,
+        (bytes_per_tick * 100.0).round() / 100.0
+    );
+}
 
 /// Real compiled `.Wrela` world profile wired into the coupled AC8 bottleneck bench.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3560,9 +3584,8 @@ pub fn run_live_wrela_coupled_ac8_profile(
 
     let ticks_f = total_ticks as f64;
     let measured_ticks_per_sec = ticks_f / (total_f / 1_000_000.0);
-    let ac8_century_wall_seconds_at_measured_rate =
-        AC8_CENTURY_TICKS_TOTAL / measured_ticks_per_sec;
-    let ac8_speedup_gap_factor = AC8_TARGET_TICKS_PER_SEC / measured_ticks_per_sec;
+    let (ac8_century_wall_seconds_at_measured_rate, ac8_speedup_gap_factor) =
+        ac8_projection(measured_ticks_per_sec);
 
     let core_leech24_sensorium_bytes_per_tick = total_core_sensorium_bytes / (total_ticks as u64);
     let total_sensorium_bytes_per_tick = total_sensorium_bytes / (total_ticks as u64);

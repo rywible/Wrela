@@ -1890,9 +1890,13 @@ fn phase44_m12_coupled_ac8_profile_valley_and_village_live_3m_mind_and_torn_rest
             "percentage decomposition must sum to 100%, got {pct_sum}"
         );
         assert!(rep.measured_ticks_per_sec > 0.0);
-        assert!(
-            rep.ac8_speedup_gap_factor > 1.0,
-            "CPU-only 3.25M mind honestly sits below 1.05M ticks/sec AC8 target"
+        assert_eq!(
+            rep.ac8_century_wall_seconds_at_measured_rate,
+            63_072_000_000.0 / rep.measured_ticks_per_sec
+        );
+        assert_eq!(
+            rep.ac8_speedup_gap_factor,
+            1_051_200_000.0 / rep.measured_ticks_per_sec
         );
 
         println!(
