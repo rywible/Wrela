@@ -2,7 +2,7 @@
 //! The oracle metadata is the trusted link between a particular artifact and ABI.
 use serde::Deserialize;
 use serde_json::Value;
-use std::ops::Range;
+use std::{borrow::Cow, collections::HashMap, ops::Range};
 
 /// Evaluate a named probe over a snapshot without advancing the running world.
 pub trait ProbeEvaluator {
@@ -83,6 +83,10 @@ struct Schema {
 #[derive(Debug)]
 pub struct CartridgeManifest {
     schema: Schema,
+    // Derived from the validated immutable columns. Neither index is part
+    // of the serialized manifest or used to order observation.
+    columns_by_name: HashMap<Box<str>, usize>,
+    field_aliases: HashMap<Box<str>, usize>,
     fingerprint: u64,
     canonical: Box<[u8]>,
 }
@@ -148,8 +152,23 @@ impl CartridgeManifest {
         {
             return Err("overlapping columns".into());
         }
+        let columns_by_name = schema.columns.iter().enumerate()
+            .map(|(i, c)| (c.name.clone().into_boxed_str(), i))
+            .collect();
+        let mut field_aliases = HashMap::new();
+        // A direct match still wins. Of the two alias namespaces, the
+        // existing field fallback wins over entity for the same short key.
+        for prefix in ["entity.", "field."] {
+            for (i, c) in schema.columns.iter().enumerate() {
+                if let Some(alias) = c.name.strip_prefix(prefix) {
+                    field_aliases.insert(Box::<str>::from(alias), i);
+                }
+            }
+        }
         let m = Self {
             schema,
+            columns_by_name,
+            field_aliases,
             fingerprint: fingerprint(&bytes),
             canonical: bytes.into_boxed_slice(),
         };
@@ -228,10 +247,8 @@ impl CartridgeManifest {
         Ok(())
     }
     fn column(&self, name: &str) -> Result<&Column, String> {
-        self.schema
-            .columns
-            .iter()
-            .find(|c| c.name == name)
+        self.columns_by_name.get(name)
+            .map(|&i| &self.schema.columns[i])
             .ok_or_else(|| format!("unknown column {name}"))
     }
     /// Identify a first divergent byte without decoding any source syntax.
@@ -275,6 +292,28 @@ impl CartridgeManifest {
         Ok(row)
     }
 
+    fn field_component<'a, T: Field>(
+        &self,
+        state: &'a [u8],
+        name: &str,
+        suffix: &str,
+        index: usize,
+    ) -> Result<&'a [u8], String> {
+        let key = if suffix.is_empty() {
+            Cow::Borrowed(name)
+        } else {
+            Cow::Owned(format!("{name}{suffix}"))
+        };
+        let col = self.columns_by_name.get(key.as_ref())
+            .or_else(|| self.field_aliases.get(key.as_ref()))
+            .map(|&i| &self.schema.columns[i])
+            .ok_or_else(|| format!("unknown column entity.{key}"))?;
+        if col.seg != "state" || !T::matches_type(&col.ty) {
+            return Err(format!("wrong field type for {name}"));
+        }
+        Ok(&state[col.range(index)?])
+    }
+
     pub fn read_field<T: Field>(
         &self,
         state: &[u8],
@@ -284,17 +323,13 @@ impl CartridgeManifest {
         if state.len() != self.layout().state_bytes {
             return Err("wrong state size".into());
         }
+        if let [suffix] = T::COMPONENTS {
+            let bytes = self.field_component::<T>(state, name, suffix, index)?;
+            return T::decode(bytes).ok_or_else(|| format!("wrong width for {name}"));
+        }
         let mut raw = Vec::new();
         for suffix in T::COMPONENTS {
-            let key = format!("{name}{suffix}");
-            let c = self
-                .column(&key)
-                .or_else(|_| self.column(&format!("field.{key}")))
-                .or_else(|_| self.column(&format!("entity.{key}")))?;
-            if c.seg != "state" || !T::matches_type(&c.ty) {
-                return Err(format!("wrong field type for {name}"));
-            }
-            raw.extend_from_slice(&state[c.range(index)?]);
+            raw.extend_from_slice(self.field_component::<T>(state, name, suffix, index)?);
         }
         T::decode(&raw).ok_or_else(|| format!("wrong width for {name}"))
     }
@@ -544,4 +579,87 @@ mod tests {
         hv[511] = 0x80;
         assert_eq!(<[u32; 128]>::decode(&hv).unwrap()[127], 0x8000_0000);
     }
+    fn aliased_manifest() -> Value {
+        let column = |name: &str, seg: &str, ty: &str, off: usize, card: usize| {
+            serde_json::json!({
+                "name": name, "seg": seg, "ty": ty, "off": off,
+                "elemBytes": 4, "elemMult": 1, "card": card, "bytes": 4 * card
+            })
+        };
+        serde_json::json!({
+            "version": 2, "abiHash": 314, "probes": [],
+            "layout": { "stateBytes": 768, "inputBytes": 256, "tableBytes": 64,
+                        "outputBytes": 64, "evalBytes": 64, "scratchBytes": 64, "maxAstNodes": 4 },
+            "columns": [
+                column("entity.a", "state", "i32", 64, 1),
+                column("field.a", "state", "i32", 128, 1),
+                column("a", "state", "i32", 192, 1),
+                column("field.b", "state", "i32", 256, 1),
+                column("entity.b", "state", "i32", 320, 1),
+                column("entity.c", "state", "i32", 384, 1),
+                column("shadowed", "table", "i32", 0, 1),
+                column("field.shadowed", "state", "i32", 448, 1),
+                column("field.coord.x", "state", "i32", 512, 1),
+                column("field.coord.y", "state", "i32", 576, 1),
+                column("field.coord.z", "state", "i32", 640, 1),
+                column("channel.pulse.tail", "input", "u32", 0, 1),
+                column("channel.pulse.count", "input", "u32", 64, 1),
+                column("channel.pulse.ring", "input", "i32", 128, 2)
+            ],
+            "channels": [{
+                "name": "pulse", "dir": "input", "cap": 2, "tailOff": 0,
+                "countOff": 64, "ringCols": ["channel.pulse.ring"]
+            }]
+        })
+    }
+
+    #[test]
+    fn field_index_preserves_precedence_bounds_and_component_order() {
+        let mut spec = aliased_manifest();
+        let m = CartridgeManifest::parse(&spec).unwrap();
+        let canonical = m.canonical().to_vec();
+        // The caller may mutate their original Value, not the validated index.
+        spec["columns"][2]["name"] = "renamed".into();
+        assert_eq!(m.canonical(), canonical);
+        assert!(!m.same_manifest(&CartridgeManifest::parse(&spec).unwrap()));
+        let mut state = vec![0u8; m.layout().state_bytes];
+        for i in 1i32..=10 {
+            let off = i as usize * 64;
+            state[off..off + 4].copy_from_slice(&(-i).to_le_bytes());
+        }
+        assert_eq!(m.read_field::<i32>(&state, "a", 0), Ok(-3));
+        assert_eq!(m.read_field::<i32>(&state, "field.a", 0), Ok(-2));
+        assert_eq!(m.read_field::<i32>(&state, "entity.a", 0), Ok(-1));
+        assert_eq!(m.read_field::<i32>(&state, "b", 0), Ok(-4));
+        assert_eq!(m.read_field::<i32>(&state, "c", 0), Ok(-6));
+        assert_eq!(m.read_field::<[i32; 3]>(&state, "coord", 0), Ok([-8, -9, -10]));
+        assert_eq!(m.read_field::<i32>(&state, "shadowed", 0),
+            Err("wrong field type for shadowed".into()));
+        assert_eq!(m.read_field::<u32>(&state, "a", 0), Err("wrong field type for a".into()));
+        assert_eq!(m.read_field::<i32>(&state, "a", 1), Err("a index 1 out of range".into()));
+        assert_eq!(m.read_field::<i32>(&state, "missing", 0), Err("unknown column entity.missing".into()));
+        assert_eq!(m.read_field::<i32>(&state[..64], "a", 0), Err("wrong state size".into()));
+    }
+
+    #[test]
+    fn indexed_ring_still_validates_descriptors_and_capacity() {
+        let spec = aliased_manifest();
+        let m = CartridgeManifest::parse(&spec).unwrap();
+        let mut input = vec![0u8; m.layout().input_bytes];
+        assert!(m.push_channel(&mut input, "pulse", &(-4i32).to_le_bytes()).unwrap());
+        assert!(m.push_channel(&mut input, "pulse", &17i32.to_le_bytes()).unwrap());
+        let committed = input.clone();
+        assert!(!m.push_channel(&mut input, "pulse", &123i32.to_le_bytes()).unwrap());
+        assert_eq!(input, committed);
+        assert_eq!(&input[128..132], &(-4i32).to_le_bytes());
+        assert_eq!(&input[132..136], &17i32.to_le_bytes());
+
+        let mut invalid = spec.clone();
+        invalid["columns"][2]["name"] = "field.a".into();
+        assert_eq!(CartridgeManifest::parse(&invalid).unwrap_err(), "invalid column field.a");
+        let mut invalid = spec;
+        invalid["channels"][0]["ringCols"][0] = "field.a".into();
+        assert_eq!(CartridgeManifest::parse(&invalid).unwrap_err(), "invalid ring column");
+    }
+
 }
