@@ -41,6 +41,16 @@ def collectDepFlags : List String → List (String × String)
       | _ => collectDepFlags rest
   | _ :: rest => collectDepFlags rest
 
+/-- All standalone V2 commands admit the same closed world before layout or execution. -/
+private def admitV2Cli (prog : WrelaLang.DeclProg) : Except String WrelaLang.TypedDeclProg := do
+  match WrelaLang.elabDeclProg prog with
+  | .error d => throw ("{\"ok\":false,\"stage\":\"elab\",\"diag\":" ++ diagJsonCli d ++ "}")
+  | .ok tp =>
+      if let some (code, err) := WrelaVerify.MindStability.checkDeclProgMindStabilityDiag prog then
+        let d : WrelaCore.Diag := { code, span := tp.span, message := err }
+        throw ("{\"ok\":false,\"stage\":\"mind-stability\",\"diag\":" ++ diagJsonCli d ++ "}")
+      return tp
+
 /-- Phase 34 spanned parser + bidirectional elaborator CLI command:
     `wrela-oracle check-v2 --source F` -/
 def checkV2Cmd (args : List String) : IO UInt32 := do
@@ -52,15 +62,11 @@ def checkV2Cmd (args : List String) : IO UInt32 := do
           IO.println ("{\"ok\":false,\"stage\":\"parse\",\"diag\":" ++ diagJsonCli d ++ "}")
           return 1
       | .ok (prog, cov) =>
-          match WrelaLang.elabDeclProg prog with
-          | .error d =>
-              IO.println ("{\"ok\":false,\"stage\":\"elab\",\"diag\":" ++ diagJsonCli d ++ "}")
+          match admitV2Cli prog with
+          | .error errJson =>
+              IO.println errJson
               return 1
           | .ok tp =>
-              if let some (code, err) := WrelaVerify.MindStability.checkDeclProgMindStabilityDiag prog then
-                let d : WrelaCore.Diag := { code, span := tp.span, message := err }
-                IO.println ("{\"ok\":false,\"stage\":\"mind-stability\",\"diag\":" ++ diagJsonCli d ++ "}")
-                return 1
               let topoJsons := tp.env.topologies.map topoEntryJsonCli
               IO.println ("{\"ok\":true,\"world\":\"" ++ escapeJson tp.name ++
                 "\",\"covMask\":" ++ toString cov.toNat ++
@@ -102,15 +108,11 @@ def checkModuleCmd (args : List String) : IO UInt32 := do
               IO.println ("{\"ok\":false,\"stage\":\"module\",\"diag\":" ++ diagJsonCli d ++ "}")
               return 1
           | .ok closedProg =>
-              match WrelaLang.elabDeclProg closedProg with
-              | .error d =>
-                  IO.println ("{\"ok\":false,\"stage\":\"elab\",\"diag\":" ++ diagJsonCli d ++ "}")
+              match admitV2Cli closedProg with
+              | .error errJson =>
+                  IO.println errJson
                   return 1
               | .ok tp =>
-                  if let some (code, err) := WrelaVerify.MindStability.checkDeclProgMindStabilityDiag closedProg then
-                    let d : WrelaCore.Diag := { code, span := tp.span, message := err }
-                    IO.println ("{\"ok\":false,\"stage\":\"mind-stability\",\"diag\":" ++ diagJsonCli d ++ "}")
-                    return 1
                   let topoJsons := tp.env.topologies.map topoEntryJsonCli
                   IO.println ("{\"ok\":true,\"world\":\"" ++ escapeJson tp.name ++
                     "\",\"covMask\":" ++ toString cov.toNat ++
@@ -177,10 +179,7 @@ private def loadAndElabV2Cli (srcPath : String) (args : List String) :
               | .ok closedProg => pure (.ok closedProg)
   match progRes with
   | .error e => return .error e
-  | .ok prog =>
-      match WrelaLang.elabDeclProg prog with
-      | .error d => return .error ("{\"ok\":false,\"stage\":\"elab\",\"diag\":" ++ diagJsonCli d ++ "}")
-      | .ok tp => return .ok tp
+  | .ok prog => return admitV2Cli prog
 
 /-- Phase 35 `SoaLayout` + `CartridgeManifest` (with live `WrelaCore.Codec` round-trip check):
     `wrela-oracle manifest-v2 --source F [--dep KEY=FILE ...]` -/

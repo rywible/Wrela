@@ -31,6 +31,50 @@ fi
 grep -q '"ok":false' "$TMP/pcb.json" || fail "parse-check bad body"
 echo "ok parse-check"
 
+# Standalone V2 commands must not run or describe a world rejected by check.
+python3 - "$EXE" "$TMP" <<'PYEOF'
+import json, pathlib, subprocess, sys
+exe, tmp = sys.argv[1], pathlib.Path(sys.argv[2])
+src, dep = tmp / 'gate.Wrela', tmp / 'config.Wrela'
+for imported in (False, True):
+    checker = 'check-module' if imported else 'check-v2'
+    args = ['--source', str(src)]
+    if imported:
+        args += ['--dep', f'config.Wrela={dep}']
+    for max_step, fan_in, expected in [(4, 256, None), (16, 256, 'E9301'), (4, 2048, 'E9302')]:
+        config = f"""
+          step mind_lyapunov_radius() -> i32 {{ 768 }}
+          step mind_clamp_abs() -> i32 {{ 1536 }}
+          step mind_wd_shift() -> i32 {{ 7 }}
+          step mind_max_step() -> i32 {{ {max_step} }}
+          step mind_fan_in() -> i32 {{ {fan_in} }}
+          step mind_input_rms() -> i32 {{ 2048 }}
+          step mind_act_rail() -> i32 {{ 131072 }}
+        """
+        imports = ''
+        if imported:
+            dep.write_text('module Config<index D> {' + config + '}')
+            imports = 'import "config.Wrela" as C<I>;\n'
+            config = ''
+        src.write_text(imports + 'world Gate { index I = fin(1); clock fast = @1x; field x[I] : i32 = 0;'
+                       + config + ' dynamics bump @fast (locality: 0, rewind: landauer) {'
+                       + ' for i: I { shear x[i] += 1; } } }')
+        reference = None
+        for cmd in (checker, 'manifest-v2', 'eval-v2', 'par-v2'):
+            result = subprocess.run([exe, cmd, *args], stdout=subprocess.PIPE, timeout=15)
+            data = json.loads(result.stdout)
+            case = (cmd, imported, expected, data)
+            if expected is None:
+                assert result.returncode == 0 and data['ok'] is True, case
+            else:
+                assert result.returncode == 1 and data['ok'] is False, case
+                assert data['stage'] == 'mind-stability' and data['diag']['code'] == expected, case
+                if cmd == checker:
+                    reference = data['diag']
+                assert data['diag'] == reference, case
+print("ok V2 standalone and imported mind admission")
+PYEOF
+
 # eval is deterministic and reports masks
 printf '@step fn step() { state[0] = 42; }\n' > "$TMP/step.wrela"
 head -c 1024 /dev/zero > "$TMP/zero.bin"
