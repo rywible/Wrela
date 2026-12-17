@@ -1074,6 +1074,7 @@ required = {
     "WrelaVerify.GodelSearch.stage_sound",
     "WrelaVerify.GodelSearch.stage_complete",
     "WrelaVerify.GodelSearch.stage_examples",
+    "WrelaVerify.GodelSearch.selectBytes_contract",
     "WrelaVerify.ReachSeam.launch_conserves",
     "WrelaVerify.ReachSeam.release_once",
     "WrelaVerify.ReachSeam.empty_slot_refines_direct",
@@ -1096,8 +1097,8 @@ required = {
 missing = required.difference(seen_names)
 if missing:
     sys.exit(f"FAIL: missing critical contracts {sorted(missing)}")
-if seen != 1962 or unique_seen != 1962:
-    print(f"FAIL: expected exactly 1962 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
+if seen != 1963 or unique_seen != 1963:
+    print(f"FAIL: expected exactly 1963 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
     sys.exit(1)
 
 if bad:

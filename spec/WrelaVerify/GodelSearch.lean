@@ -217,4 +217,65 @@ theorem stage_examples :
     stage 100 [witnessBadLayerAPatch, a, witnessValidPatch] = none ∧
     stage 100 [a, b] = none ∧ stage 0 xs = none := by decide
 
+/-- Only observational ranking, never a switch. Rejected bytes cannot
+    acquire the right to replace the incumbent by being shorter. -/
+inductive ByteShadow (Rejection Evidence : Type) where
+  | retainNoGain
+  | retainRejected (reason : Rejection)
+  | smaller (evidence : Evidence)
+
+def ByteShadow.selected {R E : Type} (incumbent alternative : ByteArray) :
+    ByteShadow R E → ByteArray
+  | .smaller _ => alternative
+  | _ => incumbent
+
+/-- Compare the two emitted artifacts, not scores passed by a caller.
+    A tie favors the incumbent. Only a strictly smaller artifact needs
+    the bounded audit/replay trial. -/
+def selectBytes {R E : Type} (incumbent alternative : ByteArray)
+    (trial : Unit → Except R E) : ByteShadow R E :=
+  if alternative.size < incumbent.size then
+    match trial () with
+    | .error reason => .retainRejected reason
+    | .ok evidence => .smaller evidence
+  else .retainNoGain
+
+/-- The result has minimum encoded bytes among the incumbent and the
+    alternative admitted by this exact trial. Rejection or a tie retains
+    the incumbent bytes. This is not a theorem about the trial's scope,
+    another emitter, elapsed work, or authorization to deploy. -/
+theorem selectBytes_contract {R E : Type} (incumbent alternative : ByteArray)
+    (trial : Unit → Except R E) :
+    let decision := selectBytes incumbent alternative trial
+    let result := decision.selected incumbent alternative
+    result.size ≤ incumbent.size ∧
+    (∀ evidence, trial () = .ok evidence → result.size ≤ alternative.size) ∧
+    (∀ evidence, decision = .smaller evidence ↔
+      trial () = .ok evidence ∧ alternative.size < incumbent.size) ∧
+    (incumbent.size ≤ alternative.size → result = incumbent) ∧
+    (∀ reason, trial () = .error reason → result = incumbent) := by
+  dsimp only
+  by_cases improvement : alternative.size < incumbent.size
+  · cases tried : trial () with
+    | error reason => simp [selectBytes, improvement, tried, ByteShadow.selected]
+    | ok evidence =>
+      simp [selectBytes, improvement, tried, ByteShadow.selected,
+        Nat.le_of_lt improvement, Nat.not_le_of_lt improvement]
+  · have retain : incumbent.size ≤ alternative.size := Nat.le_of_not_lt improvement
+    simp [selectBytes, improvement, ByteShadow.selected, retain]
+
+-- Zero gain must not offer an alternative; a smaller rejected binary
+-- must not be returned in place of the actual incumbent bytes.
+#guard
+  let incumbent : ByteArray := ⟨#[3, 7]⟩
+  let tied : ByteArray := ⟨#[8, 9]⟩
+  let short : ByteArray := ⟨#[1]⟩
+  let accept (_ : Unit) : Except String Unit := .ok ()
+  let reject (_ : Unit) : Except String Unit := .error "different scratch"
+  match selectBytes incumbent tied accept, selectBytes incumbent short reject,
+    selectBytes incumbent short accept with
+  | .retainNoGain, .retainRejected reason, winner@(.smaller ()) =>
+    reason == "different scratch" && winner.selected incumbent short == short
+  | _, _, _ => false
+
 end WrelaVerify.GodelSearch

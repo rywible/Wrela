@@ -21,6 +21,7 @@ import WrelaVerify.ActuatorEgress
 import WrelaVerify.OnlineGain
 import WrelaVerify.MindStability
 import WrelaVerify.GodelUniverse
+import WrelaVerify.GodelSearch
 import WrelaSpec.OracleOps
 import WrelaSpec.SightReport
 import WrelaCore.OracleOp
@@ -269,6 +270,14 @@ private def shadowDivergence (a b : WrelaCore.Mem) : Option String :=
     shadowDivergence m {m with scratch := ⟨#[1]⟩} == some "scratch" &&
     shadowDivergence m {m with output := ⟨#[1]⟩} == some "output"
 
+private inductive WasmSizeRefusal where
+  | scalarDecode
+  | incumbentDecode
+  | missingSchedule
+  | missingInitialization
+  | incumbentReplay (matched : Nat)
+  | alternativeReplay (matched : Nat) (segment : String)
+
 /-- Observation only. Both alternatives come from the live typed plan,
     not from candidate source or a caller-supplied cost. Retain the selected
     compiler plan even when the alternative is smaller and passes replay. -/
@@ -322,31 +331,43 @@ private def inspectWasmSizeShadow (w : CheckedV2) (lay : WrelaLang.SoaLayout) : 
     return receipt "retainScalarAuditRejected" 0 1 measured
   let reduced := WrelaBackends.encodeWasmV2 alt
   let measured := measured ++ [("alternativeBytes", toJson reduced.size)]
-  if original.size ≤ reduced.size then return receipt "retainIncumbent" 0 1 measured
-  let some code := WrelaBackends.decodeAuditWasmV2 reduced |
-    return receipt "retainScalarAuditRejected" 0 1 measured
-  let some base := WrelaBackends.decodeAuditWasmV2 original |
-    return failure "wasm-size-shadow incumbent decode"
-  let some schedule := plan.executable? | return failure "wasm-size-shadow schedule"
-  let some init := w.init.get | return failure "wasm-size-shadow init"
-  let mut before := init
-  for i in [:prefixSteps] do
-    let tick := (WrelaLang.tickLens.read before).map BitVec.toNat |>.getD 0
-    let expected := (WrelaLang.evalDeclStep w.tp lay before).1
-    let .ok par := schedule.step before |
-      return receipt "retainIncumbentReplayRejected" i 1 measured
-    let current := WrelaVerify.ExecutionPlan.evalDecoded base l before tick plan.loopBudget
-    unless WrelaVerify.ExecutionPlan.sameFrame par expected &&
-        WrelaVerify.ExecutionPlan.sameFrame current expected do
-      return receipt "retainIncumbentReplayRejected" i 1 measured
-    let next := WrelaVerify.ExecutionPlan.evalDecoded code l before tick plan.loopBudget
-    if let some seg := shadowDivergence current next then
-      return receipt "retainAlternativeReplayDiverged" i 1
-        (measured ++ [("firstDivergentSegment", toJson seg), ("firstDivergentBoundary", toJson (i+1))])
-    before := current
-  return receipt "shadowCandidate" prefixSteps 1 (measured ++ [
-    ("savedBytes", toJson (original.size - reduced.size)),
-    ("candidateArtifactHash", toJson ("0x" ++ hexU64 (WrelaCore.stateHashBytes reduced).toNat))])
+  let trial (_ : Unit) : Except WasmSizeRefusal Unit := do
+    let some code := WrelaBackends.decodeAuditWasmV2 reduced | throw .scalarDecode
+    let some base := WrelaBackends.decodeAuditWasmV2 original | throw .incumbentDecode
+    let some schedule := plan.executable? | throw .missingSchedule
+    let some init := w.init.get | throw .missingInitialization
+    let mut before := init
+    for i in [:prefixSteps] do
+      let tick := (WrelaLang.tickLens.read before).map BitVec.toNat |>.getD 0
+      let expected := (WrelaLang.evalDeclStep w.tp lay before).1
+      let .ok par := schedule.step before | throw (.incumbentReplay i)
+      let current := WrelaVerify.ExecutionPlan.evalDecoded base l before tick plan.loopBudget
+      unless WrelaVerify.ExecutionPlan.sameFrame par expected &&
+          WrelaVerify.ExecutionPlan.sameFrame current expected do
+        throw (.incumbentReplay i)
+      let next := WrelaVerify.ExecutionPlan.evalDecoded code l before tick plan.loopBudget
+      if let some seg := shadowDivergence current next then throw (.alternativeReplay i seg)
+      before := current
+  let measured := measured ++ [
+    ("selectionTheorem", toJson (toString ``WrelaVerify.GodelSearch.selectBytes_contract)),
+    ("selectionScope", toJson "minimize bytes only over the incumbent and its one trial-admitted alternative; ties keep the incumbent")]
+  let selected := WrelaVerify.GodelSearch.selectBytes original reduced trial
+  match selected with
+  | .retainNoGain => return receipt "retainIncumbent" 0 1 measured
+  | .retainRejected .scalarDecode => return receipt "retainScalarAuditRejected" 0 1 measured
+  | .retainRejected .incumbentDecode => return failure "wasm-size-shadow incumbent decode"
+  | .retainRejected .missingSchedule => return failure "wasm-size-shadow schedule"
+  | .retainRejected .missingInitialization => return failure "wasm-size-shadow init"
+  | .retainRejected (.incumbentReplay i) =>
+    return receipt "retainIncumbentReplayRejected" i 1 measured
+  | .retainRejected (.alternativeReplay i seg) =>
+    return receipt "retainAlternativeReplayDiverged" i 1
+      (measured ++ [("firstDivergentSegment", toJson seg), ("firstDivergentBoundary", toJson (i+1))])
+  | .smaller () =>
+    let bytes := selected.selected original reduced
+    return receipt "shadowCandidate" prefixSteps 1 (measured ++ [
+      ("savedBytes", toJson (original.size - bytes.size)),
+      ("candidateArtifactHash", toJson ("0x" ++ hexU64 (WrelaCore.stateHashBytes bytes).toNat))])
 
 private def inspectSource (w : CheckedV2) (stage : String) : OracleFrame := Id.run do
   let tp := w.tp
