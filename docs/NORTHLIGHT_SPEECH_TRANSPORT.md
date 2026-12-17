@@ -20,3 +20,20 @@ Still open: shared film/session state; pulse travel time; multiple concurrent so
 ## Development telemetry
 
 Resident state reports actual successful WMIND04 sleep requests, and a sleep report counts distinct journal episodes presented in its completed training batches. The legacy `associations_consolidated` field aliases `trainer_batches_completed`; it does not count learned associations. Unmeasured quantities such as role-swap clarity, compression, learned parameter count, heard vocabulary and prototype clusters are omitted rather than reported as measurements. `byte_params` is model capacity. The standalone ByteLatentMindWorld still has separate law and backend tests; its state does not back live resident telemetry. The unauthenticated local development dashboard contains checkpoint digests, paths and journal counts; do not expose it to untrusted clients.
+
+
+### Observing a silent reply
+
+The optional `reply_disposition` field on each HTTP outcome is `reply_received` only after the visitor decoder recovers at least one reply pulse. `no_audible_reply` does not reveal whether a resident privately considered a draft or tried to speak. Older responses without the field still deserialize. The isolated, loopback-only `wrela dialogue --check` additionally reports observed draft and pulse counts from its own test turn. That is development evidence for transport, accounting and persistence, not evidence of language, initiative or listener role-swap.
+
+The cold start illustrates the distinction: the compiled initial readout produces tied byte scores (zero weights and biases), the legacy top-eight index tiebreak limits candidates to control bytes, and the display filter discards them. Some drafts may stop at a control-byte end marker; a greedy draft can run out of its byte budget without ever producing a printable byte. No reply pulse is paid in this case. Neither forcing a printable prefix nor screening random bytes until a plausible answer appears would demonstrate learning.
+
+### Next evidence: physically grounded learning
+
+Use matched cold-start worlds. Train only from byte sequences that crossed paid acoustic boundaries and arrived in the recipient's sensory journal. Compare an open-exposure arm, a soundproof matched-action arm and an open no-replay arm, plus a simple byte-frequency predictor using only the same permitted data. Keep withheld probe speakers and situations out of all journals. During a separate, journal-read-only probe, score next-byte predictions on the bytes each resident physically received, preserving the episode resets and byte framing in the same compiled evaluator. A client sending a successful pulse is not evidence that a resident predicted a byte. Report decode coverage and resource/tick counts separately, and never treat a no-arrival trial as a learned score of zero. Require independent held-out discrimination, transfer on new situations, and delayed retention before claiming language improvement. No such claim is made by the current smoke check.
+
+### Journal framing and scope
+
+Each requested sleep batch serializes **one complete received episode**, in arrival order, into the existing compiled trainer ABI. A 128-byte utterance yields 129 positions including framing. There is no 32-byte cut, repetition to fill a row, padding, or concatenation across episode boundaries. Only the opening token has the reset bit; there are no reply salience labels. A per-resident cursor advances after successful batches, wraps when no newer receipt is present, and tracks oldest-entry eviction. It is a transport position, not a learned priority. Invalid sleep resident IDs are rejected, not redirected to the last resident.
+
+The receipt journal and read cursor are live session state, not part of WMIND04. One changed late byte can change a trained slab in the receiving resident; this is a causal sensitivity check, not a language assessment. No claim is made that every intermediate clock preserves ragged suffixes or that its gradients are exact.

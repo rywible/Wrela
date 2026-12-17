@@ -15,7 +15,7 @@ use wrela_cli::dialogue_cmd::{
 use wrela_gpu::GpuContext;
 use wrela_web::dialogue_server::{
     ChessActionResponse, DialogueSessionServer, NorthlightLiveSnapshotDto, SessionStateDto, SleepResponse,
-    TalkResponse, ValleyActionResponse, VillageInfoDto,
+    TalkResponse, ValleyActionResponse, VillageInfoDto, VisitorReplyDisposition,
 };
 
 fn oracle_path() -> Option<PathBuf> {
@@ -168,12 +168,21 @@ fn northlight_living_and_byte_latent_mind_http_metal_0lsb_e2e() {
     // the visitor must have decoded a paid pulse for every displayed byte.
     assert!(!hearth.response_transcript.starts_with("wrela:h="), "placeholder reply");
     assert_eq!(hearth.response_tokens.len(), hearth.response_transcript.len());
+    assert_eq!(
+        hearth.reply_disposition,
+        Some(VisitorReplyDisposition::from_decoded_pulses(hearth.response_tokens.len())),
+    );
+    let raw: serde_json::Value = serde_json::from_str(&raw_qg).unwrap();
+    assert!(raw.get("reply_check").is_none(), "debug-only counts escaped onto HTTP");
+    assert!(raw["resident_outcomes"][0].get("evaluated_drafts").is_none());
+
     assert!(hearth.response_energy_cost_mj >= 8 * hearth.response_tokens.len() as u64);
     let alcove = &tg.resident_outcomes[2];
     assert!(alcove.acoustic_arrival.occluded_by_wall);
     assert_eq!(alcove.acoustic_arrival.wall_transmission_permille, 0);
     assert!(alcove.acoustic_arrival.received_tokens.is_empty());
     assert!(alcove.response_transcript.is_empty());
+    assert_eq!(alcove.reply_disposition, Some(VisitorReplyDisposition::NoAudibleReply));
     assert_eq!(alcove.response_energy_cost_mj, 0);
 
     let (_, va_raw) = http_json_request(srv_gpu.local_addr(), "GET", "/api/village", None).unwrap();

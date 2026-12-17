@@ -21,7 +21,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -32,7 +32,8 @@ use wrela_flash::gutenberg_pack::{
 };
 use wrela_flash::{OpfsMemorySlabStore, FLASH_SLAB_MIN_BYTES};
 use wrela_gpu::mind_gpu::{
-    generate_compiled_boltzmann_reply_bytes, run_compiled_mup_sleep_step, ParADGpuTrainer,
+    generate_compiled_boltzmann_reply_observed, run_compiled_mup_sleep_step, CompiledReplyObservation,
+    ParADGpuTrainer,
     ParADWasmRunner, WrelaComputeBackend, WrelaTrunkMomenta,
 };
 use wrela_gpu::{validate_wgsl_zero_float, GpuContext, WrelaGpuSession};
@@ -55,7 +56,7 @@ use wrela_web::dialogue_server::{
     ResidentTalkOutcomeDto, ScrollRequest, ScrollResponse, ScrollShelfSummaryDto, SessionStateDto,
     SleepReportDto, SleepRequest, SleepResponse, TalkRequest, TalkResponse, TokenDto,
     ValleyActionRequest, ValleyActionResponse, ValleyAgentSnapshotDto, ValleySiteSnapshotDto,
-    VillageInfoDto, VillageZoneDto, DIR_Q14_ONE,
+    VillageInfoDto, VillageZoneDto, VisitorReplyDisposition, DIR_Q14_ONE,
 };
 
 const DEFAULT_THETA_CHUNK_Q12: i32 = 10_240;
@@ -257,6 +258,8 @@ pub struct NorthlightWrelaBackend {
     wmind_sleep_cycles: Vec<u64>,
     wmind_teach_turns: Vec<usize>,
     lived_ring: Vec<Vec<Vec<u8>>>,
+    // Transport cursor only. Retain one complete physical receipt per ABI row.
+    lived_next: [usize; 3],
     gpu_adapter_name: Option<String>,
     gpu_steps_verified_0lsb: u64,
     wall_present: bool,
@@ -275,6 +278,8 @@ pub struct NorthlightWrelaBackend {
     library_store: OpfsMemorySlabStore,
     library_pager: LibraryPager,
     recent_exchanges: Vec<ResidentExchangeDto>,
+    // Installed only for the isolated loopback `dialogue --check` server.
+    local_reply_check: Option<Arc<Mutex<Option<LocalReplyCheck>>>>,
 }
 
 #[derive(Default)]
@@ -287,7 +292,51 @@ struct ResidentSpeechReceipt {
     peer_wall_permille: u32,
     peer_energy_uj: u64,
     cost_mj: u64,
+    paid_pulses: usize,
     rejected: bool,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct LocalReplyCheck {
+    visitor_emitted_pulses: usize,
+    resident_decoded_pulses: usize,
+    evaluated_drafts: usize,
+    displayable_drafts: usize,
+    drafts_stopped_at_end_marker: usize,
+    resident_paid_reply_pulses: usize,
+    visitor_decoded_reply_pulses: usize,
+    status: &'static str,
+}
+
+impl LocalReplyCheck {
+    fn observe(
+        visitor_emitted: usize,
+        resident_decoded: usize,
+        drafts: &CompiledReplyObservation,
+        reply: &ResidentSpeechReceipt,
+    ) -> Self {
+        let status = if !reply.visitor_tokens.is_empty() {
+            "reply_received"
+        } else if resident_decoded == 0 {
+            "visitor_input_not_decoded"
+        } else if drafts.displayable_drafts == 0 {
+            "no_displayable_draft"
+        } else if reply.rejected && reply.paid_pulses == 0 {
+            "no_affordable_reply_pulse"
+        } else {
+            "paid_reply_not_decoded"
+        };
+        Self {
+            visitor_emitted_pulses: visitor_emitted,
+            resident_decoded_pulses: resident_decoded,
+            evaluated_drafts: drafts.evaluated_drafts,
+            displayable_drafts: drafts.displayable_drafts,
+            drafts_stopped_at_end_marker: drafts.stopped_drafts,
+            resident_paid_reply_pulses: reply.paid_pulses,
+            visitor_decoded_reply_pulses: reply.visitor_tokens.len(),
+            status,
+        }
+    }
 }
 
 impl NorthlightWrelaBackend {
@@ -381,6 +430,7 @@ impl NorthlightWrelaBackend {
             wmind_sleep_cycles: vec![0; 3],
             wmind_teach_turns: vec![0; 3],
             lived_ring: vec![Vec::new(); 3],
+            lived_next: [0; 3],
             gpu_adapter_name,
             gpu_steps_verified_0lsb: 0,
             wall_present: true,
@@ -399,6 +449,7 @@ impl NorthlightWrelaBackend {
             library_store,
             library_pager,
             recent_exchanges: Vec::new(),
+            local_reply_check: None,
         };
         // Tick 0 initializes the 32 carved Study chess pieces inside NorthlightLiving.Wrela.
         me.step_world([0, 0, 0], 0, 0, 0, 0)?;
@@ -540,6 +591,7 @@ impl NorthlightWrelaBackend {
                 receipt.rejected = true;
                 break;
             }
+            receipt.paid_pulses += 1;
             receipt.cost_mj += u64::try_from(self.world_receipt("pending_r_spent", speaker)?)
                 .map_err(|_| ApiError::BadRequest("invalid resident debit receipt".into()))?;
             let visitor = speech_receipt_byte(self.world_receipt("visitor_heard_byte_v1", 0)?)?;
@@ -570,13 +622,14 @@ impl NorthlightWrelaBackend {
         }
         if self.lived_ring[resident].len() >= 64 {
             self.lived_ring[resident].remove(0);
+            self.lived_next[resident] = self.lived_next[resident].saturating_sub(1);
         }
         self.lived_ring[resident].push(heard.to_vec());
     }
 
-    fn draft_for(&mut self, resident: usize, heard: &[u8], tick: u64) -> Result<String, ApiError> {
+    fn draft_for(&mut self, resident: usize, heard: &[u8], tick: u64) -> Result<CompiledReplyObservation, ApiError> {
         let seed = resident_reply_seed(tick, resident);
-        generate_compiled_boltzmann_reply_bytes(
+        generate_compiled_boltzmann_reply_observed(
             &mut self.compute_backend, &self.wmind_residents[resident], heard, 24, 4, seed,
         )
         .map_err(|e| ApiError::BadRequest(format!("compiled boltzmann reply: {e}")))
@@ -1086,8 +1139,8 @@ impl DialogueSessionBackend for NorthlightWrelaBackend {
         for (idx, mut arrival) in arrivals.into_iter().enumerate() {
             let heard = &heard_bytes[idx];
             arrival.received_transcript = String::from_utf8_lossy(heard).into_owned();
-            let response = if heard.is_empty() {
-                ResidentSpeechReceipt::default()
+            let draft = if heard.is_empty() {
+                CompiledReplyObservation::default()
             } else {
                 // Condition only on this resident's receipts; no fabricated reply labels.
                 let draft = self.draft_for(idx, heard, end_of_ingress)?;
@@ -1095,14 +1148,24 @@ impl DialogueSessionBackend for NorthlightWrelaBackend {
                     self.remember_heard(idx, heard);
                     self.wmind_teach_turns[idx] += 1;
                 }
-                self.speak_resident(idx, None, draft.as_bytes())?
+                draft
             };
+            let response = self.speak_resident(idx, None, draft.display_candidate.as_bytes())?;
+            if idx == 0 {
+                if let Some(check) = &self.local_reply_check {
+                    let mut check = check.lock()
+                        .map_err(|_| ApiError::BadRequest("local reply check interrupted".into()))?;
+                    *check = Some(LocalReplyCheck::observe(emitted_tokens.len(), heard.len(), &draft, &response));
+                }
+            }
+            let reply_disposition = Some(VisitorReplyDisposition::from_decoded_pulses(response.visitor_tokens.len()));
             resident_outcomes.push(ResidentTalkOutcomeDto {
                 resident_id: idx as u32,
                 resident_name: RESIDENT_NAMES[idx].to_string(),
                 acoustic_arrival: arrival,
                 pointing_los: None,
                 response_tokens: response.visitor_tokens,
+                reply_disposition,
                 response_transcript: String::from_utf8_lossy(&response.visitor_bytes).into_owned(),
                 response_energy_cost_mj: response.cost_mj,
                 response_energy_rejected: response.rejected,
@@ -1129,7 +1192,10 @@ impl DialogueSessionBackend for NorthlightWrelaBackend {
 
     fn sleep(&mut self, req: SleepRequest) -> Result<SleepResponse, ApiError> {
         let ticks = req.ticks.unwrap_or(2).clamp(1, 16);
-        let target_res = req.resident_id.map(|id| (id as usize).min(2));
+        let target_res = req.resident_id.map(|id| id as usize);
+        if target_res.is_some_and(|id| id >= self.lived_ring.len()) {
+            return Err(ApiError::BadRequest("invalid sleep resident".into()));
+        }
         let mut reports = Vec::with_capacity(3);
 
         for idx in 0..3 {
@@ -1138,7 +1204,7 @@ impl DialogueSessionBackend for NorthlightWrelaBackend {
                     continue;
                 }
             }
-            let eps = self.lived_ring[idx].clone();
+            let eps = &self.lived_ring[idx];
             if eps.is_empty() {
                 reports.push(SleepReportDto {
                     resident_id: idx as u32,
@@ -1150,13 +1216,15 @@ impl DialogueSessionBackend for NorthlightWrelaBackend {
                 });
                 continue;
             }
-            let seq_len = 32usize;
             let mut steps_done = 0usize;
             let mut episodes_used = vec![false; eps.len()];
-            for step in 0..(ticks as usize) {
-                let (token_meta, tgt_sal_meta) = pack_lived_ring_batch(&eps, seq_len, step, &mut episodes_used);
-                // Consolidate this resident's WMIND04 slabs strictly via Lean-compiled `.Wrela`
-                // `run_compiled_mup_sleep_step` (0-LSB GPU == Wasmtime)!
+            for _ in 0..ticks {
+                // Do not mix unrelated episodes in a row: the coarser clock
+                // pools are not episode-aware. No padding, repetition to fill,
+                // hard cut at 32 bytes, or host-generated reply labels.
+                let episode = self.lived_next[idx] % eps.len();
+                let (token_meta, tgt_sal_meta) = frame_heard_episode(&eps[episode]);
+                let seq_len = token_meta.len();
                 let _rec = run_compiled_mup_sleep_step(
                     &mut self.compute_backend,
                     &mut self.wmind_residents[idx],
@@ -1168,6 +1236,9 @@ impl DialogueSessionBackend for NorthlightWrelaBackend {
                     1024,
                 )
                 .map_err(|e| ApiError::BadRequest(format!("compiled sleep step: {e}")))?;
+                // Advance only after the full compiled batch succeeded.
+                self.lived_next[idx] = episode + 1;
+                episodes_used[episode] = true;
                 steps_done += 1;
             }
             self.wmind_sleep_cycles[idx] += 1;
@@ -1237,7 +1308,7 @@ impl DialogueSessionBackend for NorthlightWrelaBackend {
         let mut exchanges = Vec::new();
         for _ in 0..rounds {
             let Some(context) = self.lived_ring[speaker].last().cloned() else { break };
-            let draft = self.draft_for(speaker, &context, self.current_tick())?;
+            let draft = self.draft_for(speaker, &context, self.current_tick())?.display_candidate;
             if draft.is_empty() {
                 break;
             }
@@ -1246,7 +1317,7 @@ impl DialogueSessionBackend for NorthlightWrelaBackend {
             let reply = if sent.peer_bytes.is_empty() {
                 ResidentSpeechReceipt::default()
             } else {
-                let draft = self.draft_for(listener, &sent.peer_bytes, self.current_tick())?;
+                let draft = self.draft_for(listener, &sent.peer_bytes, self.current_tick())?.display_candidate;
                 let answer = self.speak_resident(listener, Some(speaker), draft.as_bytes())?;
                 self.remember_heard(speaker, &answer.peer_bytes);
                 answer
@@ -2015,6 +2086,37 @@ pub fn verify_mind_conservation(vm: &WrelaInstance) -> Result<(), String> {
 }
 
 #[test]
+fn local_reply_check_distinguishes_no_draft_from_paid_but_unheard() {
+    let empty = ResidentSpeechReceipt::default();
+    let cold = CompiledReplyObservation {
+        evaluated_drafts: 4,
+        stopped_drafts: 3,
+        ..CompiledReplyObservation::default()
+    };
+    assert_eq!(LocalReplyCheck::observe(2, 0, &cold, &empty).status, "visitor_input_not_decoded");
+    let check = LocalReplyCheck::observe(2, 2, &cold, &empty);
+    assert_eq!(check.status, "no_displayable_draft");
+    assert_eq!(check.evaluated_drafts, 4);
+    assert_eq!(check.displayable_drafts, 0);
+    let warm = CompiledReplyObservation {
+        displayable_drafts: 1,
+        ..cold
+    };
+    let unpaid = ResidentSpeechReceipt { rejected: true, ..ResidentSpeechReceipt::default() };
+    assert_eq!(LocalReplyCheck::observe(2, 2, &warm, &unpaid).status, "no_affordable_reply_pulse");
+    let missed = ResidentSpeechReceipt { paid_pulses: 1, ..ResidentSpeechReceipt::default() };
+    assert_eq!(LocalReplyCheck::observe(2, 2, &warm, &missed).status, "paid_reply_not_decoded");
+    assert_eq!(VisitorReplyDisposition::from_decoded_pulses(missed.visitor_tokens.len()), VisitorReplyDisposition::NoAudibleReply);
+    let decoded = ResidentSpeechReceipt {
+        paid_pulses: 1,
+        visitor_tokens: vec![speech_byte_token(1, b'A', 4)],
+        ..ResidentSpeechReceipt::default()
+    };
+    assert_eq!(LocalReplyCheck::observe(2, 2, &warm, &decoded).status, "reply_received");
+    assert_eq!(VisitorReplyDisposition::from_decoded_pulses(decoded.visitor_tokens.len()), VisitorReplyDisposition::ReplyReceived);
+}
+
+#[test]
 fn northlight_rejects_full_speech_input_without_partial_frame() {
     let bundle = CompiledNorthlightBundle::compile(None).expect("Northlight checked bundle");
     let mut backend = NorthlightWrelaBackend::new(&bundle, false, None).expect("northlight");
@@ -2158,35 +2260,71 @@ fn speech_receipt_byte(word: i32) -> Result<Option<u8>, ApiError> {
     }
 }
 
-fn pack_lived_ring_batch(
-    episodes: &[Vec<u8>],
-    seq_len: usize,
-    step_idx: usize,
-    episodes_used: &mut [bool],
-) -> (Vec<i32>, Vec<i32>) {
-    let mut token_meta = vec![256i32; seq_len];
-    let mut tgt_sal_meta = vec![0i32; seq_len];
-    let mut t = 0usize;
-    let mut sub = 0usize;
-    while t < seq_len {
-        let ep = (step_idx + sub) % episodes.len();
-        let heard = &episodes[ep];
-        episodes_used[ep] = true;
-        sub += 1;
-        // Framing belongs to the trainer ABI, not the physical signal.
-        // No salience bit: that would label a reply that was never supervised.
-        let framed = std::iter::once(0x02).chain(heard.iter().copied()).chain([0x03]);
-        let targets = heard.iter().copied().chain([0x03]);
-        for (k, (cur, next)) in framed.zip(targets).enumerate() {
-            if t >= seq_len {
-                break;
-            }
-            token_meta[t] = i32::from(cur) | if k == 0 { 256 } else { 0 };
-            tgt_sal_meta[t] = i32::from(next);
-            t += 1;
+/// One physical receive episode, framed for the existing WMIND04 ABI.
+/// The reset bit is separate from all eight signal bits. STX and ETX
+/// are model delimiters, never extra sensor receipts or salience labels.
+fn frame_heard_episode(heard: &[u8]) -> (Vec<i32>, Vec<i32>) {
+    let tokens = std::iter::once(0x02 | 256)
+        .chain(heard.iter().copied().map(i32::from))
+        .collect();
+    let targets = heard.iter().copied().map(i32::from)
+        .chain(std::iter::once(0x03))
+        .collect();
+    (tokens, targets)
+}
+
+#[test]
+fn heard_episode_framing_keeps_every_byte_and_eos_once() {
+    for size in [1, 2, 30, 31, 32, 33, 127, 128] {
+        let raw: Vec<_> = (0..size).map(|i| [0u8, 2, 3, 255, 64][i % 5]).collect();
+        let (tokens, targets) = frame_heard_episode(&raw);
+        assert_eq!(tokens.len(), size + 1);
+        assert_eq!(targets.len(), size + 1);
+        assert_eq!(tokens[0], 0x102);
+        assert_eq!(targets[size], 0x03);
+        for (i, b) in raw.iter().enumerate() {
+            assert_eq!(tokens[i + 1], i32::from(*b));
+            assert_eq!(targets[i], i32::from(*b));
         }
     }
-    (token_meta, tgt_sal_meta)
+}
+
+#[test]
+fn heard_episode_tail_reaches_only_the_audible_residents_compiled_sleep() {
+    let bundle = CompiledNorthlightBundle::compile(None).unwrap();
+    let run = |tail: char| {
+        let mut session = NorthlightWrelaBackend::new(&bundle, false, None).unwrap()
+            .with_soundproof_wall(true);
+        let utterance = format!("{}{}", "01234567".repeat(5), tail);
+        let response = session.talk(TalkRequest {
+            text: Some(utterance.clone()),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(response.resident_outcomes[0].acoustic_arrival.received_transcript, utterance);
+        assert!(response.resident_outcomes[2].acoustic_arrival.received_tokens.is_empty());
+        let closed = session.wmind_residents[2].clone();
+        let first = session.sleep(SleepRequest {
+            resident_id: Some(0), ticks: Some(1),
+        }).unwrap();
+        assert_eq!(first.reports[0].episodes_replayed, 1);
+        assert_eq!(session.lived_next, [1, 0, 0]);
+        let trained = session.wmind_residents[0].clone();
+
+        // A second complete, short episode must not be starved by
+        // repeatedly starting a one-batch sleep request at index zero.
+        session.talk(TalkRequest { text: Some("x".into()), ..Default::default() }).unwrap();
+        session.sleep(SleepRequest { resident_id: Some(0), ticks: Some(1) }).unwrap();
+        assert_eq!(session.lived_next, [2, 0, 0]);
+        assert!(session.sleep(SleepRequest { resident_id: Some(3), ticks: Some(1) }).is_err());
+        assert_eq!(session.lived_next, [2, 0, 0]);
+        let silent = session.sleep(SleepRequest { resident_id: Some(2), ticks: Some(1) }).unwrap();
+        assert_eq!(silent.reports[0].trainer_batches_completed, 0);
+        assert!(closed == session.wmind_residents[2]);
+        trained
+    };
+    // The previous fixed 32-position packing produced identical batches.
+    // This is learning sensitivity, not language quality or generalization.
+    assert!(run('A') != run('B'), "lost the only differing audible byte");
 }
 
 fn resolve_cartridge_path(rel: &str) -> PathBuf {
@@ -2262,8 +2400,10 @@ fn run_self_check(
     let _ = fs::remove_dir_all(&tmp_dir);
     fs::create_dir_all(&tmp_dir).map_err(|e| format!("mkdir {}: {e}", tmp_dir.display()))?;
 
-    let backend = NorthlightWrelaBackend::new(bundle, use_gpu, Some(tmp_dir.clone()))?
+    let reply_observation = Arc::new(Mutex::new(None));
+    let mut backend = NorthlightWrelaBackend::new(bundle, use_gpu, Some(tmp_dir.clone()))?
         .with_soundproof_wall(true);
+    backend.local_reply_check = Some(Arc::clone(&reply_observation));
     let adapter = backend.gpu_adapter_name().unwrap_or("wasmtime-cpu").to_string();
     let server = DialogueSessionServer::start("127.0.0.1:0", Box::new(backend))
         .map_err(|e| format!("start server: {e}"))?;
@@ -2374,6 +2514,17 @@ fn run_self_check(
         {
             return Err("BlanketScope behind-wall silence or compiled reply check failed".into());
         }
+        let reply_observation = reply_observation.lock()
+            .map_err(|_| "local reply check interrupted".to_string())?.take()
+            .ok_or_else(|| "missing local reply check receipt".to_string())?;
+        let hearth = &tk.resident_outcomes[0];
+        if reply_observation.visitor_emitted_pulses != tk.emitted_tokens.len()
+            || reply_observation.resident_decoded_pulses != hearth.acoustic_arrival.received_tokens.len()
+            || reply_observation.visitor_decoded_reply_pulses != hearth.response_tokens.len()
+            || hearth.reply_disposition != Some(VisitorReplyDisposition::from_decoded_pulses(hearth.response_tokens.len()))
+        {
+            return Err("reply observation did not match checked transport receipts".into());
+        }
         // Awake teaching turn populates non-occluded lived ring buffers for compiled /api/sleep!
         let (st_aw, _) = http_json_request(
             addr,
@@ -2406,6 +2557,8 @@ fn run_self_check(
             "adapter": adapter,
             "wmind04_params_per_resident": Wmind04Config::scale_default(2026, DEFAULT_THETA_CHUNK_Q12).total_params(),
             "compiled_reply_hearth": tk.resident_outcomes[0].response_transcript,
+            "reply_check": reply_observation,
+            "check_scope": "development smoke: receipts, ledger and persistence; not learned language",
             "world_laws_proved": bundle.world.certified_integer_laws,
             "mind_laws_proved": bundle.mind.certified_integer_laws,
             "mind_laws_subject": "standalone ByteLatentMindWorld fixture, not live WMIND04",

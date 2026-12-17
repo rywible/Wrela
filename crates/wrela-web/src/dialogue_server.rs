@@ -232,6 +232,21 @@ pub struct TalkRequest {
     pub use_last_point: Option<bool>,
 }
 
+/// Only what the visitor decoded. Absence does not say whether a
+/// resident privately drafted or paid for an inaudible response.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VisitorReplyDisposition {
+    ReplyReceived,
+    NoAudibleReply,
+}
+
+impl VisitorReplyDisposition {
+    pub fn from_decoded_pulses(pulses: usize) -> Self {
+        if pulses == 0 { Self::NoAudibleReply } else { Self::ReplyReceived }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResidentTalkOutcomeDto {
     pub resident_id: u32,
@@ -240,6 +255,8 @@ pub struct ResidentTalkOutcomeDto {
     pub pointing_los: Option<ListenerPointingLosDto>,
     pub response_transcript: String,
     pub response_tokens: Vec<TokenDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_disposition: Option<VisitorReplyDisposition>,
     pub response_energy_cost_mj: u64,
     pub response_energy_rejected: bool,
     pub response_pointing_hit: Option<PointingHitDto>,

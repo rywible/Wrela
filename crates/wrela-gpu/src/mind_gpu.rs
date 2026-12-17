@@ -2269,8 +2269,8 @@ pub fn eval_compiled_mup_bytes(
     })
 }
 
-/// Pure-integer deterministic Top-k Boltzmann CDF + Role-Swap Clarity unscripted reply generation
-/// executing ONLY Lean-compiled `.Wrela` forward & `boltzmann_cdf_weights` kernels (`0-LSB`!).
+/// Generate a display candidate from compiled byte logits, integer Boltzmann
+/// weights and the model's own cross-entropy score. This is not listener role-swap.
 pub fn generate_compiled_boltzmann_reply(
     backend: &mut WrelaComputeBackend,
     ckpt: &Wmind04Checkpoint,
@@ -2292,6 +2292,30 @@ pub fn generate_compiled_boltzmann_reply_bytes(
     num_drafts: usize,
     seed: u64,
 ) -> Result<String, GpuError> {
+    generate_compiled_boltzmann_reply_observed(backend, ckpt, prompt, max_bytes, num_drafts, seed)
+        .map(|receipt| receipt.display_candidate)
+}
+
+/// Local host observations, not a certificate of language or an API-visible
+/// export of private draft contents. Only the existing winner is returned.
+#[derive(Default)]
+pub struct CompiledReplyObservation {
+    pub display_candidate: String,
+    pub evaluated_drafts: usize,
+    pub displayable_drafts: usize,
+    pub stopped_drafts: usize,
+}
+
+/// Same decode as the string API, with counts from the executed host loop.
+pub fn generate_compiled_boltzmann_reply_observed(
+    backend: &mut WrelaComputeBackend,
+    ckpt: &Wmind04Checkpoint,
+    prompt: &[u8],
+    max_bytes: usize,
+    num_drafts: usize,
+    seed: u64,
+) -> Result<CompiledReplyObservation, GpuError> {
+    let mut observed = CompiledReplyObservation::default();
     let mut best_reply = String::new();
     let mut best_score = i32::MAX;
     let drafts = num_drafts.clamp(1, 8);
@@ -2365,21 +2389,25 @@ pub fn generate_compiled_boltzmann_reply_bytes(
             gens[d].push(next_b);
         }
     }
-    // Role-Swap Clarity scoring via read-only compiled `.Wrela` CE evaluation
+    // Score by this same model's CE, not by an independent listener.
+    observed.stopped_drafts = done.iter().filter(|&&stopped| stopped).count();
     for d in 0..drafts {
         let mut full = seqs[d].clone();
         full.push(0x03);
         let ev = eval_compiled_mup_bytes(backend, ckpt, &full, 128, false)?;
+        observed.evaluated_drafts += 1;
         let text: String = gens[d]
             .iter()
             .filter(|&&b| (0x20..=0x7E).contains(&b))
             .map(|&b| b as char)
             .collect();
         let trimmed = text.trim().to_string();
+        observed.displayable_drafts += usize::from(!trimmed.is_empty());
         if !trimmed.is_empty() && ev.mean_bpb_q12 < best_score {
             best_score = ev.mean_bpb_q12;
             best_reply = trimmed;
         }
     }
-    Ok(best_reply)
+    observed.display_candidate = best_reply;
+    Ok(observed)
 }
