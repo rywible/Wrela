@@ -15,6 +15,7 @@ import WrelaVerify.SparseCircuitCert
 import WrelaVerify.ResourceEnvelope
 import WrelaVerify.ObserverRefinement
 import WrelaVerify.FrontierClosure
+import WrelaVerify.ActuatorEgress
 import WrelaVerify.HydrologyEnergyClosure
 import WrelaVerify.NecessaryDistinction
 import WrelaVerify.OpticalMeraRefinement
@@ -1017,6 +1018,60 @@ private def observerRefinementSmoke : IO Unit := do
     "C1 held cross-clock observation control failed"
   IO.println "Phase 39/42 ObserverRefinement certified (read-only non-perturbation, WordOpt 8x4 frame parity + wrong-fold rejection, C1 occlusion/16384/fovea/held)."
 
+
+private def checkFrontierWorkshop (p : TypedDeclProg) (l : SoaLayout) : IO Unit := do
+  demand (WrelaVerify.ActuatorEgress.certifyPaidHandoff p l)
+    "workshop evidence lost fresh owner-to-body exact payment"
+  let weather ← ch l "env_drive"
+  let read := fun m key i => readColU32 l m ("field." ++ key) i
+  let lane := fun m a =>
+    match readSoaVal 8 [] l m "field.Sense__sensorium" .leech24 a with
+    | .leech24V words => words[10]?.getD (-1)
+    | _ => -1
+  for rain in [4,8] do
+    let mut m := initDeclMem p l
+    demand ((List.range 4).all (fun a => read m "workshop_local_response" a == 0 && lane m a == 0))
+      "cold start fabricated a workshop receipt"
+    let mut soleSuccess := 0
+    let mut soleNoEffect := 0
+    let mut contestedConversion := 0
+    for _ in [:44] do
+      let before := channelPush [] l m weather (.intV (rain + 43 * 256 + 180 * 65536))
+      let next := (evalDeclStep p l before).1
+      demand ((evalLaws p l next).all (·.2)) "workshop evidence changed a world ledger"
+      let who := read before "workshop_paid_owners" 0
+      let done := read next "kiln_ceramic" 0 - read before "kiln_ceramic" 0
+      demand (read next "workshop_converted" 0 == done &&
+              (who != 0 || done == 0)) "receipt did not come from conversion after the prior impulse"
+      let current := (List.range 4).filter (fun a => read next "Body__action" a == 11)
+      let mask := current.foldl (fun bits a => bits + 2^a) 0
+      demand (read next "workshop_paid_owners" 0 == mask &&
+              read next "agent_work_pulse" 0 == current.length * 2)
+        "unfunded or non-press body reported a contact in the actual workload"
+      for a in current do
+        let debit := read before "Body__charge" a - read next "Body__charge" a
+        demand (debit == 4 &&
+          read next "Body__reserve" a == read before "Body__reserve" a &&
+          read next "Body__heat" a + read next "Body__acoustic" a ==
+            read before "Body__heat" a + read before "Body__acoustic" a + debit)
+          "wet or dry press was not an exactly debited Body21 force-two action"
+      for a in [:4] do
+        let ownBit := 2^a
+        let wanted := if who &&& ownBit == 0 then 0 else
+          if who != ownBit then 3 else if done > 0 then 2 else 1
+        demand (read next "workshop_local_response" a == wanted && lane next a == Int.ofNat wanted)
+          "workshop receipt crossed owners, credited a shared result, or used a new rather than previous input"
+        if wanted == 2 then soleSuccess := soleSuccess + 1
+        if wanted == 1 then soleNoEffect := soleNoEffect + 1
+        if wanted == 3 && done > 0 then contestedConversion := contestedConversion + 1
+      m := next
+    if rain == 4 then
+      demand (soleSuccess == 4 && contestedConversion > 0 && soleNoEffect == 0)
+        "productive run needs both a sole conversion and an uncredited contested conversion"
+    else
+      demand (soleSuccess == 0 && contestedConversion == 0 && soleNoEffect == 1)
+        "flooded run needs a paid sole failure, never conversion credit"
+
 private def linkedPairs (text : String) (deps : List (String × String)) :
     IO (TypedDeclProg × SoaLayout) := do
   let .ok (root, _) := declSpanParseUnit "<root>" text.toUTF8 | throw (IO.userError "root parse")
@@ -1035,7 +1090,7 @@ private def linkedPairs (text : String) (deps : List (String × String)) :
 /-- Live Phase 39/39.5/42 FrontierClosure smoke:
     1. Live S4 producer noninterference directly on unmodified `EmbodiedWorld.Wrela`
        and `FrontierWorld.Wrela` (all owners, zero packet-equality premise) +
-       6 live leak-injection negative controls (must fail certification).
+       7 live leak-injection and 2 incomplete-cone negative controls (must fail certification).
     2. Live 64-cell Morton `DeltaFlux` incoming/scatter/propagate refinement +
        20-tick 3-clock (`@16`/`@4`/`@1`) dynamic-shutter parity & stale/wrong-order
        negative controls. -/
@@ -1113,7 +1168,7 @@ private def frontierClosureSmoke : IO Unit := do
     "pos", "vel", "Body__gaze", "Body__pitch", "Body__spacing", "Body__charge",
     "Sense__luma", "Sense__sensorium", "Sense__cursor", "Sense__page", "Sense__pressure",
     "Mind__range", "Mind__heard", "Mind__shelf_visible",
-    "env_luma_bias", "scroll_sight"
+    "env_luma_bias", "scroll_sight", "workshop_local_response"
   ]
   let kf := Projection.policySlot pf - 2
   demand (Projection.ownerCount pf lf == 4 &&
@@ -1143,6 +1198,17 @@ private def frontierClosureSmoke : IO Unit := do
   let fwIncompleteCone := fwCone.filter (· != "scroll_sight")
   demand (!WrelaVerify.FrontierClosure.certifyFrontierWorld pf lf kf fwIncompleteCone)
     "FrontierWorld incomplete declared cone must be rejected"
+
+  let fwWrongOwner := fwSrc.replace "Sense__gate(power, workshop_local_response[a])"
+    "Sense__gate(power, workshop_local_response[index_at(a, 0)])"
+  demand (fwWrongOwner != fwSrc) "FrontierWorld workshop owner mutation did not match"
+  let (pfWO, lfWO) ← linkedPairs fwWrongOwner fwDeps
+  demand (!WrelaVerify.FrontierClosure.certifyFrontierWorld pfWO lfWO (Projection.policySlot pfWO - 2) fwCone)
+    "workshop response from a detached owner must be rejected"
+  let fwNoProprioception := fwCone.filter (· != "workshop_local_response")
+  demand (!WrelaVerify.FrontierClosure.certifyFrontierWorld pf lf kf fwNoProprioception)
+    "FrontierWorld's physical cone must account for the actual workshop response"
+  checkFrontierWorkshop pf lf
 
   -- Part 2: Live 64-cell Morton & 20-tick 3-clock DeltaFlux refinement + negative controls
   let f64 : WrelaVerify.DeltaFlux.Field (Fin 64) := fun c => (c.val : Int) * 3 + 7
@@ -1183,7 +1249,7 @@ private def frontierClosureSmoke : IO Unit := do
           stale4.hall.light true == 0 && stale4.study.light true == 0 &&
           wrong4.hall.light true == 100 && wrong4.study.light true == 0)
     "3-clock negative controls failed"
-  IO.println "Phase 39/42 FrontierClosure certified (live EmbodiedWorld & FrontierWorld S4 noninterference + 7 leak rejections, 64-cell Morton & 20-tick 3-clock DeltaFlux + stale/wrong-order controls)."
+  IO.println "Phase 39/42 FrontierClosure certified (live EmbodiedWorld & FrontierWorld S4 noninterference + 7 leak and 2 incomplete-cone rejections, 88 paid-workshop observation boundaries, 64-cell Morton & 20-tick 3-clock DeltaFlux + stale/wrong-order controls)."
 
 /-- Live Phase 40 §§3.3.1 & 3.3.3 HydrologyEnergyClosure smoke:
     1. Live `phase40_basin.Wrela` execution (`DeclEval` + `evalLaws`) across 8 ticks

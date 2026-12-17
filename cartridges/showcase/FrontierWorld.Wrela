@@ -73,6 +73,10 @@ world FrontierWorld {
   field env_luma_bias[Agent] : i32 = 0 @world;
   field scroll_sight[Agent] : i32 = 0 @world;
   field agent_work_pulse[Patch] : i32 = 0 @world;
+  // Updated together after paid body settlement; consumed by next world_physics.
+  field workshop_paid_owners[Patch] : i32 = 0 @world;
+  field workshop_converted[Patch] : i32 = 0 @world;
+  field workshop_local_response[Agent] : i32 = 0 @world;
 
   // --- Read-Only Observer Modal Audio State (never read by agents or physics) ---
   field audio_x[Agent] : i32 = 0 @world;
@@ -198,6 +202,7 @@ world FrontierWorld {
         Matter__kiln_fire(1400, kiln_heat[p], kiln_clay[p], kiln_ceramic[p], surface_water[p])
       } else { 0 };
       let fired_e = clamp(fire_ok, 0, kiln_clay[p]);
+      store workshop_converted[p] = fired_e;
       let h2o_rel = fired_e * 2;
       store kiln_clay[p] = kiln_clay[p] - fired_e;
       store kiln_ceramic[p] = kiln_ceramic[p] + fired_e;
@@ -246,6 +251,17 @@ world FrontierWorld {
       let unoccluded_site = abs(to_i32((pos[a]).x)) <= 64 && abs(to_i32((pos[a]).y)) <= 256;
       store Mind__shelf_visible[a] = if d >= 0 && d <= 128 && unoccluded_site { 1 } else { 0 };
       let p = agent_patch[a];
+      // Proprioception from the prior paid impulse, not from a current proposal
+      // or another body's private actuator. Multiple contributors can feel an
+      // ambiguous response but cannot individually attribute the conversion.
+      let own_bit = 1 << to_i32(a);
+      let contributors = workshop_paid_owners[p];
+      let receipt = if (contributors & own_bit) == 0 { 0 } else {
+        if contributors != own_bit { 3 } else {
+          if workshop_converted[p] > 0 { 2 } else { 1 }
+        }
+      };
+      store workshop_local_response[a] = receipt;
       // Local optical irradiance from patch_rad + canopy_cm (zero telepathy: only at unoccluded site).
       store env_luma_bias[a] = if unoccluded_site {
         (Flux__green(patch_rad[p]) << 1) + (canopy_cm[p] >> 1) + (kiln_ceramic[p] << 4)
@@ -311,7 +327,7 @@ world FrontierWorld {
         Sense__gate(power, lane8(wht, 4)), Sense__gate(power, lane8(wht, 5)),
         Sense__gate(power, lane8(wht, 6)), Sense__gate(power, lane8(wht, 7)),
         Sense__gate(valid, depth), Sense__gate(power, scroll_sight[a] & 255),
-        0, 0, 0, 0, Sense__gate(power, mask), lo16(page),
+        Sense__gate(power, workshop_local_response[a]), 0, 0, 0, Sense__gate(power, mask), lo16(page),
         Sense__gate(power, if audio { Sense__mode(pressure, 0) } else { 0 }),
         Sense__gate(power, if audio { Sense__mode(pressure, 4) } else { 0 }),
         Sense__gate(power, if audio { Sense__mode(pressure, 8) } else { 0 }),
@@ -529,11 +545,14 @@ world FrontierWorld {
   dynamics workshop_couple @fast (locality: 0, rewind: none) {
     for p: Patch {
       let pid = to_i32(p);
-      let work = fold(a: Agent, acc = 0) {
+      // Low byte is total drive (at most 4 bodies x 4); the next four
+      // bits record contributors without adding any new physical work.
+      let coupled = fold(a: Agent, acc = 0) {
         let near_shop = abs(to_i32((pos[a]).x)) <= 64 && abs(to_i32((pos[a]).y)) <= 256;
-        if pid == 0 && near_shop && Body__action[a] == 11 {
-          acc + Body__contact(Body__action[a], true, Mind__force[a])
-        } else { acc }
+        let drive = if pid == 0 && near_shop && Body__action[a] == 11 {
+          Body__contact(Body__action[a], true, Mind__force[a])
+        } else { 0 };
+        if drive > 0 { acc + drive + (1 << (8 + to_i32(a))) } else { acc }
       };
       let mark = fold(a: Agent, sig = 0) {
         let near_shop = abs(to_i32((pos[a]).x)) <= 64 && abs(to_i32((pos[a]).y)) <= 256;
@@ -541,7 +560,8 @@ world FrontierWorld {
           sig | (Body__modes[a] & 255)
         } else { sig }
       };
-      store agent_work_pulse[p] = work;
+      store agent_work_pulse[p] = coupled & 255;
+      store workshop_paid_owners[p] = (coupled >> 8) & 15;
       let next_ink = if mark != 0 { mark } else { scroll_ink[p] };
       store scroll_ink[p] = Know__passive_persist_glyph(next_ink, 0, scroll_durability[p]);
     }
