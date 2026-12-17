@@ -1,0 +1,18 @@
+// Checked negative and raw-bit control for the standard eight-way selector.
+import "std/mind_trainer.Wrela" as MindTrainer;
+world ByteDrawGuardProbe {
+  clock fast = @1x;
+  index Case = fin(6);
+  field slot[Case] : i32 = 9 @world;
+  dynamics advance @fast (locality: 0, rewind: none) {
+    for c: Case {
+      let id = to_i32(c);
+      store slot[c] = if id == 0 { MindTrainer__boltzmann_draw8_q15(0,0,0,0,0,0,0,0,-1,-1) }
+        else { if id == 1 { MindTrainer__boltzmann_draw8_q15(0,0,0,0,0,1,0,0,-1,-1) }
+        else { if id == 2 { MindTrainer__boltzmann_draw8_q15(1,1,-1,1,1,1,1,1,0,0) }
+        else { if id == 3 { MindTrainer__boltzmann_draw8_q15(1,1,1,1,32769,1,1,1,0,0) }
+        else { if id == 4 { MindTrainer__boltzmann_draw8_q15(0,1,0,2,0,3,0,0,0,1) }
+        else { MindTrainer__boltzmann_draw8_q15(1,1,1,1,1,1,1,1,-1,-1) } } } } };
+    }
+  }
+}

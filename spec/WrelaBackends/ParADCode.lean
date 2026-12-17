@@ -1685,11 +1685,31 @@ private def wgslM18Entries (idExp2 idNegLog2 idBf idMupMom idLyapBias idCeSal id
   s!"  bptt_scratch[idx] = i64_shr_clamp(acc, min(cfg.loss_mode, 15u), -2147483647i, 2147483647i);\n" ++
   s!"}\n"
 
+/-- Fuse the already-resolved weight provider with the checked inverse CDF.
+    Buffers: eight ordered logits, two raw i32 entropy words (lo, hi),
+    one selected slot. The old weight-only entry remains unchanged. -/
+private def wgslDraw8Entry (idBoltz idDraw : Nat) : String :=
+  s!"@compute @workgroup_size(1, 1, 1)\n" ++
+  s!"fn boltzmann_draw8_main() \{\n" ++
+  s!"  var max_z: i32 = seq_inputs[0u];\n" ++
+  s!"  for (var j: u32 = 0u; j < 8u; j = j + 1u) \{\n" ++
+  s!"    let z = seq_inputs[j];\n" ++
+  s!"    if (z < -32768i || z > 32767i) \{ bptt_scratch[0u] = -1i; return; }\n" ++
+  s!"    max_z = max(max_z, z);\n" ++
+  s!"  }\n" ++
+  s!"  var w: array<u32, 8>;\n" ++
+  s!"  for (var j: u32 = 0u; j < 8u; j = j + 1u) \{\n" ++
+  s!"    w[j] = w_step_{idBoltz}(bitcast<u32>(seq_inputs[j]), bitcast<u32>(max_z), bitcast<u32>(cfg.lr_q12));\n" ++
+  s!"  }\n" ++
+  s!"  bptt_scratch[0u] = bitcast<i32>(w_step_{idDraw}(w[0u], w[1u], w[2u], w[3u], w[4u], w[5u], w[6u], w[7u], bitcast<u32>(seq_targets[0u]), bitcast<u32>(seq_targets[1u])));\n" ++
+  s!"}\n"
+
 def compileParADWgsl (p : ParProg) : Except Diag String := do
   let ts ← resolveTrainerSteps p
   let extOpt := resolveExtendedSteps p
   let m18Opt := resolveM18Steps p
-  let action : WgslM (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Option (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat) × Option (Nat × Nat × Nat × Nat × Nat × Nat × Nat)) := do
+  let drawOpt := optionalStep p.prog "boltzmann_draw8_q15" 10 .i32
+  let action : WgslM (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Option (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat) × Option (Nat × Nat × Nat × Nat × Nat × Nat × Nat) × Option (Nat × Nat)) := do
     let idFwd ← ensureWgslStep p ts.bpttForward 128
     let idMask ← ensureWgslStep p ts.bpttActiveMask 128
     let idLoss ← ensureWgslStep p ts.huberLossVal 128
@@ -1728,8 +1748,13 @@ def compileParADWgsl (p : ParProg) : Except Diag String := do
           let idVecAdd ← ensureWgslStep p m18.vecAddClamp 128
           pure (some (idMupMom, idLyapBias, idCeSal, idS4Fwd, idS4Bwd, idAdjTgt, idVecAdd))
       | none => pure none
-    return (idFwd, idMask, idLoss, idLossGrad, idAdj, idMom, idNs, idUpd, idExp2, idNegLog2, idCeGrad, extIds, m18Ids)
-  let ((idFwd, idMask, idLoss, idLossGrad, idAdj, idMom, idNs, idUpd, idExp2, idNegLog2, idCeGrad, extIds, m18Ids), st) ← action.run {}
+    let drawIds ← match extIds, drawOpt with
+      | some (_, _, _, _, _, _, _, _, idBoltz), some select8 =>
+          let idDraw ← ensureWgslStep p select8 128
+          pure (some (idBoltz, idDraw))
+      | _, _ => pure none
+    return (idFwd, idMask, idLoss, idLossGrad, idAdj, idMom, idNs, idUpd, idExp2, idNegLog2, idCeGrad, extIds, m18Ids, drawIds)
+  let ((idFwd, idMask, idLoss, idLossGrad, idAdj, idMom, idNs, idUpd, idExp2, idNegLog2, idCeGrad, extIds, m18Ids, drawIds), st) ← action.run {}
   let stepsCode := String.join st.funcsRev.reverse
   let extCode := match extIds with
     | some (idBf, idLyap, idBias, idDense, idRmsScale, idRmsBwd, idSwiglu, idMoeGate, idBoltz) =>
@@ -1739,8 +1764,11 @@ def compileParADWgsl (p : ParProg) : Except Diag String := do
     | some (idBf, _, _, _, _, _, _, _, _), some (idMupMom, idLyapBias, idCeSal, idS4Fwd, idS4Bwd, idAdjTgt, idVecAdd) =>
         wgslM18Entries idExp2 idNegLog2 idBf idMupMom idLyapBias idCeSal idS4Fwd idS4Bwd idAdjTgt idVecAdd
     | _, _ => ""
+  let drawCode := match drawIds with
+    | some (idBoltz, idDraw) => wgslDraw8Entry idBoltz idDraw
+    | none => ""
   return wgslHeaderAndHelpers ++ "\n" ++ stepsCode ++ "\n" ++
-    wgslEntries idFwd idMask idLoss idLossGrad idAdj idMom idNs idUpd idExp2 idNegLog2 idCeGrad ++ extCode ++ m18Code
+    wgslEntries idFwd idMask idLoss idLossGrad idAdj idMom idNs idUpd idExp2 idNegLog2 idCeGrad ++ extCode ++ m18Code ++ drawCode
 
 /-! ## 3. Zero-Float Modular Multi-Function WebAssembly Compiler -/
 
@@ -3829,11 +3857,37 @@ private def mkWasmEntryClockBroadcastPullback : FuncDef :=
         .localGet 9, .i32Const 1, .i32Add, .localSet 9, .br 0]],
       .i32Const 0 ] }
 
+private def mkWasmEntryBoltzmannDraw8 (idBoltz idDraw : Nat) : FuncDef :=
+  -- 0:logits, 1:raw entropy words, 2:result, 3:invtemp, 4:max, 5:index, 6:value, 7:row valid
+  { sig := { params := [], results := [.i32] }
+    locals := List.replicate 8 .i32
+    body := [
+      .i32Const 64, .i32Load 2 0, .localSet 0,
+      .i32Const 68, .i32Load 2 0, .localSet 1,
+      .i32Const 76, .i32Load 2 0, .localSet 2,
+      .i32Const 28, .i32Load 2 0, .localSet 3,
+      .localGet 0, .i32Load 2 0, .localSet 4,
+      .i32Const 0, .localSet 5, .i32Const 1, .localSet 7,
+      .block .empty [.loop .empty [
+        .localGet 5, .i32Const 8, .i32GeU, .brIf 1,
+        .localGet 0, .localGet 5, .i32Const 2, .i32Shl, .i32Add, .i32Load 2 0, .localTee 6,
+        .i32Const (-32768), .i32LtS, .localGet 6, .i32Const 32767, .i32GtS, .i32Or,
+        .ifElse .empty [.i32Const 0, .localSet 7] [],
+        .localGet 6, .localGet 4, .i32GtS, .ifElse .empty [.localGet 6, .localSet 4] [],
+        .localGet 5, .i32Const 1, .i32Add, .localSet 5, .br 0]],
+      .localGet 7, .ifElse .empty ([.localGet 2] ++
+        ((List.range 8).flatMap fun j =>
+          [.localGet 0, .i32Load 2 (4*j), .localGet 4, .localGet 3, .call idBoltz]) ++
+        [.localGet 1, .i32Load 2 0, .localGet 1, .i32Load 2 4, .call idDraw, .i32Store 2 0])
+        [.localGet 2, .i32Const (-1), .i32Store 2 0],
+      .i32Const 0 ] }
+
 def compileParADWasm (p : ParProg) : Except Diag ByteArray := do
   let ts ← resolveTrainerSteps p
   let extOpt := resolveExtendedSteps p
   let m18Opt := resolveM18Steps p
-  let action : WasmM (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Option (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat) × Option (Nat × Nat × Nat × Nat × Nat × Nat × Nat)) := do
+  let drawOpt := optionalStep p.prog "boltzmann_draw8_q15" 10 .i32
+  let action : WasmM (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Option (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat) × Option (Nat × Nat × Nat × Nat × Nat × Nat × Nat) × Option (Nat × Nat)) := do
     let idFwd ← ensureWasmStep p ts.bpttForward 128
     let idMask ← ensureWasmStep p ts.bpttActiveMask 128
     let idLoss ← ensureWasmStep p ts.huberLossVal 128
@@ -3872,8 +3926,13 @@ def compileParADWasm (p : ParProg) : Except Diag ByteArray := do
           let idVecAdd ← ensureWasmStep p m18.vecAddClamp 128
           pure (some (idMupMom, idLyapBias, idCeSal, idS4Fwd, idS4Bwd, idAdjTgt, idVecAdd))
       | none => pure none
-    return (idFwd, idMask, idLoss, idLossGrad, idAdj, idMom, idNs, idUpd, idExp2, idNegLog2, idCeGrad, extIds, m18Ids)
-  let (((idFwd, idMask, idLoss, idLossGrad, idAdj, idMom, idNs, idUpd, idExp2, idNegLog2, idCeGrad, extIds, m18Ids), st), _) ←
+    let drawIds ← match extIds, drawOpt with
+      | some (_, _, _, _, _, _, _, _, idBoltz), some select8 =>
+          let idDraw ← ensureWasmStep p select8 128
+          pure (some (idBoltz, idDraw))
+      | _, _ => pure none
+    return (idFwd, idMask, idLoss, idLossGrad, idAdj, idMom, idNs, idUpd, idExp2, idNegLog2, idCeGrad, extIds, m18Ids, drawIds)
+  let (((idFwd, idMask, idLoss, idLossGrad, idAdj, idMom, idNs, idUpd, idExp2, idNegLog2, idCeGrad, extIds, m18Ids, drawIds), st), _) ←
     (action.run {}).run {}
   let userFns := st.funcs.toList
   let baseEntry := fnUserBase + userFns.length
@@ -3961,11 +4020,16 @@ def compileParADWasm (p : ParProg) : Except Diag ByteArray := do
           ("parad_clock_broadcast_pullback", mBase + 14)
         ])
     | _, _ => ([], [])
+  let (drawEntries, drawExports) := match drawIds with
+    | some (idBoltz, idDraw) =>
+        ([mkWasmEntryBoltzmannDraw8 idBoltz idDraw],
+         [("parad_boltzmann_draw8", baseEntry + baseEntries.length + extEntries.length + m18Entries.length)])
+    | none => ([], [])
   let mod : ModuleDef := {
     memPages := 64
     globals := [{ ty := .i32, mutable := true, init := f8ArenaStart }]
-    funcs := wasmCoreFuncs ++ userFns ++ baseEntries ++ extEntries ++ m18Entries
-    exports := baseExports ++ extExports ++ m18Exports
+    funcs := wasmCoreFuncs ++ userFns ++ baseEntries ++ extEntries ++ m18Entries ++ drawEntries
+    exports := baseExports ++ extExports ++ m18Exports ++ drawExports
   }
   return encodeModule mod
 

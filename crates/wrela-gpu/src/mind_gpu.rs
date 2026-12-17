@@ -1711,6 +1711,36 @@ impl WrelaComputeBackend {
         Ok(out)
     }
 
+    /// One checked draw over eight preordered logits. Host transports the
+    /// raw unsigned entropy word as two signed i32 bit patterns, low first.
+    pub fn boltzmann_draw8(
+        &mut self,
+        logits: &[i32; 8],
+        inv_temp_q12: i32,
+        entropy: u64,
+    ) -> Result<usize, GpuError> {
+        let cfg = [8, 0, 0, 0, 0, 0, 0, inv_temp_q12 as u32, 0, 0, 0, 0];
+        let words = [entropy as u32 as i32, (entropy >> 32) as u32 as i32];
+        let (out, _) = self.dispatch(
+            "boltzmann_draw8_main",
+            "parad_boltzmann_draw8",
+            &cfg,
+            logits,
+            &words,
+            None,
+            None,
+            1,
+            0,
+            1,
+            1,
+        )?;
+        let slot = out[0];
+        if !(0..8).contains(&slot) {
+            return Err(GpuError::InvalidLayout("compiled eight-way draw rejected its row".into()));
+        }
+        Ok(slot as usize)
+    }
+
     pub fn boltzmann_cdf_weights(
         &mut self,
         top_k_logits: &[i32],
@@ -1903,6 +1933,30 @@ fn i16_to_i32(xs: &[i16]) -> Vec<i32> {
     xs.iter().map(|&v| v as i32).collect()
 }
 
+// Host projection only: keep exactly the requested rows in caller order.
+// This accepts noncontiguous and repeated rows but no malformed selection.
+fn select_readout_rows<'a>(
+    full: &'a [i32],
+    width: usize,
+    rows: Option<&[usize]>,
+) -> Result<Cow<'a, [i32]>, GpuError> {
+    let Some(rows) = rows else {
+        return Ok(Cow::Borrowed(full));
+    };
+    if width == 0 || full.len() % width != 0 {
+        return Err(GpuError::InvalidLayout("invalid ParAD readout row width".into()));
+    }
+    let count = full.len() / width;
+    if rows.is_empty() || rows.len() > count || rows.iter().any(|&r| r >= count) {
+        return Err(GpuError::InvalidLayout("invalid ParAD readout rows".into()));
+    }
+    let mut selected = Vec::with_capacity(rows.len() * width);
+    for &row in rows {
+        selected.extend_from_slice(&full[row * width..(row + 1) * width]);
+    }
+    Ok(Cow::Owned(selected))
+}
+
 /// Execute ONLY the compiled `.Wrela` 4-clock forward pass (`ablate_slow_deep` controls `@slow/@deep`
 /// causal ablation probe) — used by BOTH training AND read-only evaluation AND Boltzmann generation!
 #[allow(clippy::type_complexity)]
@@ -1913,6 +1967,7 @@ fn run_compiled_forward_4clock(
     batch_size: usize,
     seq_len: usize,
     ablate_slow_deep: bool,
+    readout_rows: Option<&[usize]>,
 ) -> Result<
     (
         Vec<i32>, // u_conv [bt * 128]
@@ -1925,12 +1980,12 @@ fn run_compiled_forward_4clock(
         Vec<i32>, // h_deep [bd * dd]
         Vec<i32>, // x_mix [bt * df]
         Vec<i32>, // x_mix_inv_rms [bt]
-        Vec<i32>, // g_pre [bt * dff]
-        Vec<i32>, // v_pre [bt * dff]
-        Vec<i32>, // ffn_hid [bt * dff]
-        Vec<i32>, // ro_q12 [bt * df]
-        Vec<i32>, // ro_inv_rms [bt]
-        Vec<i32>, // logits [bt * 256]
+        Vec<i32>, // g_pre [readout_n * dff]
+        Vec<i32>, // v_pre [readout_n * dff]
+        Vec<i32>, // ffn_hid [readout_n * dff]
+        Vec<i32>, // ro_q12 [readout_n * df]
+        Vec<i32>, // ro_inv_rms [readout_n]
+        Vec<i32>, // logits [readout_n * 256]
     ),
     GpuError,
 > {
@@ -2036,22 +2091,28 @@ fn run_compiled_forward_4clock(
     let (x_mix, x_mix_inv_rms) = backend.rms_norm_fwd(&x_mix_raw, bt, df, 2048)?;
 
     // 4. SwiGLU FFN + Residual RMSNorm + Exact Integer muP `1/d_fast` Readout Head
+    // x_mix has the whole timed history after the last cross-row computation.
+    // From here the emitted dense kernels only read one token row and fixed
+    // weights, SwiGLU is pointwise, and RMSNorm reduces within each row.
+    // Only their row counts change. Do not project before this boundary.
+    let head_in = select_readout_rows(&x_mix, df, readout_rows)?;
+    let readout_n = readout_rows.map_or(bt, |rows| rows.len());
     let w_fg = i16_to_i32(&ckpt.cas_ffn_gate.u0);
     let b_fg = i16_to_i32(&ckpt.b_ffn_gate);
-    let g_pre = backend.dense_fwd(&w_fg, &x_mix, Some(&b_fg), bt, dff, df, 10, sc_df, 4096)?;
+    let g_pre = backend.dense_fwd(&w_fg, &head_in, Some(&b_fg), readout_n, dff, df, 10, sc_df, 4096)?;
     let w_fu = i16_to_i32(&ckpt.cas_ffn_up.u0);
     let b_fu = i16_to_i32(&ckpt.b_ffn_up);
-    let v_pre = backend.dense_fwd(&w_fu, &x_mix, Some(&b_fu), bt, dff, df, 10, sc_df, 4096)?;
+    let v_pre = backend.dense_fwd(&w_fu, &head_in, Some(&b_fu), readout_n, dff, df, 10, sc_df, 4096)?;
     let ffn_hid = backend.swiglu_fwd_bwd(&g_pre, &v_pre, None)?;
     let w_fd = i16_to_i32(&ckpt.cas_ffn_down.u0);
     let b_fd = i16_to_i32(&ckpt.b_ffn_down);
-    let ffn_out = backend.dense_fwd(&w_fd, &ffn_hid, Some(&b_fd), bt, df, dff, 10, sc_dff, 8192)?;
-    let ro_raw = backend.vec_add_clamp(&x_mix, &ffn_out, 0, 16384)?;
-    let (ro_q12, ro_inv_rms) = backend.rms_norm_fwd(&ro_raw, bt, df, 2048)?;
+    let ffn_out = backend.dense_fwd(&w_fd, &ffn_hid, Some(&b_fd), readout_n, df, dff, 10, sc_dff, 8192)?;
+    let ro_raw = backend.vec_add_clamp(&head_in, &ffn_out, 0, 16384)?;
+    let (ro_q12, ro_inv_rms) = backend.rms_norm_fwd(&ro_raw, readout_n, df, 2048)?;
 
     let w_bh = i16_to_i32(&ckpt.cas_byte_head.u0);
     let b_bh = i16_to_i32(&ckpt.b_byte_head);
-    let logits = backend.dense_fwd(&w_bh, &ro_q12, Some(&b_bh), bt, BYTE_VOCAB, df, 10, sc_ro, 32767)?;
+    let logits = backend.dense_fwd(&w_bh, &ro_q12, Some(&b_bh), readout_n, BYTE_VOCAB, df, 10, sc_ro, 32767)?;
 
     Ok((
         u_conv,
@@ -2124,7 +2185,7 @@ pub fn run_compiled_mup_sleep_step(
         ro_q12,
         ro_inv_rms,
         logits,
-    ) = run_compiled_forward_4clock(backend, ckpt, token_meta, batch_size, seq_len, false)?;
+    ) = run_compiled_forward_4clock(backend, ckpt, token_meta, batch_size, seq_len, false, None)?;
 
     // Softmax CE + 2x reply salience gradient
     let (d_logit_all, ce_per_pos) = backend.softmax_ce_salient(&logits, tgt_sal_meta, bt)?;
@@ -2279,6 +2340,7 @@ pub fn eval_compiled_mup_bytes(
         n_windows,
         t_len,
         ablate_slow_deep,
+        None,
     )?;
     let (_, ce_per_pos) = backend.softmax_ce_salient(&logits, &tgt_meta, n_windows * t_len)?;
     let mut ce_sum = 0i64;
@@ -2359,9 +2421,44 @@ pub fn generate_compiled_boltzmann_reply_observed(
     num_drafts: usize,
     seed: u64,
 ) -> Result<CompiledReplyObservation, GpuError> {
+    generate_reply_with_readout(
+        backend, ckpt, prompt, max_bytes, num_drafts, seed, true, choose_compiled_reply_byte, |_, _| {},
+    ).map(|(observation, _)| observation)
+}
+
+// Preserve the live sampler's exact historical word map. It deliberately
+// does not introduce another mixing stage into already-seeded trajectories.
+fn choose_compiled_reply_byte(
+    backend: &mut WrelaComputeBackend,
+    draft: usize,
+    logits: &[i32; 8],
+    stream: &mut u64,
+) -> Result<usize, GpuError> {
+    if draft == 0 {
+        return Ok(0);
+    }
+    *stream = stream.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let placed = (*stream ^ (*stream >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let word = placed ^ (placed >> 31);
+    backend.boltzmann_draw8(logits, 4096 + (draft as i32) * 1024, word)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn generate_reply_with_readout(
+    backend: &mut WrelaComputeBackend,
+    ckpt: &Wmind04Checkpoint,
+    prompt: &[u8],
+    max_bytes: usize,
+    num_drafts: usize,
+    seed: u64,
+    selected_rows: bool,
+    mut choose: impl FnMut(&mut WrelaComputeBackend, usize, &[i32; 8], &mut u64) -> Result<usize, GpuError>,
+    mut observe_draw: impl FnMut(usize, u8),
+) -> Result<(CompiledReplyObservation, Option<usize>), GpuError> {
     let mut observed = CompiledReplyObservation::default();
     let mut best_reply = String::new();
     let mut best_score = i32::MAX;
+    let mut winner = None;
     let drafts = num_drafts.clamp(1, 8);
     let base_prefix: Vec<u8> = {
         let mut v = vec![0x02u8];
@@ -2392,39 +2489,22 @@ pub fn generate_compiled_boltzmann_reply_observed(
             last_idx[d] = d * t_len + take - 1;
         }
         let (_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, logits) =
-            run_compiled_forward_4clock(backend, ckpt, &meta, drafts, t_len, false)?;
+            run_compiled_forward_4clock(
+                backend, ckpt, &meta, drafts, t_len, false,
+                selected_rows.then_some(last_idx.as_slice()),
+            )?;
         for d in 0..drafts {
             if done[d] {
                 continue;
             }
-            let row_start = last_idx[d] * BYTE_VOCAB;
+            let row_start = (if selected_rows { d } else { last_idx[d] }) * BYTE_VOCAB;
             let last = &logits[row_start..row_start + BYTE_VOCAB];
             let mut cands: Vec<(usize, i32)> = last.iter().copied().enumerate().collect();
             cands.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            let k = 8usize;
-            let top_z: Vec<i32> = cands.iter().take(k).map(|x| x.1).collect();
-            let inv_temp_q12 = if d == 0 { 8192 } else { 4096 + ((d as i32) * 1024) };
-            let (weights, sum_w) = backend.boltzmann_cdf_weights(&top_z, inv_temp_q12)?;
-            rngs[d] = rngs[d].wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut z = rngs[d];
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z ^= z >> 31;
-            let pick = if d == 0 {
-                0
-            } else {
-                let target = (z % (sum_w.max(1) as u64)) as i32;
-                let mut acc = 0i32;
-                let mut chosen = 0usize;
-                for (j, &w) in weights.iter().enumerate() {
-                    acc += w;
-                    if acc > target {
-                        chosen = j;
-                        break;
-                    }
-                }
-                chosen
-            };
+            let top_z = std::array::from_fn(|i| cands[i].1);
+            let pick = choose(backend, d, &top_z, &mut rngs[d])?;
             let next_b = cands[pick].0 as u8;
+            observe_draw(d, next_b);
             if next_b == 0x03 || next_b == b'\n' {
                 done[d] = true;
                 continue;
@@ -2450,8 +2530,193 @@ pub fn generate_compiled_boltzmann_reply_observed(
         if !trimmed.is_empty() && ev.mean_bpb_q12 < best_score {
             best_score = ev.mean_bpb_q12;
             best_reply = trimmed;
+            winner = Some(d);
         }
     }
     observed.display_candidate = best_reply;
-    Ok(observed)
+    Ok((observed, winner))
+}
+
+#[cfg(test)]
+mod readout_projection_tests {
+    use super::*;
+    use wrela_host::wmind04_io::{init_wmind04_tabula_rasa, Wmind04Config};
+
+    #[test]
+    fn projection_preserves_exact_order_and_rejects_invalid_rows() {
+        let frame = [1, 2, 3, 4, 5, 6];
+        assert_eq!(&*select_readout_rows(&frame, 2, Some(&[2, 0, 2])).unwrap(), &[5, 6, 1, 2, 5, 6]);
+        assert!(matches!(select_readout_rows(&frame, 2, None).unwrap(), Cow::Borrowed(_)));
+        assert!(select_readout_rows(&frame, 0, Some(&[0])).is_err());
+        assert!(select_readout_rows(&frame, 4, Some(&[0])).is_err());
+        assert!(select_readout_rows(&frame, 2, Some(&[])).is_err());
+        assert!(select_readout_rows(&frame, 2, Some(&[3])).is_err());
+    }
+
+    // The dialogue bundle's linked ParAD cartridge, requested from its
+    // checked oracle via Inspect/parad:wasm:Agent:loss_probe:4. No built-in
+    // fallback binary: the explicit tests must exercise the intended artifact.
+    // The pre-migration draw is a deliberately independent test oracle.
+    // Do not share its entropy mixer with the compiled dispatch adapter:
+    // the comparison must catch an accidental change to seeded words.
+    fn choose_legacy_reply_byte(
+        backend: &mut WrelaComputeBackend,
+        draft: usize,
+        logits: &[i32; 8],
+        stream: &mut u64,
+    ) -> Result<usize, GpuError> {
+        let temperature = if draft == 0 { 8192 } else { 4096 + (draft as i32) * 1024 };
+        let (weights, sum_w) = backend.boltzmann_cdf_weights(logits, temperature)?;
+        *stream = stream.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *stream;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z ^= z >> 31;
+        if draft == 0 {
+            return Ok(0);
+        }
+        let target = (z % sum_w.max(1) as u64) as i32;
+        let mut sum = 0;
+        for (i, w) in weights.into_iter().enumerate() {
+            sum += w;
+            if sum > target {
+                return Ok(i);
+            }
+        }
+        Ok(0)
+    }
+
+    fn artifact() -> Vec<u8> {
+        let path = std::env::var_os("WRELA_PARAD_TEST_WASM")
+            .expect("set WRELA_PARAD_TEST_WASM to a fresh parad:wasm:Agent:loss_probe:4 oracle export");
+        std::fs::read(path).unwrap()
+    }
+
+    fn runner(wasm: &[u8]) -> WrelaComputeBackend {
+        WrelaComputeBackend::Wasm(ParADWasmRunner::new(wasm).unwrap())
+    }
+
+    fn materialize(t: usize) -> (Vec<i32>, Vec<usize>) {
+        let mut meta = vec![256; 4 * t];
+        let mut rows = Vec::new();
+        for (d, missing) in [0, 1, 3, 5].into_iter().enumerate() {
+            let len = t - missing;
+            for i in 0..len {
+                let b = ((d * 31 + i * 71) & 255) as i32;
+                meta[d * t + i] = b | if i == 0 || i == 57 { 256 } else { 0 };
+            }
+            rows.push(d * t + len - 1);
+        }
+        (meta, rows)
+    }
+
+    #[test]
+    #[ignore = "requires a freshly compiled ParAD Wasm artifact"]
+    fn compiled_readout_has_exact_history_logits_draws_and_display() {
+        let wasm = artifact();
+        let mut ckpt = init_wmind04_tabula_rasa(0, "Readout projection", Wmind04Config::scale_default(0x781, 1024));
+        // Tabula rasa intentionally starts with an all-zero readout and
+        // could mask a row swap. Give the *test only* an identity-like
+        // readout that exposes every normalized hidden coordinate in both
+        // signs. This never modifies the live initialization or trainer.
+        let width = ckpt.cfg.d_fast;
+        for (v, row) in ckpt.cas_byte_head.u0.chunks_exact_mut(width).enumerate() {
+            row[v % width] = if v < width { 1024 } else { -1024 };
+        }
+        let mut warm = runner(&wasm);
+        for t in [8, 17, 64, 128, 8] {
+            let (meta, rows) = materialize(t);
+            let mut cold = runner(&wasm);
+            let all = run_compiled_forward_4clock(&mut cold, &ckpt, &meta, 4, t, false, None).unwrap();
+            let selected = run_compiled_forward_4clock(&mut warm, &ckpt, &meta, 4, t, false, Some(&rows)).unwrap();
+            assert_eq!(all.8, selected.8, "recurrent x_mix at t={t}");
+            assert_eq!(all.9, selected.9, "normalization at t={t}");
+            assert_eq!(selected.15.len(), 4 * BYTE_VOCAB);
+            let expected: Vec<_> = rows.iter().flat_map(|r| {
+                all.15[r * BYTE_VOCAB..(r + 1) * BYTE_VOCAB].iter().copied()
+            }).collect();
+            assert_eq!(selected.15, expected, "every logit of each selected row at t={t}");
+            if t == 128 {
+                assert_ne!(expected[..BYTE_VOCAB], expected[BYTE_VOCAB..2 * BYTE_VOCAB],
+                    "projection control must distinguish two draft rows");
+            }
+        }
+
+        let assert_pair = |ck: &Wmind04Checkpoint, prompt: &[u8], seed: u64| {
+            type Selector = fn(&mut WrelaComputeBackend, usize, &[i32; 8], &mut u64) -> Result<usize, GpuError>;
+            let mut trace = |selected: bool, selector: Selector| {
+                let mut candidates = Vec::new();
+                let (report, winner) = generate_reply_with_readout(
+                    &mut warm, ck, prompt, 4, 4, seed, selected, selector,
+                    |draft, picked| candidates.push((draft, picked)),
+                ).unwrap();
+                (report.display_candidate, report.evaluated_drafts, report.displayable_drafts,
+                    report.stopped_drafts, winner, candidates)
+            };
+            let legacy = trace(false, choose_legacy_reply_byte);
+            assert_eq!(trace(true, choose_legacy_reply_byte), legacy, "readout-only change");
+            assert_eq!(trace(false, choose_compiled_reply_byte), legacy, "draw-only change");
+            assert_eq!(trace(true, choose_compiled_reply_byte), legacy, "joint change");
+            legacy
+        };
+        let mut assert_pair = assert_pair;
+        for (seed, prompt) in [(0x7cb, vec![0xe2, 0x82]), (0x169, (0..=134).collect())] {
+            let _ = assert_pair(&ckpt, &prompt, seed);
+        }
+        // Force a stop in the test witness without requiring a cold model to
+        // speak. Record candidates even when they terminate before display.
+        ckpt.b_byte_head[3] = 32767;
+        let stop = assert_pair(&ckpt, b"stop control", 3);
+        assert!(stop.3 > 0 && stop.5.iter().any(|&(_, b)| b == 3));
+
+        // Separate test-only trainer run on an explicit synthetic episode;
+        // this is a nonzero learned-parameter control, not lived learning.
+        let mut trained = init_wmind04_tabula_rasa(0, "Draw training control", Wmind04Config::scale_default(0x781, 1024));
+        let mut mom = WrelaTrunkMomenta::zeros_for(&trained);
+        let mut trainer = runner(&wasm);
+        let bytes = b"abcd bcad xxyz abcd";
+        let meta: Vec<_> = bytes[..bytes.len()-1].iter().enumerate()
+            .map(|(i, &b)| i32::from(b) | if i == 0 { 256 } else { 0 }).collect();
+        let target: Vec<_> = bytes[1..].iter().map(|&b| i32::from(b)).collect();
+        for _ in 0..2 {
+            run_compiled_mup_sleep_step(&mut trainer, &mut trained, &mut mom, &meta, &target, 1, meta.len(), 1024).unwrap();
+        }
+        assert!(trained.cas_byte_head.u0.iter().chain(trained.b_byte_head.iter()).any(|&v| v != 0),
+            "trained-output parity should not be masked by an all-zero head");
+        let a = assert_pair(&trained, b"abcd x", u64::MAX);
+        let b = assert_pair(&trained, b"xxyz b", 0x8081_8283_8485_8687);
+        assert!(a.4.is_some() || b.4.is_some(), "at least one actual display winner required");
+    }
+
+    #[test]
+    #[ignore = "release-style paired CPU measurement requires a freshly compiled ParAD Wasm artifact"]
+    fn measure_paired_readout_rows_cpu() {
+        let wasm = artifact();
+        let ckpt = init_wmind04_tabula_rasa(0, "Readout measure", Wmind04Config::scale_default(0x781, 1024));
+        let mut cpu = runner(&wasm);
+        for t in [8, 64, 128] {
+            let (meta, rows) = materialize(t);
+            for opt in [None, Some(rows.as_slice())] {
+                run_compiled_forward_4clock(&mut cpu, &ckpt, &meta, 4, t, false, opt).unwrap();
+            }
+            let mut full = Vec::new();
+            let mut selected = Vec::new();
+            for trial in 0..7 {
+                for projected in [trial % 2 == 0, trial % 2 != 0] {
+                    let clock = Instant::now();
+                    let output = run_compiled_forward_4clock(
+                        &mut cpu, &ckpt, &meta, 4, t, false, projected.then_some(rows.as_slice()),
+                    ).unwrap();
+                    std::hint::black_box(output);
+                    let us = clock.elapsed().as_micros();
+                    if projected { selected.push(us); } else { full.push(us); }
+                }
+            }
+            full.sort_unstable();
+            selected.sort_unstable();
+            eprintln!(
+                "CPU Wasmtime warmed forward drafts=4 window={t} trials=7 full_median_us={} projected_median_us={} full_us={full:?} projected_us={selected:?}",
+                full[3], selected[3],
+            );
+        }
+    }
 }

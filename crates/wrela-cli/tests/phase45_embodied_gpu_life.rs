@@ -191,6 +191,62 @@ fn clock_broadcast_pullback_matches_the_executed_causal_map() {
     exercise_clock_broadcast_pullback(&mut backend);
 }
 
+// The old host inverse CDF is a test oracle, not a second production draw.
+fn exercise_checked_draw8(backend: &mut WrelaComputeBackend) -> Vec<usize> {
+    let mut result = Vec::new();
+    for (logits, temperature) in [
+        ([0; 8], 4096),
+        ([-1, -2, -3, -4, -4096, -8192, -16384, -32768], 7168),
+        ([32767, 1, 0, -1, -2, -1024, -16384, -32768], 16384),
+        ([-32768, 42, -13, 42, -5, 0, 1, -2], 256),
+    ] {
+        let (weights, mass) = backend.boltzmann_cdf_weights(&logits, temperature).unwrap();
+        assert!(mass > 0);
+        let mut probes = vec![0, 1, (1 << 32) - 1, 1 << 32, 1 << 63, u64::MAX,
+            0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210];
+        let mut edge = 0u64;
+        for &w in &weights {
+            edge += w as u64;
+            probes.extend([edge - 1, edge, edge + 1]);
+        }
+        for z in probes {
+            let residue = (z % mass as u64) as i32;
+            let expected = weights.iter().scan(0, |acc, &w| {
+                *acc += w;
+                Some(*acc)
+            }).position(|c| c > residue).unwrap();
+            let actual = backend.boltzmann_draw8(&logits, temperature, z).unwrap();
+            assert_eq!(actual, expected, "draw {z:#018x} at mass {mass}");
+            result.push(actual);
+        }
+    }
+    assert!(backend.boltzmann_draw8(&[i32::MIN, 0, 0, 0, 0, 0, 0, 0], 4096, 0).is_err());
+    assert!(backend.boltzmann_draw8(&[0, 0, 0, 0, 0, 0, 0, i32::MAX], 4096, 0).is_err());
+    result
+}
+
+#[test]
+fn boltzmann_draw8_checked_selection_rejects_invalid_or_empty_mass() {
+    let mut worker = OracleClient::discover(None).unwrap().spawn_worker().unwrap();
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../cartridges/bench_v2/ByteDrawGuardProbe.Wrela");
+    let compiled = wrela_cli::dialogue_cmd::CompiledWrelaCartridge::compile_path(&mut worker, &path)
+        .expect("checked selector through ordinary cartridge route");
+    let mut vm = compiled.spawn_vm().unwrap();
+    vm.step_v2(1_000_000).unwrap();
+    let result: [i32; 6] = std::array::from_fn(|i| vm.read_field::<i32>("slot", i).unwrap());
+    // Empty mass, one occupied slot, negative weight, oversized weight,
+    // nonzero high entropy word, and all high bits set.
+    assert_eq!(result, [-1, 5, -1, -1, 5, 7]);
+}
+
+#[test]
+fn boltzmann_draw8_matches_existing_ordered_cdf_and_entropy_words() {
+    let (_, wasm) = compile_parad_wgsl_and_wasm();
+    let mut backend = WrelaComputeBackend::Wasm(ParADWasmRunner::new(&wasm).unwrap());
+    assert!(!exercise_checked_draw8(&mut backend).is_empty());
+}
+
 #[test]
 fn phase45_m18_all_kernels_zero_lsb_gpu_equals_wasm_and_2d_dispatch_past_65535() {
     let (wgsl, wasm) = compile_parad_wgsl_and_wasm();
@@ -361,6 +417,8 @@ fn phase45_m18_all_kernels_zero_lsb_gpu_equals_wasm_and_2d_dispatch_past_65535()
         gpu.boltzmann_cdf_weights(&[4096, 3000, 1200, -500], 4096).unwrap(),
         wsm.boltzmann_cdf_weights(&[4096, 3000, 1200, -500], 4096).unwrap()
     );
+
+    assert_eq!(exercise_checked_draw8(&mut gpu), exercise_checked_draw8(&mut wsm));
 
     // 6. MANDATORY 2D Workgroup Dispatch Overflow Test:
     //    `batch=32, seq=256, d_ff=512` = 4,194,304 elems = 65,536 workgroups (> WebGPU 65,535 1D limit!)

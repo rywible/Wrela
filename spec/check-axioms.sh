@@ -1057,6 +1057,7 @@ required = {
     "WrelaVerify.MindStability.mup_hidden_cauchy_schwarz_width_invariant",
     "WrelaVerify.MindStability.bounded_logit_implies_bounded_ce",
     "WrelaVerify.ClockTape.causal_cursor_contract",
+    "WrelaVerify.ByteDraw.draw_residue_contract",
     "WrelaVerify.MindStability.byte_q15_normalization_bounds",
     "WrelaVerify.MindStability.byte_q15_normalization_lower_bound_sharp",
     "WrelaVerify.MindStability.mup_error_feedback_nonvacuous_lower_wall",
@@ -1089,8 +1090,8 @@ required = {
 missing = required.difference(seen_names)
 if missing:
     sys.exit(f"FAIL: missing critical contracts {sorted(missing)}")
-if seen != 1955 or unique_seen != 1955:
-    print(f"FAIL: expected exactly 1955 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
+if seen != 1956 or unique_seen != 1956:
+    print(f"FAIL: expected exactly 1956 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
     sys.exit(1)
 
 if bad:
