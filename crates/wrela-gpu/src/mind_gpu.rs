@@ -2140,8 +2140,32 @@ fn run_compiled_forward_4clock(
     ))
 }
 
-/// Execute ONE complete 100% `.Wrela`-compiled 4-clock forward + reverse-mode Byte-CE BPTT +
-/// Exact Integer muP Lyapunov 4-Tier Benna-Fusi consolidation step (`0-LSB` GPU == Wasmtime)!
+// Host wiring for the conditioned @fast residual slice. Each operation is
+// emitted from checked source: S4 cotangent, dense input transpose, and the
+// existing signed/clipped add at the fanout. The old S4 packed second plane
+// assumes an identity projection and is not the pullback at the shared input.
+fn conditioned_fast_residual_pullback(
+    backend: &mut WrelaComputeBackend,
+    d_residual: &[i32],
+    token_meta: &[i32],
+    a_q15: &[i16],
+    w_fast: &[i32],
+    batch_size: usize,
+    seq_len: usize,
+    dim: usize,
+    scale_q12: i32,
+) -> Result<(Vec<i32>, Vec<i32>), GpuError> {
+    let (d_proj, _) =
+        backend.s4_fast_episode_bwd(d_residual, token_meta, a_q15, batch_size, seq_len, dim)?;
+    let d_drive = backend.dense_bwd_in(
+        w_fast, &d_proj, batch_size * seq_len, dim, dim, 10, scale_q12, 16384,
+    )?;
+    let shared = backend.vec_add_clamp(d_residual, &d_drive, 0, 16384)?;
+    Ok((d_proj, shared))
+}
+
+/// Execute one compiled four-clock forward, byte-CE pullback and muP/Benna-Fusi update.
+/// The current reverse graph is partial (not full DeltaNet and coarse-clock BPTT).
 #[allow(clippy::too_many_arguments)]
 pub fn run_compiled_mup_sleep_step(
     backend: &mut WrelaComputeBackend,
@@ -2223,17 +2247,23 @@ pub fn run_compiled_mup_sleep_step(
     let d_x_mix_norm = backend.vec_add_clamp(&d_x_tmp, &dx_v, 0, 16384)?;
     let d_x_mix = backend.rms_norm_bwd(&d_x_mix_norm, &x_mix, &x_mix_inv_rms, bt, df, 2048)?;
 
-    let (d_proj_all, d_med_fast_all) =
-        backend.s4_fast_episode_bwd(&d_x_mix, token_meta, &ckpt.a_fast_q15, batch_size, seq_len, df)?;
-    let g_conv_proj = backend.dense_outer_grad(&d_x_mix, &u_conv, bt, df, FAST_CONV_IN_DIM, 14, 524_287)?;
-    let d_u_conv = backend.dense_bwd_in(&i16_to_i32(&ckpt.cas_conv_proj.u0), &d_x_mix, bt, df, FAST_CONV_IN_DIM, 10, 4096, 16384)?;
+    // The fast drive and the explicit skip both see the same preprojection
+    // components. On the existing straight-through slice, Conv8, byte embed
+    // and medium broadcast all need this combined cotangent. This does not
+    // add the unimplemented DeltaNet or upper recurrence pullbacks.
+    let (d_proj_all, d_fast_shared) = conditioned_fast_residual_pullback(
+        backend, &d_x_mix, token_meta, &ckpt.a_fast_q15, &i16_to_i32(&ckpt.cas_fast_in.u0),
+        batch_size, seq_len, df, sc_df,
+    )?;
+    let g_conv_proj = backend.dense_outer_grad(&d_fast_shared, &u_conv, bt, df, FAST_CONV_IN_DIM, 14, 524_287)?;
+    let d_u_conv = backend.dense_bwd_in(&i16_to_i32(&ckpt.cas_conv_proj.u0), &d_fast_shared, bt, df, FAST_CONV_IN_DIM, 10, 4096, 16384)?;
     let g_fast_in = backend.dense_outer_grad(&d_proj_all, &drive, bt, df, df, 14, 524_287)?;
 
     // Transpose the backward edge of each previous-completed-slot broadcast.
     // The coarse metadata below matches the forward branch; the complete
     // multiscale backward recurrence is a separate contract.
     let d_med_fb = backend.clock_broadcast_pullback(
-        &d_med_fast_all, token_meta, batch_size, t_med, seq_len, df, 2,
+        &d_fast_shared, token_meta, batch_size, t_med, seq_len, df, 2,
     )?;
     let g_med_to_fast = backend.dense_outer_grad(&d_med_fb, &med_plus_slow, bm, df, dm, 13, 524_287)?;
     let d_med_ps = backend.dense_bwd_in(&i16_to_i32(&ckpt.cas_med_to_fast.u0), &d_med_fb, bm, df, dm, 10, sc_dm, 16384)?;
@@ -2289,7 +2319,7 @@ pub fn run_compiled_mup_sleep_step(
     let _ = backend.bias_lyapunov_update(&mut ckpt.b_ffn_down, &d_ro_all, bt, 2, lr_bias, 8, 2, 512)?;
     let _ = backend.bias_lyapunov_update(&mut ckpt.b_ffn_gate, d_g_pre, bt, 2, lr_bias, 8, 2, 512)?;
     let _ = backend.bias_lyapunov_update(&mut ckpt.b_ffn_up, d_v_pre, bt, 2, lr_bias, 8, 2, 512)?;
-    diffs.byte_embed = backend.embed_scatter_update(&mut ckpt.byte_embed, &d_x_mix, token_meta, bt, df, lr_emb, 9, 4, 2048)?;
+    diffs.byte_embed = backend.embed_scatter_update(&mut ckpt.byte_embed, &d_fast_shared, token_meta, bt, df, lr_emb, 9, 4, 2048)?;
     diffs.conv_embed = backend.conv8_scatter_update(&mut ckpt.conv_embed, &d_u_conv, token_meta, batch_size, seq_len, lr_emb, 9, 4, 2048)?;
 
     Ok(WrelaTrunkStepReceipt {
@@ -2541,6 +2571,44 @@ fn generate_reply_with_readout(
     }
     observed.display_candidate = best_reply;
     Ok((observed, winner))
+}
+
+#[cfg(test)]
+mod fast_residual_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a fresh emitted ParAD Wasm artifact"]
+    fn checked_fast_residual_uses_dense_transpose_and_episode_reset() {
+        let path = std::env::var_os("WRELA_PARAD_TEST_WASM").unwrap();
+        let wasm = std::fs::read(path).unwrap();
+        let mut backend = WrelaComputeBackend::Wasm(ParADWasmRunner::new(&wasm).unwrap());
+        // Non-symmetric weight catches W vs W^T, and an erased column catches
+        // the old identity shortcut even with an index-preserving dispatcher.
+        let w = [0, 1024, 0, 0];
+        // Multiples of 16 leave the four half-decay ticks on exact lattice points.
+        let x = [512, -416, -128, 96, 320, -256, 80, 192];
+        let d = [320, -64, -128, 128, 256, 192, -192, 64];
+        let dot = |x: &[i32], y: &[i32]| x.iter().zip(y).map(|(&a, &b)| i64::from(a) * i64::from(b)).sum::<i64>();
+        for a in [[0, 0], [16384, 16384]] {
+            for meta in [[256, 0, 0, 0], [256, 0, 256, 0]] {
+                let p = backend.dense_fwd(&w, &x, None, 4, 2, 2, 10, 4096, 16384).unwrap();
+                let s4 = backend.s4_fast_episode_fwd(&p, &meta, &a, 1, 4, 2).unwrap();
+                let z = backend.vec_add_clamp(&x, &s4, 0, 16384).unwrap();
+                let (_, active) = conditioned_fast_residual_pullback(
+                    &mut backend, &d, &meta, &a, &w, 1, 4, 2, 4096,
+                ).unwrap();
+                let (_, old_identity) = backend.s4_fast_episode_bwd(&d, &meta, &a, 1, 4, 2).unwrap();
+                assert_eq!(dot(&z, &d), dot(&x, &active), "exact rail-free pairing at a={a:?} meta={meta:?}");
+                assert_ne!(dot(&z, &d), dot(&x, &old_identity), "old identity must fail the measured pairing");
+                assert_ne!(dot(&z, &d), dot(&x, &d), "old direct-only path must fail the measured pairing");
+                let (_, disabled) = conditioned_fast_residual_pullback(
+                    &mut backend, &d, &meta, &a, &[0; 4], 1, 4, 2, 4096,
+                ).unwrap();
+                assert_eq!(&disabled, &d, "zero weights block the transformed input edge only");
+            }
+        }
+    }
 }
 
 #[cfg(test)]

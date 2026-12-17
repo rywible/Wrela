@@ -612,7 +612,10 @@ module MindTrainer {
   }
 
   // Episode-boundary-clean @fast reverse-time S4 BPTT step
-  // Returns fiber8<i32> lanes: [dh_prev, d_proj, d_med, dh_i, 0, 0, 0, 0].
+  // Returns fiber8<i32> lanes: [dh_prev, d_proj, legacy_identity_skip, dh_i, 0, 0, 0, 0].
+  // Lane 2 preserves the existing ABI only. A residual that enters through a
+  // dense projection must apply its checked transpose to lane 1 before adding
+  // the direct cotangent; lane 2 assumes an identity projection.
   step s4_fast_bwd_step(dh_next: i32, dx: i32, a_q15: i32, reset_flag: i32) -> fiber8<i32> {
     let dx_c = clamp(dx, -16384, 16384);
     let dh_i = clamp(clamp(dh_next, -16384, 16384) + dx_c, -32768, 32767);
