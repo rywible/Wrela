@@ -38,7 +38,7 @@ use wrela_host::parareal_sched::{
     PararealError, PararealMetrics, PararealScheduler, StopEvent, StopKind, TimeWarpSystem,
 };
 use wrela_host::spatial_os::{
-    DualSuperblock, HomeRestoreReceipt, HomeWorldSession, PhysicalIntent, Pi5ResourceEnvelope,
+    DualSuperblock, E5StopSeal, HomeRestoreReceipt, HomeWorldSession, Pi5ResourceEnvelope,
     SpatialOsError, SuperblockSlot,
 };
 use wrela_host::time_schedule::{QueuedWork, RolloverQueue, ScheduleError, Tick64};
@@ -417,7 +417,79 @@ impl CompiledWrelaWorld {
     }
 }
 
-/// Durable checkpoint entry keyed by `DualSuperblock.wal_head`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CheckpointFrame {
+    tick: Tick64,
+    state: Vec<u8>,
+    input: Vec<u8>,
+    output: Vec<u8>,
+    queue: RolloverQueue<u64>,
+}
+
+impl CheckpointFrame {
+    fn capture(vm: &WrelaInstance, tick: Tick64, queue: &RolloverQueue<u64>) -> Self {
+        Self {
+            tick,
+            state: vm.state().to_vec(),
+            input: vm.input().to_vec(),
+            output: vm.output().to_vec(),
+            queue: queue.clone(),
+        }
+    }
+
+    fn copy_into(&self, vm: &mut WrelaInstance) {
+        vm.state_mut().copy_from_slice(&self.state);
+        vm.input_mut().copy_from_slice(&self.input);
+        vm.output_mut().copy_from_slice(&self.output);
+    }
+
+    fn valid(&self, layout: MemoryLayout) -> bool {
+        self.state.len() == layout.state_bytes
+            && self.input.len() == layout.input_bytes
+            && self.output.len() == layout.output_bytes
+            && self.state.get(..4) == Some(self.tick.lo.to_le_bytes().as_slice())
+    }
+
+    fn hash_into(&self, hash: &mut BoundaryHasher) {
+        hash_frame(hash, self.tick, &self.state, &self.input, &self.output, &self.queue);
+    }
+}
+
+fn hash_frame(
+    hash: &mut BoundaryHasher, tick: Tick64, state: &[u8], input: &[u8], output: &[u8],
+    queue: &RolloverQueue<u64>,
+) {
+    hash.write_u64(tick.to_u64());
+    for segment in [state, input, output] {
+        hash.write_u64(segment.len() as u64);
+        hash.write_bytes(segment);
+    }
+    let (next, entries) = queue.checkpoint_parts();
+    hash.write_u64(next);
+    hash_work(hash, entries);
+}
+
+fn hash_work(hash: &mut BoundaryHasher, entries: &[QueuedWork<u64>]) {
+    hash.write_u64(entries.len() as u64);
+    for entry in entries {
+        hash.write_u64(entry.due.to_u64());
+        hash.write_u64(entry.seq);
+        hash.write_u64(entry.payload);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CheckpointOp {
+    Start,
+    Update,
+    Clock,
+    Step,
+    Fork(CheckpointFrame),
+    Home(CheckpointFrame),
+}
+
+/// Committed live transition record. In this route the WAL is an in-memory
+/// store; replay never reads the old VM, session, or queue.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveCheckpointRecord {
     pub wal_head: u64,
@@ -428,6 +500,86 @@ pub struct LiveCheckpointRecord {
     pub output_bytes: Vec<u8>,
     pub state_hash: u64,
     pub output_hash: u64,
+    input_bytes: Vec<u8>,
+    queue: RolloverQueue<u64>,
+    /// Ordered receipts for this committed tick; do not deliver them as new
+    /// work on restore. A consumer can reconcile by (branch name, seq).
+    pub fired_work: Vec<QueuedWork<u64>>,
+    previous_root: u64,
+    op: CheckpointOp,
+    e5_stop: Option<E5StopSeal>,
+}
+
+impl LiveCheckpointRecord {
+    fn new(
+        frame: &CheckpointFrame,
+        wal_head: u64,
+        previous_root: u64,
+        branch_name: String,
+        op: CheckpointOp,
+        fired_work: Vec<QueuedWork<u64>>,
+        e5_stop: Option<E5StopSeal>,
+    ) -> Self {
+        Self {
+            wal_head,
+            superblock_gen: wal_head,
+            tick64: frame.tick,
+            branch_name,
+            state_bytes: frame.state.clone(),
+            output_bytes: frame.output.clone(),
+            state_hash: fnv1a_64(&frame.state),
+            output_hash: fnv1a_64(&frame.output),
+            input_bytes: frame.input.clone(),
+            queue: frame.queue.clone(),
+            fired_work,
+            previous_root,
+            op,
+            e5_stop,
+        }
+    }
+
+    fn frame(&self) -> CheckpointFrame {
+        CheckpointFrame {
+            tick: self.tick64,
+            state: self.state_bytes.clone(),
+            input: self.input_bytes.clone(),
+            output: self.output_bytes.clone(),
+            queue: self.queue.clone(),
+        }
+    }
+
+    // Integrity checksum (tear/corruption detection), not authentication.
+    fn root(&self, cartridge: u64) -> u64 {
+        let mut hash = BoundaryHasher::new();
+        hash.write_bytes(b"WRELALIVE02");
+        for word in [cartridge, self.wal_head, self.superblock_gen, self.previous_root,
+            self.state_hash, self.output_hash, self.branch_name.len() as u64] {
+            hash.write_u64(word);
+        }
+        hash.write_bytes(self.branch_name.as_bytes());
+        hash_frame(&mut hash, self.tick64, &self.state_bytes, &self.input_bytes,
+            &self.output_bytes, &self.queue);
+        hash_work(&mut hash, &self.fired_work);
+        match &self.op {
+            CheckpointOp::Start => hash.write_u8(0),
+            CheckpointOp::Update => hash.write_u8(1),
+            CheckpointOp::Step => hash.write_u8(2),
+            CheckpointOp::Clock => hash.write_u8(5),
+            CheckpointOp::Fork(prior) | CheckpointOp::Home(prior) => {
+                hash.write_u8(if matches!(self.op, CheckpointOp::Fork(_)) { 3 } else { 4 });
+                prior.hash_into(&mut hash);
+            }
+        }
+        if let Some(stop) = &self.e5_stop {
+            hash.write_u8(1);
+            hash.write_u64(stop.stop_tick);
+            hash.write_u64(stop.reason.len() as u64);
+            hash.write_bytes(stop.reason.as_bytes());
+        } else {
+            hash.write_u8(0);
+        }
+        hash.finish()
+    }
 }
 
 /// Receipt emitted by `simulate_power_loss_tear_mid_write`.
@@ -487,15 +639,16 @@ pub struct LiveWrelaSpatialSession {
     pub active_vm: WrelaInstance,
     pub session: HomeWorldSession,
     /// Dedicated ping-pong ACID `DualSuperblock` committing strictly 1 generation per real
-    /// `.Wrela` committed tick (`root_hash == fnv1a_64(active_vm.state())`, `wal_head`).
+    /// committed transition; root binds the frame, work custody and branch operation.
     pub durable_superblock: DualSuperblock,
     pub tick64: Tick64,
     pub rollover_queue: RolloverQueue<u64>,
     pub wal: BTreeMap<u64, LiveCheckpointRecord>,
     next_wal_head: u64,
+    cartridge_identity: u64,
     pub fuel_per_tick: u64,
-    /// Per-branch live `.Wrela` VM snapshots `(tick64, state_bytes, output_bytes)`.
-    branch_vms: BTreeMap<String, (Tick64, Vec<u8>, Vec<u8>)>,
+    /// Per-branch frame and work custody. Fork inherits the common prefix.
+    branch_vms: BTreeMap<String, CheckpointFrame>,
 }
 
 impl LiveWrelaSpatialSession {
@@ -510,28 +663,15 @@ impl LiveWrelaSpatialSession {
         let base_pages = state_bytes_to_shared_pages(active_vm.state());
         let session = HomeWorldSession::new(base_pages, BTreeMap::new());
 
-        let state_bytes = active_vm.state().to_vec();
-        let output_bytes = active_vm.output().to_vec();
-        let state_hash = fnv1a_64(&state_bytes);
-        let output_hash = fnv1a_64(&output_bytes);
-        let durable_superblock = DualSuperblock::init(state_hash, 1, 1);
-
-        let mut wal = BTreeMap::new();
-        wal.insert(
-            1,
-            LiveCheckpointRecord {
-                wal_head: 1,
-                superblock_gen: 1,
-                tick64,
-                branch_name: "home".to_string(),
-                state_bytes: state_bytes.clone(),
-                output_bytes: output_bytes.clone(),
-                state_hash,
-                output_hash,
-            },
+        let queue = RolloverQueue::new();
+        let frame = CheckpointFrame::capture(&active_vm, tick64, &queue);
+        let rec = LiveCheckpointRecord::new(
+            &frame, 1, 0, "home".into(), CheckpointOp::Start, Vec::new(), None,
         );
-        let mut branch_vms = BTreeMap::new();
-        branch_vms.insert("home".to_string(), (tick64, state_bytes, output_bytes));
+        let cartridge_identity = Self::cartridge_identity(&compiled);
+        let durable_superblock = DualSuperblock::init(rec.root(cartridge_identity), 1, 1);
+        let wal = BTreeMap::from([(1, rec)]);
+        let branch_vms = BTreeMap::from([("home".into(), frame)]);
 
         let env = compiled.pi5_envelope(1024 * 1024);
         env.validate()?;
@@ -542,9 +682,10 @@ impl LiveWrelaSpatialSession {
             session,
             durable_superblock,
             tick64,
-            rollover_queue: RolloverQueue::new(),
+            rollover_queue: queue,
             wal,
             next_wal_head: 2,
+            cartridge_identity,
             fuel_per_tick,
             branch_vms,
         })
@@ -562,16 +703,21 @@ impl LiveWrelaSpatialSession {
         Ok(self.durable_superblock.recover_highest_valid()?.gen_seq)
     }
 
-    /// Position the live `.Wrela` clock word (`state[0..4]`) and host `Tick64` at an exact
-    /// 64-bit coordinate (e.g., `Tick64::new(0, u32::MAX - 1)` to test live `2^32 - 2 -> 2^32 + 2`
-    /// rollover) and commit a clean ping-pong `DualSuperblock` checkpoint.
+    /// Set the initial rollover qualification coordinate without advancing
+    /// simulation or rewriting a lived branch. Both the active frame and
+    /// the initial CoW history root must use the same header.
     pub fn set_rollover_clock_position(
         &mut self,
         tick64: Tick64,
     ) -> Result<u64, SpatialRuntimeError> {
+        self.check_commit()?;
+        if !self.rollover_queue.is_empty() {
+            return Err(SpatialRuntimeError::WalCorrupted("cannot reposition clock with pending work".into()));
+        }
+        self.session.rebase_initial_compiled_clock(tick64.lo as i32)?;
         self.active_vm.state_mut()[..4].copy_from_slice(&tick64.lo.to_le_bytes());
         self.tick64 = tick64;
-        self.commit_durable_checkpoint()
+        self.commit_durable_checkpoint(CheckpointOp::Clock, Vec::new())
     }
 
     /// Schedule delayed work in the 64-bit `RolloverQueue` at `self.tick64 + delay_ticks`.
@@ -580,9 +726,10 @@ impl LiveWrelaSpatialSession {
         delay_ticks: u64,
         payload: u64,
     ) -> Result<Tick64, SpatialRuntimeError> {
-        Ok(self
-            .rollover_queue
-            .schedule_after(self.tick64, delay_ticks, payload)?)
+        self.check_commit()?;
+        let due = self.rollover_queue.schedule_after(self.tick64, delay_ticks, payload)?;
+        self.commit_durable_checkpoint(CheckpointOp::Update, Vec::new())?;
+        Ok(due)
     }
 
     /// Step the live compiled `.Wrela` Wasmtime VM `n_ticks` ticks, enforcing S6 E5 seals,
@@ -599,128 +746,112 @@ impl LiveWrelaSpatialSession {
                 .into());
             }
 
-            let prev_state_words = bytes_to_i32_words(self.active_vm.state());
-            self.active_vm
-                .step_v2(self.fuel_per_tick)
-                .map_err(SpatialRuntimeError::Host)?;
-
-            // Advance 64-bit split-word clock and verify exact low-word parity with Wasm linear memory.
-            self.tick64 = self.tick64.next()?;
-            let wasm_lo = u32::from_le_bytes(self.active_vm.state()[..4].try_into().unwrap());
-            if wasm_lo != self.tick64.lo {
-                return Err(SpatialRuntimeError::ClockDesync {
-                    host_lo: self.tick64.lo,
-                    wasm_lo,
-                });
+            self.check_commit()?;
+            let next = self.tick64.next()?;
+            let previous = CheckpointFrame::capture(&self.active_vm, self.tick64, &self.rollover_queue);
+            if let Err(err) = self.active_vm.step_v2(self.fuel_per_tick) {
+                previous.copy_into(&mut self.active_vm);
+                return Err(SpatialRuntimeError::Host(err));
             }
-
-            // Record first changed state word into HomeWorldSession's CoW history DAG so
-            // `HomeWorldSession` tracks real physical deltas (not synthetic constants).
-            let new_state_words = bytes_to_i32_words(self.active_vm.state());
-            let mut intent = None;
-            for (idx, (&old_w, &new_w)) in prev_state_words
-                .iter()
-                .zip(new_state_words.iter())
-                .enumerate()
-            {
-                if old_w != new_w {
-                    intent = Some(PhysicalIntent {
-                        page: idx / SPATIAL_PAGE_WORDS,
-                        offset: idx % SPATIAL_PAGE_WORDS,
-                        delta_value: new_w.wrapping_sub(old_w),
-                        resident_stimulus: 0,
-                    });
-                    break;
-                }
+            let wasm_lo = u32::from_le_bytes(self.active_vm.state()[..4].try_into().unwrap());
+            if wasm_lo != next.lo {
+                previous.copy_into(&mut self.active_vm);
+                return Err(SpatialRuntimeError::ClockDesync { host_lo: next.lo, wasm_lo });
             }
             let active_br = self.session.active_branch.clone();
-            self.session.step_branch(&active_br, intent, None)?;
-
-            // Commit ping-pong ACID DualSuperblock pointing at real `.Wrela` state_hash + WAL!
-            self.commit_durable_checkpoint()?;
-
-            // Drain any delayed work due at `self.tick64` (survives 2^32 - 1 -> 2^32 rollover!).
-            fired_work.extend(self.rollover_queue.drain_due(self.tick64));
+            let writes = Self::compiled_writes(&previous.state, self.active_vm.state());
+            if let Err(err) = self.session.step_compiled_branch(&active_br, writes) {
+                previous.copy_into(&mut self.active_vm);
+                return Err(err.into());
+            }
+            self.tick64 = next;
+            let due = self.rollover_queue.drain_due(next);
+            self.commit_durable_checkpoint(CheckpointOp::Step, due.clone())?;
+            fired_work.extend(due);
         }
         Ok(fired_work)
     }
 
-    fn commit_durable_checkpoint(&mut self) -> Result<u64, SpatialRuntimeError> {
-        let state_bytes = self.active_vm.state().to_vec();
-        let output_bytes = self.active_vm.output().to_vec();
-        let state_hash = fnv1a_64(&state_bytes);
-        let output_hash = fnv1a_64(&output_bytes);
-        let wal_head = self.next_wal_head;
-        self.next_wal_head += 1;
-
-        let branch_count = self.session.branches.len() as u32;
-        let gen_seq = self
-            .durable_superblock
-            .commit_flip(state_hash, wal_head, branch_count)?;
-        let active_br = self.session.active_branch.clone();
-        self.wal.insert(
-            wal_head,
-            LiveCheckpointRecord {
-                wal_head,
-                superblock_gen: gen_seq,
-                tick64: self.tick64,
-                branch_name: active_br.clone(),
-                state_bytes: state_bytes.clone(),
-                output_bytes: output_bytes.clone(),
-                state_hash,
-                output_hash,
-            },
-        );
-        self.branch_vms
-            .insert(active_br, (self.tick64, state_bytes, output_bytes));
-        Ok(gen_seq)
+    fn compiled_writes(before: &[u8], after: &[u8]) -> Vec<(usize, usize, i32)> {
+        before.chunks_exact(4).zip(after.chunks_exact(4)).enumerate()
+            .filter_map(|(i, (a, b))| (a != b).then(||
+                (i / SPATIAL_PAGE_WORDS, i % SPATIAL_PAGE_WORDS,
+                    i32::from_le_bytes(b.try_into().unwrap()))))
+            .collect()
     }
 
-    /// Fork the live compiled `.Wrela` world into an isolated CoW child branch at the
-    /// current committed tick while keeping Home intact.
-    pub fn branch_live(&mut self, child_name: &str) -> Result<(), SpatialRuntimeError> {
-        let parent_branch = self.session.active_branch.clone();
-        let parent_tick = self
-            .session
-            .branches
-            .get(&parent_branch)
-            .map(|b| b.tick)
-            .unwrap_or(0);
-        self.session
-            .branch_here(&parent_branch, parent_tick, child_name)?;
-        self.session.active_branch = child_name.to_string();
-        self.branch_vms.insert(
-            child_name.to_string(),
-            (
-                self.tick64,
-                self.active_vm.state().to_vec(),
-                self.active_vm.output().to_vec(),
-            ),
+    fn cartridge_identity(compiled: &CompiledWrelaWorld) -> u64 {
+        let mut hash = BoundaryHasher::new();
+        hash.write_bytes(&compiled.wasm_bytes);
+        hash.write_bytes(compiled.abi_metadata.to_string().as_bytes());
+        hash.write_bytes(&compiled.linked_source);
+        hash.finish()
+    }
+
+    fn check_commit(&self) -> Result<SuperblockSlot, SpatialRuntimeError> {
+        let current = self.durable_superblock.recover_highest_valid()?;
+        if current.gen_seq.checked_add(1) != Some(self.next_wal_head)
+            || self.next_wal_head == u64::MAX {
+            return Err(SpatialRuntimeError::WalCorrupted("live WAL generation chain exhausted or inconsistent".into()));
+        }
+        Ok(current)
+    }
+
+    fn commit_durable_checkpoint(
+        &mut self, op: CheckpointOp, fired: Vec<QueuedWork<u64>>,
+    ) -> Result<u64, SpatialRuntimeError> {
+        let current = self.check_commit()?;
+        let frame = CheckpointFrame::capture(&self.active_vm, self.tick64, &self.rollover_queue);
+        let branch = self.session.active_branch.clone();
+        let head = self.next_wal_head;
+        let rec = LiveCheckpointRecord::new(
+            &frame, head, current.root_hash, branch.clone(), op, fired,
+            self.session.pending_e5_stop.clone(),
         );
+        let generation = self.durable_superblock.commit_flip(
+            rec.root(self.cartridge_identity), head, self.session.branches.len() as u32,
+        )?;
+        self.wal.insert(head, rec);
+        self.next_wal_head = head + 1;
+        self.branch_vms.insert(branch, frame);
+        Ok(generation)
+    }
+
+    /// Fork the current full frame and pending work into an independent
+    /// counterfactual; work inherited from the common prefix has branch-local receipts.
+    pub fn branch_live(&mut self, child_name: &str) -> Result<(), SpatialRuntimeError> {
+        self.check_commit()?;
+        if let Some(stop) = &self.session.pending_e5_stop {
+            return Err(SpatialOsError::E5StopSealed {
+                reason: stop.reason.clone(), stop_tick: stop.stop_tick,
+            }.into());
+        }
+        let parent = self.session.active_branch.clone();
+        let prior = CheckpointFrame::capture(&self.active_vm, self.tick64, &self.rollover_queue);
+        let parent_tick = self.session.branches[&parent].tick;
+        self.session.branch_here(&parent, parent_tick, child_name)?;
+        self.branch_vms.insert(parent, prior.clone());
+        self.commit_durable_checkpoint(CheckpointOp::Fork(prior), Vec::new())?;
         Ok(())
     }
 
-    /// Return to Home: pauses the active child branch with `PAUSED (Δτ = 0)`, restores
-    /// Home's exact bit-for-bit `.Wrela` `WrelaInstance` linear memory with zero back-leak,
-    /// and immediately commits a fresh monotonic `DualSuperblock` checkpoint anchored on Home
-    /// so an immediate power-loss tear recovers Home without requiring an extra step.
+    /// Pause the child and restore only Home's independent frame and queue.
     pub fn return_home_live(&mut self) -> Result<HomeRestoreReceipt, SpatialRuntimeError> {
-        let active_br = self.session.active_branch.clone();
-        self.branch_vms.insert(
-            active_br,
-            (
-                self.tick64,
-                self.active_vm.state().to_vec(),
-                self.active_vm.output().to_vec(),
-            ),
-        );
+        self.check_commit()?;
+        let active = self.session.active_branch.clone();
+        let prior = CheckpointFrame::capture(&self.active_vm, self.tick64, &self.rollover_queue);
         let receipt = self.session.return_home()?;
-        if let Some((home_tick64, home_state, home_output)) = self.branch_vms.get("home").cloned() {
-            self.active_vm.state_mut().copy_from_slice(&home_state);
-            self.active_vm.output_mut().copy_from_slice(&home_output);
-            self.tick64 = home_tick64;
-        }
-        self.commit_durable_checkpoint()?;
+        let op = if active != "home" {
+            self.branch_vms.insert(active, prior.clone());
+            let home = &self.branch_vms["home"];
+            home.copy_into(&mut self.active_vm);
+            self.tick64 = home.tick;
+            self.rollover_queue = home.queue.clone();
+            CheckpointOp::Home(prior)
+        } else {
+            CheckpointOp::Update
+        };
+        self.commit_durable_checkpoint(op, Vec::new())?;
         Ok(receipt)
     }
 
@@ -769,7 +900,7 @@ impl LiveWrelaSpatialSession {
         Ok(PowerLossTearReceipt {
             last_committed_gen: committed.gen_seq,
             last_committed_tick64: committed_rec.tick64,
-            last_committed_state_hash: committed.root_hash,
+            last_committed_state_hash: committed_rec.state_hash,
             torn_slot_index: torn_idx,
             lost_uncommitted_tick64: lost_tick64,
             lost_uncommitted_state_hash: lost_state_hash,
@@ -795,48 +926,89 @@ impl LiveWrelaSpatialSession {
                 });
             }
         }
-        let rec = wal
-            .get(&slot.wal_head)
-            .ok_or(SpatialRuntimeError::MissingWalRecord {
-                wal_head: slot.wal_head,
-            })?
-            .clone();
-        let actual_state_hash = fnv1a_64(&rec.state_bytes);
-        if actual_state_hash != slot.root_hash || actual_state_hash != rec.state_hash {
-            return Err(SpatialRuntimeError::CheckpointHashMismatch {
-                wal_head: slot.wal_head,
-                expected_root_hash: slot.root_hash,
-                actual_state_hash,
-            });
+        if slot.gen_seq != slot.wal_head || slot.wal_head == 0 {
+            return Err(SpatialRuntimeError::WalCorrupted("invalid live checkpoint generation".into()));
         }
-
-        let mut active_vm = compiled.instantiate(&rec.state_bytes)?;
-        active_vm.output_mut().copy_from_slice(&rec.output_bytes);
-        let wasm_lo = u32::from_le_bytes(active_vm.state()[..4].try_into().unwrap());
-        if wasm_lo != rec.tick64.lo {
-            return Err(SpatialRuntimeError::ClockDesync {
-                host_lo: rec.tick64.lo,
-                wasm_lo,
-            });
-        }
-
-        let base_pages = state_bytes_to_shared_pages(&rec.state_bytes);
-        let session = HomeWorldSession::new(base_pages, BTreeMap::new());
-        let durable_superblock = superblock.clone();
-        let next_wal_head = wal.keys().copied().max().unwrap_or(0) + 1;
-
+        let cartridge = Self::cartridge_identity(&compiled);
+        let base_pages = state_bytes_to_shared_pages(&compiled.init_state_bytes);
+        let mut session = HomeWorldSession::new(base_pages, BTreeMap::new());
         let mut branch_vms = BTreeMap::new();
-        branch_vms.insert(
-            "home".to_string(),
-            (rec.tick64, rec.state_bytes.clone(), rec.output_bytes.clone()),
-        );
-
+        let mut prev_root = 0;
+        for head in 1..=slot.wal_head {
+            let rec = wal.get(&head).ok_or(SpatialRuntimeError::MissingWalRecord { wal_head: head })?;
+            let root = rec.root(cartridge);
+            let frame = rec.frame();
+            if rec.wal_head != head || rec.superblock_gen != head || rec.previous_root != prev_root
+                || (head == slot.wal_head && root != slot.root_hash)
+                || fnv1a_64(&frame.state) != rec.state_hash || fnv1a_64(&frame.output) != rec.output_hash {
+                return Err(SpatialRuntimeError::CheckpointHashMismatch {
+                    wal_head: head, expected_root_hash: slot.root_hash, actual_state_hash: root,
+                });
+            }
+            if !frame.valid(compiled.layout) {
+                return Err(SpatialRuntimeError::WalCorrupted("invalid live checkpoint frame or clock".into()));
+            }
+            let active = session.active_branch.clone();
+            match &rec.op {
+                CheckpointOp::Start if head == 1 && rec.branch_name == "home" => {}
+                CheckpointOp::Update if head > 1 && rec.branch_name == active => {}
+                CheckpointOp::Clock if head > 1 && rec.branch_name == active => {
+                    let last: &CheckpointFrame = &branch_vms[&active];
+                    if !last.queue.is_empty() || !frame.queue.is_empty()
+                        || last.state[4..] != frame.state[4..]
+                    {
+                        return Err(SpatialRuntimeError::WalCorrupted("invalid initial clock reposition".into()));
+                    }
+                    session.pending_e5_stop = rec.e5_stop.clone();
+                    session.rebase_initial_compiled_clock(frame.tick.lo as i32)?;
+                }
+                CheckpointOp::Step if head > 1 && rec.branch_name == active => {
+                    let last: &CheckpointFrame = &branch_vms[&active];
+                    if last.tick.next()? != frame.tick {
+                        return Err(SpatialRuntimeError::WalCorrupted("live WAL step clock discontinuity".into()));
+                    }
+                    let writes = Self::compiled_writes(&last.state, &frame.state);
+                    // E5 authorization is external to the historical world
+                    // frame. A committed step was permitted at its boundary.
+                    session.pending_e5_stop = rec.e5_stop.clone();
+                    session.step_compiled_branch(&active, writes)?;
+                }
+                CheckpointOp::Fork(prior) if head > 1 && prior.valid(compiled.layout) && prior == &frame => {
+                    let parent_tick = session.branches[&active].tick;
+                    session.branch_here(&active, parent_tick, &rec.branch_name)?;
+                    branch_vms.insert(active, prior.clone());
+                }
+                CheckpointOp::Home(prior) if head > 1 && active != "home"
+                    && rec.branch_name == "home" && prior.valid(compiled.layout) => {
+                    if branch_vms.get("home") != Some(&frame) {
+                        return Err(SpatialRuntimeError::WalCorrupted("home frame changed during branch return".into()));
+                    }
+                    branch_vms.insert(active, prior.clone());
+                    session.return_home()?;
+                }
+                _ => return Err(SpatialRuntimeError::WalCorrupted("invalid live branch transition".into())),
+            }
+            session.pending_e5_stop = rec.e5_stop.clone();
+            branch_vms.insert(rec.branch_name.clone(), frame);
+            prev_root = root;
+        }
+        if session.branches.len() != slot.branch_count as usize {
+            return Err(SpatialRuntimeError::WalCorrupted("live checkpoint branch count mismatch".into()));
+        }
+        let rec = &wal[&slot.wal_head];
+        let active = &branch_vms[&session.active_branch];
+        let mut active_vm = compiled.instantiate(&active.state)?;
+        active.copy_into(&mut active_vm);
+        let (tick64, queue) = (active.tick, active.queue.clone());
+        let next_wal_head = slot.wal_head.checked_add(1).ok_or_else(|| {
+            SpatialRuntimeError::WalCorrupted("live WAL generation exhausted".into())
+        })?;
         let report = ColdRestoreReport {
             recovered_slot: slot,
-            restored_tick64: rec.tick64,
-            restored_state_hash: actual_state_hash,
-            restored_output_hash: fnv1a_64(&rec.output_bytes),
-            restored_branch: rec.branch_name.clone(),
+            restored_tick64: tick64,
+            restored_state_hash: rec.state_hash,
+            restored_output_hash: rec.output_hash,
+            restored_branch: session.active_branch.clone(),
         };
 
         Ok((
@@ -844,11 +1016,12 @@ impl LiveWrelaSpatialSession {
                 compiled,
                 active_vm,
                 session,
-                durable_superblock,
-                tick64: rec.tick64,
-                rollover_queue: RolloverQueue::new(),
-                wal: wal.clone(),
+                durable_superblock: superblock.clone(),
+                tick64,
+                rollover_queue: queue,
+                wal: wal.range(..=slot.wal_head).map(|(&key, record)| (key, record.clone())).collect(),
                 next_wal_head,
+                cartridge_identity: cartridge,
                 fuel_per_tick,
                 branch_vms,
             },

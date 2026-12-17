@@ -29,6 +29,7 @@ pub const CENTURY_TICKS: Tick64 = Tick64 {
 pub enum ScheduleError {
     Bridge(Error),
     TickOverflow,
+    SequenceOverflow,
     InvalidBatchSize,
 }
 
@@ -138,10 +139,16 @@ impl<T> RolloverQueue<T> {
     ) -> Result<Tick64, ScheduleError> {
         let due = now.checked_add(delay_ticks)?;
         let seq = self.next_seq;
-        self.next_seq += 1;
+        self.next_seq = seq.checked_add(1).ok_or(ScheduleError::SequenceOverflow)?;
         self.items.push(QueuedWork { due, seq, payload });
         self.items.sort_by_key(|item| (item.due, item.seq));
         Ok(due)
+    }
+
+    /// Canonical ordered contents and the next sequence, including when
+    /// empty. Reusing a sequence after restore would alias a prior receipt.
+    pub fn checkpoint_parts(&self) -> (u64, &[QueuedWork<T>]) {
+        (self.next_seq, &self.items)
     }
 
     /// Earliest scheduled 64-bit tick in the queue, if any.

@@ -676,6 +676,83 @@ impl HomeWorldSession {
             None
         };
 
+        self.append_branch_step(branch, world_delta, resident_delta, desk_delta)
+    }
+
+    /// Set the compiled clock header at an initial rollover qualification
+    /// boundary, without making a simulation step or editing a lived past.
+    pub fn rebase_initial_compiled_clock(&mut self, low_word: i32) -> Result<(), SpatialOsError> {
+        if let Some(stop) = &self.pending_e5_stop {
+            return Err(SpatialOsError::E5StopSealed {
+                reason: stop.reason.clone(), stop_tick: stop.stop_tick,
+            });
+        }
+        if self.active_branch != "home" || self.branches.len() != 1
+            || self.history_nodes.len() != 1 || self.branches["home"].tick != 0
+            || self.superblock.recover_highest_valid()?.gen_seq == u64::MAX {
+            return Err(SpatialOsError::SuperblockCorrupted(
+                "compiled clock reposition requires an unbranched initial boundary".into(),
+            ));
+        }
+        let home = self.branches.get_mut("home").unwrap();
+        home.world_pages.write_word(0, 0, low_word)
+            .map_err(|_| SpatialOsError::InvalidPageCoord { page: 0, offset: 0 })?;
+        let root = self.history_nodes.get_mut(&home.head_node_id).unwrap();
+        root.world_delta = vec![(0, 0, low_word)];
+        let hash = home.physics_hash(self.base_pages.num_pages(), self.base_pages.page_words);
+        root.physics_hash = hash;
+        self.superblock.commit_flip(hash, root.node_id, 1)?;
+        Ok(())
+    }
+
+    /// Record the complete checked Wasmtime delta without interpreting
+    /// world fields or running the presentation fixture's resident update.
+    /// Changes are absolute words in canonical page order.
+    pub fn step_compiled_branch(
+        &mut self,
+        branch: &str,
+        writes: Vec<(usize, usize, i32)>,
+    ) -> Result<u64, SpatialOsError> {
+        if let Some(stop) = &self.pending_e5_stop {
+            return Err(SpatialOsError::E5StopSealed {
+                reason: stop.reason.clone(), stop_tick: stop.stop_tick,
+            });
+        }
+        // Reject a broken or exhausted manager before touching any page.
+        if self.superblock.recover_highest_valid()?.gen_seq == u64::MAX {
+            return Err(SpatialOsError::SuperblockCorrupted("history generation exhausted".into()));
+        }
+        let num_pages = self.base_pages.num_pages();
+        let page_words = self.base_pages.page_words;
+        let mut previous = None;
+        for &(page, offset, _) in &writes {
+            if page >= num_pages || offset >= page_words
+                || previous.is_some_and(|p| p >= (page, offset))
+            {
+                return Err(SpatialOsError::InvalidPageCoord { page, offset });
+            }
+            previous = Some((page, offset));
+        }
+        let br = self.branches.get_mut(branch)
+            .ok_or_else(|| SpatialOsError::UnknownBranch(branch.to_string()))?;
+        br.paused_delta_tau_zero = false;
+        for &(page, offset, value) in &writes {
+            br.world_pages.write_word(page, offset, value).unwrap();
+        }
+        self.append_branch_step(branch, writes, Vec::new(), None)
+    }
+
+    fn append_branch_step(
+        &mut self,
+        branch: &str,
+        world_delta: Vec<(usize, usize, i32)>,
+        resident_delta: Vec<(u32, Vec<i64>)>,
+        desk_delta: Option<(String, DeskDocument)>,
+    ) -> Result<u64, SpatialOsError> {
+        let num_pages = self.base_pages.num_pages();
+        let page_words = self.base_pages.page_words;
+        let br = self.branches.get_mut(branch)
+            .ok_or_else(|| SpatialOsError::UnknownBranch(branch.to_string()))?;
         br.tick += 1;
         let parent_id = br.head_node_id;
         let node_id = self.next_node_id;
