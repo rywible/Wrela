@@ -2183,3 +2183,8 @@ import WrelaBackends.Scanout
 #print axioms WrelaBackends.ObserveWasm.checkedNativeStillCamera_roundtrip
 #print axioms WrelaVerify.ResourceEnvelope.scout_payback_count_iff
 #print axioms WrelaVerify.ResourceEnvelope.scout_payback_of_floor
+#print axioms WrelaVerify.DeltaReadCredit.adjacent_probe_gate_exact
+#print axioms WrelaVerify.DeltaReadCredit.live_dot_shift_lattice
+#print axioms WrelaVerify.DeltaReadCredit.lattice_finite_difference
+#print axioms WrelaVerify.DeltaReadCredit.finite_difference_rounding_residual
+#print axioms WrelaVerify.DeltaReadCredit.gated_widened_query_pairing

@@ -414,6 +414,23 @@ module MindTrainer {
     clamp(dot_q12, -16384, 16384)
   }
 
+  // Grid-interior read credit. Query never writes recurrence state.
+  // Ask the actual forward law on both sides; neither a rail nor its
+  // kink sends credit. Narrow i32 extremes before the adjacent probes.
+  step deltanet_episode_read_credit(dot_q12: i32, dy: i32) -> i32 {
+    let safe = clamp(dot_q12, -2147483647, 2147483646);
+    let mid = deltanet_episode_read(safe);
+    let lo = deltanet_episode_read(safe - 1);
+    let hi = deltanet_episode_read(safe + 1);
+    if lo == mid - 1 && hi == mid + 1 { dy } else { 0 }
+  }
+
+  // The bridge sees the actual pre-RMS and projection clip outputs;
+  // away from a knot the local affine branch is the identity.
+  step deltanet_episode_clip_credit(dy: i32, clipped: i32, rail: i32) -> i32 {
+    if rail > 0 && clipped > -rail && clipped < rail { dy } else { 0 }
+  }
+
   step deltanet_episode_error(v: i32, dot_q12: i32) -> i32 {
     let pred = clamp(dot_q12, -32768, 32767);
     clamp(v - pred, -16384, 16384)

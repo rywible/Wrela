@@ -1525,11 +1525,35 @@ impl WrelaComputeBackend {
         batch_size: usize,
         seq_len: usize,
     ) -> Result<Vec<i32>, GpuError> {
+        self.dispatch_delta_forward(q_norm, k_norm, v_raw, token_meta, batch_size, seq_len, false)
+            .map(|(result, _)| result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_delta_forward(
+        &mut self,
+        q_norm: &[i32],
+        k_norm: &[i32],
+        v_raw: &[i32],
+        token_meta: &[i32],
+        batch_size: usize,
+        seq_len: usize,
+        record: bool,
+    ) -> Result<(Vec<i32>, Vec<i32>), GpuError> {
         let mut qkv = Vec::with_capacity(q_norm.len() + k_norm.len() + v_raw.len());
         qkv.extend_from_slice(q_norm);
         qkv.extend_from_slice(k_norm);
         qkv.extend_from_slice(v_raw);
-        let cfg = [
+        let rows = batch_size * seq_len;
+        let n = rows * DELTANET_KV_DIM;
+        let tape_len = if record { rows * DELTA_READ_TAPE_WORDS } else { 0 };
+        if record && (!(1..=4).contains(&batch_size) || !(1..=154).contains(&seq_len)
+            || q_norm.len() != n || k_norm.len() != n || v_raw.len() != n
+            || token_meta.len() != rows)
+        {
+            return Err(GpuError::InvalidLayout("invalid Delta diagnostic forward frame".into()));
+        }
+        let mut cfg = [
             DELTANET_KV_DIM as u32,
             0,
             batch_size as u32,
@@ -1544,20 +1568,64 @@ impl WrelaComputeBackend {
             0,
         ];
         let (gx, gy) = dispatch_2d_wg64(batch_size * DELTANET_KV_DIM);
-        let (out, _) = self.dispatch(
-            "deltanet_episode_fwd_main",
-            "parad_deltanet_episode_fwd",
+        if record {
+            cfg[4..8].copy_from_slice(&[(3 * n) as u32, rows as u32, tape_len as u32, n as u32]);
+        }
+        self.dispatch(
+            if record { "deltanet_episode_read_tape_main" } else { "deltanet_episode_fwd_main" },
+            if record { "parad_deltanet_episode_read_tape" } else { "parad_deltanet_episode_fwd" },
             &cfg,
             &qkv,
             token_meta,
             None,
             None,
-            batch_size * seq_len * DELTANET_KV_DIM,
-            0,
+            n,
+            tape_len,
             gx,
             gy,
-        )?;
-        Ok(out)
+        )
+    }
+
+
+    fn dispatch_delta_read_pull(
+        &mut self,
+        dy: &[i32],
+        tape: &[i32],
+        batch_size: usize,
+        seq_len: usize,
+    ) -> Result<Vec<i32>, GpuError> {
+        let rows = batch_size * seq_len;
+        let n = rows * DELTANET_KV_DIM;
+        let tape_len = rows * DELTA_READ_TAPE_WORDS;
+        if !(1..=4).contains(&batch_size) || !(1..=154).contains(&seq_len)
+            || dy.len() != n || tape.len() != tape_len
+        {
+            return Err(GpuError::InvalidLayout("invalid Delta diagnostic read-credit frame".into()));
+        }
+        let cfg = [32, 0, batch_size as u32, seq_len as u32, n as u32, 0, tape_len as u32, n as u32, 0, 0, 0, 0];
+        let (gx, gy) = dispatch_2d_wg64(n);
+        self.dispatch(
+            "deltanet_episode_read_pull_main", "parad_deltanet_episode_read_pull",
+            &cfg, dy, &[], Some(tape), None, n, 0, gx, gy,
+        ).map(|(result, _)| result)
+    }
+
+    fn dispatch_delta_clip_credit(
+        &mut self,
+        dy: &[i32],
+        forward: &[i32],
+        rail: i32,
+    ) -> Result<Vec<i32>, GpuError> {
+        let n = dy.len();
+        if n != forward.len() || n == 0 || n > u32::MAX as usize {
+            return Err(GpuError::InvalidLayout("inconsistent Delta diagnostic clip planes".into()));
+        }
+        let cfg = [n as u32, 0, 0, 0, 0, 0, 0, 0, 0, 0, rail as u32, 0];
+        let (gx, gy) = dispatch_2d_wg64(n);
+        self.dispatch(
+            "deltanet_clip_credit_main", "parad_deltanet_clip_credit",
+            &cfg, dy, forward, None, None, n, 0, gx, gy,
+        ).map(|(result, _)| result)
     }
 
     pub fn vec_add_clamp(
@@ -2190,6 +2258,18 @@ struct AscentGrads {
     lower: Vec<i32>,
 }
 
+// Internal frame-local transport only. An observation cannot inject a
+// tape, checkpoint/query matrix, or resident state from another owner.
+const DELTA_READ_TAPE_WORDS: usize = 544;
+struct DeltaReadFrame {
+    tape: Vec<i32>,
+    q_norm: Vec<i32>,
+    q_inv_rms: Vec<i32>,
+    q_raw: Vec<i32>,
+    dout: Vec<i32>,
+    x_mix_raw: Vec<i32>,
+}
+
 struct Forward4 {
     u_conv: Vec<i32>,
     drive: Vec<i32>,
@@ -2205,6 +2285,7 @@ struct Forward4 {
     ro_q12: Vec<i32>,
     ro_inv_rms: Vec<i32>,
     logits: Vec<i32>,
+    delta_read: Option<DeltaReadFrame>,
 }
 
 fn checked_frame_len(meta: &[i32], batches: usize, width: usize) -> Result<usize, GpuError> {
@@ -2252,6 +2333,22 @@ fn run_compiled_forward_4clock(
     seq_len: usize,
     ablate_slow_deep: bool,
     readout_rows: Option<&[usize]>,
+) -> Result<Forward4, GpuError> {
+    run_compiled_forward_4clock_mode(
+        backend, ckpt, token_meta, batch_size, seq_len, ablate_slow_deep, readout_rows, false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_compiled_forward_4clock_mode(
+    backend: &mut WrelaComputeBackend,
+    ckpt: &Wmind04Checkpoint,
+    token_meta: &[i32],
+    batch_size: usize,
+    seq_len: usize,
+    ablate_slow_deep: bool,
+    readout_rows: Option<&[usize]>,
+    query_credit: bool,
 ) -> Result<Forward4, GpuError> {
     let df = ckpt.cfg.d_fast;
     let dff = ckpt.cfg.d_ffn();
@@ -2335,9 +2432,11 @@ fn run_compiled_forward_4clock(
     let q_raw = backend.dense_fwd(&i16_to_i32(&ckpt.w_dq), &x_pre, None, bt, DELTANET_KV_DIM, df, 10, sc_df, 16384)?;
     let k_raw = backend.dense_fwd(&i16_to_i32(&ckpt.w_dk), &x_pre, None, bt, DELTANET_KV_DIM, df, 10, sc_df, 16384)?;
     let v_raw = backend.dense_fwd(&i16_to_i32(&ckpt.w_dv), &x_pre, None, bt, DELTANET_KV_DIM, df, 10, sc_df, 16384)?;
-    let (q_norm, _) = backend.rms_norm_fwd(&q_raw, bt, DELTANET_KV_DIM, 2048)?;
+    let (q_norm, q_inv_rms) = backend.rms_norm_fwd(&q_raw, bt, DELTANET_KV_DIM, 2048)?;
     let (k_norm, _) = backend.rms_norm_fwd(&k_raw, bt, DELTANET_KV_DIM, 2048)?;
-    let delta_val = backend.deltanet_episode_fwd(&q_norm, &k_norm, &v_raw, token_meta, batch_size, seq_len)?;
+    let (delta_val, tape) = backend.dispatch_delta_forward(
+        &q_norm, &k_norm, &v_raw, token_meta, batch_size, seq_len, query_credit,
+    )?;
     let dout = backend.dense_fwd(&i16_to_i32(&ckpt.w_do), &delta_val, None, bt, df, DELTANET_KV_DIM, 10, 4096, 4096)?;
     let x_mix_raw = backend.vec_add_clamp(&x_pre, &dout, 0, 16384)?;
     let (x_mix, x_mix_inv_rms) = backend.rms_norm_fwd(&x_mix_raw, bt, df, 2048)?;
@@ -2366,9 +2465,12 @@ fn run_compiled_forward_4clock(
     let b_bh = i16_to_i32(&ckpt.b_byte_head);
     let logits = backend.dense_fwd(&w_bh, &ro_q12, Some(&b_bh), readout_n, BYTE_VOCAB, df, 10, sc_ro, 32767)?;
 
+    let delta_read = query_credit.then_some(DeltaReadFrame {
+        tape, q_norm, q_inv_rms, q_raw, dout, x_mix_raw,
+    });
     Ok(Forward4 {
         u_conv, drive, unconditioned_drive, med, slow, deep, x_mix, x_mix_inv_rms,
-        g_pre, v_pre, ffn_hid, ro_q12, ro_inv_rms, logits,
+        g_pre, v_pre, ffn_hid, ro_q12, ro_inv_rms, logits, delta_read,
     })
 }
 
@@ -2412,6 +2514,147 @@ fn shared_fast_outer(
     backend.dense_outer_grad(&direct, &drive, 2 * rows, dim, dim, 14, 524_287)
 }
 
+struct HeadMixCredit {
+    d_mix: Vec<i32>,
+    d_logits: Vec<i32>,
+    d_ro: Vec<i32>,
+    d_switch: Vec<i32>,
+    mean_ce_q12: i32,
+    g_byte_head: Vec<i32>,
+    g_ffn_down: Vec<i32>,
+    g_ffn_gate: Vec<i32>,
+    g_ffn_up: Vec<i32>,
+}
+
+fn head_mix_credit(
+    backend: &mut WrelaComputeBackend,
+    ckpt: &Wmind04Checkpoint,
+    forward: &Forward4,
+    tgt_sal_meta: &[i32],
+    bt: usize,
+    parameter_credit: bool,
+) -> Result<HeadMixCredit, GpuError> {
+    let df = ckpt.cfg.d_fast;
+    let dff = ckpt.cfg.d_ffn();
+    let sc_df = mup_hidden_fwd_scale_q12(df);
+    let sc_dff = mup_hidden_fwd_scale_q12(dff);
+    let sc_ro = mup_readout_fwd_scale_q12(df);
+    let Forward4 {
+        x_mix, x_mix_inv_rms, g_pre, v_pre, ffn_hid, ro_q12, ro_inv_rms, logits, ..
+    } = forward;
+    // Softmax CE + 2x reply salience gradient
+    let (d_logit_all, ce_per_pos) = backend.softmax_ce_salient(logits, tgt_sal_meta, bt)?;
+    let sum_ce: i64 = ce_per_pos.iter().map(|&v| v as i64).sum();
+    let mean_ce_q12 = (sum_ce / (bt.max(1) as i64)) as i32;
+
+    // Quantized head path, shared with the real training step.
+    // Widened outer-product reductions keep the ordinary fixed-point shifts and order.
+    let w_bh = i16_to_i32(&ckpt.cas_byte_head.u0);
+    let g_byte_head = if parameter_credit {
+        backend.dense_outer_grad(&d_logit_all, ro_q12, bt, BYTE_VOCAB, df, 16, 524_287)?
+    } else {
+        Vec::new()
+    };
+    let d_ro_norm = backend.dense_bwd_in(&w_bh, &d_logit_all, bt, BYTE_VOCAB, df, 10, sc_ro, 16384)?;
+    let d_ro_all = backend.rms_norm_bwd(&d_ro_norm, ro_q12, ro_inv_rms, bt, df, 2048)?;
+
+    let g_ffn_down = if parameter_credit {
+        backend.dense_outer_grad(&d_ro_all, ffn_hid, bt, df, dff, 14, 524_287)?
+    } else {
+        Vec::new()
+    };
+    let w_fd = i16_to_i32(&ckpt.cas_ffn_down.u0);
+    let d_hid = backend.dense_bwd_in(&w_fd, &d_ro_all, bt, df, dff, 10, sc_dff, 16384)?;
+    let dg_du = backend.swiglu_fwd_bwd(g_pre, v_pre, Some(&d_hid))?;
+    let n_ff = bt * dff;
+    let d_g_pre = &dg_du[..n_ff];
+    let d_v_pre = &dg_du[n_ff..2 * n_ff];
+
+    let g_ffn_gate = if parameter_credit {
+        backend.dense_outer_grad(d_g_pre, x_mix, bt, dff, df, 14, 524_287)?
+    } else {
+        Vec::new()
+    };
+    let g_ffn_up = if parameter_credit {
+        backend.dense_outer_grad(d_v_pre, x_mix, bt, dff, df, 14, 524_287)?
+    } else {
+        Vec::new()
+    };
+    let dx_g = backend.dense_bwd_in(&i16_to_i32(&ckpt.cas_ffn_gate.u0), d_g_pre, bt, dff, df, 10, sc_df, 16384)?;
+    let dx_v = backend.dense_bwd_in(&i16_to_i32(&ckpt.cas_ffn_up.u0), d_v_pre, bt, dff, df, 10, sc_df, 16384)?;
+    let d_x_tmp = backend.vec_add_clamp(&d_ro_all, &dx_g, 0, 16384)?;
+    let d_x_mix_norm = backend.vec_add_clamp(&d_x_tmp, &dx_v, 0, 16384)?;
+    let d_x_mix = backend.rms_norm_bwd(&d_x_mix_norm, x_mix, x_mix_inv_rms, bt, df, 2048)?;
+
+    Ok(HeadMixCredit {
+        d_mix: d_x_mix, mean_ce_q12, g_byte_head, g_ffn_down, g_ffn_gate, g_ffn_up,
+        d_logits: d_logit_all, d_ro: d_ro_all, d_switch: dg_du,
+    })
+}
+
+/// Non-mutating read-credit observations on a caller-owned training frame.
+/// Use only with a diagnostic ParAD artifact. Measures reachable Q
+/// credit at the preprojection fan-out, not K/V temporal or optimizer
+/// effects. Counts use the current head/RMS straight-through conventions,
+/// not an exact derivative through their quantized or clipped outputs. The
+/// exact finite/differential claim is local to the Delta read. Only aggregate
+/// counts leave this call; the fresh same-frame tape is internal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeltaQueryCreditObservation {
+    pub rows: usize,
+    pub mean_ce_q12: i32,
+    pub nonzero_receiving_dy: usize,
+    pub nonzero_query_dq: usize,
+    pub nonzero_preprojection_dx: usize,
+}
+
+pub fn observe_compiled_delta_query_credit(
+    backend: &mut WrelaComputeBackend,
+    ckpt: &Wmind04Checkpoint,
+    token_meta: &[i32],
+    tgt_sal_meta: &[i32],
+    batch_size: usize,
+    seq_len: usize,
+) -> Result<DeltaQueryCreditObservation, GpuError> {
+    let rows = checked_frame_len(token_meta, batch_size, seq_len)?;
+    validate_fast_metadata(token_meta, seq_len, true)?;
+    if !(1..=4).contains(&batch_size) || !(1..=154).contains(&seq_len)
+        || tgt_sal_meta.len() != rows || tgt_sal_meta.iter().any(|t| !(0..=511).contains(t))
+    {
+        return Err(GpuError::InvalidLayout("invalid Delta diagnostic training frame".into()));
+    }
+    let frame = run_compiled_forward_4clock_mode(
+        backend, ckpt, token_meta, batch_size, seq_len, false, None, true,
+    )?;
+    let head = head_mix_credit(backend, ckpt, &frame, tgt_sal_meta, rows, false)?;
+    let delta = frame.delta_read.ok_or_else(|| GpuError::InvalidLayout(
+        "missing same-frame Delta read diagnostic tape".into()))?;
+
+    // Fan-out: isolate only the actual Delta addend. Keep the ordinary
+    // residual/optimizer untouched. Gates and math are emitted checked calls.
+    let d_x = backend.dispatch_delta_clip_credit(&head.d_mix, &delta.x_mix_raw, 16384)?;
+    let d_o = backend.dispatch_delta_clip_credit(&d_x, &delta.dout, 4096)?;
+    let df = ckpt.cfg.d_fast;
+    let dy = backend.dense_bwd_in(
+        &i16_to_i32(&ckpt.w_do), &d_o, rows, df, DELTANET_KV_DIM, 10, 4096, 16384,
+    )?;
+    let dq = backend.dispatch_delta_read_pull(&dy, &delta.tape, batch_size, seq_len)?;
+    let dq_rms = backend.dispatch_delta_clip_credit(&dq, &delta.q_norm, 16384)?;
+    let dq_raw = backend.rms_norm_bwd(
+        &dq_rms, &delta.q_norm, &delta.q_inv_rms, rows, DELTANET_KV_DIM, 2048,
+    )?;
+    let dq_proj = backend.dispatch_delta_clip_credit(&dq_raw, &delta.q_raw, 16384)?;
+    let d_pre = backend.dense_bwd_in(
+        &i16_to_i32(&ckpt.w_dq), &dq_proj, rows, DELTANET_KV_DIM, df, 10,
+        mup_hidden_fwd_scale_q12(df), 16384,
+    )?;
+    let active = |values: &[i32]| values.iter().filter(|&&x| x != 0).count();
+    Ok(DeltaQueryCreditObservation {
+        rows, mean_ce_q12: head.mean_ce_q12, nonzero_receiving_dy: active(&dy),
+        nonzero_query_dq: active(&dq), nonzero_preprojection_dx: active(&d_pre),
+    })
+}
+
 /// Execute one compiled four-clock forward, byte-CE pullback and muP/Benna-Fusi update.
 /// Uses the emitted clock and S4 adjoints within the existing quantized
 /// straight-through conventions. The DeltaNet reverse path is still absent.
@@ -2451,46 +2694,16 @@ pub fn run_compiled_mup_sleep_step(
     }
 
     let sc_df = mup_hidden_fwd_scale_q12(df);
-    let sc_dff = mup_hidden_fwd_scale_q12(dff);
     let sc_dm = mup_hidden_fwd_scale_q12(dm);
     let sc_ds = mup_hidden_fwd_scale_q12(ds);
     let sc_dd = mup_hidden_fwd_scale_q12(dd);
-    let sc_ro = mup_readout_fwd_scale_q12(df);
 
-    let Forward4 {
-        u_conv, drive, unconditioned_drive, med, slow, deep, x_mix, x_mix_inv_rms,
-        g_pre, v_pre, ffn_hid, ro_q12, ro_inv_rms, logits,
-    } = run_compiled_forward_4clock(backend, ckpt, token_meta, batch_size, seq_len, false, None)?;
-
-    // Softmax CE + 2x reply salience gradient
-    let (d_logit_all, ce_per_pos) = backend.softmax_ce_salient(&logits, tgt_sal_meta, bt)?;
-    let sum_ce: i64 = ce_per_pos.iter().map(|&v| v as i64).sum();
-    let mean_ce_q12 = (sum_ce / (bt.max(1) as i64)) as i32;
-
-    // Quantized reverse path (`byte_head -> RMSNorm -> SwiGLU -> RMSNorm -> @fast S4 -> Conv8 -> @med/@slow/@deep`).
-    // Exact unclipped fixed-point outer-product shifts:
-    //   `Q14 * Q12 = Q26` (`>> 16` keeps sum over `bt <= 4096` strictly inside `[-131071, 131071]`),
-    //   `Q12 * Q12 = Q24` (`>> 14` on @fast/@med, `>> 12` on @slow, `>> 11` on @deep).
-    let w_bh = i16_to_i32(&ckpt.cas_byte_head.u0);
-    let g_byte_head = backend.dense_outer_grad(&d_logit_all, &ro_q12, bt, BYTE_VOCAB, df, 16, 524_287)?;
-    let d_ro_norm = backend.dense_bwd_in(&w_bh, &d_logit_all, bt, BYTE_VOCAB, df, 10, sc_ro, 16384)?;
-    let d_ro_all = backend.rms_norm_bwd(&d_ro_norm, &ro_q12, &ro_inv_rms, bt, df, 2048)?;
-
-    let g_ffn_down = backend.dense_outer_grad(&d_ro_all, &ffn_hid, bt, df, dff, 14, 524_287)?;
-    let w_fd = i16_to_i32(&ckpt.cas_ffn_down.u0);
-    let d_hid = backend.dense_bwd_in(&w_fd, &d_ro_all, bt, df, dff, 10, sc_dff, 16384)?;
-    let dg_du = backend.swiglu_fwd_bwd(&g_pre, &v_pre, Some(&d_hid))?;
-    let n_ff = bt * dff;
-    let d_g_pre = &dg_du[..n_ff];
-    let d_v_pre = &dg_du[n_ff..2 * n_ff];
-
-    let g_ffn_gate = backend.dense_outer_grad(d_g_pre, &x_mix, bt, dff, df, 14, 524_287)?;
-    let g_ffn_up = backend.dense_outer_grad(d_v_pre, &x_mix, bt, dff, df, 14, 524_287)?;
-    let dx_g = backend.dense_bwd_in(&i16_to_i32(&ckpt.cas_ffn_gate.u0), d_g_pre, bt, dff, df, 10, sc_df, 16384)?;
-    let dx_v = backend.dense_bwd_in(&i16_to_i32(&ckpt.cas_ffn_up.u0), d_v_pre, bt, dff, df, 10, sc_df, 16384)?;
-    let d_x_tmp = backend.vec_add_clamp(&d_ro_all, &dx_g, 0, 16384)?;
-    let d_x_mix_norm = backend.vec_add_clamp(&d_x_tmp, &dx_v, 0, 16384)?;
-    let d_x_mix = backend.rms_norm_bwd(&d_x_mix_norm, &x_mix, &x_mix_inv_rms, bt, df, 2048)?;
+    let forward = run_compiled_forward_4clock(backend, ckpt, token_meta, batch_size, seq_len, false, None)?;
+    let HeadMixCredit {
+        d_mix: d_x_mix, mean_ce_q12, g_byte_head, g_ffn_down, g_ffn_gate, g_ffn_up,
+        d_logits: d_logit_all, d_ro: d_ro_all, d_switch: dg_du,
+    } = head_mix_credit(backend, ckpt, &forward, tgt_sal_meta, bt, true)?;
+    let Forward4 { u_conv, drive, unconditioned_drive, med, slow, deep, .. } = forward;
 
     // The fast drive and its explicit skip both see the preprojection
     // components. Keep their straight-through cotangent separate from the
@@ -2574,6 +2787,8 @@ pub fn run_compiled_mup_sleep_step(
         diffs.deep_to_slow = backend.mup_benna_fusi_momentum(&mut ckpt.cas_deep_to_slow, &mut mom.deep_to_slow, &gd.down, lr_clk, deep.tape.active, dd, 7, 1, r_gate_d, mean_ce_q12, true)?;
     }
 
+    let n_ff = bt * dff;
+    let (d_g_pre, d_v_pre) = dg_du.split_at(n_ff);
     diffs.b_byte_head = backend.bias_lyapunov_update(&mut ckpt.b_byte_head, &d_logit_all, bt, 6, lr_bias, 10, 12, 4096)?;
     let _ = backend.bias_lyapunov_update(&mut ckpt.b_ffn_down, &d_ro_all, bt, 2, lr_bias, 8, 2, 512)?;
     let _ = backend.bias_lyapunov_update(&mut ckpt.b_ffn_gate, d_g_pre, bt, 2, lr_bias, 8, 2, 512)?;

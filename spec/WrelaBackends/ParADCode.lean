@@ -17,6 +17,7 @@ import WrelaIR
 import WrelaBackends.WasmMulti
 import WrelaBackends.ParADTape
 import WrelaBackends.WgslCodec
+import WrelaLang.DeltaReadContract
 import Std.Data.HashMap
 
 namespace WrelaBackends.ParADCode
@@ -1310,6 +1311,110 @@ private def wgslExtendedEntries (idBf idLyap idBias idDense idRmsScale idRmsBwd 
   s!"  bptt_scratch[k] = sum_w;\n" ++
   s!"}\n"
 
+-- 32 output rows × 16 packed signed pairs, then 32 pre-clamp read dots.
+private def deltaReadTapeWords : Nat := 544
+
+private def wgslDeltaEpisodeFwd (delta : DeltaForwardIds) (tape : Bool := false) : String :=
+  s!"@compute @workgroup_size(64, 1, 1)\n" ++
+  s!"fn {if tape then "deltanet_episode_read_tape_main" else "deltanet_episode_fwd_main"}(\n" ++
+  s!"  @builtin(workgroup_id) wgid: vec3<u32>,\n" ++
+  s!"  @builtin(num_workgroups) num_wg: vec3<u32>,\n" ++
+  s!"  @builtin(local_invocation_id) lid: vec3<u32>\n" ++
+  s!") \{\n" ++
+  s!"  let idx = (wgid.y * num_wg.x + wgid.x) * 64u + lid.x;\n" ++
+  s!"  let total = cfg.batch_size * 32u;\n" ++
+  s!"  if (idx >= total) \{ return; }\n" ++
+  s!"  let b = idx / 32u;\n" ++
+  s!"  let r = idx - b * 32u;\n" ++
+  s!"  let t_len = cfg.seq_len;\n" ++
+  s!"  let bt = cfg.batch_size * t_len;\n" ++
+  (if tape then
+    "  if (cfg.batch_size == 0u || cfg.batch_size > 4u || t_len == 0u || t_len > 154u) { return; }\n" ++
+    "  if (bt * 96u > arrayLength(&seq_inputs) || bt > arrayLength(&seq_targets) ||\n" ++
+    s!"      bt * {deltaReadTapeWords}u > arrayLength(&weights_opt) || bt * 32u > arrayLength(&bptt_scratch)) \{ return; }\n" ++
+    s!"  if (u32(cfg.a_q15) != bt * 96u || u32(cfg.b_q15) != bt || u32(cfg.huber_delta) != bt * {deltaReadTapeWords}u ||\n" ++
+    "      u32(cfg.lr_q12) != bt * 32u) { return; }\n"
+    else "") ++
+  s!"  var s_row: array<i32, 32>;\n" ++
+  s!"  for (var c: u32 = 0u; c < 32u; c = c + 1u) \{ s_row[c] = 0i; }\n" ++
+  s!"  for (var t: u32 = 0u; t < t_len; t = t + 1u) \{\n" ++
+  s!"    let pos = b * t_len + t;\n" ++
+  s!"    if (w_step_{delta.clear}(bitcast<u32>(seq_targets[pos])) != 0u) \{\n" ++
+  s!"      for (var c: u32 = 0u; c < 32u; c = c + 1u) \{ s_row[c] = 0i; }\n" ++
+  s!"    }\n" ++
+  s!"    let q_base = pos * 32u;\n" ++
+  s!"    let k_base = (bt + pos) * 32u;\n" ++
+  s!"    let v_base = (2u * bt + pos) * 32u;\n" ++
+  s!"    var r_acc: I64 = i64_zero();\n" ++
+  s!"    for (var c: u32 = 0u; c < 32u; c = c + 1u) \{\n" ++
+  s!"      r_acc = i64_add(r_acc, i64_mul_i32(s_row[c], seq_inputs[q_base + c]));\n" ++
+  s!"    }\n" ++
+  (if tape then
+    s!"    let dot: i32 = i64_shr_clamp(r_acc, {delta.dotShift}u, -2147483647i-1i, 2147483647i);\n" ++
+    s!"    let tape_base = pos * {deltaReadTapeWords}u;\n" ++
+    "    weights_opt[tape_base + 512u + r] = dot;\n" ++
+    s!"    for (var c: u32 = 0u; c < 16u; c = c + 1u) \{\n" ++
+    "      let low = bitcast<u32>(s_row[2u * c]) & 65535u;\n" ++
+    "      let high = bitcast<u32>(s_row[2u * c + 1u]) << 16u;\n" ++
+    "      weights_opt[tape_base + r * 16u + c] = bitcast<i32>(low | high);\n" ++
+    "    }\n"
+    else "") ++
+  (if tape then s!"    bptt_scratch[pos * 32u + r] = bitcast<i32>(w_step_{delta.read}(bitcast<u32>(dot)));\n"
+    else s!"    bptt_scratch[pos * 32u + r] = bitcast<i32>(w_step_{delta.read}(bitcast<u32>(i64_shr_clamp(r_acc, {delta.dotShift}u, -2147483647i-1i, 2147483647i))));\n") ++
+  s!"    var vh_acc: I64 = i64_zero();\n" ++
+  s!"    for (var c: u32 = 0u; c < 32u; c = c + 1u) \{\n" ++
+  s!"      vh_acc = i64_add(vh_acc, i64_mul_i32(s_row[c], seq_inputs[k_base + c]));\n" ++
+  s!"    }\n" ++
+  s!"    let err = bitcast<i32>(w_step_{delta.error}(bitcast<u32>(seq_inputs[v_base + r]), bitcast<u32>(i64_shr_clamp(vh_acc, {delta.dotShift}u, -2147483647i-1i, 2147483647i))));\n" ++
+  s!"    for (var c: u32 = 0u; c < 32u; c = c + 1u) \{\n" ++
+  s!"      let product = i64_mul_i32(err, seq_inputs[k_base + c]);\n" ++
+  s!"      s_row[c] = bitcast<i32>(w_step_{delta.write}(bitcast<u32>(s_row[c]), bitcast<u32>(i64_shr_clamp(product, {delta.writeShift}u, -2147483647i-1i, 2147483647i))));\n" ++
+  s!"    }\n" ++
+  s!"  }\n" ++
+  s!"}\n\n"
+
+
+/-- Same-row transpose. The tape contains the actual packed after-reset,
+    pre-write state and raw integer read dots from that exact forward.
+    This does not reverse the key/value write or carry across episodes. -/
+private def wgslDeltaReadPull (delta : DeltaForwardIds) (gate : Nat) : String :=
+  s!"@compute @workgroup_size(64, 1, 1)\n" ++
+  s!"fn deltanet_episode_read_pull_main(\n" ++
+  s!"  @builtin(workgroup_id) wgid: vec3<u32>,\n" ++
+  s!"  @builtin(num_workgroups) num_wg: vec3<u32>,\n" ++
+  s!"  @builtin(local_invocation_id) lid: vec3<u32>\n) \{\n" ++
+  "  let b = cfg.batch_size; let t = cfg.seq_len;\n" ++
+  "  if (b == 0u || b > 4u || t == 0u || t > 154u) { return; }\n" ++
+  "  let bt = b * t;\n" ++
+  "  let idx = (wgid.y * num_wg.x + wgid.x) * 64u + lid.x;\n" ++
+  s!"  if (idx >= bt * 32u || bt * {deltaReadTapeWords}u > arrayLength(&weights_opt) ||\n" ++
+  "      bt * 32u > arrayLength(&seq_inputs) || bt * 32u > arrayLength(&bptt_scratch)) { return; }\n" ++
+  s!"  if (u32(cfg.a_q15) != bt * 32u || cfg.b_q15 != 0i || u32(cfg.huber_delta) != bt * {deltaReadTapeWords}u ||\n" ++
+  "      u32(cfg.lr_q12) != bt * 32u) { return; }\n" ++
+  "  let pos = idx / 32u; let k = idx & 31u;\n" ++
+  s!"  let tape = pos * {deltaReadTapeWords}u;\n" ++
+  "  var accum: I64 = i64_zero();\n" ++
+  "  for (var r = 0u; r < 32u; r = r + 1u) {\n" ++
+  "    let pair = bitcast<u32>(weights_opt[tape + r * 16u + (k >> 1u)]);\n" ++
+  "    let state = bitcast<i32>(pair << (16u - ((k & 1u) << 4u))) >> 16u;\n" ++
+  s!"    let dy = bitcast<i32>(w_step_{gate}(bitcast<u32>(weights_opt[tape + 512u + r]), bitcast<u32>(seq_inputs[pos * 32u + r])));\n" ++
+  "    accum = i64_add(accum, i64_mul_i32(state, dy));\n" ++
+  "  }\n" ++
+  s!"  bptt_scratch[idx] = i64_shr_clamp(accum, {delta.dotShift}u, -2147483647i-1i, 2147483647i);\n" ++
+  "}\n\n"
+
+private def wgslDeltaClipCredit (id : Nat) : String :=
+  s!"@compute @workgroup_size(64, 1, 1)\nfn deltanet_clip_credit_main(\n" ++
+  s!"  @builtin(workgroup_id) wgid: vec3<u32>,\n" ++
+  s!"  @builtin(num_workgroups) num_wg: vec3<u32>,\n" ++
+  s!"  @builtin(local_invocation_id) lid: vec3<u32>\n) \{\n" ++
+  "  let idx = (wgid.y * num_wg.x + wgid.x) * 64u + lid.x;\n" ++
+  "  let n = cfg.out_dim;\n" ++
+  "  if (idx >= n || n > arrayLength(&seq_inputs) || n > arrayLength(&seq_targets) ||\n" ++
+  "      n > arrayLength(&bptt_scratch)) { return; }\n" ++
+  s!"  bptt_scratch[idx] = bitcast<i32>(w_step_{id}(bitcast<u32>(seq_inputs[idx]), bitcast<u32>(seq_targets[idx]), bitcast<u32>(cfg.max_abs_w)));\n" ++
+  "}\n\n"
+
 private def wgslM18Entries (idExp2 idNegLog2 idBf idMupMom idLyapBias idCeSal idS4Fwd idS4Bwd idAdjTgt idVecAdd : Nat) (delta : DeltaForwardIds) : String :=
   s!"\n@compute @workgroup_size(64, 1, 1)\n" ++
   s!"fn mup_benna_fusi_momentum_main(\n" ++
@@ -1587,45 +1692,7 @@ private def wgslM18Entries (idExp2 idNegLog2 idBf idMupMom idLyapBias idCeSal id
   s!"    }\n" ++
   s!"  }\n" ++
   s!"}\n\n" ++
-  s!"@compute @workgroup_size(64, 1, 1)\n" ++
-  s!"fn deltanet_episode_fwd_main(\n" ++
-  s!"  @builtin(workgroup_id) wgid: vec3<u32>,\n" ++
-  s!"  @builtin(num_workgroups) num_wg: vec3<u32>,\n" ++
-  s!"  @builtin(local_invocation_id) lid: vec3<u32>\n" ++
-  s!") \{\n" ++
-  s!"  let idx = (wgid.y * num_wg.x + wgid.x) * 64u + lid.x;\n" ++
-  s!"  let total = cfg.batch_size * 32u;\n" ++
-  s!"  if (idx >= total) \{ return; }\n" ++
-  s!"  let b = idx / 32u;\n" ++
-  s!"  let r = idx - b * 32u;\n" ++
-  s!"  let t_len = cfg.seq_len;\n" ++
-  s!"  let bt = cfg.batch_size * t_len;\n" ++
-  s!"  var s_row: array<i32, 32>;\n" ++
-  s!"  for (var c: u32 = 0u; c < 32u; c = c + 1u) \{ s_row[c] = 0i; }\n" ++
-  s!"  for (var t: u32 = 0u; t < t_len; t = t + 1u) \{\n" ++
-  s!"    let pos = b * t_len + t;\n" ++
-  s!"    if (w_step_{delta.clear}(bitcast<u32>(seq_targets[pos])) != 0u) \{\n" ++
-  s!"      for (var c: u32 = 0u; c < 32u; c = c + 1u) \{ s_row[c] = 0i; }\n" ++
-  s!"    }\n" ++
-  s!"    let q_base = pos * 32u;\n" ++
-  s!"    let k_base = (bt + pos) * 32u;\n" ++
-  s!"    let v_base = (2u * bt + pos) * 32u;\n" ++
-  s!"    var r_acc: I64 = i64_zero();\n" ++
-  s!"    for (var c: u32 = 0u; c < 32u; c = c + 1u) \{\n" ++
-  s!"      r_acc = i64_add(r_acc, i64_mul_i32(s_row[c], seq_inputs[q_base + c]));\n" ++
-  s!"    }\n" ++
-  s!"    bptt_scratch[pos * 32u + r] = bitcast<i32>(w_step_{delta.read}(bitcast<u32>(i64_shr_clamp(r_acc, {delta.dotShift}u, -2147483647i-1i, 2147483647i))));\n" ++
-  s!"    var vh_acc: I64 = i64_zero();\n" ++
-  s!"    for (var c: u32 = 0u; c < 32u; c = c + 1u) \{\n" ++
-  s!"      vh_acc = i64_add(vh_acc, i64_mul_i32(s_row[c], seq_inputs[k_base + c]));\n" ++
-  s!"    }\n" ++
-  s!"    let err = bitcast<i32>(w_step_{delta.error}(bitcast<u32>(seq_inputs[v_base + r]), bitcast<u32>(i64_shr_clamp(vh_acc, {delta.dotShift}u, -2147483647i-1i, 2147483647i))));\n" ++
-  s!"    for (var c: u32 = 0u; c < 32u; c = c + 1u) \{\n" ++
-  s!"      let product = i64_mul_i32(err, seq_inputs[k_base + c]);\n" ++
-  s!"      s_row[c] = bitcast<i32>(w_step_{delta.write}(bitcast<u32>(s_row[c]), bitcast<u32>(i64_shr_clamp(product, {delta.writeShift}u, -2147483647i-1i, 2147483647i))));\n" ++
-  s!"    }\n" ++
-  s!"  }\n" ++
-  s!"}\n\n" ++
+  wgslDeltaEpisodeFwd delta ++
   s!"@compute @workgroup_size(64, 1, 1)\n" ++
   s!"fn adjoint_target_shift_main(\n" ++
   s!"  @builtin(workgroup_id) wgid: vec3<u32>,\n" ++
@@ -1791,13 +1858,21 @@ private def clockTapeSteps (p : ParProg) : Option (TypedStepDecl × TypedStepDec
   let mean ← optionalStep p.prog "clock_tape4_mean" 4 .i32
   return (step, mean)
 
-def compileParADWgsl (p : ParProg) : Except Diag String := do
+private def compileParADWgslCore (p : ParProg) (queryCredit : Bool) : Except Diag String := do
+  if queryCredit then
+    if let some why := WrelaLang.DeltaReadContract.diagnosticSourceMismatch p.prog then
+      throw { code := "E9145", span := p.prog.span,
+              message := s!"Delta read credit requires the canonical checked rails, reset and read/clip gates: {why}" }
   let ts ← resolveTrainerSteps p
   let extOpt := resolveExtendedSteps p
   let m18Opt := resolveM18Steps p
   let deltaOpt ← if m18Opt.isSome then some <$> resolveDeltaForwardSteps p else pure none
   let drawOpt := optionalStep p.prog "boltzmann_draw8_q15" 10 .i32
-  let action : WgslM (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Option (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat) × Option (Nat × Nat × Nat × Nat × Nat × Nat × Nat × DeltaForwardIds) × DraftEntries × Option (Nat × Nat)) := do
+  let gates ← if queryCredit then
+    pure (some (← requireStep p.prog p.prog.span "deltanet_episode_read_credit" 2 .i32,
+                ← requireStep p.prog p.prog.span "deltanet_episode_clip_credit" 3 .i32))
+    else pure none
+  let action : WgslM (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Option (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat) × Option (Nat × Nat × Nat × Nat × Nat × Nat × Nat × DeltaForwardIds) × DraftEntries × Option (Nat × Nat) × Option (Nat × Nat)) := do
     let idFwd ← ensureWgslStep p ts.bpttForward 128
     let idMask ← ensureWgslStep p ts.bpttActiveMask 128
     let idLoss ← ensureWgslStep p ts.huberLossVal 128
@@ -1856,8 +1931,10 @@ def compileParADWgsl (p : ParProg) : Except Diag String := do
           let idMean ← ensureWgslStep p mean 128
           pure (some (idStep, idMean))
       | none => pure none
-    return (idFwd, idMask, idLoss, idLossGrad, idAdj, idMom, idNs, idUpd, idExp2, idNegLog2, idCeGrad, extIds, m18Ids, drafts, tapeIds)
-  let ((idFwd, idMask, idLoss, idLossGrad, idAdj, idMom, idNs, idUpd, idExp2, idNegLog2, idCeGrad, extIds, m18Ids, drafts, tapeIds), st) ← action.run {}
+    let gateId ← gates.mapM (fun (read, clip) => do
+      return (← ensureWgslStep p read 128, ← ensureWgslStep p clip 128))
+    return (idFwd, idMask, idLoss, idLossGrad, idAdj, idMom, idNs, idUpd, idExp2, idNegLog2, idCeGrad, extIds, m18Ids, drafts, tapeIds, gateId)
+  let ((idFwd, idMask, idLoss, idLossGrad, idAdj, idMom, idNs, idUpd, idExp2, idNegLog2, idCeGrad, extIds, m18Ids, drafts, tapeIds, gateId), st) ← action.run {}
   let stepsCode := String.join st.funcsRev.reverse
   let extCode := match extIds with
     | some (idBf, idLyap, idBias, idDense, idRmsScale, idRmsBwd, idSwiglu, idMoeGate, idBoltz) =>
@@ -1873,10 +1950,22 @@ def compileParADWgsl (p : ParProg) : Except Diag String := do
   let tapeCode := match tapeIds with
     | some (idStep, idMean) => WrelaBackends.ParADTape.wgsl idStep idMean
     | none => ""
+  let queryCode ← if queryCredit then
+    match extIds, m18Ids, gateId with
+    | some _, some (_, _, _, _, _, _, _, delta), some (gateId, clipId) =>
+        pure (wgslDeltaEpisodeFwd delta true ++ wgslDeltaReadPull delta gateId ++ wgslDeltaClipCredit clipId)
+    | _, _, _ => throw { code := "E9145", span := p.prog.span,
+                          message := "Delta read credit requires the checked episode forward law" }
+    else pure ""
   return wgslHeaderAndHelpers ++ "\n" ++ stepsCode ++ "\n" ++
     wgslEntries idFwd idMask idLoss idLossGrad idAdj idMom idNs idUpd idExp2 idNegLog2 idCeGrad ++
       extCode ++ m18Code ++ drawCode ++ tapeCode ++ (drafts.rank.map wgslRank8Entry).getD "" ++
-      (drafts.frame.map wgslPaidReplyFrameEntry).getD ""
+      (drafts.frame.map wgslPaidReplyFrameEntry).getD "" ++ queryCode
+
+def compileParADWgsl (p : ParProg) : Except Diag String := compileParADWgslCore p false
+
+def compileParADWgslDeltaReadCredit (p : ParProg) : Except Diag String :=
+  compileParADWgslCore p true
 
 /-! ## 3. Zero-Float Modular Multi-Function WebAssembly Compiler -/
 
@@ -3760,18 +3849,49 @@ private def mkWasmEntryS4FastEpisodeBwd (idS4Bwd : Nat) : FuncDef :=
       .i32Const 0 ] }
 
 
-private def mkWasmEntryDeltaNetEpisodeFwd (delta : DeltaForwardIds) : FuncDef :=
+/-- Diagnostic header counts (words 4–7): input, metadata, tape, output.
+    Both calls use the disjoint host transport slices; the raw VM entry
+    neither certifies provenance, reads another owner, nor grants authority. -/
+private def wasmReadTapeShape (pull : Bool) : List Op :=
+  let refuse := Op.ifElse .empty [.i32Const (-1), .ret] []
+  let positive : Nat → Int → List Op := fun slot cap =>
+    [.localGet slot, .i32Eqz, .localGet slot, .i32Const cap, .i32GtU, .i32Or, refuse]
+  let field : Int → List Op → List Op := fun offset expected =>
+    [.i32Const offset, .i32Load 2 0] ++ expected ++ [.i32Ne, refuse]
+  positive 0 4 ++ positive 1 154 ++
+    field 16 [.localGet 2, .i32Const (if pull then 32 else 96), .i32Mul] ++
+    field 20 (if pull then [.i32Const 0] else [.localGet 2]) ++
+    field 24 [.localGet 2, .i32Const deltaReadTapeWords, .i32Mul] ++
+    field 28 [.localGet 2, .i32Const 32, .i32Mul]
+
+private def mkWasmEntryDeltaNetEpisodeFwd (delta : DeltaForwardIds) (tape : Bool := false) : FuncDef :=
   -- 0:b_sz, 1:t_len, 2:bt, 3:p_in, 4:p_tgt, 5:p_scr, 6:b, 7:r, 8:t, 9:pos, 10:c, 11:q_base, 12:k_base, 13:err,
   -- 15:acc(i64), 16:tmp64(i64)
+  -- Tape locals 17 (pointer), 18 (unclipped dot), 19 (row's tape base).
+  let stateCell := [Op.i32Const offDeltaRow, .localGet 10, .i32Const 2, .i32Shl, .i32Add]
+  let record := if tape then [
+    .localSet 18,
+    .localGet 17, .localGet 9, .i32Const deltaReadTapeWords, .i32Mul, .i32Const 2, .i32Shl, .i32Add, .localTee 19,
+    .localGet 7, .i32Const 2, .i32Shl, .i32Add, .localGet 18, .i32Store 2 2048,
+    .i32Const 0, .localSet 10,
+    .block .empty [.loop .empty (
+      [.localGet 10, .i32Const 32, .i32GeU, .brIf 1,
+        .localGet 19, .localGet 7, .i32Const 6, .i32Shl, .i32Add,
+        .localGet 10, .i32Const 1, .i32Shl, .i32Add] ++ stateCell ++
+      [.i32Load 2 0, .i32Const 65535, .i32And] ++ stateCell ++
+      [.i32Load 2 4, .i32Const 16, .i32Shl, .i32Or, .i32Store 2 0,
+        .localGet 10, .i32Const 2, .i32Add, .localSet 10, .br 0])],
+    .localGet 18] else []
+  let tapeInit := if tape then wasmReadTapeShape false ++ [.i32Const 72, .i32Load 2 0, .localSet 17] else []
   { sig := { params := [], results := [.i32] }
-    locals := List.replicate 15 .i32 ++ [.i64, .i64]
+    locals := List.replicate 15 .i32 ++ [.i64, .i64] ++ (if tape then [.i32, .i32, .i32] else [])
     body := [
       .i32Const 8, .i32Load 2 0, .localSet 0,
       .i32Const 12, .i32Load 2 0, .localSet 1,
       .localGet 0, .localGet 1, .i32Mul, .localSet 2,
       .i32Const 64, .i32Load 2 0, .localSet 3,
       .i32Const 68, .i32Load 2 0, .localSet 4,
-      .i32Const 76, .i32Load 2 0, .localSet 5,
+      .i32Const 76, .i32Load 2 0, .localSet 5] ++ tapeInit ++ [
       .i32Const 0, .localSet 6,
       .block .empty [.loop .empty [
         .localGet 6, .localGet 0, .i32GeU, .brIf 1,
@@ -3806,7 +3926,7 @@ private def mkWasmEntryDeltaNetEpisodeFwd (delta : DeltaForwardIds) : FuncDef :=
               .i64Mul, .localGet 15, .i64Add, .localSet 15,
               .localGet 10, .i32Const 1, .i32Add, .localSet 10, .br 0]],
             .localGet 5, .localGet 9, .i32Const 32, .i32Mul, .localGet 7, .i32Add, .i32Const 2, .i32Shl, .i32Add,
-            .localGet 15] ++ opI64ShrClamp 16 delta.dotShift (-2147483648) 2147483647 ++ [.call delta.read, .i32Store 2 0,
+            .localGet 15] ++ opI64ShrClamp 16 delta.dotShift (-2147483648) 2147483647 ++ record ++ [.call delta.read, .i32Store 2 0,
             .i64Const 0, .localSet 15,
             .i32Const 0, .localSet 10,
             .block .empty [.loop .empty [
@@ -3830,6 +3950,62 @@ private def mkWasmEntryDeltaNetEpisodeFwd (delta : DeltaForwardIds) : FuncDef :=
             .localGet 8, .i32Const 1, .i32Add, .localSet 8, .br 0])],
           .localGet 7, .i32Const 1, .i32Add, .localSet 7, .br 0]],
         .localGet 6, .i32Const 1, .i32Add, .localSet 6, .br 0]],
+      .i32Const 0 ] }
+
+private def mkWasmEntryDeltaReadPull (delta : DeltaForwardIds) (gate : Nat) : FuncDef :=
+  -- 0:b, 1:t, 2:bt, 3:dy pointer, 4:tape pointer, 5:out pointer,
+  -- 6:idx, 7:pos, 8:k, 9:tapeBase, 10:r, 11:acc(i64), 12:tmp(i64).
+  { sig := { params := [], results := [.i32] }
+    locals := List.replicate 11 .i32 ++ [.i64, .i64]
+    body := [
+      .i32Const 8, .i32Load 2 0, .localSet 0,
+      .i32Const 12, .i32Load 2 0, .localSet 1,
+      .localGet 0, .localGet 1, .i32Mul, .localSet 2] ++ wasmReadTapeShape true ++ [
+      .i32Const 64, .i32Load 2 0, .localSet 3,
+      .i32Const 72, .i32Load 2 0, .localSet 4,
+      .i32Const 76, .i32Load 2 0, .localSet 5,
+      .i32Const 0, .localSet 6,
+      .block .empty [.loop .empty ([
+        .localGet 6, .localGet 2, .i32Const 5, .i32Shl, .i32GeU, .brIf 1,
+        .localGet 6, .i32Const 5, .i32ShrU, .localTee 7, .i32Const deltaReadTapeWords, .i32Mul,
+        .i32Const 2, .i32Shl, .localGet 4, .i32Add, .localSet 9,
+        .localGet 6, .i32Const 31, .i32And, .localSet 8,
+        .i64Const 0, .localSet 11,
+        .i32Const 0, .localSet 10,
+        .block .empty [.loop .empty [
+          .localGet 10, .i32Const 32, .i32GeU, .brIf 1,
+          .localGet 9, .localGet 10, .i32Const 6, .i32Shl, .i32Add,
+          .localGet 8, .i32Const 1, .i32ShrU, .i32Const 2, .i32Shl, .i32Add, .i32Load 2 0,
+          .i32Const 16, .localGet 8, .i32Const 1, .i32And, .i32Const 4, .i32Shl, .i32Sub,
+          .i32Shl, .i32Const 16, .i32ShrS, .i64ExtendI32S,
+          .localGet 9, .localGet 10, .i32Const 2, .i32Shl, .i32Add, .i32Load 2 2048,
+          .localGet 3, .localGet 7, .i32Const 5, .i32Shl, .localGet 10, .i32Add, .i32Const 2,
+          .i32Shl, .i32Add, .i32Load 2 0, .call gate, .i64ExtendI32S,
+          .i64Mul, .localGet 11, .i64Add, .localSet 11,
+          .localGet 10, .i32Const 1, .i32Add, .localSet 10, .br 0]],
+        .localGet 5, .localGet 6, .i32Const 2, .i32Shl, .i32Add, .localGet 11]
+        ++ opI64ShrClamp 12 delta.dotShift (-2147483648) 2147483647 ++
+        [.i32Store 2 0, .localGet 6, .i32Const 1, .i32Add, .localSet 6, .br 0])],
+      .i32Const 0] }
+
+private def mkWasmEntryDeltaClipCredit (id : Nat) : FuncDef :=
+  -- length, clip limit, dy pointer, forward clip pointer, output pointer, idx
+  { sig := { params := [], results := [.i32] }
+    locals := List.replicate 6 .i32
+    body := [
+      .i32Const 0, .i32Load 2 0, .localSet 0,
+      .i32Const 40, .i32Load 2 0, .localSet 1,
+      .i32Const 64, .i32Load 2 0, .localSet 2,
+      .i32Const 68, .i32Load 2 0, .localSet 3,
+      .i32Const 76, .i32Load 2 0, .localSet 4,
+      .i32Const 0, .localSet 5,
+      .block .empty [.loop .empty [
+        .localGet 5, .localGet 0, .i32GeU, .brIf 1,
+        .localGet 4, .localGet 5, .i32Const 2, .i32Shl, .i32Add,
+        .localGet 2, .localGet 5, .i32Const 2, .i32Shl, .i32Add, .i32Load 2 0,
+        .localGet 3, .localGet 5, .i32Const 2, .i32Shl, .i32Add, .i32Load 2 0,
+        .localGet 1, .call id, .i32Store 2 0,
+        .localGet 5, .i32Const 1, .i32Add, .localSet 5, .br 0]],
       .i32Const 0 ] }
 
 private def mkWasmEntryAdjointTargetShift (idAdjTgt : Nat) : FuncDef :=
@@ -4088,13 +4264,21 @@ private def mkWasmEntryBoltzmannDraw8 (idBoltz idDraw : Nat) : FuncDef :=
         [.localGet 2, .i32Const (-1), .i32Store 2 0],
       .i32Const 0 ] }
 
-private def compileParADWasmCore (p : ParProg) (denseVisits : Bool) : Except Diag ByteArray := do
+private def compileParADWasmCore (p : ParProg) (denseVisits queryCredit : Bool) : Except Diag ByteArray := do
+  if queryCredit then
+    if let some why := WrelaLang.DeltaReadContract.diagnosticSourceMismatch p.prog then
+      throw { code := "E9145", span := p.prog.span,
+              message := s!"Delta read credit requires the canonical checked rails, reset and read/clip gates: {why}" }
   let ts ← resolveTrainerSteps p
   let extOpt := resolveExtendedSteps p
   let m18Opt := resolveM18Steps p
   let deltaOpt ← if m18Opt.isSome then some <$> resolveDeltaForwardSteps p else pure none
   let drawOpt := optionalStep p.prog "boltzmann_draw8_q15" 10 .i32
-  let action : WasmM (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Option (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat) × Option (Nat × Nat × Nat × Nat × Nat × Nat × Nat × DeltaForwardIds) × DraftEntries × Option (Nat × Nat)) := do
+  let gates ← if queryCredit then
+    pure (some (← requireStep p.prog p.prog.span "deltanet_episode_read_credit" 2 .i32,
+                ← requireStep p.prog p.prog.span "deltanet_episode_clip_credit" 3 .i32))
+    else pure none
+  let action : WasmM (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Option (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat) × Option (Nat × Nat × Nat × Nat × Nat × Nat × Nat × DeltaForwardIds) × DraftEntries × Option (Nat × Nat) × Option (Nat × Nat)) := do
     let idFwd ← ensureWasmStep p ts.bpttForward 128
     let idMask ← ensureWasmStep p ts.bpttActiveMask 128
     let idLoss ← ensureWasmStep p ts.huberLossVal 128
@@ -4153,8 +4337,10 @@ private def compileParADWasmCore (p : ParProg) (denseVisits : Bool) : Except Dia
           let idMean ← ensureWasmStep p mean 128
           pure (some (idStep, idMean))
       | none => pure none
-    return (idFwd, idMask, idLoss, idLossGrad, idAdj, idMom, idNs, idUpd, idExp2, idNegLog2, idCeGrad, extIds, m18Ids, drafts, tapeIds)
-  let (((idFwd, idMask, idLoss, idLossGrad, idAdj, idMom, idNs, idUpd, idExp2, idNegLog2, idCeGrad, extIds, m18Ids, drafts, tapeIds), st), _) ←
+    let gateId ← gates.mapM (fun (read, clip) => do
+      return (← ensureWasmStep p read 128, ← ensureWasmStep p clip 128))
+    return (idFwd, idMask, idLoss, idLossGrad, idAdj, idMom, idNs, idUpd, idExp2, idNegLog2, idCeGrad, extIds, m18Ids, drafts, tapeIds, gateId)
+  let (((idFwd, idMask, idLoss, idLossGrad, idAdj, idMom, idNs, idUpd, idExp2, idNegLog2, idCeGrad, extIds, m18Ids, drafts, tapeIds, gateId), st), _) ←
     (action.run {}).run {}
   let userFns := st.funcs.toList
   let baseEntry := fnUserBase + userFns.length
@@ -4265,6 +4451,16 @@ private def compileParADWasmCore (p : ParProg) (denseVisits : Bool) : Except Dia
     | none => []
   let extra := tape ++ (drafts.rank.toList.map fun id => ("parad_draft_rank8", mkWasmEntryRank8 id)) ++
     (drafts.frame.toList.map fun id => ("parad_paid_reply_frame_plan", mkWasmEntryPaidReplyFrame id))
+  let queryEntries ← if queryCredit then
+    match extIds, m18Ids, gateId with
+    | some _, some (_, _, _, _, _, _, _, delta), some (gateId, clipId) =>
+        pure [("parad_deltanet_episode_read_tape", mkWasmEntryDeltaNetEpisodeFwd delta true),
+              ("parad_deltanet_episode_read_pull", mkWasmEntryDeltaReadPull delta gateId),
+              ("parad_deltanet_clip_credit", mkWasmEntryDeltaClipCredit clipId)]
+    | _, _, _ => throw { code := "E9145", span := p.prog.span,
+                          message := "Delta read credit requires the checked episode forward law" }
+    else pure []
+  let extra := extra ++ queryEntries
   let tapeBase := baseEntry + baseEntries.length + extEntries.length + m18Entries.length +
     drawEntries.length + visitEntries.length
   let mod : ModuleDef := {
@@ -4278,12 +4474,15 @@ private def compileParADWasmCore (p : ParProg) (denseVisits : Bool) : Except Dia
   return encodeModule mod
 
 def compileParADWasm (p : ParProg) : Except Diag ByteArray :=
-  compileParADWasmCore p false
+  compileParADWasmCore p false false
 
 /-- Opt-in evidence variant of the checked artifact. The same dense emitter
     adds one integer increment after each actual tap (not each padded lane,
     post-dot beta multiply or requested token). Never accepted as a tariff. -/
 def compileParADWasmDenseWork (p : ParProg) : Except Diag ByteArray :=
-  compileParADWasmCore p true
+  compileParADWasmCore p true false
+
+def compileParADWasmDeltaReadCredit (p : ParProg) : Except Diag ByteArray :=
+  compileParADWasmCore p false true
 
 end WrelaBackends.ParADCode

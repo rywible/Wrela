@@ -10,6 +10,8 @@ use wrela_tune::oracle::{Operation, OracleClient};
 
 #[path = "support/parad_deltanet_forward.rs"]
 mod deltanet_forward;
+#[path = "support/parad_delta_read_credit.rs"]
+mod delta_read_credit;
 #[path = "support/parad_paid_reply_frame.rs"]
 mod paid_reply_frame;
 
@@ -28,7 +30,7 @@ world ParADDialogueWorld {
 }
 "#;
 
-fn emitted() -> (Vec<u8>, String) {
+fn emitted_targets(cpu: &str, gpu: &str) -> (Vec<u8>, String) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let oracle = root.join("spec/.lake/build/bin/wrela-oracle");
     let mut worker = OracleClient::discover(None)
@@ -46,7 +48,11 @@ fn emitted() -> (Vec<u8>, String) {
         assert_eq!(reply.metadata["adMode"], "agentInternal");
         reply.artifact
     };
-    (inspect("wasm"), String::from_utf8(inspect("wgsl")).unwrap())
+    (inspect(cpu), String::from_utf8(inspect(gpu)).unwrap())
+}
+
+fn emitted() -> (Vec<u8>, String) {
+    emitted_targets("wasm", "wgsl")
 }
 
 #[derive(Default)]

@@ -209,3 +209,50 @@ fn draft_winner_comes_from_checked_source_not_a_host_fallback() {
         }
     }
 }
+
+#[test]
+fn delta_read_credit_declines_alternate_rails_and_independent_gate_policy() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let oracle = root.join("spec/.lake/build/bin/wrela-oracle");
+    let mut worker = OracleClient::discover(None)
+        .or_else(|_| OracleClient::discover(Some(&oracle)))
+        .unwrap()
+        .spawn_worker()
+        .unwrap();
+    for (start, changed) in [
+        // A typed, nonliteral wider state rail cannot be packed as signed i16.
+        ("fullWord", "out-of-rail write"),
+        ("readGate", "one-sided read gate"),
+        ("clipGate", "one-sided bridge clip gate"),
+        ("unqualified", "shadowed alternate entry"),
+    ] {
+        let f = experiment(|src| match start {
+            "fullWord" => src.replacen(
+                "clamp(decay + clamp(correction_q12, -32768, 32767), -16384, 16384)",
+                "clamp(decay + clamp(correction_q12, -32768, 32767), -16384, (1 << 16))", 1),
+            "readGate" => src.replacen("if lo == mid - 1 && hi == mid + 1 { dy }", "if lo == mid - 1 { dy }", 1),
+            "clipGate" => src.replacen("clipped > -rail && clipped < rail { dy }",
+                                     "clipped > -rail && clipped <= rail { dy }", 1),
+            _ => format!("{src}\n// actual alternate declaration is in the linked world\n"),
+        });
+        let src = if start == "unqualified" {
+            SOURCE.replacen("  probe loss_probe", "  step deltanet_episode_read(dot_q12: i32) -> i32 { dot_q12 }\n  probe loss_probe", 1)
+        } else { SOURCE.to_string() };
+        let linked = worker.link_file(&f.0.join("Probe.Wrela"), src.as_bytes()).unwrap();
+        assert!(linked.accepted, "{changed}: {}", linked.metadata);
+        for target in ["wasm", "wgsl"] {
+            let ordinary = worker
+                .request(Operation::Inspect, &linked.artifact, &format!("parad:{target}:Agent:loss_probe:4"))
+                .unwrap();
+            assert!(ordinary.accepted, "{changed} ordinary {target}: {}", ordinary.metadata);
+            let diagnostic = worker
+                .request(Operation::Inspect, &linked.artifact,
+                         &format!("parad:{target}-delta-read-credit:Agent:loss_probe:4"))
+                .unwrap();
+            assert!(!diagnostic.accepted, "{changed} accepted for {target} diagnostic");
+            let why = diagnostic.metadata.to_string();
+            assert!(why.contains("E9145") && why.contains("canonical checked rails"), "{changed}: {why}");
+            assert!(diagnostic.artifact.is_empty(), "{changed} produced a diagnostic artifact");
+        }
+    }
+}

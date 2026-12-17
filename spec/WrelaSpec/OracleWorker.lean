@@ -782,7 +782,8 @@ private def inspectParAD (w : CheckedV2) (opts : ByteArray) : OracleFrame := Id.
   let [_, kind, agentDom, probeName, horizonStr] := stage.splitOn ":"
     | return failure "parad stage"
   let some horizon := horizonStr.toNat? | return failure "parad horizon"
-  unless (kind == "wgsl" || kind == "wasm" || kind == "wasm-dense-work") && horizon > 0 do
+  let readCredit := kind == "wasm-delta-read-credit" || kind == "wgsl-delta-read-credit"
+  unless (kind == "wgsl" || kind == "wasm" || kind == "wasm-dense-work" || readCredit) && horizon > 0 do
     return failure "parad artifact"
   let some lay := w.layout.get | return failure "layout"
   let ppRaw := WrelaIR.lowerToParIR w.tp lay
@@ -810,7 +811,22 @@ private def inspectParAD (w : CheckedV2) (opts : ByteArray) : OracleFrame := Id.
     ("tapeBitsPerStep", toJson adProg.tapeBitsPerStep),
     ("auxMemoryBytes", toJson (WrelaVerify.adAuxMemoryBytes adProg)),
     ("stepFunctions", toJson stepNames) ]
-  if kind == "wgsl" then
+  if readCredit then
+    let artifact := if kind == "wgsl-delta-read-credit" then
+      (WrelaBackends.ParADCode.compileParADWgslDeltaReadCredit pp).map fun text =>
+        (text.toUTF8, WrelaBackends.wgslTextZeroFloatAudit text,
+          ["deltanet_episode_read_tape_main", "deltanet_episode_read_pull_main", "deltanet_clip_credit_main"])
+      else (WrelaBackends.ParADCode.compileParADWasmDeltaReadCredit pp).map fun bytes =>
+        (bytes, true, ["parad_deltanet_episode_read_tape", "parad_deltanet_episode_read_pull", "parad_deltanet_clip_credit"])
+    match artifact with
+    | .error d => return diagnostic d
+    | .ok (bytes, zf, entries) =>
+      return reply (Json.mkObj (common ++ [
+        ("zeroFloat", toJson zf), ("bytes", toJson bytes.size),
+        ("artifactHash", toJson (WrelaCore.stateHashBytes bytes).toNat),
+        ("scope", toJson "diagnostic-same-row-delta-query-credit"),
+        ("entries", toJson entries)])) bytes
+  else if kind == "wgsl" then
     match WrelaBackends.ParADCode.compileParADWgsl pp with
     | .error d => return diagnostic d
     | .ok text =>

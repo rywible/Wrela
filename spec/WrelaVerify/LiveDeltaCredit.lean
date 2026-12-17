@@ -1,5 +1,5 @@
 import WrelaVerify.MindStability
-import WrelaLang.DeclSpanParse
+import WrelaLang.DeltaReadContract
 
 /-!
 Local contracts for the actual checked ParAD DeltaNet law. The integral
@@ -10,17 +10,19 @@ expression is an interior surrogate, not a derivative of the integer floors.
 -/
 namespace WrelaVerify.LiveDeltaCredit
 
-private abbrev dotShift : Nat := 12
-private abbrev writeShift : Nat := 14
-private abbrev decayShift : Nat := 15
-private abbrev dotRadix : Int := 4096
-private abbrev writeRadix : Int := 16384
-private abbrev decayRadix : Int := 32768
-private abbrev decayMultiplier : Int := 32400
-private abbrev stateRail : Int := 16384
-private abbrev fullWordFloor : Int := -32768
-private abbrev fullWordCeil : Int := 32767
-private abbrev resetMask : Nat := 256
+-- Preserve the checked theorem vocabulary; the shared source contract
+-- supplies each constant used by the legacy bounds and the new emitters.
+private abbrev dotShift : Nat := WrelaLang.DeltaReadContract.dotShift
+private abbrev writeShift : Nat := WrelaLang.DeltaReadContract.writeShift
+private abbrev decayShift : Nat := WrelaLang.DeltaReadContract.decayShift
+private abbrev dotRadix : Int := WrelaLang.DeltaReadContract.dotRadix
+private abbrev writeRadix : Int := WrelaLang.DeltaReadContract.writeRadix
+private abbrev decayRadix : Int := WrelaLang.DeltaReadContract.decayRadix
+private abbrev decayMultiplier : Int := WrelaLang.DeltaReadContract.decayMultiplier
+private abbrev stateRail : Int := WrelaLang.DeltaReadContract.stateRail
+private abbrev fullWordFloor : Int := WrelaLang.DeltaReadContract.fullWordFloor
+private abbrev fullWordCeil : Int := WrelaLang.DeltaReadContract.fullWordCeil
+private abbrev resetMask : Nat := WrelaLang.DeltaReadContract.resetMask
 
 /-- Connects the source-selected fixed-point shifts, rail-scale model, and
     the common denominator of the signed rank-one analysis. -/
@@ -30,47 +32,9 @@ theorem live_scale_constants_agree :
     writeRadix * dotRadix = 67108864 ∧
     (decayMultiplier * (writeRadix * dotRadix)) / decayRadix = 66355200 := by decide
 
-open WrelaLang in
-private def pinnedSteps (module : String) (source : ByteArray) : Option (List StepDecl) := do
-  let .ok (unit, _) := declSpanParseUnit module source | none
-  let [m] := unit.modules.filter (fun m => m.name == module) | none
-  return m.items.filterMap fun
-    | .stepDecl st => some { st with body := st.body.eraseSpans, span := WrelaCore.Span.empty }
-    | _ => none
-
-private def lawNames : List String :=
-  ["deltanet_episode_dot_shift", "deltanet_episode_write_shift", "deltanet_episode_clear",
-    "deltanet_episode_read", "deltanet_episode_error", "deltanet_episode_write"]
-
--- Same source constants as the model, checked using the real Wrela parser.
--- Only names, signatures and erased ASTs of these six steps participate.
--- This is a drift guard, not executable alternative model logic.
-private def expectedLawSource : String :=
-  "module MindTrainer {\n" ++
-  s!"  step deltanet_episode_dot_shift() -> i32 \{ {dotShift} }\n" ++
-  s!"  step deltanet_episode_write_shift() -> i32 \{ {writeShift} }\n" ++
-  s!"  step deltanet_episode_clear(control: i32) -> i32 \{ control & {resetMask} }\n" ++
-  s!"  step deltanet_episode_read(dot_q12: i32) -> i32 \{ clamp(dot_q12, -{stateRail}, {stateRail}) }\n" ++
-  s!"  step deltanet_episode_error(v: i32, dot_q12: i32) -> i32 \{\n" ++
-  s!"    let pred = clamp(dot_q12, {fullWordFloor}, {fullWordCeil});\n" ++
-  s!"    clamp(v - pred, -{stateRail}, {stateRail})\n" ++
-  "  }\n" ++
-  s!"  step deltanet_episode_write(state_cell: i32, correction_q12: i32) -> i32 \{\n" ++
-  s!"    let decay = (state_cell * {decayMultiplier}) >> {decayShift};\n" ++
-  s!"    clamp(decay + clamp(correction_q12, {fullWordFloor}, {fullWordCeil}), -{stateRail}, {stateRail})\n" ++
-  "  }\n}\n"
-
-open WrelaLang in
-/-- Bridge from real, current standard source bytes. Resolve the canonical
-    MindTrainer definitions and reject same-name overrides in ByteLatentMind
-    because the live ParAD resolver checks that module first. -/
-def liveSourceMatches (mindTrainer byteLatent : ByteArray) : Bool :=
-  match pinnedSteps "MindTrainer" mindTrainer, pinnedSteps "MindTrainer" expectedLawSource.toUTF8,
-      pinnedSteps "ByteLatentMind" byteLatent with
-  | some actual, some expected, some latent =>
-      let select := fun (s : List StepDecl) => s.filter (fun st => lawNames.contains st.name)
-      expected.length == lawNames.length && (select actual == expected) && (select latent).isEmpty
-  | _, _, _ => false
+/-- Existing source witness, now using the same canonical law as both
+    diagnostic compiler entry points. -/
+def liveSourceMatches := WrelaLang.DeltaReadContract.liveSourceMatches
 
 def clip (lo hi x : Int) : Int := max lo (min hi x)
 
@@ -106,6 +70,7 @@ theorem write_correction_within_training_rail {err key : Int}
       clip (-32768) 32767 (correction err key) = correction err key := by
   have h := mul_interval (A := 16384) (B := 16384) he hk
   unfold correction clip writeRadix
+  unfold WrelaLang.DeltaReadContract.writeRadix
   change -268435456 ≤ err*key ∧ err*key ≤ 268435456 at h
   omega
 
@@ -116,6 +81,7 @@ theorem live_decay_safe_and_state_invariant (old err key : Int)
     -2147483648 ≤ old*32400 ∧ old*32400 ≤ 2147483647 ∧
       -16384 ≤ nextState old err key ∧ nextState old err key ≤ 16384 := by
   unfold nextState clip stateRail decayMultiplier decayRadix fullWordFloor fullWordCeil
+  unfold WrelaLang.DeltaReadContract.stateRail WrelaLang.DeltaReadContract.decayMultiplier WrelaLang.DeltaReadContract.decayRadix WrelaLang.DeltaReadContract.fullWordFloor WrelaLang.DeltaReadContract.fullWordCeil
   omega
 
 /-- One signed wide term fits even for a raw ABI i32 query/key. -/
