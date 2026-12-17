@@ -642,12 +642,19 @@ fn northlight_alcove_observes_the_committed_world_without_scene_transfer() {
         }
     }
 
-    // Mutate the film's only public load to a private resident column.
-    // The observer must fail at the intended isolation boundary.
-    let mutant = NORTHLIGHT_LIVING_WORLD
-        .replace("basin: idx<Basin>) -> i32 {\n    let u", "basin: idx<Basin>, agent: idx<Agent>) -> i32 {\n    let u")
-        .replace("let closed = wall_present[basin] != 0;", "let closed = mind_ssm_state[agent] != 0;");
-    assert_ne!(mutant, NORTHLIGHT_LIVING_WORLD);
+    // The mutation targets the snapshot signature, never an incidental
+    // first instruction in its body. Require both edits before typecheck:
+    // an unbound index (E3002) isn't an isolation rejection (E3005).
+    let signature = "basin: idx<Basin>) -> i32 {";
+    let source = "let closed = wall_present[basin] != 0;";
+    let (prefix, film) = NORTHLIGHT_LIVING_WORLD
+        .split_once("step @snapshot northlight_walled_pixel(")
+        .expect("missing live film");
+    assert_eq!(film.matches(signature).count(), 1);
+    assert_eq!(film.matches(source).count(), 1);
+    let with_agent = film.replacen(signature, "basin: idx<Basin>, agent: idx<Agent>) -> i32 {", 1);
+    let with_private_read = with_agent.replacen(source, "let closed = mind_ssm_state[agent] != 0;", 1);
+    let mutant = format!("{prefix}step @snapshot northlight_walled_pixel({with_private_read}");
     let rejected = worker.link_file(&northlight_living_path(), mutant.as_bytes()).unwrap();
     let result = if rejected.accepted {
         worker.request(Operation::Inspect, &rejected.artifact, "abi").unwrap()

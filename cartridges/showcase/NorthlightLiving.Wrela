@@ -534,13 +534,8 @@ world NorthlightLiving {
     256 + (broad >> 2) + (fine >> 4)
   }
 
-  // Human optical slice of the Living collision geometry. The movement
-  // datum is the floor. An actual first hit and shadow rays precede
-  // view-path extinction; only a missed ray sees the open optical medium.
-  // There is still no distant terrain or weather-based light source.
-  step @snapshot northlight_walled_pixel(ox: i32, oy: i32, oz: i32,
-      a: i32, b: i32, c: i32, qw: i32, x: i32, y: i32, w: i32, h: i32,
-      basin: idx<Basin>) -> i32 {
+  // Exact authored pupil projection shared by film and local scene picks.
+  step alcove_camera_ray(a: i32, b: i32, c: i32, qw: i32, x: i32, y: i32, w: i32, h: i32) -> fiber8<i32> {
     let u = ((x + x + 1 - w) * 384) / max(1, w);
     let v = ((h - 1 - y - y) * 384) / max(1, h);
     let rotor_sq = a * a + b * b + c * c + qw * qw;
@@ -559,6 +554,23 @@ world NorthlightLiving {
     let dx = alcove_ray_component_q8(rx, len);
     let dy = alcove_ray_component_q8(ry, len);
     let dz = alcove_ray_component_q8(rz, len);
+    pack8_i32(dx, dy, dz, u, v, rotor_sq, 0, 0)
+  }
+
+  // Human optical slice of the Living collision geometry. The movement
+  // datum is the floor. An actual first hit and shadow rays precede
+  // view-path extinction; only a missed ray sees the open optical medium.
+  // There is still no distant terrain or weather-based light source.
+  step @snapshot northlight_walled_pixel(ox: i32, oy: i32, oz: i32,
+      a: i32, b: i32, c: i32, qw: i32, x: i32, y: i32, w: i32, h: i32,
+      basin: idx<Basin>) -> i32 {
+    let ray = alcove_camera_ray(a, b, c, qw, x, y, w, h);
+    let dx = lane8_i32(ray, 0);
+    let dy = lane8_i32(ray, 1);
+    let dz = lane8_i32(ray, 2);
+    let u = lane8_i32(ray, 3);
+    let v = lane8_i32(ray, 4);
+    let rotor_sq = lane8_i32(ray, 5);
 
     let closed = wall_present[basin] != 0;
     let scene_hit = alcove_scene_hit(closed, ox, oy, oz, dx, dy, dz);
@@ -615,6 +627,45 @@ world NorthlightLiving {
   //   cx = 3 -> x = 0.0 m; cz = 2 -> Northlight +Z glass wall at z = +2.0 m (+512 Q8).
   step cell_world_x_q8(cx: i32) -> i32 { (cx - 3) * 1024 }
   step cell_world_z_q8(cz: i32) -> i32 { (cz - 2) * 1024 + 512 }
+
+  // Cell centers are (40*cx, 40*cz) in the existing decimetre scene.
+  // The live pose adapter's (+120,+60) offsets identify these same centers
+  // with cell_world_{x,z}_q8. Each physical footprint is half-open. There
+  // is no wrapping or edge replication outside this finite local chart.
+  step northlight_floor_cell_id(hx: i32, hz: i32) -> i32 {
+    if hx < -20 || hz < -20 || hx >= 300 || hz >= 300 { -1 } else {
+      let cx = (hx + 20) / 40;
+      let cz = (hz + 20) / 40;
+      cz * 8 + cx
+    }
+  }
+
+  // A nonvisual integration receipt for the SAME camera ray and committed
+  // scene as the live film. No new endpoint, render color, sensor lane,
+  // geometry, height conversion or second world. 0 = no visible local
+  // ground; bits 0..6 = Cell+1, 7..15 = accepted incoming water units,
+  // 16..23 = retained placed-stone units. They are counts, NOT lengths.
+  step @snapshot northlight_ground_receipt(ox: i32, oy: i32, oz: i32,
+      a: i32, b: i32, c: i32, qw: i32, x: i32, y: i32, w: i32, h: i32,
+      basin: idx<Basin>, cell: idx<Cell>) -> i32 {
+    let ray = alcove_camera_ray(a, b, c, qw, x, y, w, h);
+    let dx = lane8_i32(ray, 0);
+    let dy = lane8_i32(ray, 1);
+    let dz = lane8_i32(ray, 2);
+    let hit = alcove_scene_hit(wall_present[basin] != 0, ox, oy, oz, dx, dy, dz);
+    if lane8_i32(ray, 5) == 0 || hit < 32768 { 0 } else {
+      let t = hit & 32767;
+      let id = northlight_floor_cell_id(ox + ((dx * t) >> 8), oz + ((dz * t) >> 8));
+      if id < 0 { 0 } else {
+        let q = index_at(cell, id);
+        let accepted = cell_inflow[q];
+        let stone = weir_height[q];
+        if accepted < 0 || accepted > 511 || stone < 0 || stone > 255 { 0 } else {
+          (id + 1) | (accepted << 7) | (stone << 16)
+        }
+      }
+    }
+  }
 
   // Map outdoor cell (cx in 2..5, cz in 3..6) -> Site index 0..15, else -1 (Study/non-site).
   step cell_to_site_id(cx: i32, cz: i32) -> i32 {

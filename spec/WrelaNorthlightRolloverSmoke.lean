@@ -348,6 +348,78 @@ private def checkPreviewIsolation (graph : ModuleGraph) (source : String) : IO U
   | .ok _ => throw (IO.userError "blanket accepted the raw host preview bypass mutant")
   | .error d => demand (d.code == "E3005") s!"wrong preview bypass rejection: {d.code} {d.message}"
 
+-- The raw receipt and the film share the checked camera projection and
+-- nearest-hit query. This exercises real paid material/transport, not a
+-- host-followed probe or a newly painted shape.
+private def checkGroundJoin (p : TypedDeclProg) (l : SoaLayout) (rs : List WordRegion) : IO Unit := do
+  let tick := fun m cmd => do
+    let staged ← stageValues p l m [("valley_cfg", 1), ("agent_cmd0", cmd)]
+    let source := (evalDeclStep p l staged).1
+    let .ok actual := WordRegion.executeSchedule rs staged
+      | throw (IO.userError "ground join WordRegion execution failed")
+    demand (sameFrame source actual && (evalLaws p l actual).all (·.2))
+      "paid ground-join tick lost full frame parity or conservation"
+    pure actual
+  let boot := initDeclMem p l
+  let walked ← tick (← tick boot 3) 3
+  demand (readField l walked "obs_cell_x" 0 == 3 && readField l walked "obs_cell_z" 0 == 3 &&
+      readField l walked "obs_world_x_q8" 0 == 0 && readField l walked "obs_world_z_q8" 0 == 1536)
+    "paid weir site and authored camera charts disagree"
+  let placed ← tick walked 13
+  let control ← tick walked 0
+  demand (readField l placed "weir_applied_rock_v1" 1 == 1 &&
+      readField l control "weir_applied_rock_v1" 1 == 0 &&
+      readField l placed "rock" 1 + 1 == readField l control "rock" 1 &&
+      readField l placed "res_energy_mj" 0 + 5 == readField l walked "res_energy_mj" 0)
+    "weir intervention did not spend paid, conserved material"
+  let some query := p.steps.find? (·.name == "northlight_ground_receipt")
+    | throw (IO.userError "ground integration receipt missing")
+  let wxMm := 1000 * (readField l walked "obs_world_x_q8" 0 : Int) / 256
+  let wzMm := 1000 * (readField l walked "obs_world_z_q8" 0 : Int) / 256
+  let down := fun x z => WrelaBackends.eyePose x 24 z 64 0 0 64
+  -- Same integer mm->dm conversion as the live visitor-pose adapter.
+  let weirView := down (wxMm/100+120) (wzMm/100+60)
+  let seamView := down (wxMm/100+200) (wzMm/100+60)
+  let sample := fun m pose => filmWord p l m query pose 9 9 4 4
+  let slot := fun n : Nat => n % 128
+  let inflow := fun n : Nat => (n / 128) % 512
+  let stone := fun n : Nat => n / 65536
+  let picked := sample placed weirView
+  let baseline := sample control weirView
+  demand (slot picked == 28 && slot baseline == 28 && stone picked == 1 && stone baseline == 0 &&
+      inflow picked == readField l placed "cell_inflow" 27 &&
+      inflow baseline == readField l control "cell_inflow" 27 && inflow picked < inflow baseline)
+    "visible weir footprint did not bind retained material and accepted inflow"
+  let justDownstream := sample placed seamView
+  demand (slot justDownstream == 30 && stone justDownstream == 0 &&
+      inflow justDownstream == readField l placed "reach_seam_released_v1" &&
+      inflow justDownstream == inflow (sample control seamView))
+    "downstream showed premature or uncommitted flow"
+  let after ← tick (← tick placed 0) 0
+  let afterControl ← tick (← tick control 0) 0
+  demand (inflow (sample after seamView) == readField l after "reach_seam_released_v1" &&
+      inflow (sample afterControl seamView) == readField l afterControl "reach_seam_released_v1" &&
+      inflow (sample after seamView) < inflow (sample afterControl seamView))
+    "local paid placement did not propagate through the accepted downstream seam"
+
+  let wallView := WrelaBackends.eyePose 0 80 40 15 0 0 64
+  let opened := writeColU32 l placed "field.wall_present" 0 0
+  demand (sample placed wallView == 0 && sample opened wallView != 0)
+    "an opaque nearer hit leaked the ground receipt, or the open control had no ray"
+  demand (sample placed (down 310 120) == 0 &&
+      slot (sample placed (down 19 120)) == 25 &&
+      slot (sample placed (down 20 120)) == 26)
+    "finite chart bounds or half-open footprint picks changed"
+
+  let target := ObserveTarget.humanScanout "northlight_walled" weirView 9 9 8 0
+  let cert : ScanoutCert := ⟨9,9,8,observeTileSramBytes 8,0,0,32,1⟩
+  let pipe := buildObservePipe (lowerToParIR p l) target cert
+  demand (AuthoredFilm.accepted pipe target cert) "shared live camera lost read-only scanout checks"
+  let compiled ← checked "checked dynamic read-only ground query"
+    (WrelaBackends.FilmModular.compile pipe query target (some 9))
+  demand (compiled.isSome) "committed chart lookup failed to lower on the checked film path"
+  IO.println "Northlight ground join: exact live chart, paid stone and delayed seam readback, opaque and finite-margin controls"
+
 def main : IO Unit := do
   checkNestedIndex
   let source ← IO.FS.readFile (cartridgeRoot / entry)
@@ -356,6 +428,7 @@ def main : IO Unit := do
   let regions ← checked "Northlight WordRegion lowering" (WordRegion.lowerProgram (lowerToParIR good l))
   checkMountedStock good l regions
   checkAlcoveAir good l
+  checkGroundJoin good l regions
   checkPreviewIsolation graph source
   let old ← restoreClockGuards source
   let (root, _) ← checked "clock guard mutant" (declSpanParseUnit entry old.toUTF8)
