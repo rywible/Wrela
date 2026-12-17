@@ -1,0 +1,7 @@
+# Standard checked clock tape v1
+
+The pure `MindTrainer__clock_tape4_step` kernel carries one signed Q12 lane by a fixed factor of four. It accepts a canonical cursor (phase, partial sum, held value, hold readiness) and independent sample/reset bits. A zero-valued committed hold remains distinguishable from an unavailable hold. The commit on an event becomes visible only on a later event. A partial group is retained exactly across a serialized continuation. Padding never advances a rate; a clear-only reset clears an episode, even if no child slot closes that tick. Out-of-range cursors and valid-event values fail closed.
+
+`cartridges/bench_v2/ClockTape.Wrela` is an executable standard-library consumer through the normal `wrela build --target v2` / Wasm/WGSL path. It cascades three instances at 4/16/64 and exposes previous-hold observations. The test preserves checkpoint state plus input/output rings and compares arbitrary padding, changed future samples, independent graph snapshots and negative signed rounding. The Lean event/partition proof covers the integer cursor specification, not complete backend refinement.
+
+The live ParAD trainer is not switched. Its owned fixed-phase cursor buffers, checkpoint ABI and valid/reset tape still need an implementation, followed by derived pool, recurrent and feedback pullbacks from the same recorded edges. No language or learning-quality threshold changes here.

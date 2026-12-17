@@ -576,6 +576,45 @@ module MindTrainer {
     pack8_i32(dh_prev, d_proj, d_med, dh_i, 0, 0, 0, 0)
   }
 
+  // Fixed-rate clock tape ABI v1. One scalar lane of a rate-four parent.
+  // Cursor [phase, sum, held, ready] is independent of input row length.
+  // Result: [next phase, sum, held, ready, prior visible word, visible-ready,
+  // committed-for-next-tick, accepted]. The downstream parent receives
+  // next held only when committed is set. This tick never sees its new word.
+  // sample=0/reset=0 pads without changing the tape; sample=0/reset=1 is an
+  // explicit clear-only control and must be routed to *every* clock level.
+  // Untrusted restored cursor/event words are checked before any transition.
+  step clock_tape4_step(
+    phase: i32, partial_sum: i32, held: i32, ready: i32,
+    word: i32, sample: i32, reset: i32
+  ) -> fiber8<i32> {
+    let rail = clamp(phase, 0, 3) * 16384;
+    let cursor_ok = phase >= 0 && phase < 4 &&
+      partial_sum >= 0 - rail && partial_sum <= rail &&
+      held >= -16384 && held <= 16384 &&
+      (ready == 1 || (ready == 0 && held == 0));
+    let event_ok = (reset == 0 || reset == 1) &&
+      (sample == 0 || (sample == 1 && word >= -16384 && word <= 16384));
+    if !cursor_ok || !event_ok {
+      pack8_i32(phase, partial_sum, held, ready, 0, 0, 0, 0)
+    } else {
+      let p = if reset == 1 { 0 } else { phase };
+      let acc = if reset == 1 { 0 } else { partial_sum };
+      let h = if reset == 1 { 0 } else { held };
+      let r = if reset == 1 { 0 } else { ready };
+      if sample == 0 {
+        pack8_i32(p, acc, h, r, 0, 0, 0, 1)
+      } else {
+        let total = acc + word;
+        if p == 3 {
+          pack8_i32(0, 0, sym_div_trunc(total, 4), 1, h, r, 1, 1)
+        } else {
+          pack8_i32(p + 1, total, h, r, h, r, 0, 1)
+        }
+      }
+    }
+  }
+
   // Exact symmetric-clamped Byte-CE adjoint target shift (replaces Rust `make_adjoint_targets`).
   step adjoint_target_step(y_hat: i32, dy: i32, alpha_shift: i32, lim: i32) -> i32 {
     let m = max(1, clamp(lim, 1, 16384));

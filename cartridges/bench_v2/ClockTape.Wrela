@@ -1,0 +1,62 @@
+// Portable checked consumer of the standard MindTrainer tape ABI.
+// Development acceptance fixture, not the active ParAD trainer route.
+import "std/mind_trainer.Wrela" as MindTrainer;
+
+world ClockTape {
+  clock fast = @1x;
+  index One = fin(1);
+  channel in_value[cap: 8] : i32 @input;
+  channel in_sample[cap: 8] : i32 @input;
+  channel in_reset[cap: 8] : i32 @input;
+  field value_in[One] : i32 = 0 @world;
+  field sample_in[One] : i32 = 0 @world;
+  field reset_in[One] : i32 = 0 @world;
+  field cursor4[One] : fiber8<i32> = 0 @world;
+  field cursor16[One] : fiber8<i32> = 0 @world;
+  field cursor64[One] : fiber8<i32> = 0 @world;
+  field hold4_before[One] : i32 = 0 @world;
+  field hold16_before[One] : i32 = 0 @world;
+  field hold64_before[One] : i32 = 0 @world;
+  field ready64_before[One] : i32 = 0 @world;
+  field frame_accepted[One] : i32 = 0 @world;
+
+  dynamics latch @fast (locality: 0, rewind: none) {
+    pop value = in_value;
+    pop sample = in_sample;
+    pop reset = in_reset;
+    for i: One {
+      store value_in[i] = value;
+      store sample_in[i] = sample;
+      store reset_in[i] = reset;
+    }
+  }
+  dynamics advance @fast (locality: 0, rewind: none) {
+    for i: One {
+      let value = value_in[i];
+      let sample = sample_in[i];
+      let reset = reset_in[i];
+      let c4 = cursor4[i];
+      let c16 = cursor16[i];
+      let c64 = cursor64[i];
+      let next4 = MindTrainer__clock_tape4_step(
+        lane8_i32(c4, 0), lane8_i32(c4, 1), lane8_i32(c4, 2), lane8_i32(c4, 3),
+        value, sample, reset);
+      let next16 = MindTrainer__clock_tape4_step(
+        lane8_i32(c16, 0), lane8_i32(c16, 1), lane8_i32(c16, 2), lane8_i32(c16, 3),
+        lane8_i32(next4, 2), lane8_i32(next4, 6), reset);
+      let next64 = MindTrainer__clock_tape4_step(
+        lane8_i32(c64, 0), lane8_i32(c64, 1), lane8_i32(c64, 2), lane8_i32(c64, 3),
+        lane8_i32(next16, 2), lane8_i32(next16, 6), reset);
+      let ok = lane8_i32(next4, 7) == 1 && lane8_i32(next16, 7) == 1 && lane8_i32(next64, 7) == 1;
+      let see = ok && sample == 1 && reset == 0;
+      store cursor4[i] = if ok { next4 } else { c4 };
+      store cursor16[i] = if ok { next16 } else { c16 };
+      store cursor64[i] = if ok { next64 } else { c64 };
+      store hold4_before[i] = if see { lane8_i32(c4, 2) } else { 0 };
+      store hold16_before[i] = if see { lane8_i32(c16, 2) } else { 0 };
+      store hold64_before[i] = if see { lane8_i32(c64, 2) } else { 0 };
+      store ready64_before[i] = if see { lane8_i32(c64, 3) } else { 0 };
+      store frame_accepted[i] = if ok { 1 } else { 0 };
+    }
+  }
+}

@@ -2032,6 +2032,8 @@ import WrelaBackends.Scanout
 #print axioms WrelaVerify.MindStability.mup_readout_width_invariant_bounded_logit
 #print axioms WrelaVerify.MindStability.mup_hidden_cauchy_schwarz_width_invariant
 #print axioms WrelaVerify.MindStability.bounded_logit_implies_bounded_ce
+-- Fixed-rate clock cursor: phase, partition, reset and previous-hold contract.
+#print axioms WrelaVerify.ClockTape.causal_cursor_contract
 #print axioms WrelaVerify.MindStability.byte_q15_normalization_bounds
 #print axioms WrelaVerify.MindStability.byte_q15_normalization_lower_bound_sharp
 #print axioms WrelaVerify.MindStability.mup_error_feedback_nonvacuous_lower_wall
