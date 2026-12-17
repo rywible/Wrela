@@ -1,6 +1,7 @@
 /- Certify a sole owner writer for a plain motor word. This proves custody,
    not physical validity of a sensor producer or authority to actuate. -/
 import WrelaVerify.PrivateHistory
+import WrelaVerify.FloorPayment
 
 namespace WrelaVerify.ActuatorEgress
 open WrelaCore WrelaLang Projection
@@ -10,14 +11,12 @@ private def writesField (field : String) : TypedDynStmt → Bool
   | .shear _ _ _ (.fieldT name _) _ _ _ => name == field
   | _ => false
 
-private def initializedNeutral (p : TypedDeclProg) (field : String) : Bool :=
+private def initializedAt (p : TypedDeclProg) (field : String) (value : Nat) : Bool :=
   p.raw.items.any fun item => match item with
-    | .fieldDecl spec => spec.name == field && spec.initVal == 0 && spec.initHex.isNone
+    | .fieldDecl spec => spec.name == field && spec.initVal == value && spec.initHex.isNone
     | _ => false
 
-/-- Check a structural single-write convention inside the already-certified
-    owner kernel. Other statement types with effects are ruled out by S4. -/
-def soleStore (p : TypedDeclProg) (field : String) : Bool :=
+private def soleWriter (p : TypedDeclProg) (field : String) : Bool :=
   match p.dynamics[policySlot p]? with
   | some ⟨_,_,_,_,.agent owner,[.forEach _ _ (.agent loopOwner) i dom body],_⟩ =>
     let fieldMatches := (p.env.findField field).any fun f =>
@@ -26,8 +25,13 @@ def soleStore (p : TypedDeclProg) (field : String) : Bool :=
       | [.store _ _ (.agent writer) _ index .i32 _] =>
         owner == loopOwner && owner == writer && owner == i && owner == index
       | _ => false
-    fieldMatches && initializedNeutral p field && ownWrite
+    fieldMatches && ownWrite
   | _ => false
+
+/-- Check a structural single-write convention inside the already-certified
+    owner kernel, with a neutral initial word. Other effects are ruled out by S4. -/
+def soleStore (p : TypedDeclProg) (field : String) : Bool :=
+  initializedAt p field 0 && soleWriter p field
 
 def listed (p : TypedDeclProg) (lay : SoaLayout) : List String :=
   if certifyHistory p lay then
@@ -71,5 +75,100 @@ theorem custody_history (p : TypedDeclProg) (lay : SoaLayout) (field : String) (
     have act := ((Bool.and_eq_true _ _).mp matched).1
     simpa only [privateField,act,Bool.or_true,ite_true] using hit
   · contradiction
+
+/-- The row is straight-line and has exactly one store to this word,
+    at the loop's own index. A missing store cannot use the initializer. -/
+def OwnStore (d : TypedDynamicsDecl) (field : String) : Prop :=
+  ∃ lane dom sp clk ops wr wc rhs,
+    d.scope = .agent lane ∧ d.body = [.forEach sp clk (.agent lane) lane dom ops] ∧
+      ops.filter (writesField field) = [.store wr wc (.agent lane) field lane .i32 rhs]
+
+private theorem soleWriter_sound (p : TypedDeclProg) (field : String) (d : TypedDynamicsDecl)
+    (atSlot : p.dynamics[policySlot p]? = some d) (ok : soleWriter p field) :
+    OwnStore d field := by
+  unfold soleWriter at ok
+  rw [atSlot] at ok
+  split at ok <;> try contradiction
+  rename_i name dclk loc rewind owner sp clk loopOwner lane dom body dsp hd
+  obtain ⟨_, unique⟩ := Bool.and_eq_true_iff.mp ok
+  split at unique <;> try contradiction
+  rename_i wr wc writer target index rhs heq
+  simp only [Bool.and_eq_true, beq_iff_eq] at unique
+  obtain ⟨⟨⟨sLoop,sWriter⟩,sLane⟩,sIndex⟩ := unique
+  subst loopOwner writer lane index
+  have hw : .store wr wc (.agent owner) target owner .i32 rhs ∈ body.filter (writesField field) := by
+    rw [heq]
+    exact List.mem_cons_self
+  have htarget : target = field := by
+    have q := (List.mem_filter.mp hw).2
+    simpa [writesField] using q
+  subst target
+  simp only [Option.some.injEq] at hd
+  subst d
+  exact ⟨owner,dom,sp,clk,body,wr,wc,rhs,rfl,rfl,heq⟩
+
+/-- Join the existing native owner producer and the exact legacy paid floor
+    in the same typed schedule. A paid command from the previous tick is not
+    evidence that settlement consumed this dispatch's proposal.
+    This checks source order only: not a committed cursor or physical veto. -/
+def certifyPaidHandoff (p : TypedDeclProg) (lay : SoaLayout) : Bool :=
+  let produced := match p.dynamics[policySlot p]? with
+    | some ⟨_,_,_,_,.agent _,[.forEach _ _ (.agent _) _ "Agent" _],_⟩ => true
+    | _ => false
+  -- The force has no defaulting rule. Its current owner store executes
+  -- before settlement; what the initializer says cannot replace that store.
+  Floor.Billing.certify p lay && produced && ownerCount p lay == Floor.owners p &&
+    soleStore p "Mind__command" && soleWriter p "Mind__force" &&
+    policySlot p + 1 == Floor.slot p && certifyHistory p lay
+
+open Floor.Billing in
+/-- The actual checked policy dispatch produces the snapshot sampled by
+    settlement. Its own force is also the force billed by the original
+    account kernel. Exact legacy settlement and payment remain prerequisites,
+    not interchangeable ways to pass this check. -/
+theorem paid_handoff (p : TypedDeclProg) (lay : SoaLayout)
+    (ok : certifyPaidHandoff p lay) (t i : Nat) (hi : i < Floor.owners p) :
+    ∃ d tail, p.dynamics.drop (policySlot p) = d :: tail ∧
+      OwnStore d "Mind__command" ∧ OwnStore d "Mind__force" ∧
+      let m := evalDeclSteps p lay (initDeclMem p lay) t
+      let next := evalDeclSteps p lay (initDeclMem p lay) (t+1)
+      let produced := executeAt p lay d (atEntry p lay (policySlot p) m)
+        (p.dynamics.take (policySlot p)).length
+      atEntry p lay (Floor.slot p) m = produced ∧
+      let action := reading lay next i "Body__action"
+      let force := reading lay produced i "Mind__force"
+      let start := books lay m i
+      let finish := books lay next i
+      action = Floor.result lay produced i ∧
+      finish = start.post action force ∧
+      (action ≠ 0 → 1 ≤ Floor.price action force ∧ Floor.price action force ≤ start.charge ∧
+        finish.charge = start.charge - Floor.price action force ∧ finish.reserve = start.reserve ∧
+        finish.heat + finish.acoustic = start.heat + start.acoustic + Floor.price action force) := by
+  simp only [certifyPaidHandoff, Bool.and_eq_true, beq_iff_eq] at ok
+  obtain ⟨⟨⟨⟨⟨⟨paid, _⟩, count⟩, command⟩, force⟩, order⟩, history⟩ := ok
+  have hown : i < ownerCount p lay := count.symm ▸ hi
+  have kernel := List.all_eq_true.mp (Bool.and_eq_true_iff.mp history).2 i (List.mem_range.mpr hown)
+  unfold privateKernel privateKernelWith at kernel
+  split at kernel <;> try contradiction
+  rename_i d tail atPolicy
+  obtain ⟨around, _⟩ := Bool.and_eq_true_iff.mp kernel
+  have dAt : p.dynamics[policySlot p]? = some d := by
+    have head := congrArg (fun xs : List TypedDynamicsDecl => xs[0]?) atPolicy
+    change (p.dynamics.drop (policySlot p))[0]? = some d at head
+    simpa only [List.getElem?_drop, Nat.add_zero] using head
+  have cmdStore := soleWriter_sound p "Mind__command" d dAt (Bool.and_eq_true_iff.mp command).2
+  have forceStore := soleWriter_sound p "Mind__force" d dAt force
+  refine ⟨d, tail, atPolicy, cmdStore, forceStore, ?_⟩
+  dsimp only
+  have snapshot := next_entry _ _ _ _ _ _
+    (evalDeclSteps p lay (initDeclMem p lay) t) atPolicy around
+  rw [order] at snapshot
+  refine ⟨snapshot, ?_, ?_, ?_⟩
+  · rw [← snapshot]
+    exact Floor.settled_action p lay (Bool.and_eq_true_iff.mp paid).1 t i hi
+  · rw [← snapshot]
+    exact statement p lay paid t i hi
+  · rw [← snapshot]
+    exact paid_action p lay paid t i hi
 
 end WrelaVerify.ActuatorEgress

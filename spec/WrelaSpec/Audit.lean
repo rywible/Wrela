@@ -2159,3 +2159,4 @@ import WrelaBackends.Scanout
 #print axioms WrelaVerify.LiveDeltaCredit.interior_floor_gap
 #print axioms WrelaVerify.LiveDeltaCredit.masked_rank_one_nonexpansive
 #print axioms WrelaVerify.LiveDeltaCredit.sharp_unmasked_expands_on_key
+#print axioms WrelaVerify.ActuatorEgress.paid_handoff

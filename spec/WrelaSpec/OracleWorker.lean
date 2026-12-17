@@ -383,6 +383,7 @@ private def inspectSource (w : CheckedV2) (stage : String) : OracleFrame := Id.r
   if stage == "isolation" then
     let k := WrelaVerify.Projection.policySlot tp
     let actuatorHistory := WrelaVerify.Projection.certifyHistory tp lay
+    let paidHandoff := WrelaVerify.ActuatorEgress.certifyPaidHandoff tp lay
     let mindOnly := !actuatorHistory && WrelaVerify.Projection.certifyMindHistory tp lay
     let fields := fun (select : WrelaLang.FieldInfo → Bool) =>
       toJson ((tp.env.fields.filter select).map (·.name))
@@ -405,6 +406,12 @@ private def inspectSource (w : CheckedV2) (stage : String) : OracleFrame := Id.r
         ("fields", toJson (WrelaVerify.ActuatorEgress.listed tp lay)),
         ("proof", toJson (toString ``WrelaVerify.ActuatorEgress.custody_history)),
         ("scope", toJson "sole own-index writer; identical initial owner state and delivered sensor packets"),
+        ("paidHandoff", Json.mkObj [
+          ("proved",toJson paidHandoff),
+          ("proof",if paidHandoff then toJson (toString ``WrelaVerify.ActuatorEgress.paid_handoff)
+            else Json.null),
+          ("scope",toJson "exact owner policy to settlement to account in one source tick")
+        ]),
         ("physicalProducerVerified", toJson false),
         ("executionAuthority", toJson false),
         ("freshness", toJson "staticSourceOnlyNoCommittedActuation")

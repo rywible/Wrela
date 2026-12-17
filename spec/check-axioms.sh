@@ -1104,6 +1104,7 @@ required = {
     "WrelaVerify.LiveDeltaCredit.interior_floor_gap",
     "WrelaVerify.LiveDeltaCredit.masked_rank_one_nonexpansive",
     "WrelaVerify.LiveDeltaCredit.sharp_unmasked_expands_on_key",
+    "WrelaVerify.ActuatorEgress.paid_handoff",
     "WrelaVerify.ProofDesk.sum_exact",
     "WrelaVerify.ProofDesk.multiple_exact",
     "WrelaVerify.SolarAccounting.byte_step_width",
@@ -1119,8 +1120,8 @@ required = {
 missing = required.difference(seen_names)
 if missing:
     sys.exit(f"FAIL: missing critical contracts {sorted(missing)}")
-if seen != 1985 or unique_seen != 1985:
-    print(f"FAIL: expected exactly 1985 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
+if seen != 1986 or unique_seen != 1986:
+    print(f"FAIL: expected exactly 1986 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
     sys.exit(1)
 
 if bad:

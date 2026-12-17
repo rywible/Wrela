@@ -272,6 +272,114 @@ impl OwnerSnapshot {
 }
 
 #[test]
+fn paid_handoff_requires_current_owner_policy_and_its_force() {
+    let oracle = oracle_path();
+    let oracle_s = oracle.to_str().unwrap();
+    let inspect = |path: &Path| -> Value {
+        let out = cli(&[
+            "inspect",
+            path.to_str().unwrap(),
+            "--stage",
+            "isolation",
+            "--oracle",
+            oracle_s,
+        ]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let original = inspect(&mixed_path());
+    let handoff = &original["actuatorEgress"]["paidHandoff"];
+    assert_eq!(handoff["proved"], true, "{original}");
+    assert_eq!(handoff["proof"], "WrelaVerify.ActuatorEgress.paid_handoff");
+    // This evidence is about the source epoch, not authority to run it.
+    assert_eq!(original["actuatorEgress"]["executionAuthority"], false);
+    assert_eq!(
+        original["actuatorEgress"]["physicalProducerVerified"],
+        false
+    );
+
+    let src = std::fs::read_to_string(mixed_path()).unwrap();
+    let policy = src.find("  dynamics policy ").unwrap();
+    let settle = src.find("  dynamics settle ").unwrap();
+    let body = src.find("  dynamics body_step ").unwrap();
+    let tmp = TempDir::new("native-handoff");
+    let stale = format!(
+        "{}{}{}{}",
+        &src[..policy],
+        &src[settle..body],
+        &src[policy..settle],
+        &src[body..],
+    );
+    let stale = inspect(&tmp.prepare_mixed("stale.Wrela", &stale));
+    assert_eq!(
+        stale["actuatorEgress"]["fields"], original["actuatorEgress"]["fields"],
+        "{stale}"
+    );
+    assert_eq!(stale["settlement"]["proved"], true, "{stale}");
+    assert_eq!(stale["settlement"]["paid"], true, "{stale}");
+    assert_eq!(
+        stale["actuatorEgress"]["paidHandoff"]["proved"], false,
+        "{stale}"
+    );
+    assert!(
+        stale["actuatorEgress"]["paidHandoff"]["proof"].is_null(),
+        "{stale}"
+    );
+
+    let own_force = "Body__tariff(Body__action[a], Mind__force[a])";
+    assert_eq!(src.matches(own_force).count(), 1);
+    let foreign = src.replacen(
+        own_force,
+        "Body__tariff(Body__action[a], Mind__force[index_at(a, 1 - to_i32(a))])",
+        1,
+    );
+    let foreign = inspect(&tmp.prepare_mixed("foreign.Wrela", &foreign));
+    assert_eq!(foreign["settlement"]["proved"], true, "{foreign}");
+    assert_eq!(foreign["settlement"]["paid"], false, "{foreign}");
+    assert_eq!(
+        foreign["actuatorEgress"]["paidHandoff"]["proved"], false,
+        "{foreign}"
+    );
+
+    // The initializer cannot substitute for an executed owner force store.
+    let force_init = "Mind__force[Agent] : i32 = 0 @actuator;";
+    let force_store = "      store Mind__force[a] = 1;\n";
+    assert_eq!(src.matches(force_init).count(), 1);
+    assert_eq!(src.matches(force_store).count(), 1);
+    let retained = src
+        .replace(force_init, "Mind__force[Agent] : i32 = 1 @actuator;")
+        .replace(force_store, "");
+    let retained = inspect(&tmp.prepare_mixed("retained-force.Wrela", &retained));
+    assert_eq!(retained["settlement"]["paid"], true, "{retained}");
+    assert_eq!(
+        retained["actuatorEgress"]["paidHandoff"]["proved"], false,
+        "{retained}"
+    );
+
+    let embodied = inspect(&root().join("cartridges/showcase/EmbodiedWorld.Wrela"));
+    assert_eq!(
+        embodied["actuatorEgress"]["paidHandoff"]["proved"], true,
+        "{embodied}"
+    );
+    // The old neutral-initialization field listing is unchanged.
+    assert!(!embodied["actuatorEgress"]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f == "Mind__force"));
+
+    let northlight = inspect(&root().join("cartridges/showcase/NorthlightLiving.Wrela"));
+    assert_eq!(
+        northlight["actuatorEgress"]["paidHandoff"]["proved"], false,
+        "{northlight}"
+    );
+}
+
+#[test]
 fn mixed_world_proves_laws_settlement_payment_and_isolation() {
     let oracle = oracle_path();
     let oracle_s = oracle.to_str().unwrap();
