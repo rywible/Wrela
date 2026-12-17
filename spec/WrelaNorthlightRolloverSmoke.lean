@@ -371,6 +371,45 @@ private def checkAlcoveReflections (p : TypedDeclProg) (l : SoaLayout) : IO Unit
     "water returned an always-sky reflection through the real partition"
   IO.println "Northlight wet optics: committed/default-dry neighbouring pixels and real reflected partition vs unobstructed same ray."
 
+private def checkOutdoorSubstrate (p : TypedDeclProg) (l : SoaLayout) : IO Unit := do
+  let boot := initDeclMem p l
+  let sampleChange := fun (id : Nat) =>
+    let stock := readField l boot "soil" id
+    let loose := readField l boot "wrack_load" id
+    let moved := stock / 2
+    let rest := writeColU32 l boot "field.soil" id (stock - moved)
+    writeColU32 l rest "field.wrack_load" id (loose + moved)
+  -- A synthetic read-only attribution, not a fabricated accepted action.
+  -- Soil-to-loose transfer is on the existing common soil inventory only.
+  let changed := sampleChange 26
+  let nonSiteChanged := sampleChange 25
+  demand (readField l boot "soil" 26 > 0 &&
+      ([boot,changed,nonSiteChanged].all fun m => (evalLaws p l m).all (·.2)))
+    "substrate control lost exact conservation"
+  let some film := filmStep p "northlight_walled"
+    | throw (IO.userError "checked film entry missing")
+  let some pick := p.steps.find? (·.name == "northlight_ground_receipt")
+    | throw (IO.userError "same-ray ground receipt missing")
+  let down := fun x z => WrelaBackends.eyePose x 24 z 1 0 0 1
+  let site := down 80 120
+  let anotherSite := down 160 160
+  let nonSite := down 40 120
+  let wall := WrelaBackends.eyePose 0 80 40 48 65 (-20) 156
+  let openWorld := fun m => writeColU32 l m "field.wall_present" 0 0
+  for n in [9,33] do
+    let sample := fun m pose => filmWord p l m film pose n n (n/2) (n/2)
+    let cell := fun m pose => filmWord p l m pick pose n n (n/2) (n/2) % 128
+    demand (cell boot site == 27 && cell boot anotherSite == 37 && cell boot nonSite == 26 &&
+        cell boot wall == 0 && cell (openWorld boot) wall == 27)
+      "substrate controls no longer intersect their promised physical cell/wall"
+    demand (sample boot site != sample changed site &&
+        sample boot anotherSite == sample changed anotherSite &&
+        sample boot nonSite == sample nonSiteChanged nonSite &&
+        sample boot wall == sample changed wall &&
+        sample (openWorld boot) wall != sample (openWorld changed) wall)
+      s!"committed soil didn't influence only its visible mapped outdoor site at raster {n}"
+  IO.println "Northlight outdoor substrate: conserved local material, second-site and non-site isolation, real closed/open ray and two aperture resolutions."
+
 private def checkPreviewIsolation (graph : ModuleGraph) (source : String) : IO Unit := do
   let source ← replaceOnce source "let ink_mix = (lane24(pkt, 21) * 31) ^ lane24(pkt, 22);"
     "let ink_mix = obs_library_glyph[a];"
@@ -580,6 +619,7 @@ def main : IO Unit := do
   checkMountedStock good l regions
   checkAlcoveAir good l
   checkAlcoveReflections good l
+  checkOutdoorSubstrate good l
   checkGroundJoin good l regions
   checkLocalConstructionSense good l regions
   checkPreviewIsolation graph source

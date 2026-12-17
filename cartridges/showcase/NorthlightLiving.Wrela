@@ -695,25 +695,55 @@ world NorthlightLiving {
       if partition { 1 } else { 0 }, if stock_face { 1 } else { 0 }, 0)
   }
 
-  // A grazing pixel spans much more slate than a normal one. Approximate
-  // its major-axis footprint as 2*distance/(small dimension*abs(cos)).
-  // This is a bounded cone estimate, not exact integration of the tile.
-  step alcove_floor_bandlimit(fine: i32, dy: i32, hit: i32,
-      width: i32, height: i32) -> i32 {
-    let t = clamp(hit, 0, 16384);
+  // Approximate the grazing major-axis footprint as
+  // 2*distance/(small raster dimension*abs(cos)), in Q8 metres.
+  // The bounded cone is not exact integration over the pixel.
+  step alcove_floor_span_q8(dm: i32, dy: i32, width: i32, height: i32) -> i32 {
+    let t = clamp(dm, 0, 16384);
     let n = clamp(min(width, height), 1, 8192);
     let grazing = max(16, 0 - dy);
-    let span = min(512, (t * 65536) / (n * grazing * 5));
-    // Unresolved slate approaches its mean diffuse albedo in linear light,
-    // not a flat tone in the film output. The wet and light responses are
-    // still evaluated later from the same state and surface.
+    min(512, (t * 65536) / (n * grazing * 5))
+  }
+
+  step alcove_floor_bandlimit(fine: i32, span: i32) -> i32 {
+    // The unresolved slate approaches its mean diffuse albedo in linear
+    // light, before the same wet and light responses.
     let mean = Cinema__rgb_to_hdr(Cinema__pack_rgb(64, 68, 74));
     let weight = 256 - Cinema__exp_neg_q8((span * span) >> 4);
     Cinema__hdr_mix(fine, mean, weight)
   }
 
+  // Asset-free diffuse approximation for the committed outdoor substrate.
+  // The mineral end-members use the ochre/sand reflectances of the existing
+  // BrowserWalk bank; the dark organic end-member models its conifer duff.
+  // Soil and transported deposit share the same conserved mass ledger.
+  // Duff is a bounded cover proxy, NOT a second mineral mass account, live
+  // grass, plant geometry, or a calibrated length/physical ground height.
+  step alcove_site_substrate_hdr(soil_mass: i32, deposited_mass: i32, duff: i32,
+      ux: i32, uz: i32, span: i32) -> i32 {
+    let soil_q = clamp(soil_mass, 0, 12288);
+    let moved = clamp(deposited_mass, 0, 12288);
+    let loam = Cinema__rgb_to_hdr(Cinema__pack_rgb(138, 118, 86));
+    let loose = Cinema__rgb_to_hdr(Cinema__pack_rgb(122, 114, 98));
+    let leaf = Cinema__rgb_to_hdr(Cinema__pack_rgb(88, 50, 28));
+    let bed = Cinema__hdr_mix(loam, loose, (moved * 256) / max(1, soil_q + moved));
+    let covered = Cinema__hdr_mix(bed, leaf, (clamp(duff, 0, 255) * 232) >> 8);
+    // Subsurface aggregate is just albedo variance on the real hit. Its
+    // 2 m, 1/2 m and 1/8 m bands are surface-addressed. Suppress the
+    // unresolved smaller bands with the same bounded optical footprint.
+    let broad = Cinema__vnoise2_q8(ux >> 1, uz >> 1) - 128;
+    let aggregate = Cinema__vnoise2_q8(ux * 2, uz * 2) - 128;
+    let grain = Cinema__vnoise2_q8(ux * 8, uz * 8) - 128;
+    let medium = Cinema__exp_neg_q8((span * span) >> 5);
+    let fine = Cinema__exp_neg_q8((span * span) >> 2);
+    let gain = clamp(256 + (broad >> 2) + ((aggregate * medium) >> 9) +
+      ((grain * fine) >> 10), 154, 358);
+    if soil_q + moved == 0 && duff <= 0 { -1 }
+    else { Cinema__hdr_scale(covered, gain, gain, gain) }
+  }
+
   step alcove_hit_radiance(closed: bool, ox: i32, oy: i32, oz: i32,
-      dx: i32, dy: i32, dz: i32, scene_hit: i32, wetness: i32, width: i32, height: i32,
+      dx: i32, dy: i32, dz: i32, scene_hit: i32, wetness: i32, span: i32, substrate: i32,
       occupied: bool, ink: i32, mount_u: i32, mount_v: i32) -> i32 {
     let material = alcove_hit_material(closed, ox, oy, oz, dx, dy, dz, scene_hit,
       occupied, ink, mount_u, mount_v);
@@ -740,7 +770,7 @@ world NorthlightLiving {
     let reflectance = if floor || partition || stock_face { 256 } else { alcove_rim_reflectance_q8(hx, hy, hz) };
     let fine = Cinema__rgb_to_hdr(albedo);
     let base = if floor {
-      alcove_floor_bandlimit(fine, dy, scene_hit & 32767, width, height)
+      if substrate >= 0 { substrate } else { alcove_floor_bandlimit(fine, span) }
     } else { fine };
     let coated = Cinema__hdr_pack(
       Cinema__wet_porous_albedo_q8(Cinema__hdr_r(base), wetness),
@@ -805,9 +835,19 @@ world NorthlightLiving {
       let id = northlight_floor_cell_id(hx, hz);
       // The conserved reach projection supplies only wet-material
       // response. Its stored units are not a geometric water depth.
-      let water = if floor && id >= 0 { cell_water[index_at(cell, max(0, id))] } else { 0 };
+      let at_cell = index_at(cell, max(0, id));
+      let water = if floor && id >= 0 { cell_water[at_cell] } else { 0 };
       let coating = clamp(water, 0, 128) * 2;
-      let lit = alcove_hit_radiance(closed, ox, oy, oz, dx, dy, dz, scene_hit, coating, w, h,
+      let span = alcove_floor_span_q8(hit, dy, w, h);
+      // Only the existing outdoor site support can expose its ground
+      // stock. The material cannot affect a closer wall, non-site slate,
+      // or an out-of-chart ray. Use the exact same hit as the ground receipt.
+      let site = floor && id >= 0 && cell_to_site_id(id & 7, id >> 3) >= 0;
+      let substrate = if site {
+        alcove_site_substrate_hdr(soil[at_cell], wrack_load[at_cell], conifer_duff[at_cell],
+          ((ox << 8) + dx * hit) / 10, ((oz << 8) + dz * hit) / 10, span)
+      } else { -1 };
+      let lit = alcove_hit_radiance(closed, ox, oy, oz, dx, dy, dz, scene_hit, coating, span, substrate,
         occupied, ink, mount_u, mount_v);
       let weight = (Cinema__schlick_fresnel_q8(0 - dy, 5) * coating) >> 8;
       let surface = if weight > 0 {
