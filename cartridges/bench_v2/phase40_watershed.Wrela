@@ -5,12 +5,13 @@ import "std/world_regions.Wrela" as Hydro;
 import "std/ecology.Wrela" as Habitat;
 import "std/botany.Wrela" as Plants;
 import "std/matter.Wrela" as Matter;
+import "std/planet_solar_boundary.Wrela" as Boundary;
 
 // Development chart only. The sealed W6 catchment is a different world.
 // One horizontal cell covers 16 square metres. All liquid, vapour, ice
 // and pore volumes use a 1/256 m equivalent layer across that area.
 // Four faces share one snapshot. Each pass writes disjoint destinations.
-module world Watershed {
+module world Watershed<const SiteMode=0, const Face=0, const UOffset=0, const VOffset=0, const StartInterval=0> {
   index Cell = grid2d(64,64);
   clock fast = @1x;
   clock deep = @64x;
@@ -138,6 +139,40 @@ module world Watershed {
   // Epoch increments after an activation. A reader of the committed
   // chart sees precisely the sun that drove that water and growth pass.
   step sun_direction(completed:i32)->i32 { Sun__vector(max(0,completed-1)) }
+  // Bounded private site experiment only. Do not advance through material
+  // epoch wrap: a future active cartridge must bind a world-owned clock.
+  // SiteMode 0 is the original local control. Mode 1 interprets UOffset
+  // and VOffset as face coordinates biased by 128. Configuration is
+  // immutable for the life of an admitted instance. An invalid direct
+  // import retains the calibrated local forcing; it is not a dark
+  // planet site. It may not publish any geometric receipt or act on one.
+  // Only a checked licensed_site_geometry entry may qualify a site.
+  step site_ready()->bool {
+    SiteMode==0 || (SiteMode==1 && Face>=0 && Face<6 &&
+      UOffset>=0 && UOffset<=256 && VOffset>=0 && VOffset<=256 &&
+      StartInterval>=0 && StartInterval<27000)
+  }
+  step forcing_interval(completed:i32)->i32 { completed%27000+StartInterval }
+  step boundary_exposure(completed:i32)->i32 {
+    if SiteMode==0 { Sun__strength(completed) }
+    else {
+      if site_ready() {
+        Boundary__insolation_at(Face,UOffset-128,VOffset-128,
+          forcing_interval(completed))
+      } else { Sun__strength(completed) }
+    }
+  }
+  // The committed epoch identifies the most recently executed interval.
+  step committed_exposure(completed:i32)->i32 {
+    boundary_exposure(max(0,completed-1))
+  }
+  // The read-only boundary observer is relative to this instance's
+  // own committed deep epoch. No report before the first activation.
+  step committed_local_sun(completed:i32)->fiber8<i32> {
+    if SiteMode==1 && site_ready() && completed>0 {
+      Boundary__local_sun_at(Face,UOffset-128,VOffset-128,forcing_interval(completed-1))
+    } else { pack8_i32(0,-1,0,0,0,0,0,0) }
+  }
   step seed() -> i32 { 27183 }
 
   // Northlight survey, coordinates in Q8 metres relative to the desk.
@@ -187,7 +222,7 @@ module world Watershed {
       // demand. A saturated headspace cannot evaporate the incoming rain.
       let deficit = clamp(saturation - vapour[c],0,64);
       let demand_in_sun = if leaf_area[c] < 72 { deficit } else { deficit >> 1 };
-      let exposure = (demand_in_sun * Sun__strength(t)) >> 8;
+      let exposure = (demand_in_sun * boundary_exposure(t)) >> 8;
       let available = temp > 2 && stored > 5 && heat[c] >= 16;
       // One stock quantum requires 512 accumulated exposure units.
       let demand = evap_credit[c] + (if available { exposure } else { 0 });
@@ -467,7 +502,7 @@ module world Watershed {
       let column = survey_desk_x((i&63)<<10);
       let row = survey_desk_z((i>>6)<<10);
       let sunlight = clamp(256 - (vapour[c] >> 1) - (ice[c] >> 1), 0, 256);
-      let sun = if covered(column,row) { 0 } else { (sunlight*Sun__strength(epoch[c]))>>8 };
+      let sun = if covered(column,row) { 0 } else { (sunlight*boundary_exposure(epoch[c]))>>8 };
       store solar[c] = sun;
       store underlight[c] = (sun * (256-over)) >> 8;
     }

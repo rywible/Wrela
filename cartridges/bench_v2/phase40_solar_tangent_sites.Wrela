@@ -1,0 +1,51 @@
+// Opt-in bounded study, not a calibrated mode or continuous time authority.
+// Both catchments execute the same authored watershed. Typed holds read the
+// last actual material commit; clock rollover qualification is separate.
+module world SolarTangent<const OtherFace=2, const OtherU=0, const OtherV=96, const StartInterval=0> {
+  import "phase40_watershed.Wrela" as East<1,0,0,160,StartInterval>;
+  import "phase40_watershed.Wrela" as West<1,OtherFace,OtherU,OtherV,StartInterval>;
+  index Observer = fin(1);
+  clock fast = @1x;
+  field east_address[Observer] : idx<East__Cell> = 0 @fast @world;
+  field west_address[Observer] : idx<West__Cell> = 0 @fast @world;
+  field horizon_exhausted[Observer] : i32 = 0 @world;
+  field east_epoch[Observer] : i32 = 0 @world;
+  field west_epoch[Observer] : i32 = 0 @world;
+  field east_sky[Observer] : fiber8<i32> = 0 @world;
+  field west_sky[Observer] : fiber8<i32> = 0 @world;
+
+  dynamics read_committed @fast (locality: 0, rewind: none) {
+    for c:Observer {
+      let seen_e=held_at(for i:East__Cell => hold(East__epoch[i]),east_address[c]);
+      let seen_w=held_at(for i:West__Cell => hold(West__epoch[i]),west_address[c]);
+      // Until this opt-in chart adopts the qualified physical phase
+      // owner, fail closed at a committed material date regression.
+      let exhausted=horizon_exhausted[c]!=0 || seen_e<east_epoch[c] || seen_w<west_epoch[c];
+      store horizon_exhausted[c]=if exhausted { 1 } else { 0 };
+      store east_epoch[c]=seen_e;
+      store west_epoch[c]=seen_w;
+      store east_sky[c]=if exhausted { pack8_i32(0,-1,0,0,0,0,0,0) } else { East__committed_local_sun(seen_e) };
+      store west_sky[c]=if exhausted { pack8_i32(0,-1,0,0,0,0,0,0) } else { West__committed_local_sun(seen_w) };
+    }
+  }
+  law qualified_material_horizon @fast {
+    reduce(+,0,for c:Observer => horizon_exhausted[c])==0;
+  }
+  law licensed_site_geometry @fast {
+    reduce(+,0,for c:Observer =>
+      if East__site_ready() && West__site_ready() { 0 } else { 1 })==0;
+  }
+  law common_site_frame @fast {
+    reduce(+,0,for c:Observer => east_epoch[c]-west_epoch[c])==0;
+  }
+  law entering_pose_owned @fast {
+    reduce(+,0,for c:Observer =>
+      if horizon_exhausted[c]!=0 || east_epoch[c]==0 {
+        if lane8_i32(east_sky[c],0)==0 && lane8_i32(west_sky[c],0)==0 { 0 } else { 1 }
+      } else {
+        let e=lane8_i32(east_sky[c],0);
+        let w=lane8_i32(west_sky[c],0);
+        if (e==1 || e==2) && (w==1 || w==2) { 0 } else { 1 }
+      })==0;
+  }
+}

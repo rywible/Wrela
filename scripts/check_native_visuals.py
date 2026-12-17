@@ -27,6 +27,7 @@ PINS = {
     "scripts/v2_walk_probe.js": "1b4da76b3ead2630307e25da0c45bd24a01346c71d59f1eeb577caa9ec074e6c",
     "scripts/v2_watershed_probe.js": "f7203e8c397e9106558cfe1f97b8b672a3ea86046144c0e46a6c067589a6ed36",
     "scripts/v2_watershed_worker.js": "fbadb1683726dd21678ae488e743660b1e924006c30c31deafa93456634326db",
+    "scripts/v2_solar_sites.mjs": "3e2bcc5f423a4d7b860dc0090fc0c20e10d70e86ecdb37ffb264be3f41ff247f",
     "scripts/v2_vector.mjs": "4b20f18345e6e68097a8a8a495908a8a9e720e7f7fd2b8718d3f2c2fc7c8e534",
 }
 FRONTEND = {".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".vue", ".svelte",
