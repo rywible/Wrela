@@ -92,6 +92,38 @@ world FrontierWorld {
     eval(shelf | divider | backstop, p);
   }
 
+  // The sole installed kiln sits at its authored Patch 0 workshop origin.
+  // Moving a physical kiln is not an exposed action of this world.
+  step kiln_site_x() -> i32 { 0 }
+  step kiln_site_z() -> i32 { 0 }
+
+  step kiln_bed_distance(x: i32, y: i32, z: i32) -> i32 {
+    // Chebyshev box (8,4,8) centered at local (0,-8,0). This is its
+    // work-contact field, not an independently emitted observation pipe.
+    max(max(abs(x) - 8, abs(y + 8) - 4), abs(z) - 8)
+  }
+
+  step kiln_touch(patch_id: i32, x: fix16, y: fix16, z: fix16) -> bool {
+    // Coordinates are signed *raw Q8.8*: +/-8 included, +/-9 rejected.
+    // Different patches may reuse the same local coordinate chart.
+    let origin_x = kiln_site_x();
+    let origin_z = kiln_site_z();
+    // Reject invalid chart transforms before subtraction or fixed-width casts.
+    let valid_origin = origin_x >= -32760 && origin_x <= 32759 &&
+                       origin_z >= -32760 && origin_z <= 32759;
+    let local_x = to_i32(x) - clamp(origin_x, -32760, 32759);
+    let local_z = to_i32(z) - clamp(origin_z, -32760, 32759);
+    let valid_footprint = local_x >= -8 && local_x <= 8 && local_z >= -8 && local_z <= 8;
+    if patch_id == 0 && valid_origin && valid_footprint && y >= -4 && y <= 0 {
+      let surface = kiln_bed_distance(local_x, to_i32(y), local_z);
+      surface >= 0 && surface <= 4 && room(vec3(x, y, z)) > 0
+    } else { false }
+  }
+
+  step kiln_local_sample(touch: bool, stock: i32) -> i32 {
+    if touch { if stock > 0 { 2 } else { 1 } } else { 0 }
+  }
+
   step sight_coord(t: i32, eye: i32, mouth: i32, point: i32) -> fix16 {
     to_fix16(if t < 1024 { eye + (((mouth - eye) * t) >> 10) }
       else { if t < 2048 { mouth + (((point - mouth) * (t - 1024)) >> 10) }
@@ -262,10 +294,6 @@ world FrontierWorld {
         }
       };
       store workshop_local_response[a] = receipt;
-      // Local optical irradiance from patch_rad + canopy_cm (zero telepathy: only at unoccluded site).
-      store env_luma_bias[a] = if unoccluded_site {
-        (Flux__green(patch_rad[p]) << 1) + (canopy_cm[p] >> 1) + (kiln_ceramic[p] << 4)
-      } else { 0 };
       // Physical WaveScroll / ShelfBrick glyph visible ONLY through Library3D__shelf_brick_read_8d
       // (open Zone 0 license + optical zoom Body__spacing==1 via cmd 14 + Chebyshev <= 4 + !occluded).
       let zoom_arg = if Body__spacing[a] == 1 { 1 } else { 0 };
@@ -320,14 +348,24 @@ world FrontierWorld {
         (if Mind__shelf_visible[a] == 1 { 4 } else { 0 }) |
         (if pressure != 0 { 8 } else { 0 });
       let impact = if valid && depth <= 4 { clamp(abs(to_i32((vel[a]).z)) * 4, 0, 32767) } else { 0 };
-      let l0 = clamp(lane8(wht, 0) + env_luma_bias[a], -32768, 32767);
+      let p = agent_patch[a];
+      let body_x = (pos[a]).x;
+      let body_y = (pos[a]).y;
+      let touching = kiln_touch(to_i32(p), body_x, body_y, (pos[a]).z);
+      let stock = kiln_ceramic[p];
+      let unoccluded_site = abs(to_i32(body_x)) <= 64 && abs(to_i32(body_y)) <= 256;
+      let light = if unoccluded_site {
+        (Flux__green(patch_rad[p]) << 1) + (canopy_cm[p] >> 1) + (if touching { stock << 4 } else { 0 })
+      } else { 0 };
+      store env_luma_bias[a] = light;
+      let l0 = clamp(lane8(wht, 0) + light, -32768, 32767);
       store Sense__sensorium[a] = pack24(
         Sense__gate(power, l0), Sense__gate(power, lane8(wht, 1)),
         Sense__gate(power, lane8(wht, 2)), Sense__gate(power, lane8(wht, 3)),
         Sense__gate(power, lane8(wht, 4)), Sense__gate(power, lane8(wht, 5)),
         Sense__gate(power, lane8(wht, 6)), Sense__gate(power, lane8(wht, 7)),
         Sense__gate(valid, depth), Sense__gate(power, scroll_sight[a] & 255),
-        Sense__gate(power, workshop_local_response[a]), 0, 0, 0, Sense__gate(power, mask), lo16(page),
+        Sense__gate(power, workshop_local_response[a]), Sense__gate(power, kiln_local_sample(touching, stock)), 0, 0, Sense__gate(power, mask), lo16(page),
         Sense__gate(power, if audio { Sense__mode(pressure, 0) } else { 0 }),
         Sense__gate(power, if audio { Sense__mode(pressure, 4) } else { 0 }),
         Sense__gate(power, if audio { Sense__mode(pressure, 8) } else { 0 }),
@@ -548,9 +586,12 @@ world FrontierWorld {
       // Low byte is total drive (at most 4 bodies x 4); the next four
       // bits record contributors without adding any new physical work.
       let coupled = fold(a: Agent, acc = 0) {
-        let near_shop = abs(to_i32((pos[a]).x)) <= 64 && abs(to_i32((pos[a]).y)) <= 256;
-        let drive = if pid == 0 && near_shop && Body__action[a] == 11 {
-          Body__contact(Body__action[a], true, Mind__force[a])
+        let folded_actor = a;
+        let owner_patch = agent_patch[folded_actor];
+        let touching = pid == 0 && Body__action[a] == 11 &&
+          kiln_touch(to_i32(owner_patch), (pos[a]).x, (pos[a]).y, (pos[a]).z);
+        let drive = if touching {
+          Body__contact(Body__action[a], touching, Mind__force[a])
         } else { 0 };
         if drive > 0 { acc + drive + (1 << (8 + to_i32(a))) } else { acc }
       };
