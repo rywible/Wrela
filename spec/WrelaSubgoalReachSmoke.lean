@@ -1,0 +1,170 @@
+/- Exact paired replay of one selected-row S8 candidate, never an active
+   world replacement. Run from spec/ with lean --run WrelaSubgoalReachSmoke.lean. -/
+import WrelaLang.DeclSpanParse
+import WrelaLang.DeclModule
+import WrelaVerify.ExecutionPlan
+import WrelaVerify.FloorPayment
+import WrelaVerify.PrivateHistory
+import WrelaVerify.SubgoalReach
+
+open WrelaCore WrelaLang WrelaIR WrelaVerify WrelaBackends
+
+private def demand (ok : Bool) (msg : String) : IO Unit :=
+  unless ok do throw (IO.userError s!"reach projection: {msg}")
+
+private def checked (stage : String) (r : CheckM α) : IO α :=
+  match r with
+  | .ok a => pure a
+  | .error d => throw (IO.userError s!"{stage}: {d.code} {d.message}")
+
+private def graph (entry src : String) : IO ModuleGraph := do
+  let (root,_) ← checked "entry" (declSpanParseUnit entry src.toUTF8)
+  let mut pending := root.allImports.map (·.path)
+  let mut units := [root]
+  let mut offset := src.utf8ByteSize + 1
+  while let dep :: rest := pending do
+    pending := rest
+    unless units.any (·.path == dep) do
+      demand (dep.startsWith "std/" && (dep.splitOn "/").length == 2 &&
+        !(dep.splitOn "/").contains ".." && (dep.splitOn "\\").length == 1 && dep.endsWith ".Wrela")
+        "dependency is not a repo-native std module"
+      let bytes ← IO.FS.readBinFile ("../cartridges/" ++ dep)
+      let (unit,_) ← checked "import" (declSpanParseUnit dep bytes offset)
+      units := unit :: units
+      offset := offset + bytes.size + 1
+      pending := unit.allImports.map (·.path) ++ pending
+  return {entryPath := entry, units}
+
+private structure Arm where
+  tp : TypedDeclProg
+  layout : SoaLayout
+  plan : ExecutionPlan
+  scheduled : ScheduledPar
+  decoded : WasmModV2
+  codeBytes : Nat
+
+private def arm (entry source : String) : IO Arm := do
+  let raw ← checked "link" (monomorphizeWorld (← graph entry source))
+  let tp ← checked "elaborate" (elabDeclProg raw)
+  let some layout := buildSoaLayout tp | throw (IO.userError "missing reach layout")
+  let plan ← checked "actual plan" (ExecutionPlan.build tp layout)
+  let some scheduled := plan.executable? | throw (IO.userError "missing schedule")
+  demand (plan.route == .wordRegions && scheduled.references.isEmpty) "not a direct word-region carrier"
+  let encoded := encodeWasmV2 plan.wasm
+  let some code := decodeAuditWasmV2 encoded | throw (IO.userError "reach artifact failed audit")
+  return ⟨tp,layout,plan,scheduled,code,encoded.size⟩
+
+private def equalAll (a b : Mem) : Bool :=
+  a.state == b.state && a.input == b.input && a.output == b.output &&
+  a.table == b.table && a.evalSeg == b.evalSeg && a.scratch == b.scratch
+
+private def evaluate (f : Arm) (before : Mem) : IO (Mem × Mem) := do
+  let expected := (evalDeclStep f.tp f.layout before).1
+  let .ok scheduled := f.scheduled.step before | throw (IO.userError "reach schedule rejected")
+  let tick := (tickLens.read before).map BitVec.toNat |>.getD 0
+  let decoded := ExecutionPlan.evalDecoded f.decoded f.layout.memLayout before tick f.plan.loopBudget
+  demand (ExecutionPlan.sameFrame expected scheduled && ExecutionPlan.sameFrame expected decoded)
+    "TypedDecl, WordRegions and decoded emitted Wasm must agree"
+  demand ((evalLaws f.tp f.layout expected).all (·.2)) "a declared conservation law failed"
+  return (expected,decoded)
+
+private def readWord (f : Arm) (m : Mem) (name : String) (i : Nat) : Nat :=
+  readColU32 f.layout m ("field." ++ name) i
+
+private def probeSource (queriedRow : String) := (r#"
+import "std/subgoal_plan.Wrela" as Plan;
+world SelectedRowCheck {
+  index Q = fin(18);
+  clock fast = @1x;
+  field links[Q] : fiber8<i32> = 0 @world;
+  field query_src[Q] : i32 = 0 @world;
+  field query_dst[Q] : i32 = 0 @world;
+  field full_answer[Q] : i32 = 0 @world;
+  field selected_answer[Q] : i32 = 0 @world;
+  dynamics query @fast (locality: 0, rewind: none) {
+    for q: Q {
+      let adj = Plan__reach_init(links[q]);
+      let all = Plan__reach_square(adj);
+      store full_answer[q] = if Plan__backward_reachable(all, query_src[q], query_dst[q]) { 1 } else { 0 };
+      store selected_answer[q] = if Plan__reach_selected(adj, QUERY_ROW, query_dst[q]) { 1 } else { 0 };
+    }
+  }
+}"#).replace "QUERY_ROW" queriedRow
+
+private def twoHop (s mid dst : Nat) : List Int :=
+  (List.range 8).map fun i => if i == s then Int.ofNat (2^mid)
+    else if i == mid then Int.ofNat (2^dst) else 0
+
+private def queryCases : List (List Int × Int × Int × Nat) :=
+  (List.range 8).flatMap (fun s =>
+    let rows := twoHop s ((s+1)%8) ((s+2)%8)
+    [(rows,Int.ofNat s,Int.ofNat ((s+2)%8),1),
+     (rows,Int.ofNat s,Int.ofNat ((s+3)%8),0)]) ++
+  [(twoHop 0 3 7, -2147483648, 2147483647, 1),
+   (twoHop 7 3 0, 2147483647, -2147483648, 1)]
+
+private def probe (mutated : Bool) : IO Nat := do
+  let r := if mutated then "query_src[q] ^ 4" else "query_src[q]"
+  let f ← arm "bench_v2/SubgoalSelectionProbe.Wrela" (probeSource r)
+  let mut initial := initDeclMem f.tp f.layout
+  for ((rows,src,dst,_),i) in queryCases.zipIdx do
+    initial := writeSoaVal 16 [] f.layout initial "field.links" (.fiber8 .i32) i (.fiber8V rows)
+    initial := writeSoaVal 16 [] f.layout initial "field.query_src" .i32 i (.intV src)
+    initial := writeSoaVal 16 [] f.layout initial "field.query_dst" .i32 i (.intV dst)
+  let (committed,_) ← evaluate f initial
+  let mut mismatches := 0
+  for ((_,_,_,expected),i) in queryCases.zipIdx do
+    demand (readWord f committed "full_answer" i == expected) "full square did not match the physical query table"
+    if readWord f committed "selected_answer" i != expected then mismatches := mismatches + 1
+  return mismatches
+
+private def forcing (f : Arm) (m : Mem) (v : Int) : IO Mem := do
+  let some ch := f.layout.channels.find? (·.chanName == "env_drive")
+    | throw (IO.userError "missing real Frontier weather input")
+  demand (readColU32 f.layout m ch.countCol 0 < ch.cap) "Frontier weather ring is full"
+  return channelPush [] f.layout m ch (.intV v)
+
+private def policyOps (f : Arm) : IO Nat := do
+  let some region := f.plan.regions.find? (·.name == "policy")
+    | throw (IO.userError "missing active Frontier policy")
+  pure region.ops.length
+
+def main : IO Unit := do
+  demand ((← probe false) == 0 && (← probe true) > 0)
+    "the signed-clamp or discriminating wrong-row check failed"
+  let entry := "showcase/FrontierWorld.Wrela"
+  let source ← IO.FS.readFile ("../cartridges/" ++ entry)
+  let old := "let r1 = Plan__reach_square(Plan__reach_init(adj));\n      let reachable = Plan__backward_reachable(r1, cur_state, goal_state);"
+  demand ((source.splitOn old).length == 2) "expected exactly one reachable query in real Frontier source"
+  let candidate := source.replace old
+    "let reachable = Plan__reach_selected(Plan__reach_init(adj), cur_state, goal_state);"
+  let incumbent ← arm entry source
+  let proposed ← arm entry candidate
+  for f in [incumbent,proposed] do
+    demand (Projection.certifyHistory f.tp f.layout &&
+      WrelaVerify.Floor.Billing.transfers f.tp f.layout) "isolation or paid Body21 accounting regressed"
+  let originalOps ← policyOps incumbent
+  let proposedOps ← policyOps proposed
+  demand (proposedOps < originalOps && proposed.codeBytes < incumbent.codeBytes)
+    "selected row did not reduce the actual compiled plan"
+  let mut oldState := initDeclMem incumbent.tp incumbent.layout
+  let mut newState := initDeclMem proposed.tp proposed.layout
+  demand (equalAll oldState newState) "the candidate changed the initialized layout or contents"
+  let initState := oldState
+  let some sensor := incumbent.layout.findCol "field.Sense__sensorium"
+    | throw (IO.userError "missing actual Frontier delivery")
+  let mut changedDeliveries := 0
+  let inputs : List Int := [0x00272b01,0x0f9b1207,0x1a3fbb08,0x40147911,0x35015402,0x5979a90b,0x1728bc00,0x1f1e0206]
+  for v in inputs do
+    let (a,wa) ← evaluate incumbent (← forcing incumbent oldState v)
+    let (b,wb) ← evaluate proposed (← forcing proposed newState v)
+    demand (equalAll a b && equalAll wa wb) "commit or decoded scratch diverged across Frontier arms"
+    demand (readWord incumbent a "ctrl_word" 0 == v.toNat) "real weather input did not commit"
+    if a.readSpan (sensor.elemSpan 0) != oldState.readSpan (sensor.elemSpan 0) then
+      changedDeliveries := changedDeliveries + 1
+    oldState := a
+    newState := b
+  demand (changedDeliveries > 1 && readWord incumbent oldState "surface_water" 0 !=
+           readWord incumbent initState "surface_water" 0) "no changing delivery or public water response"
+  demand (oldState.state != initState.state) "Frontier trajectory did not actually advance"
+  IO.println s!"{queryCases.length} changing-graph/clamp controls plus a rejected wrong row; {inputs.length} paired real Frontier inputs; policy word ops {originalOps}→{proposedOps}; encoded Wasm bytes {incumbent.codeBytes}→{proposed.codeBytes}; no runtime switch or timing claim."

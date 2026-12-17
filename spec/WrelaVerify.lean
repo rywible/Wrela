@@ -38,6 +38,7 @@ import WrelaVerify.HistoryExchange
 import WrelaVerify.FirstStop
 import WrelaVerify.ClockGate
 import WrelaVerify.ClockTape
+import WrelaVerify.SubgoalReach
 import WrelaVerify.ByteDraw
 import WrelaVerify.FastResidual
 import WrelaVerify.IndexedWord

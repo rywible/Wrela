@@ -76,6 +76,15 @@ module SubgoalPlan {
     ((row_at(reach, si) >> di) & 1) == 1
   }
 
+  // Observation-only candidate: the caller needs one entry of R*R,
+  // not all eight rows. The graph and source may change on every query.
+  step reach_selected(mat: fiber8<i32>, src: i32, dst: i32) -> bool {
+    let si = clamp(src, 0, 7);
+    let di = clamp(dst, 0, 7);
+    let row = reach_row_mul(row_at(mat, si), mat);
+    ((row >> di) & 1) == 1
+  }
+
   // mJ-metered latent PUCT score in Q8: Q + (c_puct * prior * isqrt(parent_n)) / (1 + child_n).
   step puct_score_q8(q_val_q8: i32, prior_q8: i32, parent_n: i32, child_n: i32, c_puct_q8: i32) -> i32 {
     let p = clamp(prior_q8, 0, 256);
