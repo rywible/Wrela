@@ -753,15 +753,17 @@ fn northlight_alcove_observes_the_committed_world_without_scene_transfer() {
         .state()
         .to_vec();
     let mut variants = Vec::new();
-    for wall in [false, true] {
+    for (wall, command) in [(false, 0), (true, 0), (true, 2)] {
         let manifest = CartridgeManifest::parse(&abi.metadata).unwrap();
         let mut vm = WrelaHost::with_layout(manifest.layout().into())
             .unwrap()
             .instantiate_cartridge(&wasm.artifact, &wasm.metadata, manifest)
             .unwrap();
         vm.state_mut().copy_from_slice(&init);
-        step_northlight(&mut vm, None, pack_valley_cfg(wall, false, None), [0; 3], 0, 0, 0);
+        step_northlight(&mut vm, None, pack_valley_cfg(wall, false, None), [command, 0, 0], 0, 0, 0);
         assert_eq!(vm.read_field::<i32>("wall_present", 0).unwrap(), i32::from(wall));
+        assert_eq!(vm.read_field::<i32>("agent_x", 0).unwrap(), if command == 2 { 4 } else { 3 });
+        assert_eq!(vm.read_field::<i32>("agent_z", 0).unwrap(), 1);
         variants.push(vm.state().to_vec());
     }
     assert_ne!(variants[0], variants[1]);
@@ -785,9 +787,16 @@ fn northlight_alcove_observes_the_committed_world_without_scene_transfer() {
         ("away", [0, 24, 0, 0, -64, 0, 64]),
         ("side", [0, 42, 10, 0, 27, 0, 65]),
         ("shadow", [95, 24, 0, 26, 0, 0, 64]),
+        // Identical closed partition, same tick. Walk one body +4 m
+        // through the real channel, not through a host scene edit.
+        ("old_locus", [120, 80, 60, 0, 64, 0, 0]),
+        ("new_locus", [160, 80, 60, 0, 64, 0, 0]),
+        ("behind_eye", [120, 80, 60, 0, 0, 0, 64]),
     ] {
         let mut images = Vec::new();
-        for state in &variants {
+        let relocation = matches!(sign, "old_locus" | "new_locus" | "behind_eye");
+        let pair = if relocation { &variants[1..] } else { &variants[..2] };
+        for state in pair {
             let reference = frame(&mut worker, state, "reference-view", eye);
             let gpu = frame(&mut worker, state, "wgsl-view", eye);
             let cpu = frame(&mut worker, state, "wasm-view", eye);
@@ -822,7 +831,7 @@ fn northlight_alcove_observes_the_committed_world_without_scene_transfer() {
         }
         // Reversing the camera is an independent negative control: the
         // identical structural shell must occlude all state-change effects.
-        assert_eq!(images[0] == images[1], sign == "away", "{sign}: wrong visibility scope");
+        assert_eq!(images[0] == images[1], matches!(sign, "away" | "behind_eye"), "{sign}: wrong visibility scope");
         if sign == "shadow" {
             // The center ray can still see the same floor; the partition
             // intercepts its directional illumination rather than painting it.

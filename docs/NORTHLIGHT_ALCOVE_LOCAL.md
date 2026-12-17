@@ -25,9 +25,22 @@ For a brief control, save one frame, turn, and save another. Enter a short quest
 
 ```text
 /frame start.bmp
-/look -16384 0 0
-/frame left.bmp
+/look 0 0 -16384
+/frame hearth.bmp
+/look 14654 0 7327
+/frame mill.bmp
 ```
+
+At the starting eye, the second and third views face the two nearby
+emitters. These directions are examples, not tracking controls. Walk a body
+and the same ray can miss. The checked observer places each initialized
+eight-plate NativeRig at its public acoustic center and uses the same prism
+intersections as the path tracer. A paid active pulse can perturb a plate;
+there is no live grip or gaze control. The local view uses a single frosted
+quartz layer over scene light, opaque basalt and one wet reflection. It
+does not trace inter-plate transmission or shadows cast by the rig. The
+central opening is real. A plate in front of the ground blocks the
+corresponding direct substrate receipt, even when translucent.
 
 Type `/quit` to end the local session. Without `--repl`, the local HTTP dialogue session stays available. The observer route printed on startup is `GET /api/alcove.bmp`; it rejects pose overrides, query strings and request bodies. Requests must use the numeric loopback origin with its matching Host. This is a local-peer/Host restriction, not account authentication. An accepted render request returns 202 while pending, 200 with exact pixels and the session, committed world/frame ticks and pose headers, or 503 if no checked view is available. The controls above use existing POST routes: `/api/move`, `/api/look`, `/api/talk`, `/api/sleep` and `/api/chatter`.
 

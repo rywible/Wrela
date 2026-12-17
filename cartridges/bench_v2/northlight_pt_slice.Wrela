@@ -759,10 +759,6 @@ world NorthlightPtSlice {
       if ray_hits_box(ox, oy, oz, dx, dy, dz, rx - 280, surf_y + 24, rz - 280, rx + 280, cy_base + 320, rz + 280, t_max) == 0 {
         cur
       } else {
-        let yaw_base = ((pose & 511) << 7) & 65535;
-        let zoom_q = (pose >> 9) & 7;
-        let mode = (pose >> 12) & 7;
-        let z_sp = 224 + zoom_q * 18;
         let tick = exposure_tick[fr0];
         let vib = ((Cinema__sin_q12((tick * 1100 + agent_id * 17000) & 65535) * 6) >> 12);
         let ax = live_anvil_x[fr0];
@@ -772,85 +768,9 @@ world NorthlightPtSlice {
         let scz = live_scroll_z[fr0];
         let scy = if live_scroll_y[fr0] != 0 { live_scroll_y[fr0] } else { ground_y_held(origin, scx, scz) + 218 };
 
-        // Compact single 8-shard loop (ONLY ONE Cinema__ray_shard_prism_q12 in the AST -> blazing fast compile & GPU!)
-        let best = repeat(max: 8, st = pack8_i32(lane8_i32(cur, 0), lane8_i32(cur, 1), lane8_i32(cur, 2), lane8_i32(cur, 3), lane8_i32(cur, 4), lane8_i32(cur, 5), lane8_i32(cur, 6), 0)) {
-          let si = lane8_i32(st, 7);
-          let is_quartz = si < 4;
-          // Compute per-shard world position (sx, sy, sz), Euler orientation (syaw, spitch, sroll) & crisp dimensions
-          let sx = if mode == 0 {
-            // Forge Metallurgist: basalt 4,5,6 converge onto anvil hot-iron bar; quartz 0..3 + basalt 7 form hovering halo!
-            if si == 4 { ax - 62 } else { if si == 5 { ax + 4 } else { if si == 6 { ax + 64 }
-            else { if si == 7 { rx + 8 }
-            else { if si == 0 { rx - ((122 * z_sp) >> 8) } else { if si == 1 { rx + ((118 * z_sp) >> 8) }
-            else { if si == 2 { rx - ((76 * z_sp) >> 8) } else { rx + ((78 * z_sp) >> 8) } } } } } } }
-          } else {
-            if mode == 2 {
-              // WaveScroll Scholar: quartz 0..3 grip the 4 open WaveScroll corners; basalt 4..7 hover poised upper-left!
-              if si == 0 { scx - 108 } else { if si == 1 { scx + 108 } else { if si == 2 { scx - 106 } else { if si == 3 { scx + 106 }
-              else { if si == 4 { scx - 196 } else { if si == 5 { scx - 134 } else { if si == 6 { scx - 216 } else { scx - 94 } } } } } } }
-            } else {
-              // Stream/Weir Hydrologist: 8-shard asymmetric orbital constellation hovering cleanly above water!
-              if si == 0 { rx - ((128 * z_sp) >> 8) } else { if si == 1 { rx + ((124 * z_sp) >> 8) }
-              else { if si == 2 { rx - ((66 * z_sp) >> 8) } else { if si == 3 { rx + ((74 * z_sp) >> 8) }
-              else { if si == 4 { rx - 108 } else { if si == 5 { rx + 102 } else { if si == 6 { rx - 24 } else { rx + 36 } } } } } } }
-            }
-          };
-          let sy = if mode == 0 {
-            if si == 4 { ay_top + 46 + vib } else { if si == 5 { ay_top + 52 - vib } else { if si == 6 { ay_top + 48 + vib }
-            else { if si == 7 { cy_base + 162 }
-            else { if si == 0 { cy_base + 54 } else { if si == 1 { cy_base + 78 }
-            else { if si == 2 { cy_base - 18 } else { cy_base + 12 } } } } } } }
-          } else {
-            if mode == 2 {
-              if si == 0 { scy + 92 } else { if si == 1 { scy + 92 } else { if si == 2 { scy - 84 } else { if si == 3 { scy - 84 }
-              else { if si == 4 { scy + 158 + vib } else { if si == 5 { scy + 126 - vib } else { if si == 6 { scy + 62 + vib } else { scy + 186 } } } } } } }
-            } else {
-              if si == 0 { cy_base + 62 } else { if si == 1 { cy_base + 74 }
-              else { if si == 2 { cy_base - 34 } else { if si == 3 { cy_base - 22 }
-              else { if si == 4 { cy_base + 124 + vib } else { if si == 5 { cy_base + 108 - vib } else { if si == 6 { cy_base + 178 } else { cy_base - 76 + vib } } } } } } }
-            }
-          };
-          let sz = if mode == 0 {
-            if si == 4 { az - 10 } else { if si == 5 { az + 14 } else { if si == 6 { az - 8 }
-            else { if si == 7 { rz - 20 }
-            else { if si == 0 { rz - 38 } else { if si == 1 { rz + 32 } else { if si == 2 { rz + 46 } else { rz - 34 } } } } } } }
-          } else {
-            if mode == 2 {
-              if si < 4 { scz - 6 }
-              else { if si == 4 { scz - 22 } else { if si == 5 { scz + 24 } else { if si == 6 { scz - 34 } else { scz + 18 } } } }
-            } else {
-              if si == 0 { rz - 36 } else { if si == 1 { rz + 38 } else { if si == 2 { rz + 54 } else { if si == 3 { rz - 48 }
-              else { if si == 4 { rz + 26 } else { if si == 5 { rz - 28 } else { if si == 6 { rz - 12 } else { rz + 18 } } } } } } }
-            }
-          };
-          let syaw = (yaw_base + si * 7400) & 65535;
-          let spitch = if mode == 0 && (si == 4 || si == 5 || si == 6) { 2800 } else { if is_quartz { 2200 + (si * 1400) } else { 4200 + (si * 2200) } };
-          let sroll = if mode == 0 && si == 4 { 7800 }
-                      else { if mode == 0 && si == 5 { 32768 }
-                      else { if mode == 0 && si == 6 { 57600 }
-                      else { if mode == 2 && si == 0 { 57000 }
-                      else { if mode == 2 && si == 1 { 8500 }
-                      else { if mode == 2 && si == 2 { 41000 }
-                      else { if mode == 2 && si == 3 { 24500 }
-                      else { (si * 9800 + agent_id * 5100) & 65535 } } } } } } };
-          let hx = if is_quartz { 34 } else { 48 };
-          let hy = if is_quartz { 52 } else { 54 };
-          let hz = if is_quartz { 7 } else { 10 };
-          let top_cut = if is_quartz { 156 } else { 236 };
-          let hit_s = Cinema__ray_shard_prism_q12(ox, oy, oz, dx, dy, dz, sx, sy, sz, syaw, spitch, sroll, hx, hy, hz, top_cut);
-          let nt = lane8_i32(hit_s, 0);
-          let ct = lane8_i32(st, 0);
-          let k_s = if is_quartz { 20 } else { 21 };
-          // Pack bevel_q8 into sub_id (bits 0..8) and mode (bits 9..11) for crisp crystal rims & anvil ember under-glow!
-          let sub_p = (lane8_i32(hit_s, 4) & 511) | (mode << 9) | (agent_id << 12);
-          if nt >= 2 && nt < t_max && (ct < 0 || nt < ct) {
-            pack8_i32(nt, k_s, lane8_i32(hit_s, 1), lane8_i32(hit_s, 2), lane8_i32(hit_s, 3), sub_p, lane8_i32(hit_s, 5), si + 1)
-          } else {
-            pack8_i32(ct, lane8_i32(st, 1), lane8_i32(st, 2), lane8_i32(st, 3), lane8_i32(st, 4), lane8_i32(st, 5), lane8_i32(st, 6), si + 1)
-          }
-        };
-        pack8_i32(lane8_i32(best, 0), lane8_i32(best, 1), lane8_i32(best, 2), lane8_i32(best, 3),
-                  lane8_i32(best, 4), lane8_i32(best, 5), lane8_i32(best, 6), 0)
+        Cinema__native_rig_ray(ox, oy, oz, dx, dy, dz,
+          pack8_i32(rx, cy_base, rz, pose, agent_id, vib, 0, 0),
+          pack8_i32(ax, ay_top, az, scx, scy, scz, 0, 0), t_max, cur)
       }
     }
   }

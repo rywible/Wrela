@@ -12,6 +12,7 @@ python3 -B scripts/v2_matrix_test.py
 (cd spec && lake build && lake env lean --run WrelaFrontierSmoke.lean && lake env lean --run WrelaDirectSmoke.lean && lake env lean --run WrelaOrderedSmoke.lean && lake env lean --run WrelaOrderedWasmSmoke.lean && lake env lean --run WrelaAdjointSmoke.lean && lake env lean --run WrelaLineSmoke.lean && lake env lean --run WrelaLaneSmoke.lean && lake env lean --run WrelaTileArgsSmoke.lean && lake env lean --run WrelaClockSmoke.lean && ./check-axioms.sh && ./test-cli.sh)
 (cd spec && lake env lean --run WrelaHistorySmoke.lean "${1:-quick}" && lake env lean --run WrelaRolloverSmoke.lean && lake env lean --run WrelaLedgerSmoke.lean && lake env lean --run WrelaTimeWarpSmoke.lean && lake env lean --run WrelaCertsSmoke.lean)
 (cd spec && lake env lean -j1 --run WrelaNorthlightRolloverSmoke.lean)
+(cd spec && lake env lean -j1 --run WrelaNativeRigSmoke.lean)
 (cd spec && lake env lean -j1 --run WrelaMillApertureSmoke.lean)
 (cd spec && lake env lean -j1 --run WrelaLocalResponseSmoke.lean)
 (cd spec && lake env lean -j1 --run WrelaResidentTileSmoke.lean)

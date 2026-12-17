@@ -1800,6 +1800,125 @@ module CinemaFilm {
     }
   }
 
+  // Canonical local displacement from the resident's hover center.
+  // Signed Q8 metres. Sensory plates (0..3) do not vibrate with speech.
+  step native_rig_hover_offset_q8(si: i32, zoom: i32, vib: i32) -> fiber8<i32> {
+    let spread = 224 + zoom * 18;
+    let x = if si == 0 { 0 - ((128 * spread) >> 8) } else { if si == 1 { (124 * spread) >> 8 }
+      else { if si == 2 { 0 - ((66 * spread) >> 8) } else { if si == 3 { (74 * spread) >> 8 }
+      else { if si == 4 { -108 } else { if si == 5 { 102 } else { if si == 6 { -24 } else { 36 } } } } } } };
+    let y = if si == 0 { 62 } else { if si == 1 { 74 }
+      else { if si == 2 { -34 } else { if si == 3 { -22 }
+      else { if si == 4 { 124 + vib } else { if si == 5 { 108 - vib } else { if si == 6 { 178 } else { vib - 76 } } } } } } };
+    let z = if si == 0 { -36 } else { if si == 1 { 38 } else { if si == 2 { 54 } else { if si == 3 { -48 }
+      else { if si == 4 { 26 } else { if si == 5 { -28 } else { if si == 6 { -12 } else { 18 } } } } } } };
+    pack8_i32(x, y, z, 0, 0, 0, 0, 0)
+  }
+
+  // Shared NativeRig shape, intersection and closest-hit arbitration.
+  // Positions and distances are Q8 metres, directions and normals Q12.
+  // body = (x, y, z, packed_pose, owner, vibration, 0, 0).
+  // contact = (anvil x/y/z, scroll x/y/z, 0, 0), read only for those modes.
+  // Hover (mode 1) never synthesizes a contact or a viewer-facing pose.
+  step native_rig_shard_ray(ox: i32, oy: i32, oz: i32, dx: i32, dy: i32, dz: i32,
+      body: fiber8<i32>, contact: fiber8<i32>, si: i32) -> fiber8<i32> {
+    let rx = lane8_i32(body, 0);
+    let cy_base = lane8_i32(body, 1);
+    let rz = lane8_i32(body, 2);
+    let pose = lane8_i32(body, 3);
+    let agent_id = lane8_i32(body, 4);
+    let vib = lane8_i32(body, 5);
+    let ax = lane8_i32(contact, 0);
+    let ay_top = lane8_i32(contact, 1);
+    let az = lane8_i32(contact, 2);
+    let scx = lane8_i32(contact, 3);
+    let scy = lane8_i32(contact, 4);
+    let scz = lane8_i32(contact, 5);
+    let yaw_base = ((pose & 511) << 7) & 65535;
+    let zoom_q = (pose >> 9) & 7;
+    let mode = (pose >> 12) & 7;
+    let z_sp = 224 + zoom_q * 18;
+    let is_quartz = si < 4;
+    // Compute per-shard world position (sx, sy, sz), Euler orientation (syaw, spitch, sroll) & crisp dimensions
+    let delta = native_rig_hover_offset_q8(si, zoom_q, vib);
+    let sx = if mode == 0 {
+      // Forge Metallurgist: basalt 4,5,6 converge onto anvil hot-iron bar; quartz 0..3 + basalt 7 form hovering halo!
+      if si == 4 { ax - 62 } else { if si == 5 { ax + 4 } else { if si == 6 { ax + 64 }
+      else { if si == 7 { rx + 8 }
+      else { if si == 0 { rx - ((122 * z_sp) >> 8) } else { if si == 1 { rx + ((118 * z_sp) >> 8) }
+      else { if si == 2 { rx - ((76 * z_sp) >> 8) } else { rx + ((78 * z_sp) >> 8) } } } } } } }
+    } else {
+      if mode == 2 {
+        // WaveScroll Scholar: quartz 0..3 grip the 4 open WaveScroll corners; basalt 4..7 hover poised upper-left!
+        if si == 0 { scx - 108 } else { if si == 1 { scx + 108 } else { if si == 2 { scx - 106 } else { if si == 3 { scx + 106 }
+        else { if si == 4 { scx - 196 } else { if si == 5 { scx - 134 } else { if si == 6 { scx - 216 } else { scx - 94 } } } } } } }
+      } else {
+        rx + lane8_i32(delta, 0)
+      }
+    };
+    let sy = if mode == 0 {
+      if si == 4 { ay_top + 46 + vib } else { if si == 5 { ay_top + 52 - vib } else { if si == 6 { ay_top + 48 + vib }
+      else { if si == 7 { cy_base + 162 }
+      else { if si == 0 { cy_base + 54 } else { if si == 1 { cy_base + 78 }
+      else { if si == 2 { cy_base - 18 } else { cy_base + 12 } } } } } } }
+    } else {
+      if mode == 2 {
+        if si == 0 { scy + 92 } else { if si == 1 { scy + 92 } else { if si == 2 { scy - 84 } else { if si == 3 { scy - 84 }
+        else { if si == 4 { scy + 158 + vib } else { if si == 5 { scy + 126 - vib } else { if si == 6 { scy + 62 + vib } else { scy + 186 } } } } } } }
+      } else {
+        cy_base + lane8_i32(delta, 1)
+      }
+    };
+    let sz = if mode == 0 {
+      if si == 4 { az - 10 } else { if si == 5 { az + 14 } else { if si == 6 { az - 8 }
+      else { if si == 7 { rz - 20 }
+      else { if si == 0 { rz - 38 } else { if si == 1 { rz + 32 } else { if si == 2 { rz + 46 } else { rz - 34 } } } } } } }
+    } else {
+      if mode == 2 {
+        if si < 4 { scz - 6 }
+        else { if si == 4 { scz - 22 } else { if si == 5 { scz + 24 } else { if si == 6 { scz - 34 } else { scz + 18 } } } }
+      } else {
+        rz + lane8_i32(delta, 2)
+      }
+    };
+    let syaw = (yaw_base + si * 7400) & 65535;
+    let spitch = if mode == 0 && (si == 4 || si == 5 || si == 6) { 2800 } else { if is_quartz { 2200 + (si * 1400) } else { 4200 + (si * 2200) } };
+    let sroll = if mode == 0 && si == 4 { 7800 }
+                else { if mode == 0 && si == 5 { 32768 }
+                else { if mode == 0 && si == 6 { 57600 }
+                else { if mode == 2 && si == 0 { 57000 }
+                else { if mode == 2 && si == 1 { 8500 }
+                else { if mode == 2 && si == 2 { 41000 }
+                else { if mode == 2 && si == 3 { 24500 }
+                else { (si * 9800 + agent_id * 5100) & 65535 } } } } } } };
+    let hx = if is_quartz { 34 } else { 48 };
+    let hy = if is_quartz { 52 } else { 54 };
+    let hz = if is_quartz { 7 } else { 10 };
+    let top_cut = if is_quartz { 156 } else { 236 };
+    let hit_s = ray_shard_prism_q12(ox, oy, oz, dx, dy, dz, sx, sy, sz, syaw, spitch, sroll, hx, hy, hz, top_cut);
+    let k_s = if is_quartz { 20 } else { 21 };
+    // Pack bevel_q8 into sub_id (bits 0..8) and mode (bits 9..11) for crisp crystal rims & anvil ember under-glow!
+    let sub_p = (lane8_i32(hit_s, 4) & 511) | (mode << 9) | (agent_id << 12);
+    pack8_i32(lane8_i32(hit_s, 0), k_s, lane8_i32(hit_s, 1), lane8_i32(hit_s, 2), lane8_i32(hit_s, 3), sub_p, lane8_i32(hit_s, 5), si + 1)
+  }
+
+  step native_rig_ray(ox: i32, oy: i32, oz: i32, dx: i32, dy: i32, dz: i32,
+      body: fiber8<i32>, contact: fiber8<i32>, t_max: i32, cur: fiber8<i32>) -> fiber8<i32> {
+    let best = repeat(max: 8, st = pack8_i32(lane8_i32(cur, 0), lane8_i32(cur, 1), lane8_i32(cur, 2), lane8_i32(cur, 3), lane8_i32(cur, 4), lane8_i32(cur, 5), lane8_i32(cur, 6), 0)) {
+      let si = lane8_i32(st, 7);
+      let shard = native_rig_shard_ray(ox, oy, oz, dx, dy, dz, body, contact, si);
+      let nt = lane8_i32(shard, 0);
+      let ct = lane8_i32(st, 0);
+      if nt >= 2 && nt < t_max && (ct < 0 || nt < ct) {
+        shard
+      } else {
+        pack8_i32(ct, lane8_i32(st, 1), lane8_i32(st, 2), lane8_i32(st, 3), lane8_i32(st, 4), lane8_i32(st, 5), lane8_i32(st, 6), si + 1)
+      }
+    };
+    pack8_i32(lane8_i32(best, 0), lane8_i32(best, 1), lane8_i32(best, 2), lane8_i32(best, 3),
+              lane8_i32(best, 4), lane8_i32(best, 5), lane8_i32(best, 6), 0)
+  }
+
   // Exact pure-integer WaveScroll geometric parchment diagram (sine waves + twin polyhedron wireframes, matching Nano Banana!).
   // Inputs u_q8, v_q8 in [0..256]; returns dark walnut-sepia ink density [0..256].
   step wavescroll_ink_q8(u_q8: i32, v_q8: i32) -> i32 {

@@ -364,7 +364,7 @@ private def checkAlcoveReflections (p : TypedDeclProg) (l : SoaLayout) : IO Unit
     let ctx : EvalCtx := {prog := p, types, lay := l, mPrev := committed, locals}
     (evalTypedExpr 512 ctx committed st.body).1.asInt
   let reflected := fun closed => shade bounce
-    ([.boolV closed] ++ ([0,40,0,-180,180,20] : List Int).map DeclVal.intV ++
+    ([.intV 0, .intV 0, .boolV closed] ++ ([0,40,0,-180,180,20] : List Int).map DeclVal.intV ++
       [.boolV false,.intV 0,.intV 0,.intV 0])
   let openAir := shade sky [ .intV 0,.intV 180,.intV 180,.intV 20 ]
   demand (reflected false == openAir && reflected true != openAir)

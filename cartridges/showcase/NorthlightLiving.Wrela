@@ -779,16 +779,99 @@ world NorthlightLiving {
     Cinema__hdr_scale(coated, (r * reflectance) >> 8, (g * reflectance) >> 8, (bl * reflectance) >> 8)
   }
 
+  // Observer only. Use the actual public eye and acoustic center of each
+  // initialized body. No access to private history, inferred vocation,
+  // audience direction or hidden state. This world has no articulated
+  // grasp, gaze or optical-zoom actuator yet, so expose only neutral hover.
+  step @snapshot alcove_rig_body(b: idx<Basin>, a: idx<Agent>) -> fiber8<i32> {
+    let owner = to_i32(a);
+    let tick = world_tick[b];
+    let vib = if agent_spoke_ok[a] == 1 && pending_r_rad[a] > 0 {
+      (Cinema__sin_q12((tick * 1100 + owner * 17000) & 65535) * 6) >> 12
+    } else { 0 };
+    // A grid pitch is four metres; the public acoustic center is at 80 dm.
+    pack8_i32(agent_x[a] * 1024, 2048, agent_z[a] * 1024, 4096, owner, vib, 0, 0)
+  }
+
+  step @snapshot alcove_rig_hit(b: idx<Basin>, anchor: idx<Agent>, ox: i32, oy: i32, oz: i32,
+      dx: i32, dy: i32, dz: i32, scene_hit: i32) -> fiber8<i32> {
+    let ix = ox * 256 / 10;
+    let iy = oy * 256 / 10;
+    let iz = oz * 256 / 10;
+    let limit = if scene_hit < 0 { 419430 } else { (scene_hit & 32767) * 256 / 10 };
+    let absent = 16777215;
+    let contact = pack8_i32(0, 0, 0, 0, 0, 0, 0, 0);
+    // Exact witness: depth (19 bits), owner (2), shard (3). Bound is
+    // 16384 dm = 419430.4 Q8 m. Strict min at equal depths favors the
+    // first owner, then the first prism, exactly as the PT fold.
+    let closest = repeat(max: 3, st = absent) {
+      let owner = st >> 24;
+      let a = index_at(anchor, owner);
+      let body = alcove_rig_body(b, a);
+      let x = lane8_i32(body, 0) - ix;
+      let y = lane8_i32(body, 1) - iy;
+      let z = lane8_i32(body, 2) - iz;
+      let near = max(0, (x * dx + y * dy + z * dz) >> 8);
+      let candidate = agent_init[a] == 1 && near <= limit + 512 &&
+        abs(x - ((dx * near) >> 8)) <= 512 && abs(y - ((dy * near) >> 8)) <= 512 &&
+        abs(z - ((dz * near) >> 8)) <= 512;
+      let best = if candidate {
+        repeat(max: 8, acc = st & absent) {
+          let si = acc >> 24;
+          let shard = Cinema__native_rig_shard_ray(ix, iy, iz, dx << 4, dy << 4, dz << 4, body, contact, si);
+          let t = lane8_i32(shard, 0);
+          let key = if t >= 2 && t < limit { (t << 5) | (owner << 3) | si } else { absent };
+          ((si + 1) << 24) | min(acc & absent, key)
+        }
+      } else { st };
+      ((owner + 1) << 24) | (best & absent)
+    };
+    let winner = closest & absent;
+    if winner == absent { pack8_i32(-1, 0, 0, 4096, 0, 0, 0, 0) } else {
+      let body = alcove_rig_body(b, index_at(anchor, (winner >> 3) & 3));
+      Cinema__native_rig_shard_ray(ix, iy, iz, dx << 4, dy << 4, dz << 4, body, contact, winner & 7)
+    }
+  }
+
+  // One frosted-interface approximation through the nearest plate.
+  // Mix actual path radiance with locally lit quartz by optical thickness;
+  // basalt is opaque. Neither material creates its own light.
+  step alcove_rig_radiance(closed: bool, ox: i32, oy: i32, oz: i32,
+      dx: i32, dy: i32, dz: i32, rig: fiber8<i32>, behind: i32, air: i32, extinction: i32) -> i32 {
+    if lane8_i32(rig, 0) < 0 { behind } else {
+      let t = (lane8_i32(rig, 0) * 10) >> 8;
+      let hx = ox + ((dx * t) >> 8);
+      let hy = oy + ((dy * t) >> 8);
+      let hz = oz + ((dz * t) >> 8);
+      let nx = lane8_i32(rig, 2) >> 4;
+      let ny = lane8_i32(rig, 3) >> 4;
+      let nz = lane8_i32(rig, 4) >> 4;
+      let quartz = lane8_i32(rig, 1) == 20;
+      let bevel = lane8_i32(rig, 5) & 511;
+      let rim = if quartz { bevel >> 2 } else { (bevel * 28) >> 8 };
+      let paint = if quartz {
+        Cinema__hdr_pack(min(248, 188 + rim), min(252, 202 + rim), min(255, 212 + rim))
+      } else { Cinema__hdr_pack(34 + rim, 36 + rim, 40 + rim) };
+      let key = alcove_sample_light(closed, hx, hy, hz, nx, ny, nz, -98, 236, 0);
+      let top = alcove_sample_light(closed, hx, hy, hz, nx, ny, nz, 0, 256, 0);
+      let lit = Cinema__hdr_scale(paint, 72 + ((key * 152 + top * 96) >> 8),
+        76 + ((key * 132 + top * 108) >> 8), 84 + ((key * 101 + top * 136) >> 8));
+      let surface = Cinema__hdr_mix(lit, air, alcove_path_air_q8(t, oy, hy, extinction));
+      let transmission = if quartz { Cinema__exp_neg_q8(12 * lane8_i32(rig, 6)) } else { 0 };
+      Cinema__hdr_mix(surface, behind, transmission)
+    }
+  }
+
   // One bounded mirror-direction sample of the already present surface
   // and air, not a sky overlay in front of a reflected obstruction. For a
   // horizontal floor the exact reflection flips only the normal component.
-  step alcove_water_reflection(closed: bool, hx: i32, hz: i32,
+  step @snapshot alcove_water_reflection(basin: idx<Basin>, owner_anchor: idx<Agent>, closed: bool, hx: i32, hz: i32,
       dx: i32, dy: i32, dz: i32, extinction: i32,
       occupied: bool, ink: i32, mount_u: i32, mount_v: i32) -> i32 {
     let ry = 0 - dy;
     let t = alcove_ray(closed, hx, 0, hz, dx, ry, dz);
     let air = alcove_air_hdr(dx, ry, dz, extinction);
-    if t < 0 { air } else {
+    let behind = if t < 0 { air } else {
       let material = alcove_hit_material(closed, hx, 0, hz, dx, ry, dz, t,
         occupied, ink, mount_u, mount_v);
       // Ambient-only incoming radiance at the secondary hit. Direct
@@ -798,7 +881,9 @@ world NorthlightLiving {
       let wall = Cinema__hdr_scale(Cinema__rgb_to_hdr(lane8_i32(material, 0)), 72, 76, 84);
       let by = lane8_i32(material, 2);
       Cinema__hdr_mix(wall, air, alcove_path_air_q8(t, 0, by, extinction))
-    }
+    };
+    let rig = alcove_rig_hit(basin, owner_anchor, hx, 0, hz, dx, ry, dz, t);
+    alcove_rig_radiance(closed, hx, 0, hz, dx, ry, dz, rig, behind, air, extinction)
   }
 
   // Human optical slice of the Living collision geometry. The movement
@@ -807,7 +892,7 @@ world NorthlightLiving {
   // There is still no distant terrain or weather-based light source.
   step @snapshot northlight_walled_pixel(ox: i32, oy: i32, oz: i32,
       a: i32, b: i32, c: i32, qw: i32, x: i32, y: i32, w: i32, h: i32,
-      basin: idx<Basin>, cell: idx<Cell>) -> i32 {
+      basin: idx<Basin>, cell: idx<Cell>, owner_anchor: idx<Agent>) -> i32 {
     let ray = alcove_camera_ray(a, b, c, qw, x, y, w, h);
     let dx = lane8_i32(ray, 0);
     let dy = lane8_i32(ray, 1);
@@ -825,9 +910,7 @@ world NorthlightLiving {
     let mount_v = mounted_scroll_v_dm[basin];
     let extinction = alcove_air_extinction_q8(basin_vapour[basin], pending_rain[basin]);
     let air = alcove_air_hdr(dx, dy, dz, extinction);
-    if rotor_sq == 0 { 0 } else { if scene_hit < 0 {
-      Cinema__cinema_finish_rgb(air, (u * 2) / 3, (v * 2) / 3, 0)
-    } else {
+    let behind = if scene_hit < 0 { air } else {
       let floor = scene_hit >= 32768;
       let hx = ox + ((dx * hit) >> 8);
       let hy = if floor { 0 } else { oy + ((dy * hit) >> 8) };
@@ -851,13 +934,16 @@ world NorthlightLiving {
         occupied, ink, mount_u, mount_v);
       let weight = (Cinema__schlick_fresnel_q8(0 - dy, 5) * coating) >> 8;
       let surface = if weight > 0 {
-        let reflection = alcove_water_reflection(closed, hx, hz, dx, dy, dz, extinction,
+        let reflection = alcove_water_reflection(basin, owner_anchor, closed, hx, hz, dx, dy, dz, extinction,
           occupied, ink, mount_u, mount_v);
         Cinema__hdr_mix(lit, reflection, weight)
       } else { lit };
       let path_air = alcove_path_air_q8(hit, oy, hy, extinction);
-      Cinema__cinema_finish_rgb(Cinema__hdr_mix(surface, air, path_air), (u * 2) / 3, (v * 2) / 3, 0)
-    } }
+      Cinema__hdr_mix(surface, air, path_air)
+    };
+    let rig = alcove_rig_hit(basin, owner_anchor, ox, oy, oz, dx, dy, dz, scene_hit);
+    let seen = alcove_rig_radiance(closed, ox, oy, oz, dx, dy, dz, rig, behind, air, extinction);
+    if rotor_sq == 0 { 0 } else { Cinema__cinema_finish_rgb(seen, (u * 2) / 3, (v * 2) / 3, 0) }
   }
 
   // Northlight Q8 world-coordinate anchors (256 Q8 = 1.0 m, 1 cell = 4.0 m = 1024 Q8):
@@ -884,13 +970,14 @@ world NorthlightLiving {
   // 16..23 = retained placed-stone units. They are counts, NOT lengths.
   step @snapshot northlight_ground_receipt(ox: i32, oy: i32, oz: i32,
       a: i32, b: i32, c: i32, qw: i32, x: i32, y: i32, w: i32, h: i32,
-      basin: idx<Basin>, cell: idx<Cell>) -> i32 {
+      basin: idx<Basin>, cell: idx<Cell>, owner_anchor: idx<Agent>) -> i32 {
     let ray = alcove_camera_ray(a, b, c, qw, x, y, w, h);
     let dx = lane8_i32(ray, 0);
     let dy = lane8_i32(ray, 1);
     let dz = lane8_i32(ray, 2);
     let hit = alcove_scene_hit(wall_present[basin] != 0, ox, oy, oz, dx, dy, dz);
-    if lane8_i32(ray, 5) == 0 || hit < 32768 { 0 } else {
+    let rig = alcove_rig_hit(basin, owner_anchor, ox, oy, oz, dx, dy, dz, hit);
+    if lane8_i32(ray, 5) == 0 || hit < 32768 || lane8_i32(rig, 0) >= 0 { 0 } else {
       let t = hit & 32767;
       let id = northlight_floor_cell_id(ox + ((dx * t) >> 8), oz + ((dz * t) >> 8));
       if id < 0 { 0 } else {
