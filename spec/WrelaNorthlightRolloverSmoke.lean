@@ -338,6 +338,39 @@ private def checkAlcoveAir (p : TypedDeclProg) (l : SoaLayout) : IO Unit := do
     "an upward ray escaped to an unlit placeholder"
   IO.println s!"Northlight optical air: conserved moisture transfer gives nearer/farther RGB deltas {nearDelta}/{farDelta}; upward ray lit."
 
+private def checkAlcoveReflections (p : TypedDeclProg) (l : SoaLayout) : IO Unit := do
+  let boot := initDeclMem p l
+  let staged ← stageValues p l boot [("valley_cfg", 1)]
+  let committed := (evalDeclStep p l staged).1
+  demand ((evalLaws p l committed).all (·.2) && readField l committed "cell_water" 26 > 0)
+    "reflectance baseline did not contain accepted conserved reach water"
+  -- Optical ablation only: remove the existing derived Cell water from
+  -- this one read-only sample, not the mass from the canonical world.
+  let dry := writeColU32 l committed "field.cell_water" 26 0
+  let some film := filmStep p "northlight_walled" | throw (IO.userError "authored snapshot lost")
+  let down := fun x z => WrelaBackends.eyePose x 24 z 64 0 0 64
+  let sample := fun m pose => filmWord p l m film pose 9 9 4 4
+  demand (sample committed (down 80 120) != sample dry (down 80 120) &&
+      sample committed (down 80 80) == sample dry (down 80 80))
+    "wet material did not respond at its actual Cell, or leaked to a dry neighbour"
+
+  let some bounce := p.steps.find? (·.name == "alcove_water_reflection")
+    | throw (IO.userError "checked reflected path missing")
+  let some sky := p.steps.find? (·.name == "alcove_air_hdr")
+    | throw (IO.userError "checked air source missing")
+  let types := p.raw.items.filterMap fun | .typeDecl d => some d | _ => none
+  let shade := fun (st : TypedStepDecl) (args : List DeclVal) =>
+    let locals := (st.params.map Prod.fst).zip args
+    let ctx : EvalCtx := {prog := p, types, lay := l, mPrev := committed, locals}
+    (evalTypedExpr 512 ctx committed st.body).1.asInt
+  let reflected := fun closed => shade bounce
+    ([.boolV closed] ++ ([0,40,0,-180,180,20] : List Int).map DeclVal.intV ++
+      [.boolV false,.intV 0,.intV 0,.intV 0])
+  let openAir := shade sky [ .intV 0,.intV 180,.intV 180,.intV 20 ]
+  demand (reflected false == openAir && reflected true != openAir)
+    "water returned an always-sky reflection through the real partition"
+  IO.println "Northlight wet optics: committed/default-dry neighbouring pixels and real reflected partition vs unobstructed same ray."
+
 private def checkPreviewIsolation (graph : ModuleGraph) (source : String) : IO Unit := do
   let source ← replaceOnce source "let ink_mix = (lane24(pkt, 21) * 31) ^ lane24(pkt, 22);"
     "let ink_mix = obs_library_glyph[a];"
@@ -546,6 +579,7 @@ def main : IO Unit := do
   let regions ← checked "Northlight WordRegion lowering" (WordRegion.lowerProgram (lowerToParIR good l))
   checkMountedStock good l regions
   checkAlcoveAir good l
+  checkAlcoveReflections good l
   checkGroundJoin good l regions
   checkLocalConstructionSense good l regions
   checkPreviewIsolation graph source

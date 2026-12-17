@@ -669,13 +669,94 @@ world NorthlightLiving {
     pack8_i32(dx, dy, dz, u, v, rotor_sq, 0, 0)
   }
 
+  // Primary and specular hits sample the same material and mount at
+  // the actual collision intersection. No material is selected by pose.
+  step alcove_hit_material(closed: bool, ox: i32, oy: i32, oz: i32,
+      dx: i32, dy: i32, dz: i32, scene_hit: i32,
+      occupied: bool, ink: i32, mount_u: i32, mount_v: i32) -> fiber8<i32> {
+    let floor = scene_hit >= 32768;
+    let hit = scene_hit & 32767;
+    let hx = ox + ((dx * hit) >> 8);
+    let hy = if floor { 0 } else { oy + ((dy * hit) >> 8) };
+    let hz = oz + ((dz * hit) >> 8);
+    let partition = closed && !floor && alcove_inside(false, hx, hy, hz) == 0;
+    let stock_face = occupied && alcove_mount_first_hit(closed, scene_hit,
+      ox, oy, oz, dx, dy, dz, mount_u, mount_v);
+    let albedo = if stock_face {
+      mounted_ink_albedo(ink, hx, hy, mount_u, mount_v)
+    } else { if floor || partition {
+      let su = if floor { hx } else { hx + hz };
+      let sv = if floor { hz } else { hy };
+      Cinema__study_slate_mortar_v10(110, 110, 110, 136, 224,
+        (su * 256) / 10, (sv * 256) / 10) & 16777215
+    } else { Cinema__pack_rgb(196, 188, 174) } };
+    pack8_i32(albedo, hx, hy, hz, if floor { 1 } else { 0 },
+      if partition { 1 } else { 0 }, if stock_face { 1 } else { 0 }, 0)
+  }
+
+  step alcove_hit_radiance(closed: bool, ox: i32, oy: i32, oz: i32,
+      dx: i32, dy: i32, dz: i32, scene_hit: i32, wetness: i32,
+      occupied: bool, ink: i32, mount_u: i32, mount_v: i32) -> i32 {
+    let material = alcove_hit_material(closed, ox, oy, oz, dx, dy, dz, scene_hit,
+      occupied, ink, mount_u, mount_v);
+    let albedo = lane8_i32(material, 0);
+    let hx = lane8_i32(material, 1);
+    let hy = lane8_i32(material, 2);
+    let hz = lane8_i32(material, 3);
+    let floor = lane8_i32(material, 4) != 0;
+    let partition = lane8_i32(material, 5) != 0;
+    let stock_face = lane8_i32(material, 6) != 0;
+    let xg = if floor { 0 } else { alcove_inside(closed, hx - 2, hy, hz) - alcove_inside(closed, hx + 2, hy, hz) };
+    let yg = if floor { 1 } else { alcove_inside(closed, hx, hy - 2, hz) - alcove_inside(closed, hx, hy + 2, hz) };
+    let zg = if floor { 0 } else { alcove_inside(closed, hx, hy, hz - 2) - alcove_inside(closed, hx, hy, hz + 2) };
+    let n2 = xg * xg + yg * yg + zg * zg;
+    let unit = if n2 == 1 { 256 } else { if n2 == 2 { 181 } else { 147 } };
+    let nx = xg * unit;
+    let ny = yg * unit;
+    let nz = zg * unit;
+    let key = alcove_sample_light(closed, hx, hy, hz, nx, ny, nz, -98, 236, 0);
+    let top = alcove_sample_light(closed, hx, hy, hz, nx, ny, nz, 0, 256, 0);
+    let r = 72 + ((key * 152 + top * 96) >> 8);
+    let g = 76 + ((key * 132 + top * 108) >> 8);
+    let bl = 84 + ((key * 101 + top * 136) >> 8);
+    let reflectance = if floor || partition || stock_face { 256 } else { alcove_rim_reflectance_q8(hx, hy, hz) };
+    let base = Cinema__rgb_to_hdr(albedo);
+    let coated = Cinema__hdr_pack(
+      Cinema__wet_porous_albedo_q8(Cinema__hdr_r(base), wetness),
+      Cinema__wet_porous_albedo_q8(Cinema__hdr_g(base), wetness),
+      Cinema__wet_porous_albedo_q8(Cinema__hdr_b(base), wetness));
+    Cinema__hdr_scale(coated, (r * reflectance) >> 8, (g * reflectance) >> 8, (bl * reflectance) >> 8)
+  }
+
+  // One bounded mirror-direction sample of the already present surface
+  // and air, not a sky overlay in front of a reflected obstruction. For a
+  // horizontal floor the exact reflection flips only the normal component.
+  step alcove_water_reflection(closed: bool, hx: i32, hz: i32,
+      dx: i32, dy: i32, dz: i32, extinction: i32,
+      occupied: bool, ink: i32, mount_u: i32, mount_v: i32) -> i32 {
+    let ry = 0 - dy;
+    let t = alcove_ray(closed, hx, 0, hz, dx, ry, dz);
+    let air = alcove_air_hdr(dx, ry, dz, extinction);
+    if t < 0 { air } else {
+      let material = alcove_hit_material(closed, hx, 0, hz, dx, ry, dz, t,
+        occupied, ink, mount_u, mount_v);
+      // Ambient-only incoming radiance at the secondary hit. Direct
+      // key/fill shadow rays are judged at primary hits, not repeated
+      // here; this estimates the first reflection without inventing
+      // a hidden lamp or an unoccluded projection of the sky.
+      let wall = Cinema__hdr_scale(Cinema__rgb_to_hdr(lane8_i32(material, 0)), 72, 76, 84);
+      let by = lane8_i32(material, 2);
+      Cinema__hdr_mix(wall, air, alcove_path_air_q8(t, 0, by, extinction))
+    }
+  }
+
   // Human optical slice of the Living collision geometry. The movement
   // datum is the floor. An actual first hit and shadow rays precede
   // view-path extinction; only a missed ray sees the open optical medium.
   // There is still no distant terrain or weather-based light source.
   step @snapshot northlight_walled_pixel(ox: i32, oy: i32, oz: i32,
       a: i32, b: i32, c: i32, qw: i32, x: i32, y: i32, w: i32, h: i32,
-      basin: idx<Basin>) -> i32 {
+      basin: idx<Basin>, cell: idx<Cell>) -> i32 {
     let ray = alcove_camera_ray(a, b, c, qw, x, y, w, h);
     let dx = lane8_i32(ray, 0);
     let dy = lane8_i32(ray, 1);
@@ -686,52 +767,35 @@ world NorthlightLiving {
 
     let closed = wall_present[basin] != 0;
     let scene_hit = alcove_scene_hit(closed, ox, oy, oz, dx, dy, dz);
-    let floor = scene_hit >= 32768;
     let hit = scene_hit & 32767;
-    let occupied = mounted_scroll_occupied(scroll_word[basin], scroll_intact[basin], mounted_scroll_writer_v1[basin]);
-    let stock_face = occupied && alcove_mount_first_hit(closed, scene_hit, ox, oy, oz, dx, dy, dz,
-      mounted_scroll_u_dm[basin], mounted_scroll_v_dm[basin]);
+    let ink = scroll_word[basin];
+    let occupied = mounted_scroll_occupied(ink, scroll_intact[basin], mounted_scroll_writer_v1[basin]);
+    let mount_u = mounted_scroll_u_dm[basin];
+    let mount_v = mounted_scroll_v_dm[basin];
     let extinction = alcove_air_extinction_q8(basin_vapour[basin], pending_rain[basin]);
     let air = alcove_air_hdr(dx, dy, dz, extinction);
     if rotor_sq == 0 { 0 } else { if scene_hit < 0 {
       Cinema__cinema_finish_rgb(air, (u * 2) / 3, (v * 2) / 3, 0)
     } else {
+      let floor = scene_hit >= 32768;
       let hx = ox + ((dx * hit) >> 8);
       let hy = if floor { 0 } else { oy + ((dy * hit) >> 8) };
       let hz = oz + ((dz * hit) >> 8);
-      // Determine material at the actual intersection. Near ties between
-      // independently rounded march distances cannot flicker the material.
-      let partition = closed && !floor && alcove_inside(false, hx, hy, hz) == 0;
-      // An unlabeled, occupied face under the normal scene light. Never
-      // map the stored ink word or catalog labels directly to pixel bytes.
-      let albedo = if stock_face {
-        mounted_ink_albedo(scroll_word[basin], hx, hy, mounted_scroll_u_dm[basin], mounted_scroll_v_dm[basin])
-      } else { if floor || partition {
-        let su = if floor { hx } else { hx + hz };
-        let sv = if floor { hz } else { hy };
-        Cinema__study_slate_mortar_v10(110, 110, 110, 136, 224,
-          (su * 256) / 10, (sv * 256) / 10) & 16777215
-      } else { Cinema__pack_rgb(196, 188, 174) } };
-      let xg = if floor { 0 } else { alcove_inside(closed, hx - 2, hy, hz) - alcove_inside(closed, hx + 2, hy, hz) };
-      let yg = if floor { 1 } else { alcove_inside(closed, hx, hy - 2, hz) - alcove_inside(closed, hx, hy + 2, hz) };
-      let zg = if floor { 0 } else { alcove_inside(closed, hx, hy, hz - 2) - alcove_inside(closed, hx, hy, hz + 2) };
-      let n2 = xg * xg + yg * yg + zg * zg;
-      let unit = if n2 == 1 { 256 } else { if n2 == 2 { 181 } else { 147 } };
-      let nx = xg * unit;
-      let ny = yg * unit;
-      let nz = zg * unit;
-      let key = alcove_sample_light(closed, hx, hy, hz, nx, ny, nz, -98, 236, 0);
-      let top = alcove_sample_light(closed, hx, hy, hz, nx, ny, nz, 0, 256, 0);
-      let r = 72 + ((key * 152 + top * 96) >> 8);
-      let g = 76 + ((key * 132 + top * 108) >> 8);
-      let bl = 84 + ((key * 101 + top * 136) >> 8);
-      // The mounted stock/body still share the same incident lighting.
-      // The separate visitor optical path mixes radiance only after that.
-      let reflectance = if floor || partition || stock_face { 256 } else { alcove_rim_reflectance_q8(hx, hy, hz) };
-      let lit = Cinema__hdr_scale(Cinema__rgb_to_hdr(albedo),
-        (r * reflectance) >> 8, (g * reflectance) >> 8, (bl * reflectance) >> 8);
+      let id = northlight_floor_cell_id(hx, hz);
+      // The conserved reach projection supplies only wet-material
+      // response. Its stored units are not a geometric water depth.
+      let water = if floor && id >= 0 { cell_water[index_at(cell, max(0, id))] } else { 0 };
+      let coating = clamp(water, 0, 128) * 2;
+      let lit = alcove_hit_radiance(closed, ox, oy, oz, dx, dy, dz, scene_hit, coating,
+        occupied, ink, mount_u, mount_v);
+      let weight = (Cinema__schlick_fresnel_q8(0 - dy, 5) * coating) >> 8;
+      let surface = if weight > 0 {
+        let reflection = alcove_water_reflection(closed, hx, hz, dx, dy, dz, extinction,
+          occupied, ink, mount_u, mount_v);
+        Cinema__hdr_mix(lit, reflection, weight)
+      } else { lit };
       let path_air = alcove_path_air_q8(hit, oy, hy, extinction);
-      Cinema__cinema_finish_rgb(Cinema__hdr_mix(lit, air, path_air), (u * 2) / 3, (v * 2) / 3, 0)
+      Cinema__cinema_finish_rgb(Cinema__hdr_mix(surface, air, path_air), (u * 2) / 3, (v * 2) / 3, 0)
     } }
   }
 
