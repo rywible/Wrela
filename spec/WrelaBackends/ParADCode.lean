@@ -21,6 +21,78 @@ import Std.Data.HashMap
 namespace WrelaBackends.ParADCode
 open WrelaIR WrelaLang WrelaCore WrelaBackends.WasmMulti
 
+namespace ClockFeedback
+/-- The previous completed coarse slot used by the existing forward broadcast. -/
+def route (slots stride t : Nat) : Option Nat :=
+  if t / stride = 0 then none else some (min (t / stride - 1) (slots - 1))
+
+/-- The inverse interval bounds before clipping to a finite destination row. -/
+def begins (stride col : Nat) : Nat := (col + 1) * stride
+
+/-- Same reset scan as forward: after the source slot and including this tick. -/
+def accepts (resets : Nat → Bool) (stride col t : Nat) : Bool :=
+  ((List.range (t + 1 - begins stride col)).all
+    (fun i => !(resets (begins stride col + i))))
+
+theorem route_interval {slots stride t col : Nat} (hs : 0 < stride) (hc : col < slots) :
+    route slots stride t = some col ↔
+      begins stride col ≤ t ∧ (col + 1 = slots ∨ t < begins stride (col + 1)) := by
+  have low : begins stride col ≤ t ↔ col + 1 ≤ t / stride := by
+    unfold begins
+    exact (Nat.le_div_iff_mul_le hs).symm
+  have hi : t < begins stride (col + 1) ↔ t / stride < col + 1 + 1 := by
+    unfold begins
+    exact (Nat.div_lt_iff_lt_mul hs).symm
+  rw [low, hi]
+  unfold route
+  generalize t / stride = q
+  by_cases h : q = 0
+  · simp [h]
+  · simp only [ite_eq_right h, Option.some.injEq]
+    by_cases hcap : q - 1 ≤ slots - 1
+    · rw [Nat.min_eq_left hcap]
+      omega
+    · rw [Nat.min_eq_right (by omega)]
+      omega
+
+/-- A row's contribution is either the routed scalar or zero. -/
+def value (r : Nat → Option Nat) (inside : Nat → Nat → Bool) (x : Nat → Int) (t : Nat) : Int :=
+  match r t with
+  | none => 0
+  | some k => if inside k t then x k else 0
+
+def dependency (r : Nat → Option Nat) (inside : Nat → Nat → Bool) (k t : Nat) : Bool :=
+  r t == some k && inside k t
+
+def inner (ts : List Nat) (x dx : Nat → Int) : Int :=
+  (ts.map (fun t => x t * dx t)).sum
+
+def transpose (ts : List Nat) (r : Nat → Option Nat) (inside : Nat → Nat → Bool)
+    (dx : Nat → Int) (k : Nat) : Int :=
+  (ts.map (fun t => if dependency r inside k t then dx t else 0)).sum
+
+/-- The scatter and gather use the same causal edge. This is a basis form of
+    the finite dot-product transpose theorem, before fixed-point rounding. -/
+theorem transpose_basis (ts : List Nat) (r : Nat → Option Nat) (inside : Nat → Nat → Bool)
+    (dx : Nat → Int) (k : Nat) :
+    inner ts (value r inside (fun j => if j = k then 1 else 0)) dx =
+    transpose ts r inside dx k := by
+  have point (t : Nat) :
+      value r inside (fun j => if j = k then 1 else 0) t * dx t =
+      if dependency r inside k t then dx t else 0 := by
+    unfold value dependency
+    cases h : r t with
+    | none => simp
+    | some j =>
+        by_cases hj : j = k
+        · subst j
+          cases hit : inside k t <;> simp [hit]
+        · simp [hj]
+  unfold inner transpose
+  simp only [point]
+
+end ClockFeedback
+
 /-! ## 1. Step Discovery & Pure-Integer Blanket-Clean Validation -/
 
 private def isWordTy (t : DeclTy) : Bool := t == .i32 || t == .u32
@@ -1585,6 +1657,32 @@ private def wgslM18Entries (idExp2 idNegLog2 idBf idMupMom idLyapBias idCeSal id
   s!"    }\n" ++
   s!"  }\n" ++
   s!"  bptt_scratch[idx] = out_v;\n" ++
+  s!"}\n\n" ++
+  s!"@compute @workgroup_size(64, 1, 1)\n" ++
+  s!"fn clock_broadcast_pullback_main(\n" ++
+  s!"  @builtin(workgroup_id) wgid: vec3<u32>,\n" ++
+  s!"  @builtin(num_workgroups) num_wg: vec3<u32>,\n" ++
+  s!"  @builtin(local_invocation_id) lid: vec3<u32>\n" ++
+  s!") \{\n" ++
+  s!"  let idx = (wgid.y * num_wg.x + wgid.x) * 64u + lid.x;\n" ++
+  s!"  let d_dim = max(1u, cfg.out_dim);\n" ++
+  s!"  let t_dst = max(1u, cfg.seq_len);\n" ++
+  s!"  let t_src = max(1u, cfg.in_dim);\n" ++
+  s!"  if (idx >= cfg.batch_size * t_src * d_dim) \{ return; }\n" ++
+  s!"  let slot = idx / d_dim;\n" ++
+  s!"  let c = idx - slot * d_dim;\n" ++
+  s!"  let b = slot / t_src;\n" ++
+  s!"  let k = slot - b * t_src;\n" ++
+  s!"  let stride = max(1u, t_dst / t_src);\n" ++
+  s!"  let begin = (k + 1u) * stride;\n" ++
+  s!"  let end = select(min(t_dst, begin + stride), t_dst, k + 1u == t_src);\n" ++
+  s!"  var acc: I64 = i64_zero();\n" ++
+  s!"  for (var t: u32 = begin; t < end; t = t + 1u) \{\n" ++
+  s!"    let pos = b * t_dst + t;\n" ++
+  s!"    if ((bitcast<u32>(seq_targets[pos]) & 256u) != 0u) \{ break; }\n" ++
+  s!"    acc = i64_add(acc, i64_from_i32(seq_inputs[pos * d_dim + c]));\n" ++
+  s!"  }\n" ++
+  s!"  bptt_scratch[idx] = i64_shr_clamp(acc, min(cfg.loss_mode, 15u), -2147483647i, 2147483647i);\n" ++
   s!"}\n"
 
 def compileParADWgsl (p : ParProg) : Except Diag String := do
@@ -3678,6 +3776,59 @@ private def mkWasmEntryClockBroadcastCausal : FuncDef :=
         .localGet 9, .i32Const 1, .i32Add, .localSet 9, .br 0]],
       .i32Const 0 ] }
 
+/-- Reverse only the existing clock-broadcast routing, not the full multiscale
+    dynamics. `ClockFeedback.route_interval` identifies its inverse interval.
+    The first reset disables the edge from then on. Sum before the configured
+    straight-through shift; the rounded integer forward is not differentiable. -/
+private def mkWasmEntryClockBroadcastPullback : FuncDef :=
+  -- 0:dim, 1:t_src, 2:batch, 3:t_dst, 4:sh, 5:stride, 6:grad, 7:meta, 8:out,
+  -- 9:b, 10:k, 11:c, 12:begin, 13:end, 14:t, 15:rail, 16:acc(i64)
+  { sig := { params := [], results := [.i32] }
+    locals := List.replicate 16 .i32 ++ [.i64]
+    body := [
+      .i32Const 0, .i32Load 2 0, .localTee 0, .i32Const 1, .i32LtU, .ifElse .empty [.i32Const 1, .localSet 0] [],
+      .i32Const 4, .i32Load 2 0, .localTee 1, .i32Const 1, .i32LtU, .ifElse .empty [.i32Const 1, .localSet 1] [],
+      .i32Const 8, .i32Load 2 0, .localSet 2,
+      .i32Const 12, .i32Load 2 0, .localTee 3, .i32Const 1, .i32LtU, .ifElse .empty [.i32Const 1, .localSet 3] [],
+      .i32Const 44, .i32Load 2 0, .localTee 4, .i32Const 15, .i32GtU, .ifElse .empty [.i32Const 15, .localSet 4] [],
+      .localGet 3, .localGet 1, .i32DivU, .localTee 5, .i32Const 1, .i32LtU, .ifElse .empty [.i32Const 1, .localSet 5] [],
+      .i32Const 64, .i32Load 2 0, .localSet 6,
+      .i32Const 68, .i32Load 2 0, .localSet 7,
+      .i32Const 76, .i32Load 2 0, .localSet 8,
+      .i32Const 2147483647, .localSet 15,
+      .i32Const 0, .localSet 9,
+      .block .empty [.loop .empty [
+        .localGet 9, .localGet 2, .i32GeU, .brIf 1,
+        .i32Const 0, .localSet 10,
+        .block .empty [.loop .empty [
+          .localGet 10, .localGet 1, .i32GeU, .brIf 1,
+          .localGet 10, .i32Const 1, .i32Add, .localGet 5, .i32Mul, .localSet 12,
+          .localGet 3, .localSet 13,
+          .localGet 10, .i32Const 1, .i32Add, .localGet 1, .i32LtU, .ifElse .empty [
+            .localGet 12, .localGet 5, .i32Add, .localTee 13, .localGet 3, .i32GtU,
+            .ifElse .empty [.localGet 3, .localSet 13] []
+          ] [],
+          .i32Const 0, .localSet 11,
+          .block .empty [.loop .empty ([
+            .localGet 11, .localGet 0, .i32GeU, .brIf 1,
+            .i64Const 0, .localSet 16,
+            .localGet 12, .localSet 14,
+            .block .empty [.loop .empty [
+              .localGet 14, .localGet 13, .i32GeU, .brIf 1,
+              .localGet 7, .localGet 9, .localGet 3, .i32Mul, .localGet 14, .i32Add,
+              .i32Const 2, .i32Shl, .i32Add, .i32Load 2 0, .i32Const 256, .i32And, .brIf 1,
+              .localGet 6, .localGet 9, .localGet 3, .i32Mul, .localGet 14, .i32Add,
+              .localGet 0, .i32Mul, .localGet 11, .i32Add, .i32Const 2, .i32Shl, .i32Add,
+              .i32Load 2 0, .i64ExtendI32S, .localGet 16, .i64Add, .localSet 16,
+              .localGet 14, .i32Const 1, .i32Add, .localSet 14, .br 0]],
+            .localGet 8, .localGet 9, .localGet 1, .i32Mul, .localGet 10, .i32Add,
+            .localGet 0, .i32Mul, .localGet 11, .i32Add, .i32Const 2, .i32Shl, .i32Add,
+            .localGet 16] ++ opI64ShrClampDyn 16 4 15 ++ [
+            .i32Store 2 0, .localGet 11, .i32Const 1, .i32Add, .localSet 11, .br 0])],
+          .localGet 10, .i32Const 1, .i32Add, .localSet 10, .br 0]],
+        .localGet 9, .i32Const 1, .i32Add, .localSet 9, .br 0]],
+      .i32Const 0 ] }
+
 def compileParADWasm (p : ParProg) : Except Diag ByteArray := do
   let ts ← resolveTrainerSteps p
   let extOpt := resolveExtendedSteps p
@@ -3790,7 +3941,8 @@ def compileParADWasm (p : ParProg) : Except Diag ByteArray := do
           mkWasmEntryVecAddClamp idVecAdd,
           mkWasmEntryEmbedGatherFwd,
           mkWasmEntryClockPoolMean,
-          mkWasmEntryClockBroadcastCausal
+          mkWasmEntryClockBroadcastCausal,
+          mkWasmEntryClockBroadcastPullback
         ], [
           ("parad_mup_benna_fusi_momentum", mBase),
           ("parad_softmax_ce_salient", mBase + 1),
@@ -3805,7 +3957,8 @@ def compileParADWasm (p : ParProg) : Except Diag ByteArray := do
           ("parad_vec_add_clamp", mBase + 10),
           ("parad_embed_gather_fwd", mBase + 11),
           ("parad_clock_pool_mean", mBase + 12),
-          ("parad_clock_broadcast_causal", mBase + 13)
+          ("parad_clock_broadcast_causal", mBase + 13),
+          ("parad_clock_broadcast_pullback", mBase + 14)
         ])
     | _, _ => ([], [])
   let mod : ModuleDef := {

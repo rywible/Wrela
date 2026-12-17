@@ -2106,3 +2106,7 @@ import WrelaBackends.Scanout
 #print axioms WrelaVerify.ReachSeam.launch_conserves
 #print axioms WrelaVerify.ReachSeam.release_once
 #print axioms WrelaVerify.ReachSeam.empty_slot_refines_direct
+
+-- The causal feedback route and its pre-quantization basis transpose.
+#print axioms WrelaBackends.ParADCode.ClockFeedback.route_interval
+#print axioms WrelaBackends.ParADCode.ClockFeedback.transpose_basis

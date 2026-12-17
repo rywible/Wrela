@@ -136,6 +136,61 @@ fn batched_byte_ce_is_target_sensitive_and_class_equivariant() {
     assert_byte_ce_controls(&mut backend);
 }
 
+fn exercise_clock_broadcast_pullback(backend: &mut WrelaComputeBackend) -> Vec<Vec<i32>> {
+    let mut results = Vec::new();
+    let open = [256, 0, 0, 0, 0, 0, 0, 0];
+    let stopped = [256, 0, 0, 0, 0, 256, 0, 0];
+    // Before any completed coarse window the forward value is zero. A
+    // gradient at t=4 belongs to coarse row 0, not to its current row 1.
+    let early = [4096, 0, 0, 0, 0, 0, 0, 0];
+    let first = [0, 0, 0, 0, 4096, 0, 0, 0];
+    let row = |backend: &mut WrelaComputeBackend, g: &[i32], meta: &[i32], shift| {
+        backend.clock_broadcast_pullback(g, meta, 1, 2, meta.len(), 1, shift).unwrap()
+    };
+    assert_eq!(row(backend, &early, &open, 0), [0, 0]);
+    assert_eq!(row(backend, &first, &open, 0), [4096, 0]);
+    let reset_edge = [0, 0, 0, 0, -7, 16, 16, 16];
+    assert_eq!(row(backend, &reset_edge, &stopped, 2), [-2, 0]);
+    let tail = [0, 0, 0, 0, 0, 0, 0, 0, 91];
+    assert_eq!(row(backend, &tail, &[256, 0, 0, 0, 0, 0, 0, 0, 0], 0), [0, 91]);
+    assert_eq!(row(backend, &tail, &[256, 0, 0, 0, 0, 0, 0, 0, 256], 0), [0, 0]);
+
+    // Check the operator against each basis of the compiled *forward*, not
+    // a second Rust implementation of the inverse interval. Include ragged,
+    // same-rate and the active 64->16->4->2 scales. On shifted tests inputs
+    // are divisible by four so neither side of the equality rounds.
+    let dot = |x: &[i32], y: &[i32]| -> i64 {
+        x.iter().zip(y).map(|(&a, &b)| i64::from(a) * i64::from(b)).sum()
+    };
+    for (fine, coarse, shift) in [(9, 2, 0), (3, 3, 0), (64, 16, 2), (16, 4, 0), (4, 2, 0)] {
+        let (batch, dim) = (2, 2);
+        let meta: Vec<i32> = (0..batch * fine).map(|i| {
+            let t = i % fine;
+            (t % 256) as i32 | if t == 0 || (i >= fine && t + 2 >= fine) { 256 } else { 0 }
+        }).collect();
+        let grad: Vec<i32> = (0..batch * fine * dim).map(|i| (1 << shift) * ((i % 11) as i32 - 5)).collect();
+        let pull = backend.clock_broadcast_pullback(&grad, &meta, batch, coarse, fine, dim, shift).unwrap();
+        let plan: Vec<i32> = (0..batch * coarse * dim).map(|i| (1 << shift) * ((i % 13) as i32 - 6)).collect();
+        let y = backend.clock_broadcast_causal(&plan, &meta, batch, coarse, fine, dim, shift).unwrap();
+        assert_eq!(dot(&y, &grad), dot(&plan, &pull), "dot {fine}->{coarse}");
+        for j in 0..pull.len() {
+            let mut basis = vec![0; pull.len()];
+            basis[j] = 1 << shift;
+            let y = backend.clock_broadcast_causal(&basis, &meta, batch, coarse, fine, dim, shift).unwrap();
+            assert_eq!(dot(&y, &grad), i64::from(pull[j]) << shift, "basis {j} for {fine}->{coarse}");
+        }
+        results.push(pull);
+    }
+    results
+}
+
+#[test]
+fn clock_broadcast_pullback_matches_the_executed_causal_map() {
+    let (_, wasm) = compile_parad_wgsl_and_wasm();
+    let mut backend = WrelaComputeBackend::Wasm(ParADWasmRunner::new(&wasm).unwrap());
+    exercise_clock_broadcast_pullback(&mut backend);
+}
+
 #[test]
 fn phase45_m18_all_kernels_zero_lsb_gpu_equals_wasm_and_2d_dispatch_past_65535() {
     let (wgsl, wasm) = compile_parad_wgsl_and_wasm();
@@ -221,6 +276,11 @@ fn phase45_m18_all_kernels_zero_lsb_gpu_equals_wasm_and_2d_dispatch_past_65535()
     let (w_dl, w_ce) = wsm.softmax_ce_salient(&logits, &tgt_meta, 4).unwrap();
     assert_eq!(g_dl, w_dl, "softmax_ce_salient d_logit 0-LSB mismatch");
     assert_eq!(g_ce, w_ce, "softmax_ce_salient ce_q12 0-LSB mismatch");
+    assert_eq!(
+        exercise_clock_broadcast_pullback(&mut gpu),
+        exercise_clock_broadcast_pullback(&mut wsm),
+        "clock broadcast pullback 0-LSB mismatch",
+    );
     assert_eq!(assert_byte_ce_controls(&mut gpu), assert_byte_ce_controls(&mut wsm));
 
     let mut gb = vec![12i16; 256];

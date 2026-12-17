@@ -1677,6 +1677,40 @@ impl WrelaComputeBackend {
         Ok(out)
     }
 
+    /// Dispatch the compiled transpose of the existing routing with the same
+    /// reset mask and one straight-through fixed-point shift after accumulation.
+    pub fn clock_broadcast_pullback(
+        &mut self,
+        grad: &[i32],
+        token_meta: &[i32],
+        batch_size: usize,
+        t_src: usize,
+        t_dst: usize,
+        dim: usize,
+        out_shift: u32,
+    ) -> Result<Vec<i32>, GpuError> {
+        let total = batch_size * t_src * dim;
+        let cfg = [
+            dim as u32, t_src as u32, batch_size as u32, t_dst as u32,
+            0, 0, 0, 0, 0, 0, 0, out_shift & 15,
+        ];
+        let (gx, gy) = dispatch_2d_wg64(total);
+        let (out, _) = self.dispatch(
+            "clock_broadcast_pullback_main",
+            "parad_clock_broadcast_pullback",
+            &cfg,
+            grad,
+            token_meta,
+            None,
+            None,
+            total,
+            0,
+            gx,
+            gy,
+        )?;
+        Ok(out)
+    }
+
     pub fn boltzmann_cdf_weights(
         &mut self,
         top_k_logits: &[i32],
@@ -2097,7 +2131,7 @@ pub fn run_compiled_mup_sleep_step(
     let sum_ce: i64 = ce_per_pos.iter().map(|&v| v as i64).sum();
     let mean_ce_q12 = (sum_ce / (bt.max(1) as i64)) as i32;
 
-    // Exact Reverse-Mode Byte-CE BPTT (`byte_head -> RMSNorm -> SwiGLU -> RMSNorm -> @fast S4 -> Conv8 -> @med/@slow/@deep`)
+    // Quantized reverse path (`byte_head -> RMSNorm -> SwiGLU -> RMSNorm -> @fast S4 -> Conv8 -> @med/@slow/@deep`).
     // Exact unclipped fixed-point outer-product shifts:
     //   `Q14 * Q12 = Q26` (`>> 16` keeps sum over `bt <= 4096` strictly inside `[-131071, 131071]`),
     //   `Q12 * Q12 = Q24` (`>> 14` on @fast/@med, `>> 12` on @slow, `>> 11` on @deep).
@@ -2128,18 +2162,28 @@ pub fn run_compiled_mup_sleep_step(
     let d_u_conv = backend.dense_bwd_in(&i16_to_i32(&ckpt.cas_conv_proj.u0), &d_x_mix, bt, df, FAST_CONV_IN_DIM, 10, 4096, 16384)?;
     let g_fast_in = backend.dense_outer_grad(&d_proj_all, &drive, bt, df, df, 14, 524_287)?;
 
-    // Exact 4-clock (`@med`, `@slow`, `@deep`) Byte-CE gradients
-    let d_med_fb = backend.clock_pool_mean(&d_med_fast_all, batch_size, seq_len, t_med, df, 0)?;
+    // Transpose the backward edge of each previous-completed-slot broadcast.
+    // The coarse metadata below matches the forward branch; the complete
+    // multiscale backward recurrence is a separate contract.
+    let d_med_fb = backend.clock_broadcast_pullback(
+        &d_med_fast_all, token_meta, batch_size, t_med, seq_len, df, 2,
+    )?;
     let g_med_to_fast = backend.dense_outer_grad(&d_med_fb, &med_plus_slow, bm, df, dm, 13, 524_287)?;
     let d_med_ps = backend.dense_bwd_in(&i16_to_i32(&ckpt.cas_med_to_fast.u0), &d_med_fb, bm, df, dm, 10, sc_dm, 16384)?;
     let g_fast_to_med = backend.dense_outer_grad(&d_med_ps, &chunk_in, bm, dm, df, 13, 524_287)?;
 
-    let d_slow_ctx = backend.clock_pool_mean(&d_med_ps, batch_size, t_med, t_slow, dm, 0)?;
+    let med_meta = vec![0i32; bm];
+    let d_slow_ctx = backend.clock_broadcast_pullback(
+        &d_med_ps, &med_meta, batch_size, t_slow, t_med, dm, 0,
+    )?;
     let g_slow_to_med = backend.dense_outer_grad(&d_slow_ctx, &slow_plus_deep, bs, dm, ds, 12, 524_287)?;
     let d_slow_ps = backend.dense_bwd_in(&i16_to_i32(&ckpt.cas_slow_to_med.u0), &d_slow_ctx, bs, dm, ds, 10, sc_ds, 16384)?;
     let g_med_to_slow = backend.dense_outer_grad(&d_slow_ps, &slow_in, bs, ds, dm, 12, 524_287)?;
 
-    let d_deep_ctx = backend.clock_pool_mean(&d_slow_ps, batch_size, t_slow, t_deep, ds, 0)?;
+    let slow_meta = vec![0i32; bs];
+    let d_deep_ctx = backend.clock_broadcast_pullback(
+        &d_slow_ps, &slow_meta, batch_size, t_deep, t_slow, ds, 0,
+    )?;
     let g_deep_to_slow = backend.dense_outer_grad(&d_deep_ctx, &h_deep, bd, ds, dd, 11, 524_287)?;
     let d_h_deep = backend.dense_bwd_in(&i16_to_i32(&ckpt.cas_deep_to_slow.u0), &d_deep_ctx, bd, ds, dd, 10, sc_dd, 16384)?;
     let g_slow_to_deep = backend.dense_outer_grad(&d_h_deep, &deep_in, bd, dd, ds, 11, 524_287)?;

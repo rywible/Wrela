@@ -1073,12 +1073,14 @@ required = {
     "WrelaVerify.ReachSeam.launch_conserves",
     "WrelaVerify.ReachSeam.release_once",
     "WrelaVerify.ReachSeam.empty_slot_refines_direct",
+    "WrelaBackends.ParADCode.ClockFeedback.route_interval",
+    "WrelaBackends.ParADCode.ClockFeedback.transpose_basis",
 }
 missing = required.difference(seen_names)
 if missing:
     sys.exit(f"FAIL: missing critical contracts {sorted(missing)}")
-if seen != 1943 or unique_seen != 1943:
-    print(f"FAIL: expected exactly 1943 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
+if seen != 1945 or unique_seen != 1945:
+    print(f"FAIL: expected exactly 1945 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
     sys.exit(1)
 
 if bad:
