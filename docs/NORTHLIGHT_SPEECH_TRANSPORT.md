@@ -37,3 +37,9 @@ Use matched cold-start worlds. Train only from byte sequences that crossed paid 
 Each requested sleep batch serializes **one complete received episode**, in arrival order, into the existing compiled trainer ABI. A 128-byte utterance yields 129 positions including framing. There is no 32-byte cut, repetition to fill a row, padding, or concatenation across episode boundaries. Only the opening token has the reset bit; there are no reply salience labels. A per-resident cursor advances after successful batches, wraps when no newer receipt is present, and tracks oldest-entry eviction. It is a transport position, not a learned priority. Invalid sleep resident IDs are rejected, not redirected to the last resident.
 
 The receipt journal and read cursor are live session state, not part of WMIND04. One changed late byte can change a trained slab in the receiving resident; this is a causal sensitivity check, not a language assessment. No claim is made that every intermediate clock preserves ragged suffixes or that its gradients are exact.
+
+### Weight import boundary
+
+The development checkpoint load validates and decodes all three WMIND04 files, including each embedded resident slot, before replacing any resident. A missing, corrupt or swapped file leaves the prior live session untouched. Named and legacy filenames are accepted for their matching slots. Startup can still initialize absent slots from scratch; a single explicit mind file targets Hearth (slot 0), and its embedded identity must agree.
+
+Successful load imports weights with fresh optimizer buffers. It does not rewind the world or its existing journals, reconstruct momentum, or certify a common save generation. Saves remain atomic per file only. A durable whole-session checkpoint requires a separate cross-file commit protocol and replay evidence.

@@ -38,7 +38,7 @@ use wrela_gpu::mind_gpu::{
 };
 use wrela_gpu::{validate_wgsl_zero_float, GpuContext, WrelaGpuSession};
 use wrela_host::wmind04_io::{
-    encode_wmind04_slabs, init_wmind04_tabula_rasa, load_wmind04_slabs, save_wmind04_slabs_atomic,
+    decode_wmind04_slabs, encode_wmind04_slabs, init_wmind04_tabula_rasa, save_wmind04_slabs_atomic,
     Wmind04Checkpoint, Wmind04Config,
 };
 use wrela_host::{CartridgeManifest, WrelaHost, WrelaInstance};
@@ -391,10 +391,9 @@ impl NorthlightWrelaBackend {
                 None
             };
             let ckpt = if let Some(p) = candidate_path {
-                let loaded = load_wmind04_slabs(&p)
-                    .map_err(|e| format!("load WMIND04 {}: {e}", p.display()))?;
+                let (loaded, bytes) = read_resident_file(&p, idx)?;
                 wmind_loaded_from_disk[idx] = true;
-                wmind_last_bytes[idx] = fs::metadata(&p).map(|m| m.len() as usize).unwrap_or(0);
+                wmind_last_bytes[idx] = bytes;
                 loaded
             } else {
                 let cfg = Wmind04Config::scale_default(2026 + idx as u64, DEFAULT_THETA_CHUNK_Q12);
@@ -1389,21 +1388,26 @@ impl DialogueSessionBackend for NorthlightWrelaBackend {
             .ok_or_else(|| {
                 ApiError::BadRequest("checkpoint load requires --checkpoint-dir or dir".to_string())
             })?;
-        for idx in 0..3 {
-            let path = find_resident_wmind_in_dir(&dir, idx)
-                .ok_or_else(|| {
-                    ApiError::BadRequest(format!(
-                        "missing WMIND04 checkpoint for slot {idx} in {}",
-                        dir.display()
-                    ))
-                })?;
-            let loaded = load_wmind04_slabs(&path)
-                .map_err(|e| ApiError::BadRequest(format!("load WMIND04 {}: {e}", path.display())))?;
-            self.wmind_momenta[idx] = WrelaTrunkMomenta::zeros_for(&loaded);
-            self.wmind_residents[idx] = loaded;
-            self.wmind_loaded_from_disk[idx] = true;
-            self.wmind_last_bytes[idx] = fs::metadata(&path).map(|m| m.len() as usize).unwrap_or(0);
+        // Complete every fallible read and identity check before replacing
+        // any live slab, momentum, provenance flag or default directory.
+        let mut residents = Vec::with_capacity(RESIDENT_FILENAMES.len());
+        let mut sizes = Vec::with_capacity(RESIDENT_FILENAMES.len());
+        for idx in 0..RESIDENT_FILENAMES.len() {
+            let path = find_resident_wmind_in_dir(&dir, idx).ok_or_else(|| {
+                ApiError::BadRequest(format!(
+                    "missing WMIND04 checkpoint for slot {idx} in {}", dir.display()
+                ))
+            })?;
+            let (loaded, bytes) = read_resident_file(&path, idx).map_err(ApiError::BadRequest)?;
+            residents.push(loaded);
+            sizes.push(bytes);
         }
+        // WMIND04 contains weights, not live optimizer state. The successful
+        // import remains a cold-optimizer load, never a world/session restore.
+        self.wmind_momenta = residents.iter().map(WrelaTrunkMomenta::zeros_for).collect();
+        self.wmind_residents = residents;
+        self.wmind_last_bytes = sizes;
+        self.wmind_loaded_from_disk.fill(true);
         self.checkpoint_dir = Some(dir.clone());
         Ok(CheckpointResponse {
             ok: true,
@@ -2226,6 +2230,63 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
         h = h.wrapping_mul(0x100000001b3);
     }
     h
+}
+
+fn read_resident_file(path: &Path, slot: usize) -> Result<(Wmind04Checkpoint, usize), String> {
+    let bytes = fs::read(path).map_err(|e| format!("read WMIND04 {}: {e}", path.display()))?;
+    let loaded = decode_wmind04_slabs(&bytes)
+        .map_err(|e| format!("load WMIND04 {}: {e}", path.display()))?;
+    if loaded.resident_id != slot as u32 {
+        return Err(format!(
+            "WMIND04 {} belongs to resident {}, expected slot {slot}",
+            path.display(), loaded.resident_id
+        ));
+    }
+    Ok((loaded, bytes.len()))
+}
+
+#[test]
+fn resident_import_rejects_a_late_missing_torn_or_swapped_file_before_swap() {
+    let bundle = CompiledNorthlightBundle::compile(None).unwrap();
+    let mut session = NorthlightWrelaBackend::new(&bundle, false, None).unwrap();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("wrela-slots-{}-{stamp}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let request = CheckpointRequest { dir: Some(dir.display().to_string()) };
+    let before = session.wmind_residents.clone();
+    let mut incoming = before.clone();
+    incoming[0].days_lived += 1;
+    incoming[1].days_lived += 2;
+    session.wmind_momenta[0].byte_head[0] = 19;
+    for slot in 0..2 {
+        save_wmind04_slabs_atomic(&incoming[slot], &dir.join(RESIDENT_FILENAMES[slot])).unwrap();
+    }
+    let last = dir.join(RESIDENT_FILENAMES[2]);
+    for condition in ["missing", "torn", "swapped"] {
+        match condition {
+            "missing" => assert!(!last.exists()),
+            "torn" => fs::write(&last, b"WMIND04").unwrap(),
+            _ => { save_wmind04_slabs_atomic(&incoming[1], &last).unwrap(); }
+        }
+        assert!(session.load_checkpoints(request.clone()).is_err(), "{condition}");
+        assert!(session.wmind_residents == before, "partial resident load: {condition}");
+        assert_eq!(session.wmind_momenta[0].byte_head[0], 19);
+        assert_eq!(session.wmind_loaded_from_disk, [false; 3]);
+        assert_eq!(session.wmind_last_bytes, [0; 3]);
+        assert!(session.checkpoint_dir.is_none());
+    }
+    // A legacy filename for the correct slot is accepted by identity.
+    fs::remove_file(&last).unwrap();
+    let alt = dir.join(RESIDENT_ALT_FILENAMES[2]);
+    save_wmind04_slabs_atomic(&incoming[2], &alt).unwrap();
+    session.load_checkpoints(request).unwrap();
+    assert!(session.wmind_residents == incoming);
+    assert_eq!(session.wmind_momenta[0].byte_head[0], 0);
+    assert_eq!(session.wmind_loaded_from_disk, [true; 3]);
+    assert_eq!(session.wmind_last_bytes[2], fs::metadata(&alt).unwrap().len() as usize);
+    assert_eq!(session.checkpoint_dir.as_ref(), Some(&dir));
+    fs::remove_dir_all(&dir).unwrap();
 }
 
 fn find_resident_wmind_in_dir(dir: &Path, slot: usize) -> Option<PathBuf> {
