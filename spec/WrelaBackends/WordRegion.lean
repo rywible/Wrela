@@ -535,9 +535,15 @@ def clockGuard (r : WordRegion) (tick : WgslExpr) : WgslExpr :=
   if r.startTick > 0 then .binop .ge tick (.litU32 r.startTick)
   else .binop .eq (.binop .bitAnd tick (.litU32 (r.period-1))) (.litU32 0)
 
-def entry (r : WordRegion) (id : Nat) (cache scratch : List SharedWords.Slice := [])
-    (phase : Option Bool := none) (midReads : List Nat := [])
-    (handoff : Option (List SharedWords.Slice) := none) : WgslEntryPoint :=
+private def entryCore (r : WordRegion) (id : Nat) (cache scratch : List SharedWords.Slice)
+    (phase : Option Bool) (midReads : List Nat)
+    (handoff : Option (List SharedWords.Slice))
+    (residentStep : Option WgslExpr) : WgslEntryPoint :=
+  -- Resident loop phase is uniform. Preserve the interior frame only
+  -- on its first iteration; the ordinary storage write stays unconditional.
+  let atMidpoint := fun save => match residentStep with
+    | some step => [WgslStmt.ifStmt (.binop .eq step (.litU32 0)) [save] []]
+    | none => if phase == some false then [save] else []
   let localSlot := fun (s : SharedWords.Slice) (i : WgslExpr) =>
     sharedIdx s (.binop .bitAnd i (.litU32 255))
   let finalRow := handoff.isSome && phase == some false
@@ -566,7 +572,7 @@ def entry (r : WordRegion) (id : Nat) (cache scratch : List SharedWords.Slice :=
     else match SharedWords.find cache off with
     | some s => [WgslStmt.assignIndex "shared_words" (sharedIdx s i) v]
     | none => [WgslStmt.assignIndex "seg_state" (position off i) v] ++
-      (if phase == some false then [.assignIndex "midpoint" (position off i) v] else [])
+      atMidpoint (.assignIndex "midpoint" (position off i) v)
   let ops := (structured r.ops
     (fun op i => [bindShader load op i])
     (fun init n stop j next result body =>
@@ -580,13 +586,13 @@ def entry (r : WordRegion) (id : Nat) (cache scratch : List SharedWords.Slice :=
         .letBind s!"r{result}" .u32 (reg j)])).getD []
   let stores := r.writes.flatMap fun (off,i) => store off (.var "idx") (reg i)
   let tick := WgslExpr.binop .add (.index "seg_state" (.litU32 0))
-    (.litU32 (if phase == some true then 1 else 0))
+    (residentStep.getD (.litU32 (if phase == some true then 1 else 0)))
   let gate := clockGuard r tick
   let stores := stores ++ r.effect.ports.flatMap fun (a,j,v) =>
     let name := if a.input then "input" else "output"
     let i := position a.off (reg j)
     [WgslStmt.assignIndex ("seg_" ++ name) i (reg v)] ++
-      (if phase == some false then [.assignIndex ("mid_" ++ name) i (reg v)] else [])
+      atMidpoint (.assignIndex ("mid_" ++ name) i (reg v))
   let commits := stores ++ r.effect.stores.flatMap fun (off,j,v) => store off (reg j) (reg v)
   let commits := match r.effect.guardReg with
     | none => commits
@@ -625,6 +631,11 @@ def entry (r : WordRegion) (id : Nat) (cache scratch : List SharedWords.Slice :=
     else if firstRow then lane (.binop .bitXor (.builtin .gidX) (.litU32 1))
     else lane (.builtin .gidX)
   {name := s!"pass_{id}", wx := 256, wy := 1, wz := 1, body}
+
+def entry (r : WordRegion) (id : Nat) (cache scratch : List SharedWords.Slice := [])
+    (phase : Option Bool := none) (midReads : List Nat := [])
+    (handoff : Option (List SharedWords.Slice) := none) : WgslEntryPoint :=
+  entryCore r id cache scratch phase midReads handoff none
 
 def wgsl (p : ParProg) (rs : List WordRegion) : CheckM WgslModule := do
   for r in rs do
@@ -757,15 +768,19 @@ def resident (p : ParProg) (rs : List WordRegion) (midReads : List Nat := []) :
   let copy := fun out => live.map (fun s => transfer s out)
   let phase := fun second => rs.flatMap fun r =>
     [WgslStmt.block (entry r 0 live scratch (some second) midReads).body, .workgroupBarrier]
-  -- The two bodies are identical for a fully resident, unclocked
-  -- tile with no external writes. Keep one body and a uniform loop.
-  -- A barrier after the midpoint snapshot prevents any faster invocation
-  -- starting the second tick before all midpoint words have been read.
-  let closed := midReads.isEmpty && written.all (fun off => (SharedWords.find live off).isSome) &&
-    rs.all (fun r => r.always && r.effect.ports.isEmpty)
-  let middle := if closed then
-      [WgslStmt.forRange "pair_step" (.litU32 0) (.litU32 2) (phase false ++
-        [.ifStmt (.binop .eq (.var "pair_step") (.litU32 0)) (copy (some "midpoint")) [],
+  -- A single uniform two-iteration loop removes duplicate lowering of
+  -- a fully resident graph. Tick-dependent gates still see t and t+1.
+  -- Ports keep normal writes and take their independent midpoint snapshot
+  -- only in iteration zero. Published midReads need the split-phase route.
+  -- The snapshot barrier is outside the conditional, so even an idle
+  -- invocation cannot enter phase two before phase one's snapshot.
+  let residentLoop := midReads.isEmpty && written.all (fun off => (SharedWords.find live off).isSome)
+  let step := WgslExpr.var "pair_step"
+  let middle := if residentLoop then
+      let body := rs.flatMap fun r =>
+        [WgslStmt.block (entryCore r 0 live scratch none [] none (some step)).body, .workgroupBarrier]
+      [WgslStmt.forRange "pair_step" (.litU32 0) (.litU32 2) (body ++
+        [.ifStmt (.binop .eq step (.litU32 0)) (copy (some "midpoint")) [],
          .workgroupBarrier])]
     else phase false ++ copy (some "midpoint") ++ [.workgroupBarrier] ++ phase true
   let run : WgslEntryPoint := {
