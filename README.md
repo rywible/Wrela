@@ -167,6 +167,22 @@ flowchart LR
 cargo build --locked -p wrela-cli
 ```
 
+#### Try the local Northlight session (CPU)
+
+From the same checkout, start a local visitor with three initially untrained residents:
+
+```sh
+target/debug/wrela dialogue --world northlight-living --bind 127.0.0.1:8787 \
+  --oracle spec/.lake/build/bin/wrela-oracle --alcove-observer --repl
+```
+
+Type `/say` followed by your own words. The terminal reports what you spent
+and what reached you. Use `/frame desk.bmp` to save a new image at your
+actual position, or `/quit` to leave. See the [Alcove controls](docs/NORTHLIGHT_ALCOVE_LOCAL.md)
+for movement, private replay and peer speech. Silence or repetitive bytes
+are normal at cold start. This is a bounded, live acoustic and optical test,
+not the separate Fold Valley browser preview or evidence of fluent language.
+
 ### 2. Check, Prove, and Run Worlds
 
 ```sh
