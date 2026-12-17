@@ -183,6 +183,12 @@ world NorthlightLiving {
   field pending_rain[Basin] : i32 = 0 @world;
   field pending_evap[Basin] : i32 = 0 @world;
 
+  // V1 checked river seam 2->3. Escrow belongs to the same water
+  // inventory during accounting; it is empty at each committed tick.
+  // The released amount is measured readout, not a second inventory.
+  field reach_seam_flight_v1[Basin] : i32 = 0 @world;
+  field reach_seam_released_v1[Basin] : i32 = 0 @world;
+
   // --- 2D grid2d(8, 8) Fold Valley + Northlight Basin Columns (@world) ---
   // Anchored to Northlight Q8 world coordinates (`cell_world_x_q8`, `cell_world_z_q8`).
   // Conserved 2D sheet-moisture (`sheet_moisture_closed == 1024`) & soil (`soil_closed == 12288`).
@@ -1029,7 +1035,7 @@ world NorthlightLiving {
       let shift_weir = 1 + clamp(w_lvl, 0, 3);
       let fl01 = clamp(reach_water_0[b] >> shift_weir, 0, reach_water_0[b]);
       let fl12 = clamp(reach_water_1[b] >> 1, 0, reach_water_1[b]);
-      let fl23 = clamp(reach_water_2[b] >> 1, 0, reach_water_2[b]);
+      let fl23 = Hydro__seam_launch(reach_water_2[b] >> 1, reach_water_2[b]);
       let fl34 = clamp(reach_water_3[b] >> 1, 0, reach_water_3[b]);
       // Closed hydrologic rainfall/evaporation loop keeps the river continuously flowing!
       let rn = clamp(min(24, basin_vapour[b]), 0, basin_vapour[b]);
@@ -1046,6 +1052,8 @@ world NorthlightLiving {
       store pending_q12[b] = fl12;
       store pending_q23[b] = fl23;
       store pending_q34[b] = fl34;
+      // Retained destination water after its own outflow, before credit.
+      store reach_seam_released_v1[b] = reach_water_3[b] - fl34;
       store pending_rain[b] = rn;
       store pending_evap[b] = ev;
       store world_tick[b] = (world_tick[b] + 1) & 1073741823;
@@ -1063,7 +1071,7 @@ world NorthlightLiving {
       store reach_water_4[b] = reach_water_4[b] + fl34;
       let fl23 = clamp(pending_q23[b], 0, reach_water_2[b]);
       store reach_water_2[b] = reach_water_2[b] - fl23;
-      store reach_water_3[b] = reach_water_3[b] + fl23;
+      store reach_seam_flight_v1[b] = reach_seam_flight_v1[b] + fl23;
       let fl12 = clamp(pending_q12[b], 0, reach_water_1[b]);
       store reach_water_1[b] = reach_water_1[b] - fl12;
       store reach_water_2[b] = reach_water_2[b] + fl12;
@@ -1073,6 +1081,17 @@ world NorthlightLiving {
       let rn = clamp(pending_rain[b], 0, basin_vapour[b]);
       store basin_vapour[b] = basin_vapour[b] - rn;
       store reach_water_0[b] = reach_water_0[b] + rn;
+      let accepted = clamp(reach_seam_flight_v1[b], 0, reach_seam_flight_v1[b]);
+      store reach_seam_flight_v1[b] = reach_seam_flight_v1[b] - accepted;
+      store reach_water_3[b] = reach_water_3[b] + accepted;
+    }
+  }
+
+  // 4c. The accepted receipt is the recipient's actual credit over its
+  // retained stock. No host input, output queue or second debit is involved.
+  dynamics observe_water_seam @fast (locality: 0, rewind: none) {
+    for b: Basin {
+      store reach_seam_released_v1[b] = reach_water_3[b] - reach_seam_released_v1[b];
     }
   }
 
@@ -1118,7 +1137,7 @@ world NorthlightLiving {
             pending_q12[b]
           } else {
             if id == 29 {
-              pending_q23[b]
+              reach_seam_released_v1[b]
             } else {
               if id == 30 { pending_q34[b] } else { 0 }
             }
@@ -1132,7 +1151,7 @@ world NorthlightLiving {
           pending_q12[b]
         } else {
           if id == 28 {
-            pending_q23[b]
+            reach_seam_released_v1[b]
           } else {
             if id == 29 {
               pending_q34[b]
@@ -1427,7 +1446,7 @@ world NorthlightLiving {
   law water_closed {
     reduce(+, 0, for b: Basin =>
       reach_water_0[b] + reach_water_1[b] + reach_water_2[b] + reach_water_3[b] +
-      reach_water_4[b] + basin_vapour[b] + basin_pore[b]) == 320;
+      reach_water_4[b] + basin_vapour[b] + basin_pore[b] + reach_seam_flight_v1[b]) == 320;
   }
 
   law sheet_moisture_closed {

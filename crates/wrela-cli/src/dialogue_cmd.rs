@@ -1894,15 +1894,36 @@ impl DialogueSessionBackend for NorthlightWrelaBackend {
 }
 
 pub fn verify_northlight_conservation(vm: &WrelaInstance) -> Result<(), String> {
-    let water = vm.read_field::<i32>("reach_water_0", 0).unwrap_or(0)
-        + vm.read_field::<i32>("reach_water_1", 0).unwrap_or(0)
-        + vm.read_field::<i32>("reach_water_2", 0).unwrap_or(0)
-        + vm.read_field::<i32>("reach_water_3", 0).unwrap_or(0)
-        + vm.read_field::<i32>("reach_water_4", 0).unwrap_or(0)
-        + vm.read_field::<i32>("basin_vapour", 0).unwrap_or(0)
-        + vm.read_field::<i32>("basin_pore", 0).unwrap_or(0);
+    let water = [
+        "reach_water_0",
+        "reach_water_1",
+        "reach_water_2",
+        "reach_water_3",
+        "reach_water_4",
+        "basin_vapour",
+        "basin_pore",
+        "reach_seam_flight_v1",
+    ]
+    .into_iter()
+    .try_fold(0i64, |sum, field| {
+        let units = vm.read_field::<i32>(field, 0)?;
+        if units < 0 {
+            return Err(format!("water_closed negative stock: {field}={units}"));
+        }
+        Ok(sum + i64::from(units))
+    })?;
     if water != 320 {
         return Err(format!("water_closed drift: {water} != 320"));
+    }
+    let flight = vm.read_field::<i32>("reach_seam_flight_v1", 0)?;
+    let released = vm.read_field::<i32>("reach_seam_released_v1", 0)?;
+    let offered = vm.read_field::<i32>("pending_q23", 0)?;
+    let donor = vm.read_field::<i32>("cell_outflow", 28)?;
+    let recipient = vm.read_field::<i32>("cell_inflow", 29)?;
+    if flight != 0 || released < 0 || released != offered || released != donor || released != recipient {
+        return Err(format!(
+            "river seam receipt disagrees with committed state: flight={flight}, offered={offered}, released={released}, donor={donor}, recipient={recipient}"
+        ));
     }
     let mut sheet = 0i64;
     let mut soil = 0i64;
