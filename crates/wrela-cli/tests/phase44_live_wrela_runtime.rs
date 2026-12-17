@@ -1827,6 +1827,9 @@ fn phase44_ac8_convergence_cartridge_check_six_path_and_live_spatial_cli() {
 #[test]
 fn phase44_m12_coupled_ac8_profile_valley_and_village_live_3m_mind_and_torn_restore() {
     let mut worker = spawn_oracle_worker();
+    let per_resident_params =
+        wrela_host::wmind04_io::Wmind04Config::scale_default(2026, 10_240).total_params() as u64;
+    assert_eq!(per_resident_params, 1_451_904);
     let targets = [
         (
             "cartridges/showcase/ValleyFrontier.Wrela",
@@ -1834,7 +1837,7 @@ fn phase44_m12_coupled_ac8_profile_valley_and_village_live_3m_mind_and_torn_rest
             24usize,
             4usize,
             1usize,
-            3_252_500u64,
+            per_resident_params,
         ),
         (
             "cartridges/showcase/VillageDialogue.Wrela",
@@ -1842,7 +1845,7 @@ fn phase44_m12_coupled_ac8_profile_valley_and_village_live_3m_mind_and_torn_rest
             16usize,
             4usize,
             3usize,
-            9_757_500u64,
+            per_resident_params * 3,
         ),
     ];
 

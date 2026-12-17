@@ -137,6 +137,7 @@ LEGACY_TCB_WGSL_ALLOWLIST = frozenset({
 FORBIDDEN_RUST_SIDECAR_RE = re.compile(
     r"\b(?:real_mind|mill_ambiguity|dialogue_channel|fused_window|async_horizon|"
     r"k_hypernet|MindGpuEngine|northlight_v[0-9a-zA-Z_]*_assets)\b"
+    r"|(?<![\"/])\bAgentMindV2\b(?!(?:\.Wrela|\"))"
 )
 WGSL_SHADER_ATTR_RE = re.compile(r"@compute\b|@workgroup_size\b")
 RUST_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)

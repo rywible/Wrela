@@ -131,12 +131,18 @@ class Controls(unittest.TestCase):
                 gate.check_tcb_rust_lock(root)
             host_lib.write_text("pub mod wmind04_io;\n")
 
-            # Negative control 4: forbidden `MindGpuEngine` or `northlight_v8b_assets` in tests.
+            # Negative control 4: forbidden `MindGpuEngine`, `northlight_v8b_assets`, or Rust `AgentMindV2` in tests.
             bad_test = root / "crates/wrela-cli/tests/sneak.rs"
             bad_test.parent.mkdir(parents=True)
             bad_test.write_text("fn t() { let _ = northlight_v8b_assets::x(); }\n")
             with self.assertRaisesRegex(AssertionError, "forbidden deleted sidecar"):
                 gate.check_tcb_rust_lock(root)
+            bad_test.write_text("struct AgentMindV2 { x: i32 }\n")
+            with self.assertRaisesRegex(AssertionError, "forbidden deleted sidecar"):
+                gate.check_tcb_rust_lock(root)
+            # Quoted `.Wrela` cartridge paths like `"AgentMindV2.Wrela"` remain allowed in tests.
+            bad_test.write_text('const P: &str = "cartridges/showcase/AgentMindV2.Wrela";\n')
+            gate.check_tcb_rust_lock(root)
             bad_test.unlink()
             gate.check_tcb_rust_lock(root)
 

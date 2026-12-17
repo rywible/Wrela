@@ -28,7 +28,7 @@ Most simulation and AI stacks glue together separate, unverified pieces: a float
 - **Sensory-isolated agents & integer learning** — agents separated from hidden world state by Lean-checked boundaries (`BlanketScope`) and trained via reversible integer automatic differentiation (`ParAD`).
 - **Machine-checked invariants** — Lean 4 proves conservation laws, nonnegative integer inventories, and private-state isolation on accepted source programs before execution.
 
-*(Today, all checked `.Wrela` worlds, emitted WebAssembly/WebGPU kernels, and audited GPU passes are strictly integer and zero-float. A small set of host/research harnesses in Rust — such as offline asset baking, benchmark telemetry, and experimental mind runners — remain explicitly quarantined while being graduated into `.Wrela` or retired.)*
+> **Proof boundary & TCB-only Rust lock:** Lean 4 proves source-level laws, stability, and isolation on accepted subsets (`0` `sorry`, `0` custom axioms); emitted Wasm/WGSL are differentially verified `0-LSB` across backends; end-to-end emitted-bytecode refinement is open. All simulation, optics, and embodied minds live in checked `.Wrela`; `crates/` is locked to the irreducible host TCB via a file-level allowlist enforced by [`scripts/v2_architecture.py`](scripts/v2_architecture.py).
 
 ---
 
