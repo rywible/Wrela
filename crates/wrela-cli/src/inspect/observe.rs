@@ -1367,3 +1367,220 @@ pub fn verify_multipass_ext(
         ..shader
     })
 }
+
+#[test]
+fn sealed_alcove_visit_resumes_paid_world_from_a_verified_archive() {
+    use std::collections::BTreeMap;
+    use std::io::Cursor;
+    use wrela_tune::world::{
+        live::{Live, Plan},
+        tape::Tape,
+        World,
+    };
+
+    fn tape(pay: bool) -> Tape {
+        fn motion(x: i32, y: i32, z: i32) -> Vec<(&'static str, i32)> {
+            vec![
+                ("visitor_motion_v1", 1),
+                ("visitor_motion_x_mm_v1", x + 32769),
+                ("visitor_motion_y_mm_v1", y + 32769),
+                ("visitor_motion_z_mm_v1", z + 32769),
+            ]
+        }
+        // Authored test tape only: paid actions and speech here are not learned.
+        let mut turns = [
+            vec![],
+            motion(4000, 10000, 4000),
+            motion(7000, 9300, 4500),
+            vec![
+                ("visitor_speech_v1", -1),
+                ("visitor_speech_x_mm_v1", 7000),
+                ("visitor_speech_y_mm_v1", 9300),
+                ("visitor_speech_z_mm_v1", 4500),
+                ("shared_payload", 113),
+                ("agent_cmd1", 6),
+            ],
+            vec![],
+            motion(5000, 6500, 5800),
+            motion(4000, 2400, 6000),
+            vec![],
+        ];
+        turns[1].extend([("agent_cmd1", 3), ("agent_cmd0", 3)]);
+        turns[2].push(("agent_cmd0", 3));
+        if pay {
+            turns[4].push(("agent_cmd0", 13));
+        }
+        let events: Vec<_> = turns
+            .into_iter()
+            .enumerate()
+            .flat_map(|(at, turn)| {
+                turn.into_iter().chain([("valley_cfg", 3)]).map(move |(channel, word)| {
+                json!({"at": at, "channel": channel, "bytes": word.to_le_bytes()})
+            })
+            })
+            .collect();
+        serde_json::from_value(json!({"version": 1, "ticks": 8, "events": events})).unwrap()
+    }
+
+    fn advance(live: &mut Live<'_>, expected: u64) {
+        let receipt = live
+            .advance_receipted(|_, world| {
+                let laws = world.observations()["laws"]
+                    .as_object()
+                    .ok_or("law monitor missing")?;
+                if laws.len() != 10 || !laws.values().all(|v| *v == true) {
+                    return Err("not all ten physical laws passed".into());
+                }
+                Ok(())
+            })
+            .expect("checked visit tick")
+            .expect("accepted step must issue a new receipt");
+        assert_eq!(receipt.boundary(), expected);
+        assert!(live.stop().is_none());
+    }
+
+    fn field(world: &World<'_>, key: &str, lane: usize) -> i32 {
+        world.read_field(key, lane).unwrap()
+    }
+
+    fn capture(worker: &mut AlcoveWorker, live: &Live<'_>) -> AlcoveFrame {
+        let world = live.world();
+        let state = world.state();
+        let position_mm =
+            ["x", "y", "z"].map(|a| field(world, &format!("visitor_pose_{a}_mm_v1"), 0));
+        assert_eq!(position_mm, [4000, 2400, 6000]);
+        let pose = AlcovePose {
+            tick: live.tick().into(),
+            header_tick: u32::from_le_bytes(state[..4].try_into().unwrap()),
+            position_mm,
+            look_dir_q14: [0, -16384, 0],
+        };
+        let limit = Instant::now() + Duration::from_secs(10);
+        loop {
+            match worker.poll(pose, state) {
+                AlcoveFramePoll::Ready(frame) => {
+                    assert_eq!(
+                        (frame.position_mm, frame.look_dir_q14, frame.tick),
+                        (pose.position_mm, pose.look_dir_q14, pose.tick)
+                    );
+                    assert_eq!(frame.header_tick, pose.header_tick);
+                    assert_eq!(frame.rgb.len(), 320 * 180 * 3);
+                    return frame;
+                }
+                AlcoveFramePoll::Pending => {
+                    assert!(Instant::now() < limit, "sealed observer did not complete");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                AlcoveFramePoll::Unavailable => panic!("verified archive could not be observed"),
+            }
+        }
+    }
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+    let entry = root.join("cartridges/showcase/NorthlightLiving.Wrela");
+    let client = OracleClient::discover(None).unwrap();
+    let mut oracle = client.spawn_worker().unwrap();
+    let source = std::fs::read(&entry).unwrap();
+    let mut loaded = BTreeMap::new();
+    let (linked, _) = oracle
+        .link_snapshot(&entry, &source, |name, bytes| {
+            if let Some(bytes) = bytes {
+                loaded.insert(name.to_string_lossy().into_owned(), bytes.to_vec());
+            }
+        })
+        .unwrap();
+    assert!(linked.accepted, "{}", linked.metadata);
+    let dependencies = super::advance::archive_dependencies(&source, &loaded);
+    // Change only the recorded spelling of a present dependency. The already
+    // admitted linked program and typed tape are identical across this probe.
+    loaded
+        .values_mut()
+        .next()
+        .expect("transitive dependency")
+        .extend_from_slice(b"\n// archive dependency identity control\n");
+    let wrong_dependencies = super::advance::archive_dependencies(&source, &loaded);
+    let (paid, unpaid) = (tape(true), tape(false));
+    let plan = Plan {
+        linked: &linked.artifact,
+        dependencies: &dependencies,
+        tape: &paid,
+        detectors: &[],
+    };
+    let mut uninterrupted = Live::start(&mut oracle, plan).unwrap();
+    for t in 1..=5 {
+        advance(&mut uninterrupted, t);
+        if t == 4 {
+            assert_eq!(
+                field(uninterrupted.world(), "visitor_heard_byte_v1", 0),
+                114
+            );
+            assert!(field(uninterrupted.world(), "visitor_heard_uj_v1", 0) >= 40);
+        }
+    }
+    assert_eq!(field(uninterrupted.world(), "weir_applied_actor_v1", 1), 1);
+    assert_eq!(field(uninterrupted.world(), "pending_r_spent", 0), 5);
+    let mut archive = Vec::new();
+    uninterrupted.save(&mut archive).unwrap();
+    let mut suffix = Vec::new();
+    for t in 6..=8 {
+        advance(&mut uninterrupted, t);
+        let mut frame = Vec::new();
+        uninterrupted.trace_frame(&mut frame).unwrap();
+        suffix.push(frame);
+    }
+    drop(uninterrupted);
+    drop(oracle);
+
+    let control_plan = Plan {
+        tape: &unpaid,
+        ..plan
+    };
+    let mut oracle = client.spawn_worker().unwrap();
+    assert!(
+        matches!(Live::restore(&mut oracle, control_plan, 5, &[], &mut Cursor::new(&archive)),
+                     Err(e) if e.contains("tape or detectors"))
+    );
+    let wrong_program = Plan {
+        dependencies: &wrong_dependencies,
+        ..plan
+    };
+    assert!(
+        matches!(Live::restore(&mut oracle, wrong_program, 5, &[], &mut Cursor::new(&archive)),
+                     Err(e) if e.contains("dependencies"))
+    );
+    assert!(
+        matches!(Live::restore(&mut oracle, plan, 5, &[], &mut Cursor::new(&archive[..archive.len()-1])),
+                     Err(e) if e.contains("page"))
+    );
+    let (mut restored, _) =
+        Live::restore(&mut oracle, plan, 5, &[], &mut Cursor::new(&archive)).unwrap();
+    assert_eq!(restored.tick(), 5);
+    for (i, bytes) in suffix.iter().enumerate() {
+        advance(&mut restored, 6 + i as u64);
+        let mut expected = Cursor::new(bytes);
+        restored.compare_frame(&mut expected).unwrap();
+        assert_eq!(expected.position() as usize, bytes.len());
+    }
+
+    let mut oracle_control = client.spawn_worker().unwrap();
+    let mut control = Live::start(&mut oracle_control, control_plan).unwrap();
+    for t in 1..=8 {
+        advance(&mut control, t);
+    }
+    assert_eq!(field(restored.world(), "weir_stone", 1), 1);
+    assert_eq!(field(control.world(), "weir_stone", 1), 0);
+    assert!(field(restored.world(), "cell_water", 28) < field(control.world(), "cell_water", 28));
+    let mut observer =
+        AlcoveWorker::new(client, linked.artifact.clone().into(), AlcoveExtent::Still).unwrap();
+    let positive = capture(&mut observer, &restored);
+    let negative = capture(&mut observer, &control);
+    let i = (90 * 320 + 160) * 3;
+    assert_ne!(
+        &positive.rgb[i..i + 3],
+        &negative.rgb[i..i + 3],
+        "same accepted view did not show the paid world's later local surface"
+    );
+}

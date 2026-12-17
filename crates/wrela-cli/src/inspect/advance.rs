@@ -43,6 +43,25 @@ impl From<&'static str> for ShadowRefusal {
     }
 }
 
+pub(super) fn archive_dependencies(
+    entry: &[u8],
+    dependencies: &BTreeMap<String, Vec<u8>>,
+) -> Vec<u8> {
+    // Include exact source spelling and dependency identity, even when
+    // editing a comment would produce identical linked instructions.
+    let mut inputs = Vec::new();
+    let mut add = |data: &[u8]| {
+        inputs.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        inputs.extend_from_slice(data);
+    };
+    add(entry);
+    for (path, bytes) in dependencies {
+        add(path.as_bytes());
+        add(bytes);
+    }
+    inputs
+}
+
 #[derive(Default)]
 pub(super) struct Options<'a> {
     pub archive: Option<&'a Path>,
@@ -129,18 +148,7 @@ impl<'a> Options<'a> {
             return Err("requested boundary outside tape or before checkpoint".into());
         }
 
-        // Include exact source spelling and dependency identity, even when
-        // editing a comment would produce identical linked instructions.
-        let mut inputs = Vec::new();
-        let mut add = |data: &[u8]| {
-            inputs.extend_from_slice(&(data.len() as u64).to_le_bytes());
-            inputs.extend_from_slice(data);
-        };
-        add(entry);
-        for (path, bytes) in dependencies {
-            add(path.as_bytes());
-            add(bytes);
-        }
+        let inputs = archive_dependencies(entry, dependencies);
         let plan = Plan {
             linked,
             dependencies: &inputs,
