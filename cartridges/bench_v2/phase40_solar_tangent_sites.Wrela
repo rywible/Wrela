@@ -1,6 +1,7 @@
-// Opt-in bounded study, not a calibrated mode or continuous time authority.
+// Opt-in bounded study, not a calibrated mode or absolute time authority.
 // Both catchments execute the same authored watershed. Typed holds read the
-// last actual material commit; clock rollover qualification is separate.
+// last actual physical commit. Both start equal and use the same cadence.
+// The all-one deep epoch permanently revokes the receipt.
 module world SolarTangent<const OtherFace=2, const OtherU=0, const OtherV=96, const StartInterval=0> {
   import "phase40_watershed.Wrela" as East<1,0,0,160,StartInterval>;
   import "phase40_watershed.Wrela" as West<1,OtherFace,OtherU,OtherV,StartInterval>;
@@ -18,9 +19,10 @@ module world SolarTangent<const OtherFace=2, const OtherU=0, const OtherV=96, co
     for c:Observer {
       let seen_e=held_at(for i:East__Cell => hold(East__epoch[i]),east_address[c]);
       let seen_w=held_at(for i:West__Cell => hold(West__epoch[i]),west_address[c]);
-      // Until this opt-in chart adopts the qualified physical phase
-      // owner, fail closed at a committed material date regression.
-      let exhausted=horizon_exhausted[c]!=0 || seen_e<east_epoch[c] || seen_w<west_epoch[c];
+      // A signed i32 crossing is valid. Only the unsigned horizon,
+      // regressions, or unequal typed clocks revoke continued receipts.
+      let exhausted=horizon_exhausted[c]!=0 || seen_e== -1 || seen_w== -1 || seen_e!=seen_w ||
+        to_u32(seen_e)<to_u32(east_epoch[c]) || to_u32(seen_w)<to_u32(west_epoch[c]);
       store horizon_exhausted[c]=if exhausted { 1 } else { 0 };
       store east_epoch[c]=seen_e;
       store west_epoch[c]=seen_w;

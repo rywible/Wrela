@@ -62,17 +62,98 @@ function packet(w, key) {
 
 // Hash each physical field, not the instance-qualified spelling, the
 // observation, the other watershed, or the declaring world's whole state.
-function digest(w, abi, site) {
+function digest(w, abi, site, omitEpoch = false) {
   const prefix = "field." + site + "__";
   const cols = abi.columns.filter(c => c.seg === "state" && c.name.startsWith(prefix));
   assert(cols.some(c => c.name === prefix + "water" && c.card === 4096));
   const bytes = w.state();
   const hash = createHash("sha256");
   for (const c of cols) {
+    if (omitEpoch && c.name === prefix + "epoch") continue;
     hash.update(c.name.slice(prefix.length));
     hash.update(bytes.subarray(c.off, c.off + c.bytes));
   }
   return hash.digest("hex");
+}
+
+// Test-only clock placement. Never transfer an archive between sources.
+// Compare two different descriptions of the same day instead of implementing
+// the sun, canopy or evaporation laws a second time in this harness.
+function placeClock(abi, bytes, age) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
+  view.setUint32(0, (64 * age) >>> 0, true);
+  for (const key of ["field.East__epoch", "field.West__epoch", "hold.0", "hold.1"]) {
+    const c = abi.columns.find(col => col.name === key);
+    assert(c && c.seg === "state" && c.card === 4096 && c.elemBytes === 4);
+    for (let i = 0; i < c.card; i++) view.setUint32(c.off + 4 * i, age, true);
+  }
+  return bytes;
+}
+
+async function lifetime(tag, warm) {
+  const abi = manifest(tag);
+  const terminal = 2 ** 32 - 1;
+  for (const boundary of [2 ** 26, 2 ** 30, 2 ** 31, terminal]) {
+    const start = boundary - 1;
+    const w = await load(tag, placeClock(abi, warm.slice(), start));
+    let cold;
+    for (let t = 0; t < 195; ++t) {
+      if (t === 64) cold = await load(tag, w.state());
+      w.tick();
+      if (cold) {
+        cold.tick();
+        for (const seg of ["state", "input", "output"])
+          assert.deepEqual(w[seg](), cold[seg](), "clock suffix failed cold replay");
+      }
+      const prior = Math.min(terminal, start + Math.ceil(t / 64));
+      const raw = w.state();
+      assert.equal(new DataView(raw.buffer, raw.byteOffset).getUint32(0, true),
+                   (64 * start + t + 1) >>> 0);
+      assert.equal(w.readField("horizon_exhausted", 0), Number(prior === terminal));
+      for (const side of ["east", "west"]) {
+        assert.equal(w.readField(side + "_epoch", 0) >>> 0, prior);
+        assert.equal(packet(w, side)[0], prior === terminal ? 0 : 2);
+      }
+    }
+    if (boundary === terminal) {
+      const forged = await load(tag, placeClock(abi, w.state(), 0));
+      for (let i = 0; i < 130; ++i) {
+        forged.tick();
+        assert.equal(forged.readField("horizon_exhausted", 0), 1);
+        for (const side of ["east", "west"])
+          assert.deepEqual(packet(forged, side), [0, -1, 0, 0, 0, 0, 0, 0]);
+      }
+      continue;
+    }
+
+    const shifted = build(wrap("Offset", [2, 0, 96, boundary % 27000]), "offset" + boundary);
+    const ref = await load(shifted);
+    const origin = await load(tag, placeClock(abi, read(tag, "state"), boundary));
+    const refAbi = manifest(shifted);
+    for (let tick = 1; tick <= 130; tick++) {
+      origin.tick();
+      ref.tick();
+      if (tick < 2 || (tick - 2) % 64 !== 0) continue;
+      for (const site of ["East", "West"]) {
+        const side = site.toLowerCase();
+        assert.deepEqual(packet(origin, side), packet(ref, "Trial__" + side));
+        // Only the two multiples of 2^30 have matching material age as well.
+        if (boundary >= 2 ** 30)
+          assert.equal(digest(origin, abi, site, true), digest(ref, refAbi, "Trial__" + site, true),
+                       "high solar epoch never reached the physical sites");
+      }
+    }
+  }
+
+  const midnight = await load(build(wrap("Midnight", [2, 0, 96, 26998]), "midnight"));
+  const noon = await load(tag);
+  for (let t = 1; t <= 258; ++t) {
+    midnight.tick();
+    if (t <= 128) continue;
+    noon.tick();
+    if (t > 129) for (const side of ["east", "west"])
+      assert.deepEqual(packet(midnight, "Trial__" + side), packet(noon, side));
+  }
 }
 
 async function qualify() {
@@ -136,7 +217,8 @@ async function qualify() {
     assert.equal(state(0, "East"), state(2, "West"));
     assert.equal(state(0, "West"), state(2, "East"));
   }
-  console.log("Exact default, material laws, invalid site, pole, edge, reversed day and cold replay passed.");
+  await lifetime(tags[0], worlds[0].state());
+  console.log("Clock boundaries, exact default, material laws, invalid site, pole, edge, reversed day and cold replay passed.");
 }
 
 try { await qualify(); }

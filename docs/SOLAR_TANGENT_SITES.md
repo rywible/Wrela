@@ -13,9 +13,24 @@ retains its local sun. Its default executable, shader, ABI and initial
 bytes must not drift. A direct unsupported tuple cannot qualify a
 geographic sample: it returns the unlicensed packet and falls back to
 local forcing, not permanent darkness. **Only the study entry and all of
-its laws qualify the site.** A regression of either material epoch
-permanently invalidates its horizon. Do not extrapolate the study past
-the first 30-bit material counter wrap, even if a host can keep ticking.
+its laws qualify the site.**
+
+In that study only, the existing unsigned deep epoch counts committed
+64-tick activations. The two physical consumers and the held observer
+derive the interval from the same epoch; the observer projects the
+preceding activation. The low 30 bits still drive the original material
+age, so the geology/first-age reset at that wrap remains real. This is
+astronomical phase continuity, not continuous material aging.
+
+The licensed completed range is `1..4294967294`. All ones saturates
+instead of wrapping to zero and revokes both receipts. A disagreement
+between ages or unsigned regression also invalidates a receipt and is
+recorded persistently. If advanced despite the failed qualification law,
+terminal material runs retain local forcing and publish no licensed
+solar observations. None of this adds a second advancing clock, changes
+the calibrated default ABI, or establishes an absolute long-lived clock.
+The source scale is about 436 model years at 20 ticks/sec; this is an
+arithmetic bound, not a simulated trajectory of that length.
 
 These are independent catchments with a common time reference, not a
 conservative seam transfer, a two-way atmosphere, a live camera, orbital
@@ -46,5 +61,20 @@ trial to fail the geometry license specifically. It compares physical
 field bytes across an equivalent edge and a half-day swap, distinguishes
 a pole from an invalid point, and checks observation timing for 130 fast
 ticks. The main run resumes on a fresh instance from tick 63, just before
-the next material step. This is a deterministic regression, not a GPU
-test or a proof that every future trajectory is valid.
+the next material step.
+
+The lifetime controls place selected epoch, hold and low-word clock
+values in an already warm fixture. They advance genuine emitted Wasm
+across native low-word wrap, the 30-bit material reset, the signed 32-bit
+crossing and the terminal domain. Fresh instances must match complete
+state, input and output through each short suffix. Reintroducing zero in
+the raw clock words after exhaustion must not restore the license.
+
+A separate control uses **two descriptions of one physical date**:
+a late clock with no origin shift, and a fresh clock at the corresponding
+day offset. Compare the complete sky packets. At multiples of 2³⁰ the
+material ages also coincide; all catchment fields except the intentionally
+different full epoch must agree. The test does not implement a second
+solar or water model. Starting at interval 26,998 also crosses the day
+boundary without staged state. These are bounded CPU regressions, not
+a replay of the preceding centuries or a hardware qualification.

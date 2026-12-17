@@ -139,37 +139,43 @@ module world Watershed<const SiteMode=0, const Face=0, const UOffset=0, const VO
   // Epoch increments after an activation. A reader of the committed
   // chart sees precisely the sun that drove that water and growth pass.
   step sun_direction(completed:i32)->i32 { Sun__vector(max(0,completed-1)) }
-  // Bounded private site experiment only. Do not advance through material
-  // epoch wrap: a future active cartridge must bind a world-owned clock.
-  // SiteMode 0 is the original local control. Mode 1 interprets UOffset
-  // and VOffset as face coordinates biased by 128. Configuration is
-  // immutable for the life of an admitted instance. An invalid direct
-  // import retains the calibrated local forcing; it is not a dark
-  // planet site. It may not publish any geometric receipt or act on one.
-  // Only a checked licensed_site_geometry entry may qualify a site.
+  // Mode 0 and invalid direct imports keep the calibrated physical age
+  // and forcing. Mode 1 alone uses the full unsigned existing deep
+  // epoch word. Its low 30 bits remain the original material regime;
+  // this extends the astronomical phase, not the material age model.
+  // No additional time state or unverified absolute clock is imported.
   step site_ready()->bool {
     SiteMode==0 || (SiteMode==1 && Face>=0 && Face<6 &&
       UOffset>=0 && UOffset<=256 && VOffset>=0 && VOffset<=256 &&
       StartInterval>=0 && StartInterval<27000)
   }
-  step forcing_interval(completed:i32)->i32 { completed%27000+StartInterval }
-  step boundary_exposure(completed:i32)->i32 {
-    if SiteMode==0 { Sun__strength(completed) }
+  step material_age(raw:i32)->i32 {
+    if SiteMode==0 { raw }
+    else { if site_ready() { raw&1073741823 } else { raw } }
+  }
+  step next_epoch(raw:i32)->i32 {
+    if SiteMode==0 { (raw+1)&1073741823 }
+    else { if site_ready() { if raw== -1 { -1 } else { raw+1 } }
+      else { (raw+1)&1073741823 } }
+  }
+  // raw counts 64-tick intervals. Extract the unsigned elapsed tick
+  // words; the mask after signed shift discards only sign extension.
+  // The passed high and low words are derived, not new time owners.
+  step forcing_interval(raw:i32)->i32 {
+    (Sun__proper_day_interval((raw>>26)&63,raw<<6)+StartInterval)%27000
+  }
+  step boundary_exposure(raw:i32)->i32 {
+    if SiteMode==0 { Sun__strength(raw) }
     else {
-      if site_ready() {
-        Boundary__insolation_at(Face,UOffset-128,VOffset-128,
-          forcing_interval(completed))
-      } else { Sun__strength(completed) }
+      if site_ready() && raw!= -1 {
+        Boundary__insolation_at(Face,UOffset-128,VOffset-128,forcing_interval(raw))
+      } else { Sun__strength(material_age(raw)) }
     }
   }
-  // The committed epoch identifies the most recently executed interval.
-  step committed_exposure(completed:i32)->i32 {
-    boundary_exposure(max(0,completed-1))
-  }
-  // The read-only boundary observer is relative to this instance's
-  // own committed deep epoch. No report before the first activation.
+  // The all-one epoch is a latched horizon, not a valid sky phase; it
+  // cannot wrap back to the initial row. No observation before tick 1.
   step committed_local_sun(completed:i32)->fiber8<i32> {
-    if SiteMode==1 && site_ready() && completed>0 {
+    if SiteMode==1 && site_ready() && completed!=0 && completed!= -1 {
       Boundary__local_sun_at(Face,UOffset-128,VOffset-128,forcing_interval(completed-1))
     } else { pack8_i32(0,-1,0,0,0,0,0,0) }
   }
@@ -192,7 +198,8 @@ module world Watershed<const SiteMode=0, const Face=0, const UOffset=0, const VO
 
   dynamics weather @deep (locality: 0, rewind: none) {
     for c: Cell {
-      let t = epoch[c];
+      let raw_epoch = epoch[c];
+      let t = material_age(raw_epoch);
       let x = to_i32(c) & 63;
       let z = to_i32(c) >> 6;
       let h = if t == 0 { Geo__floor_height(x,z,seed()) } else { rock[c] };
@@ -222,7 +229,7 @@ module world Watershed<const SiteMode=0, const Face=0, const UOffset=0, const VO
       // demand. A saturated headspace cannot evaporate the incoming rain.
       let deficit = clamp(saturation - vapour[c],0,64);
       let demand_in_sun = if leaf_area[c] < 72 { deficit } else { deficit >> 1 };
-      let exposure = (demand_in_sun * boundary_exposure(t)) >> 8;
+      let exposure = (demand_in_sun * boundary_exposure(raw_epoch)) >> 8;
       let available = temp > 2 && stored > 5 && heat[c] >= 16;
       // One stock quantum requires 512 accumulated exposure units.
       let demand = evap_credit[c] + (if available { exposure } else { 0 });
@@ -288,7 +295,7 @@ module world Watershed<const SiteMode=0, const Face=0, const UOffset=0, const VO
       let rS = fS * allotment - qS * total;
       let rW = fW * allotment - qW * total;
       let spare = allotment - qN - qE - qS - qW;
-      let turn = epoch[c] & 3;
+      let turn = material_age(epoch[c]) & 3;
       store offerN[c] = qN + Hydro__grant(rN, rE, rS, rW, spare, 0 - turn);
       store offerE[c] = qE + Hydro__grant(rE, rS, rW, rN, spare, 1 - turn);
       store offerS[c] = qS + Hydro__grant(rS, rW, rN, rE, spare, 2 - turn);
@@ -323,7 +330,7 @@ module world Watershed<const SiteMode=0, const Face=0, const UOffset=0, const VO
       let rS = fS * allotment - qS * total;
       let rW = fW * allotment - qW * total;
       let spare = allotment - qN - qE - qS - qW;
-      let turn = epoch[c] & 3;
+      let turn = material_age(epoch[c]) & 3;
       store acceptN[c] = qN + Hydro__grant(rN, rE, rS, rW, spare, 0 - turn);
       store acceptE[c] = qE + Hydro__grant(rE, rS, rW, rN, spare, 1 - turn);
       store acceptS[c] = qS + Hydro__grant(rS, rW, rN, rE, spare, 2 - turn);
@@ -351,7 +358,7 @@ module world Watershed<const SiteMode=0, const Face=0, const UOffset=0, const VO
       let liquid = if water[c] > 0 { water[c] } else { 1 };
       let sand_due = Hydro__sediment_carry_units(mobile, swept, liquid, sand_credit[c]);
       let next_sc = Hydro__sediment_carry_next_credit(mobile, swept, liquid, sand_credit[c]);
-      let turn = epoch[c] & 3;
+      let turn = material_age(epoch[c]) & 3;
       store flow[c] = swept;
       store pipeN[c] = qN;
       store sandN[c] = Hydro__share(qN, qE, qS, qW, sand_due, 0 - turn);
@@ -520,7 +527,7 @@ module world Watershed<const SiteMode=0, const Face=0, const UOffset=0, const VO
       let z = i >> 6;
       let ancestry = Geo__noise(x,z,seed()+27);
       let footing = x >= 26 && x <= 29 && z >= 59 && z <= 62;
-      let turn = (epoch[c] + ancestry) & 31;
+      let turn = (material_age(epoch[c]) + ancestry) & 31;
       let chosen_raw = Habitat__recruit(underlight[c],pore[c],water[c],soil[c],solar[c],ancestry,
         footing,turn,moss[c], grass[c], fern[c], sedge[c], shrub[c], alder[c], fir[c]);
       let woody_ok = if chosen_raw == 7 {
@@ -565,7 +572,7 @@ module world Watershed<const SiteMode=0, const Face=0, const UOffset=0, const VO
       store senescence[c]=baseline-(if old { 1728000 } else { 0 });
       store damage[c]=insult-(if acute { 27000 } else { 0 });
       let after = heat[c] + heat_flux[c];
-      let draw=Family__mix(epoch[c]*3019+i*23917+seed());
+      let draw=Family__mix(material_age(epoch[c])*3019+i*23917+seed());
       let inbound=pollen[index_at(c,Hydro__upwind(to_i32(c),64))];
       let a=pair_at(chosen,moss_a[c],grass_a[c],fern_a[c],sedge_a[c],shrub_a[c],alder_a[c],fir_a[c]);
       let b=pair_at(chosen,moss_b[c],grass_b[c],fern_b[c],sedge_b[c],shrub_b[c],alder_b[c],fir_b[c]);
@@ -639,7 +646,7 @@ module world Watershed<const SiteMode=0, const Face=0, const UOffset=0, const VO
       let z = i >> 6;
       let wind = Hydro__upwind(to_i32(c),64);
       let wood = alder[c] + fir[c];
-      let chance=Family__mix(i*7207+epoch[c]*601+seed());
+      let chance=Family__mix(i*7207+material_age(epoch[c])*601+seed());
       let donor=(chance%7)+1;
       let mother=pair_at(donor,moss_a[c],grass_a[c],fern_a[c],sedge_a[c],shrub_a[c],alder_a[c],fir_a[c]);
       let father=pair_at(donor,moss_b[c],grass_b[c],fern_b[c],sedge_b[c],shrub_b[c],alder_b[c],fir_b[c]);
@@ -666,7 +673,7 @@ module world Watershed<const SiteMode=0, const Face=0, const UOffset=0, const VO
       store wind_x[c] = 625 * (x - (wind & 63));
       let wind_z0 = wind >> 6;
       store wind_z[c] = 625 * (z - wind_z0);
-      store epoch[c] = (epoch[c] + 1) & 1073741823;
+      store epoch[c] = next_epoch(epoch[c]);
     }
   }
 
