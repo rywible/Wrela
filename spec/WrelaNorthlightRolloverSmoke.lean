@@ -460,6 +460,84 @@ private def checkGroundJoin (p : TypedDeclProg) (l : SoaLayout) (rs : List WordR
   demand (compiled.isSome) "committed chart lookup failed to lower on the checked film path"
   IO.println "Northlight ground join: exact live chart, paid stone handles and delayed seam readback, opaque and finite-margin controls"
 
+-- The one-tick receipt is provenance of contact, not what teaches the
+-- resident. Match the effort and show the later, local physical stimulus.
+private def checkLocalConstructionSense (p : TypedDeclProg) (l : SoaLayout)
+    (regions : List WordRegion) : IO Unit := do
+  let tick := fun m cmd0 cmd1 => do
+    let staged ← stageValues p l m [
+      ("valley_cfg", 1), ("agent_cmd0", cmd0), ("agent_cmd1", cmd1)]
+    let ref := (evalDeclStep p l staged).1
+    let .ok actual := WordRegion.executeSchedule regions staged
+      | throw (IO.userError "local construction WordRegion execution failed")
+    demand (sameFrame ref actual && (evalLaws p l actual).all (·.2))
+      "paid construction observation divergence or broken conservation"
+    pure actual
+  let boot := initDeclMem p l
+  let located ← tick (← tick boot 3 0) 3 0
+  -- Read temperature-insensitive, non-destructive sham: inscribing costs
+  -- 5 mJ (like placing), but no writable Alcove surface exists at z=3.
+  let written ← tick located 13 0
+  let sham ← tick located 14 0
+  demand (readField l written "Teleop__paid" 0 == 13 && readField l sham "Teleop__paid" 0 == 14 &&
+      readField l written "res_energy_mj" 0 == readField l sham "res_energy_mj" 0 &&
+      readField l written "weir_applied_rock_v1" 1 == 1 && readField l sham "weir_applied_rock_v1" 1 == 0 &&
+      readField l written "obs_weir_placed_v1" 0 == 1 && readField l sham "obs_weir_placed_v1" 0 == 0 &&
+      readField l sham "scroll_word" == readField l located "scroll_word")
+    "placement and equal-cost nonconstruction controls did not settle as expected"
+  let observed ← tick written 0 3
+  let equallyPaid ← tick sham 0 3
+  demand (readField l observed "obs_weir_placed_v1" 0 == 0 &&
+      readField l equallyPaid "obs_weir_placed_v1" 0 == 0)
+    "stale action receipt survived into a later observation"
+  let packet := fun m a =>
+    match readSoaVal 8 [] l m "field.Sense__sensorium" .leech24 a with
+    | .leech24V lanes => lanes
+    | _ => []
+  let waterLanes := fun m a =>
+    [10,11,13].map fun j => ((packet m a)[j]?.getD (-1))
+  let observedLanes := waterLanes observed 0
+  let shamLanes := waterLanes equallyPaid 0
+  let expected := fun m a => ["obs_local_water","obs_local_flow","obs_local_weir"].map
+    fun name => Int.ofNat (readField l m name a)
+  demand ((packet observed 0).length == 24 && observedLanes == expected observed 0 &&
+      shamLanes == expected equallyPaid 0 &&
+      (observedLanes.take 2) != shamLanes.take 2 &&
+      observedLanes[2]? == some 1 && shamLanes[2]? == some 0)
+    "retained local material and water response did not reach the checked packet"
+  demand (packet observed 2 == packet equallyPaid 2 &&
+      readField l observed "obs_weir_placed_v1" 2 == 0)
+    "isolated resident could observe another site's construction"
+
+  let shared ← tick observed 0 4
+  demand (readField l shared "obs_cell_x" 1 == 3 && readField l shared "obs_cell_z" 1 == 3 &&
+      waterLanes shared 0 == waterLanes shared 1 && readField l shared "obs_weir_placed_v1" 1 == 0)
+    "nearby observer did not sense the same material and flow, or inherited authorship"
+  let departed ← tick shared 4 0
+  demand (readField l departed "obs_cell_x" 0 == 2 && readField l departed "obs_local_weir" 0 == 0 &&
+      readField l departed "weir_stone" 1 == 1)
+    "old site material followed the walking observer or vanished"
+
+  -- Sensitivity control, never a production write: replay only the existing
+  -- checked private policy from one identical entering frame, replacing
+  -- measured hydrology lanes and tannin by the actual equal-cost sham's.
+  -- No other input or private accumulator changes between these starts.
+  let ls := packet observed 0
+  let donor := packet equallyPaid 0
+  let swapped := ls.zipIdx.map fun (v,i) =>
+    if i == 10 || i == 11 || i == 13 then donor[i]?.getD v else v
+  let swappedFrame := writeSoaVal 8 [] l observed "field.Sense__sensorium" .leech24 0 (.leech24V swapped)
+  let swappedFrame := writeColU32 l swappedFrame "field.obs_local_tannin" 0
+    (readField l equallyPaid "obs_local_tannin" 0)
+  let policy := p.dynamics.filter (·.name == "policy")
+  demand (policy.length == 1) "checked construction consumer not found"
+  let pOnly := {p with dynamics := policy}
+  let actual := (evalDeclStep pOnly l observed).1
+  let ablated := (evalDeclStep pOnly l swappedFrame).1
+  demand (readField l actual "mind_ssm_state" 0 != readField l ablated "mind_ssm_state" 0)
+    "measured consequences did not reach the existing checked policy state"
+  IO.println "Northlight construction sensory provenance: matched spend, expired receipt, same-site observer, isolation and SSM sensitivity"
+
 def main : IO Unit := do
   checkNestedIndex
   let source ← IO.FS.readFile (cartridgeRoot / entry)
@@ -469,6 +547,7 @@ def main : IO Unit := do
   checkMountedStock good l regions
   checkAlcoveAir good l
   checkGroundJoin good l regions
+  checkLocalConstructionSense good l regions
   checkPreviewIsolation graph source
   let old ← restoreClockGuards source
   let (root, _) ← checked "clock guard mutant" (declSpanParseUnit entry old.toUTF8)
