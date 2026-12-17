@@ -22,6 +22,7 @@ import "std/botany.Wrela" as Plants;
 import "std/matter.Wrela" as Matter;
 import "std/assemblies.Wrela" as Asm;
 import "std/body_21.Wrela" as Body<Agent>;
+import "std/external_world_controls.Wrela" as Teleop<Basin, Agent>;
 import "std/sensorium_24d.Wrela" as Sense<Agent>;
 import "std/knowledge.Wrela" as Know;
 import "std/library_3d.Wrela" as Lib3D;
@@ -45,7 +46,8 @@ world NorthlightLiving {
   //   valley_cfg:  bit 0       = wall_present (1=Study Library Alcove stone partition present, 0=open);
   //                bit 1       = soundproof_wall (0=800 permille stone trans, 1=0 permille);
   //                bits 2..13  = energy_override (0=20000 mJ default, k+1 => k mJ on tick 1).
-  //   agent_cmd0..2: per-resident Body21 commands:
+  //   agent_cmd0..2: external Northlight operations for each body.
+  //                 Their numbers are NOT the raw Body21 actuator commands.
   //                 0 = rest (1 mJ)
   //                 1 = walk north (dz=-1, 2 mJ), 2 = walk east (dx=+1, 2 mJ),
   //                 3 = walk south (dz=+1, 2 mJ), 4 = walk west (dx=-1, 2 mJ)
@@ -97,9 +99,6 @@ world NorthlightLiving {
 
   field world_tick[Basin] : i32 = 0 @world;
   field cfg_latched[Basin] : i32 = 0 @world;
-  field cmd0_latched[Basin] : i32 = 0 @world;
-  field cmd1_latched[Basin] : i32 = 0 @world;
-  field cmd2_latched[Basin] : i32 = 0 @world;
   field payload_latched[Basin] : i32 = 0 @world;
   field chess_cmd_latched[Basin] : i32 = 0 @world;
   field library_cmd_latched[Basin] : i32 = 0 @world;
@@ -287,7 +286,6 @@ world NorthlightLiving {
   field agent_z[Agent] : i32 = 0 @world;
   field agent_cell[Agent] : idx<Cell> = 0 @world;
   field agent_site_id[Agent] : i32 = -1 @world;
-  field agent_paid_cmd[Agent] : i32 = 0 @world;
   field agent_spoke_ok[Agent] : i32 = 0 @world;
   field agent_scroll_wr_ok[Agent] : i32 = 0 @world;
   field agent_scroll_rd_ok[Agent] : i32 = 0 @world;
@@ -341,7 +339,7 @@ world NorthlightLiving {
   field obs_self_energy_mj[Agent] : i32 = 20000 @sensorium;
   field obs_tick[Agent] : i32 = 0 @sensorium;
 
-  // --- Private Resident Cognitive State (@mind + @actuator, strictly inside blanket(a)) ---
+  // --- Private Resident Cognitive State (strictly inside blanket(a)) ---
   field mind_world_digest[Agent] : i32 = 0 @mind;
   field mind_craft_digest[Agent] : i32 = 0 @mind;
   field mind_social_digest[Agent] : i32 = 0 @mind;
@@ -352,7 +350,7 @@ world NorthlightLiving {
   field mind_shelf_outcome[Agent] : i32 = 0 @mind;
   field mind_moral_gate[Agent] : i32 = 0 @mind;
   field mind_ticks_seen[Agent] : i32 = 0 @mind;
-  field mind_intent_cmd[Agent] : i32 = 0 @actuator;
+  field mind_craft_hint[Agent] : i32 = 0 @mind;
 
   // Physical SDF geometry (units = decimetres, 1 cell = 40 dm = 4 m):
   // Study Library Alcove sits at x <= 1 (x <= 40 dm), z <= 1 (z <= 40 dm).
@@ -720,9 +718,9 @@ world NorthlightLiving {
     pop vz = visitor_speech_z_mm_v1;
     for b: Basin {
       store cfg_latched[b] = cfg;
-      store cmd0_latched[b] = c0;
-      store cmd1_latched[b] = c1;
-      store cmd2_latched[b] = c2;
+      store Teleop__lane0[b] = c0;
+      store Teleop__lane1[b] = c1;
+      store Teleop__lane2[b] = c2;
       store payload_latched[b] = pay;
       store chess_cmd_latched[b] = ccmd;
       store library_cmd_latched[b] = lcmd;
@@ -833,7 +831,7 @@ world NorthlightLiving {
       store chess_human_ok[b] = h_c_ok;
       store chess_board_digest[b] = if start { chess_init_digest() } else { chess_board_digest[b] };
       store pending_h_hold[b] = h_held;
-      let resident_speech_requested = cmd0_latched[b] == 6 || cmd1_latched[b] == 6 || cmd2_latched[b] == 6;
+      let resident_speech_requested = Teleop__lane0[b] == 6 || Teleop__lane1[b] == 6 || Teleop__lane2[b] == 6;
       let voice_paid = visitor_speech_word_v1[b] != 0 && !resident_speech_requested &&
         h_rem - h_c_spent >= 8;
       store visitor_speech_paid_v1[b] = if voice_paid { 1 } else { 0 };
@@ -867,7 +865,9 @@ world NorthlightLiving {
     }
   }
 
-  // 2a. Embodied Resident movement, Body21 tariffs, Study chess reach, and Outdoor site commands.
+  // 2a. Settle externally requested movement, study reach and site work.
+  // Reuse physical price quanta without interpreting the external IDs as
+  // raw Body21 motions. Only a real native motor producer may fill those.
   dynamics step_residents @fast (locality: 0, rewind: none) {
     for a: Agent {
       let b = agent_basin[a];
@@ -876,7 +876,7 @@ world NorthlightLiving {
       // Starting poses: Agent 0 Hearth at Study (3,1), Agent 1 Terrace at (4,2), Agent 2 Alcove at (0,0).
       let x0 = if start { if id == 0 { 3 } else { if id == 1 { 4 } else { 0 } } } else { agent_x[a] };
       let z0 = if start { if id == 0 { 1 } else { if id == 1 { 2 } else { 0 } } } else { agent_z[a] };
-      let cmd = if id == 0 { cmd0_latched[b] } else { if id == 1 { cmd1_latched[b] } else { cmd2_latched[b] } };
+      let cmd = Teleop__choose(id, Teleop__lane0[b], Teleop__lane1[b], Teleop__lane2[b]);
 
       let cfg = cfg_latched[b];
       let e_ovr = (cfg >> 2) & 4095;
@@ -937,8 +937,7 @@ world NorthlightLiving {
       store agent_cell[a] = index_at(agent_cell[a], cell_i);
       store agent_site[a] = index_at(agent_site[a], max(0, sid));
       store agent_site_id[a] = sid;
-      store Body__action[a] = if can_pay { cmd } else { 0 };
-      store agent_paid_cmd[a] = if can_pay { cmd } else { 0 };
+      store Teleop__paid[a] = if can_pay { cmd } else { 0 };
       store agent_spoke_ok[a] = spoke_ok;
       store agent_scroll_wr_ok[a] = sc_wr_ok;
       store agent_scroll_rd_ok[a] = sc_rd_ok;
@@ -1113,7 +1112,7 @@ world NorthlightLiving {
 
       // Find any resident physically co-located at Site `st` with a paid outdoor craft command.
       let cmd_here = fold(a: Agent, acc = 0) {
-        if agent_site_id[a] == sid && agent_paid_cmd[a] >= 5 { agent_paid_cmd[a] } else { acc }
+        if agent_site_id[a] == sid && Teleop__paid[a] >= 5 { Teleop__paid[a] } else { acc }
       };
 
       // Air damper: cmd 7 sets damper (`pay & 1`: 0=sealed reducing, 1=open air) AND stokes bellows.
@@ -1162,7 +1161,7 @@ world NorthlightLiving {
       let next_ws = weir_stone[st] + do_weir;
       let w_gate = Asm__valve_open(next_ws, 1, 1, 1, 1);
       let actor = fold(a: Agent, last = 0) {
-        if agent_site_id[a] == sid && agent_paid_cmd[a] == 13 { to_i32(a) + 1 } else { last }
+        if agent_site_id[a] == sid && Teleop__paid[a] == 13 { to_i32(a) + 1 } else { last }
       };
 
       store air_damper[st] = damper;
@@ -1725,6 +1724,7 @@ world NorthlightLiving {
       let harv_cap = Moral__commons_harvest_cap(63, obs_local_water[a] + obs_site_wood[a], 16);
       let m_gate = (prestige & 1) | ((mob_ok & 1) << 1) | ((harv_cap & 255) << 4) | ((emp & 255) << 12);
 
+      // A hand-authored in-world affordance estimate is not motor egress.
       let raw_cmd = if obs_site_temp_k[a] >= 1450 && obs_site_coke[a] >= 3 {
         10
       } else {
@@ -1742,7 +1742,7 @@ world NorthlightLiving {
       store mind_shelf_outcome[a] = sh_out;
       store mind_moral_gate[a] = m_gate;
       store mind_ticks_seen[a] = mind_ticks_seen[a] + 1;
-      store mind_intent_cmd[a] = safe_intent;
+      store mind_craft_hint[a] = safe_intent;
     }
   }
 

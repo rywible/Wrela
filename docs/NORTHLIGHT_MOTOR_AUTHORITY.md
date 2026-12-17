@@ -1,0 +1,3 @@
+# Northlight motor authority
+
+Northlight's `agent_cmd0`–`agent_cmd2` channels keep their existing wire protocol. These operations include server-requested speech and co-located craft (for example, operation 13 places weir stone). Checked Wrela keeps the latches and paid result in the `Teleop` world namespace. Their numeric IDs must not be passed to Body21; raw action 13 is a turn, not a construction action. Northlight does not yet have a native motor producer, so the raw Body21 action column stays neutral and isolation inspection lists no actuator egress. The authored craft hint remains private and never drives a body. Paid material and speech measurements describe physical effects of a controlled body, not learned choices or inventions.

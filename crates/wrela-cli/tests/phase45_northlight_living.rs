@@ -401,6 +401,12 @@ fn northlight_living_prove_ten_laws_isolation_six_path_and_negative_mutants() {
     assert_eq!(iso_json["owners"], 3, "{iso_json}");
     assert_eq!(iso_json["privateHistory"], true, "{iso_json}");
     assert_eq!(iso_json["physicalDependencies"], false, "{iso_json}");
+    assert_eq!(
+        iso_json["actuatorEgress"]["fields"],
+        serde_json::json!([]),
+        "Northlight does not yet have a native motor producer"
+    );
+
 
     // 2. All 6 execution paths (Typed, ParIR, AuditWasm, Wasmtime, WGSL, 2-step SRAM WGSL):
     let linked = w
@@ -1121,6 +1127,11 @@ fn northlight_stone_receipt_tracks_paid_local_transfer_and_never_drives_pins() {
     let site = 2; // Terrace lane 1 walks south from (4,2) to (4,3).
     let step = |vm: &mut WrelaInstance, cfg, actions| {
         step_northlight(vm, None, cfg, actions, 0x3421, 0, 0);
+        // External op 13 places stone; the same number would be a raw
+        // Body21 turn. It must not appear as a native settled act.
+        for lane in 0..3 {
+            assert_eq!(vm.read_field::<i32>("Body__action", lane).unwrap(), 0);
+        }
         for name in ["asm_counter_a", "asm_counter_b", "asm_counter_pc", "asm_counter_halt"] {
             for st in 0..16 {
                 assert_eq!(vm.read_field::<i32>(name, st).unwrap(), 0, "{name}[{st}]");
@@ -1144,7 +1155,11 @@ fn northlight_stone_receipt_tracks_paid_local_transfer_and_never_drives_pins() {
     step(&mut vm, cfg, [0, 3, 0]);
     assert_eq!(vm.read_field::<i32>("agent_site_id", 1).unwrap(), site as i32);
     step(&mut vm, cfg, [0, 7, 0]); // Other paid, colocated action.
-    assert_eq!(vm.read_field::<i32>("agent_paid_cmd", 1).unwrap(), 7);
+    assert_eq!(vm.read_field::<i32>("Teleop__paid", 1).unwrap(), 7);
+    receipt(&vm, 0, 0);
+    step(&mut vm, cfg, [0, 65_549, 0]); // Low bits of op 13 don't grant a placement.
+    assert_eq!(vm.read_field::<i32>("Teleop__paid", 1).unwrap(), 0);
+    assert_eq!(vm.read_field::<i32>("rock", site).unwrap(), 8);
     receipt(&vm, 0, 0);
     for n in 1..=8 {
         step(&mut vm, cfg, [0, 13, 0]);
@@ -1153,7 +1168,7 @@ fn northlight_stone_receipt_tracks_paid_local_transfer_and_never_drives_pins() {
         assert_eq!(vm.read_field::<i32>("weir_stone", site).unwrap(), n);
     }
     step(&mut vm, cfg, [0, 13, 0]); // Paid attempt; no remaining rock means no material receipt.
-    assert_eq!(vm.read_field::<i32>("agent_paid_cmd", 1).unwrap(), 13);
+    assert_eq!(vm.read_field::<i32>("Teleop__paid", 1).unwrap(), 13);
     receipt(&vm, 0, 0);
 
     let mut empty_energy = spawn();
@@ -1161,7 +1176,23 @@ fn northlight_stone_receipt_tracks_paid_local_transfer_and_never_drives_pins() {
     step(&mut empty_energy, low, [0, 3, 0]); // Get there with 5 mJ, at Layer A floor.
     assert_eq!(empty_energy.read_field::<i32>("agent_site_id", 1).unwrap(), site as i32);
     step(&mut empty_energy, low, [0, 13, 0]);
-    assert_eq!(empty_energy.read_field::<i32>("agent_paid_cmd", 1).unwrap(), 0);
+    assert_eq!(empty_energy.read_field::<i32>("Teleop__paid", 1).unwrap(), 0);
     assert_eq!(empty_energy.read_field::<i32>("rock", site).unwrap(), 8);
     receipt(&empty_energy, 0, 0);
+
+    let leaked_op = NORTHLIGHT_LIVING_WORLD.replace(
+        "store mind_craft_hint[a] = safe_intent;",
+        "store mind_craft_hint[a] = Teleop__paid[a];",
+    );
+    assert_ne!(leaked_op, NORTHLIGHT_LIVING_WORLD);
+    let linked = w
+        .link_file(&northlight_living_path(), leaked_op.as_bytes())
+        .unwrap();
+    let checked = if linked.accepted {
+        w.request(Operation::Check, &linked.artifact, "").unwrap()
+    } else {
+        linked
+    };
+    assert!(!checked.accepted, "BlanketScope admitted a raw external operation");
+    assert!(checked.metadata.to_string().contains("E3005"), "{}", checked.metadata);
 }

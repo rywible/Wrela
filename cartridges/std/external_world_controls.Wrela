@@ -1,0 +1,15 @@
+// A three-body external control bank (not a Body21 actuator). A world
+// decodes and settles its own operation table; a resident policy must
+// not read this bank or use an external word as its actuator provenance.
+module ExternalWorldControls<index Domain, index Agent> {
+  field lane0[Domain] : i32 = 0 @world;
+  field lane1[Domain] : i32 = 0 @world;
+  field lane2[Domain] : i32 = 0 @world;
+  field paid[Agent] : i32 = 0 @world;
+
+  step choose(lane: i32, zero: i32, one: i32, two: i32) -> i32 {
+    if lane == 0 { zero } else {
+      if lane == 1 { one } else { if lane == 2 { two } else { 0 } }
+    }
+  }
+}
