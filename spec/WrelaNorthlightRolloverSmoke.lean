@@ -532,6 +532,60 @@ private def checkGroundJoin (p : TypedDeclProg) (l : SoaLayout) (rs : List WordR
   demand (compiled.isSome) "committed chart lookup failed to lower on the checked film path"
   IO.println "Northlight ground join: exact live chart, paid stone handles and delayed seam readback, opaque and finite-margin controls"
 
+private def checkSiteArbitration (p : TypedDeclProg) (l : SoaLayout)
+    (regions : List WordRegion) : IO Unit := do
+  let run := fun m a b => do
+    let staged ← stageValues p l m
+      [("valley_cfg",1),("agent_cmd0",a),("agent_cmd1",b),("shared_payload",65)]
+    let .ok actual := WordRegion.executeSchedule regions staged
+      | throw (IO.userError "site arbitration WordRegion failed")
+    let ref := (evalDeclStep p l staged).1
+    demand (sameFrame actual ref && (evalLaws p l actual).all (·.2))
+      "site arbitration lost complete-frame parity or conservation"
+    pure actual
+  -- Move via the public bodily inputs. Both residents reach Terrace (4,3)
+  -- from their own initial poses without switching off the Alcove wall.
+  let boot := initDeclMem p l
+  let together ← run (← run (← run boot 2 3) 3 0) 3 0
+  let site := 2
+  let word := fun m key i => readField l m key i
+  demand (word together "agent_site_id" 0 == site && word together "agent_site_id" 1 == site &&
+      word together "wall_present" 0 == 1) "site arbitration lacked two colocated bodies"
+  let work ← run together 13 0
+  let voice ← run together 13 6
+  let scroll ← run together 13 15
+  let none ← run together 0 6
+  let double ← run together 13 13
+  let mine ← run together 13 9
+  let ore := word together "crust_fe" site
+  let stock := word together "rock" site
+  let prior := fun i => word together "res_energy_mj" i
+  let placed := fun m actor => word m "weir_applied_actor_v1" site == actor &&
+    word m "weir_applied_rock_v1" site == 1 &&
+    word m "rock" site + 1 == stock &&
+    word m "weir_stone" site == word together "weir_stone" site + 1
+  let unplaced := fun m => word m "weir_applied_actor_v1" site == 0 &&
+    word m "weir_applied_rock_v1" site == 0 && word m "rock" site == stock
+  demand (placed work 1 && placed voice 1 && placed scroll 1 &&
+      word voice "agent_spoke_ok" 1 == 1 && word scroll "agent_scroll_rd_ok" 1 == 1 &&
+      word voice "res_energy_mj" 1 + 8 == prior 1 &&
+      word voice "res_acoustic_mj" 1 == word together "res_acoustic_mj" 1 + 4 &&
+      word scroll "res_energy_mj" 1 + 2 == prior 1 &&
+      ([work,voice,scroll].all fun f => word f "res_energy_mj" 0 + 5 == prior 0))
+    "real work was displaced by a paid non-site action or pricing changed"
+  demand (unplaced none && word none "agent_spoke_ok" 1 == 1 &&
+      placed double 2 && word double "res_energy_mj" 1 + 5 == prior 1)
+    "speech manufactured stock or simultaneous competitors duplicated the transfer"
+  demand (unplaced mine && word mine "mine_depth" site == word together "mine_depth" site + 1 &&
+      word mine "crust_fe" site + 2 == ore && word mine "res_energy_mj" 1 + 5 == prior 1)
+    "a real competing site operation did not retain its existing priority"
+  for frame in [work,voice,scroll,none,double,mine] do
+    for i in [:3] do
+      demand (word frame "res_energy_mj" i + word frame "res_reserve_mj" i +
+        word frame "res_heat_mj" i + word frame "res_acoustic_mj" i == 20000)
+        "site arbitration charged a different owner's balances"
+  IO.println "Northlight site arbitration: voice and scroll do not displace paid work; one conserved transfer and exact winning owner"
+
 -- The one-tick receipt is provenance of contact, not what teaches the
 -- resident. Match the effort and show the later, local physical stimulus.
 private def checkLocalConstructionSense (p : TypedDeclProg) (l : SoaLayout)
@@ -621,6 +675,7 @@ def main : IO Unit := do
   checkAlcoveReflections good l
   checkOutdoorSubstrate good l
   checkGroundJoin good l regions
+  checkSiteArbitration good l regions
   checkLocalConstructionSense good l regions
   checkPreviewIsolation graph source
   let old ← restoreClockGuards source

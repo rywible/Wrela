@@ -1452,6 +1452,12 @@ world NorthlightLiving {
     }
   }
 
+  // Speech and scroll contact use different physical effects. A paid
+  // attempt there cannot occupy this site's machinery slot.
+  step site_work_operation(cmd: i32) -> bool {
+    cmd == 5 || (cmd >= 7 && cmd <= 13) || cmd == 16
+  }
+
   // 3a. Stage conserved Outdoor Craft/Kiln/Bloomery/Mine/Weir Site reactions from co-located residents.
   dynamics step_sites @fast (locality: 0, rewind: none) {
     for st: Site {
@@ -1459,10 +1465,16 @@ world NorthlightLiving {
       let sid = to_i32(st);
       let pay = payload_latched[b];
 
-      // Find any resident physically co-located at Site `st` with a paid outdoor craft command.
-      let cmd_here = fold(a: Agent, acc = 0) {
-        if agent_site_id[a] == sid && Teleop__paid[a] >= 5 { Teleop__paid[a] } else { acc }
+      // One same-site winner. Keep owner and opcode from the same settled
+      // attempt. Site opcodes fit in the low five bits; zero means no winner.
+      let chosen = fold(a: Agent, acc = 0) {
+        let op = Teleop__paid[a];
+        if agent_site_id[a] == sid && site_work_operation(op) {
+          ((to_i32(a) + 1) << 5) | op
+        } else { acc }
       };
+      let cmd_here = chosen & 31;
+      let actor = chosen >> 5;
 
       // Air damper: cmd 7 sets damper (`pay & 1`: 0=sealed reducing, 1=open air) AND stokes bellows.
       let damper = if cmd_here == 7 { pay & 1 } else { air_damper[st] };
@@ -1509,9 +1521,6 @@ world NorthlightLiving {
       // Place actual rock; there is no counter linkage at this site.
       let next_ws = weir_stone[st] + do_weir;
       let w_gate = Asm__valve_open(next_ws, 1, 1, 1, 1);
-      let actor = fold(a: Agent, last = 0) {
-        if agent_site_id[a] == sid && Teleop__paid[a] == 13 { to_i32(a) + 1 } else { last }
-      };
 
       store air_damper[st] = damper;
       store temp_k[st] = tk;
