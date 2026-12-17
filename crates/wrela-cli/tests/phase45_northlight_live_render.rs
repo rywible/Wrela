@@ -1,14 +1,14 @@
-//! Wave 4 Track 4D / Phase 45 M17 (`Northlight Living v11`):
-//! Canonical Non-Anthropomorphic 8-Shard `NativeRig` + Committed `NorthlightLiving.Wrela` `@snapshot` Bridge.
+//! Northlight Living render fixture: three authored views and five contrast checks.
 //!
-//! Executes compiled `cartridges/showcase/NorthlightLiving.Wrela` (all 3 embodied `Body21` residents
-//! physically walk outside Northlight's `+Z` glass wall, build a river weir raising upstream depth,
-//! fell a conifer tree, stoke & pyrolyze a >1000 K bloomery kiln, forge iron on the stone anvil, and
-//! inscribe/open a `WaveScroll`), feeds ONLY the read-only committed `@snapshot` values into
-//! `cartridges/bench_v2/northlight_pt_slice.Wrela`, renders ALL THREE 1920x1080 0-LSB Apple M4 Metal ==
-//! Wasmtime stills (`northlight_living_v11_{desk,terrace,waterline}.png`), and proves 5 non-vacuous
-//! `0-LSB` causal controls (moving `NativeRig` shards + `optical_zoom`, extinguishing kiln & forged iron bar,
-//! removing weir & water rise, closing `WaveScroll` & removing felled stump, and live vs static baseline).
+//! Two NorthlightLiving histories differ only in the build-weir commands. Their
+//! committed observations drive a paired river check in northlight_pt_slice.
+//! The fixture still supplies hand-placed asset anchors, poses and a display
+//! scale. The other contrasts are synthetic renderer interventions, not new
+//! world histories. This does not qualify a free walk or dynamic prop placement.
+
+#[path = "support/northlight_evidence.rs"]
+mod northlight_evidence;
+use northlight_evidence::{check_pair, check_rgb, hardware_adapter, rise_q8, Observation};
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -97,9 +97,9 @@ fn load_ext_assets() -> Option<(&'static str, bool, Vec<u8>, Vec<u8>)> {
         dirs.push(PathBuf::from(home).join("projects/wrela-next-next/.wrela-assets"));
     }
     for (tag, is_v11, bvh_name, tex_name) in [
-        ("v11-WBVH2+WPBR1", true, "northlight_v11.wbvh2", "northlight_v11.wpbr1"),
-        ("v10-WBVH2+WPBR1", false, "northlight_v10.wbvh2", "northlight_v10.wpbr1"),
-        ("v9-WBVH2+WPBR1", false, "northlight_v9.wbvh2", "northlight_v9.wpbr1"),
+        ("v11", true, "northlight_v11.wbvh2", "northlight_v11.wpbr1"),
+        ("v10", false, "northlight_v10.wbvh2", "northlight_v10.wpbr1"),
+        ("v9", false, "northlight_v9.wbvh2", "northlight_v9.wpbr1"),
     ] {
         for dir in &dirs {
             let bvh_p = dir.join(bvh_name);
@@ -248,7 +248,7 @@ fn write_png_rgb(path: &Path, w: usize, h: usize, rgb: &[u8]) {
     fs::write(path, png).unwrap();
 }
 
-/// Read-only committed-state snapshot extracted directly from `NorthlightLiving.Wrela`.
+/// Projection of committed observations into the authored optics fixture.
 #[derive(Clone, Debug)]
 struct LiveBridgeSnapshot {
     use_v11_props: bool,
@@ -294,7 +294,10 @@ fn step_living(vm: &mut WrelaInstance, cfg: i32, cmds: [i32; 3], payload: i32) {
 
 /// Executes compiled `cartridges/showcase/NorthlightLiving.Wrela` through a real multi-resident outdoor
 /// causal chain and extracts the committed `@snapshot` for read-only Northlight optics observation.
-fn run_northlight_living_scenario(worker: &mut OracleWorker, is_v11: bool) -> LiveBridgeSnapshot {
+fn run_northlight_living_scenario(
+    worker: &mut OracleWorker,
+    is_v11: bool,
+) -> (LiveBridgeSnapshot, LiveBridgeSnapshot) {
     let path = root().join("cartridges/showcase/NorthlightLiving.Wrela");
     let src = fs::read(&path).expect("read NorthlightLiving.Wrela");
     let linked = worker.link_file(&path, &src).expect("link NorthlightLiving");
@@ -350,45 +353,42 @@ fn run_northlight_living_scenario(worker: &mut OracleWorker, is_v11: bool) -> Li
         step_living(&mut vm_no_weir, cfg, no_weir_cmds, payload);
     }
 
-    let a0_cell = (
-        vm.read_field::<i32>("agent_x", 0).unwrap(),
-        vm.read_field::<i32>("agent_z", 0).unwrap(),
-    );
-    let a1_cell = (
-        vm.read_field::<i32>("agent_x", 1).unwrap(),
-        vm.read_field::<i32>("agent_z", 1).unwrap(),
-    );
-    let a2_cell = (
-        vm.read_field::<i32>("agent_x", 2).unwrap(),
-        vm.read_field::<i32>("agent_z", 2).unwrap(),
-    );
+    let observe = |world: &WrelaInstance| Observation {
+        tick: world.read_field("world_tick", 0).unwrap(),
+        cells: std::array::from_fn(|i| (
+            world.read_field("agent_x", i).unwrap(),
+            world.read_field("agent_z", i).unwrap(),
+        )),
+        felled_bits: world.read_field("valley_tree_felled_bits", 0).unwrap(),
+        kiln_temp_k: world.read_field("temp_k", 0).unwrap(),
+        kiln_coke: world.read_field("coke", 0).unwrap(),
+        scroll_word: world.read_field("scroll_word", 0).unwrap(),
+        weir_level: world.read_field("river_weir_level", 0).unwrap(),
+        upstream: world.read_field("reach_water_0", 0).unwrap(),
+    };
+    let built = observe(&vm);
+    let control = observe(&vm_no_weir);
+    check_pair(built, control);
+    println!("[NorthlightLiving] built={built:?} no_build={control:?}");
+    (
+        project_snapshot(built, control.upstream, is_v11),
+        project_snapshot(control, control.upstream, is_v11),
+    )
+}
+
+fn project_snapshot(obs: Observation, datum: i32, is_v11: bool) -> LiveBridgeSnapshot {
+    let Observation {
+        cells: [a0_cell, a1_cell, a2_cell],
+        felled_bits, weir_level, upstream, kiln_temp_k, kiln_coke, scroll_word, ..
+    } = obs;
     assert_eq!(a0_cell, (2, 3), "Agent 0 should tend dry left-bank forge/kiln at Site 0");
     assert_eq!(a1_cell, (3, 4), "Agent 1 should hover cleanly above the rocky stream/weir at (3,4)");
     assert_eq!(a2_cell, (4, 4), "Agent 2 should hold open WaveScroll on dry right-bank clearing at (4,4)");
 
-    let felled_bits: i32 = vm.read_field("valley_tree_felled_bits", 0).unwrap();
-    let weir_level: i32 = vm.read_field("river_weir_level", 0).unwrap();
-    let upstream_weir: i32 = vm.read_field("reach_water_0", 0).unwrap();
-    let upstream_no_weir: i32 = vm_no_weir.read_field("reach_water_0", 0).unwrap();
-    let kiln_temp_k: i32 = vm.read_field("temp_k", 0).unwrap();
-    let kiln_coke: i32 = vm.read_field("coke", 0).unwrap();
-    let scroll_word: i32 = vm.read_field("scroll_word", 0).unwrap();
-
     assert_ne!(felled_bits & 1, 0, "Site 0 tree must be felled");
-    assert!(weir_level >= 2, "Site 1 river weir must be built (got {weir_level})");
-    assert!(
-        upstream_weir > upstream_no_weir,
-        "Built weir MUST raise committed upstream river depth ({upstream_weir} vs {upstream_no_weir})"
-    );
     assert!(kiln_temp_k > 1000, "Site 0 bloomery kiln MUST exceed 1000 K (got {kiln_temp_k} K)");
     assert!(kiln_coke >= 1, "Site 0 must have pyrolyzed charcoal (coke={kiln_coke})");
     assert_eq!(scroll_word, 0x5A3C, "Committed WaveScroll must hold inscribed word");
-
-    println!(
-        "[NorthlightLiving committed @snapshot] A0={a0_cell:?} A1={a1_cell:?} A2={a2_cell:?} \
-         felled_bits=0x{felled_bits:x} weir_level={weir_level} upstream_water={upstream_weir} (no_weir={upstream_no_weir}) \
-         kiln_temp_k={kiln_temp_k}K coke={kiln_coke} scroll_word=0x{scroll_word:x}"
-    );
 
     let (a0x, a0z) = cell_to_fold_valley_q8(a0_cell.0, a0_cell.1);
     let (a1x, a1z) = cell_to_fold_valley_q8(a1_cell.0, a1_cell.1);
@@ -402,7 +402,7 @@ fn run_northlight_living_scenario(worker: &mut OracleWorker, is_v11: bool) -> Li
     let pose1 = 220 | (5 << 9) | (1 << 12);
     let pose2 = 340 | (4 << 9) | (2 << 12);
 
-    let water_rise_q8 = ((upstream_weir - upstream_no_weir) / 2).clamp(24, 68);
+    let water_rise_q8 = rise_q8(upstream, datum);
 
     // Lock to @asset-miner M13's exact millimeter Q8m `northlight_v11.wbvh2` craft anchors (#587) when v11 is present,
     // with clean dry-bank fallback anchors if running against v10:
@@ -522,11 +522,11 @@ fn build_mature_pt_state(worker: &mut OracleWorker) -> (Vec<u8>, WrelaInstance) 
 fn northlight_living_live_snapshot_1080p_zero_lsb_and_causal_controls() {
     let mut worker = spawn_worker();
     let ext_assets = load_ext_assets();
-    assert!(ext_assets.is_some(), "expected northlight_v11 or northlight_v10 external assets");
+    assert!(ext_assets.is_some(), "expected matching Northlight WBVH2 and WPBR1 packs (v11, v10 or v9)");
     let (mode_tag, is_v11, bvh_bytes, tex_bytes) = ext_assets.unwrap();
 
     // 1. Run compiled NorthlightLiving.Wrela and extract real committed @snapshot!
-    let live_snap = run_northlight_living_scenario(&mut worker, is_v11);
+    let (live_snap, snap_noweir) = run_northlight_living_scenario(&mut worker, is_v11);
 
     // 2. Build mature NorthlightPtSlice Fold Valley state & attach external WBVH2+WPBR1 assets.
     let (linked, vm) = build_mature_pt_state(&mut worker);
@@ -536,7 +536,7 @@ fn northlight_living_live_snapshot_1080p_zero_lsb_and_causal_controls() {
     apply_live_snapshot(&vm, &mut state_live, &live_snap, true);
     let state_hash_before = fnv1a_64(&state_live);
 
-    // 3. Render ALL THREE 1920x1080 0-LSB Apple M4 Metal == Wasmtime hero poses (`desk`, `terrace`, `waterline`)!
+    // 3. Compare complete RGB frames on the actual hardware backend against Wasmtime.
     let (w, h) = (1920usize, 1080usize);
     let init_pose = "\n449\n395\n1460\n115\n-80\n9\n1014";
     let wgsl_rep = request_multipass_linked(
@@ -563,7 +563,12 @@ fn northlight_living_live_snapshot_1080p_zero_lsb_and_causal_controls() {
     );
 
     let ctx = GpuContext::acquire().expect("acquire physical GPU");
-    let adapter = ctx.info.name.clone();
+    let info = &ctx.info;
+    let adapter = format!("{} {} {}", info.backend, info.device_type, info.name);
+    assert!(
+        hardware_adapter(&info.backend, &info.device_type, &info.name),
+        "expected a physical GPU, got {adapter}"
+    );
     let mut mp = MultiPassScanout::new_with_ext(
         ctx.clone(),
         &wgsl_rep.artifact,
@@ -600,28 +605,22 @@ fn northlight_living_live_snapshot_1080p_zero_lsb_and_causal_controls() {
         .expect("render wasm 1080p");
         let wasm_s = t_w.elapsed().as_secs_f64();
 
-        let max_lsb = rgb_gpu
-            .iter()
-            .zip(rgb_wasm.iter())
-            .map(|(&a, &b)| a.abs_diff(b))
-            .max()
-            .unwrap_or(0);
+        check_rgb(name, w, h, &rgb_gpu, &rgb_wasm);
         let magenta = rgb_gpu
             .chunks_exact(3)
             .filter(|p| p[0] > 230 && p[1] < 25 && p[2] > 230)
             .count();
         let hash = fnv1a_64(&rgb_gpu);
         println!(
-            "[NorthlightLiving v11 {mode_tag} 1920x1080 {name}] adapter={adapter} \
-             hash=0x{hash:016x} deltaLsb={max_lsb} magenta={magenta} gpu={gpu_ms:.2}ms wasm={wasm_s:.2}s"
+            "[NorthlightLiving {mode_tag} 1920x1080 {name}] adapter={adapter} \
+             hash=0x{hash:016x} deltaLsb=0 magenta={magenta} gpu={gpu_ms:.2}ms wasm={wasm_s:.2}s"
         );
-        assert_eq!(max_lsb, 0, "{name}: Metal GPU vs Wasmtime MUST be 0-LSB bit-exact");
         assert_eq!(magenta, 0, "{name}: zero magenta NaN/sentinel pixels");
 
-        let out_main = renders_dir.join(format!("northlight_living_v11_{name}.png"));
+        let out_main = renders_dir.join(format!("northlight_living_{mode_tag}_{name}.png"));
         write_png_rgb(&out_main, w, h, &rgb_gpu);
         if let Some(ref d) = extra_dir {
-            write_png_rgb(&d.join(format!("northlight_living_v11_{name}.png")), w, h, &rgb_gpu);
+            write_png_rgb(&d.join(format!("northlight_living_{mode_tag}_{name}.png")), w, h, &rgb_gpu);
         }
     }
     assert_eq!(
@@ -630,7 +629,7 @@ fn northlight_living_live_snapshot_1080p_zero_lsb_and_causal_controls() {
         "Read-only observation MUST NOT perturb committed snapshot bytes"
     );
 
-    // 4. Causal Intervention Suite (320x180 terrace pose, 0-LSB Metal == Wasmtime on EVERY intervention!)
+    // 4. Contrast checks at the same 320x180 terrace pose.
     let (cw, ch) = (320usize, 180usize);
     let c_eye = [449, 395, 1460];
     let c_rot = [115, -80, 9, 1014];
@@ -676,7 +675,7 @@ fn northlight_living_live_snapshot_1080p_zero_lsb_and_causal_controls() {
             Some((c_eye, c_rot)),
         )
         .expect("wasm ctrl");
-        assert_eq!(g, w_rgb, "{label}: Metal == Wasmtime MUST be 0-LSB bit-exact");
+        check_rgb(label, cw, ch, &g, &w_rgb);
         g
     };
 
@@ -705,18 +704,16 @@ fn northlight_living_live_snapshot_1080p_zero_lsb_and_causal_controls() {
     println!("[Causal Control 2: Extinguish 2200K kiln embers + forged iron bar] changed_px={c_kiln}/57600 sum_abs={s_kiln}");
     assert!(c_kiln > 400, "Extinguishing kiln & anvil fire must visibly change pixels (got {c_kiln})");
 
-    // Control 3: Remove built river weir & upstream water rise -> removes weir & drops river depth!
-    let mut snap_noweir = live_snap.clone();
-    snap_noweir.weir_height = 0;
-    snap_noweir.weir_water_rise = 0;
+    // Control 3: project the actual no-build history. v11 includes static
+    // geometry, so this tests the river response, not removal of a baked mesh.
     let mut st_noweir = state_live.clone();
     apply_live_snapshot(&vm, &mut st_noweir, &snap_noweir, true);
-    let rgb_noweir = render_ctrl(&st_noweir, "ctrl_remove_weir");
+    let rgb_noweir = render_ctrl(&st_noweir, "replay_no_weir");
     let (c_weir, s_weir) = diff_rgb(&base_rgb, &rgb_noweir);
-    println!("[Causal Control 3: Remove built weir & water rise] changed_px={c_weir}/57600 sum_abs={s_weir}");
-    assert!(c_weir > 400, "Removing built weir must visibly change pixels (got {c_weir})");
+    println!("[Paired replay: build vs no-build river response] changed_px={c_weir}/57600 sum_abs={s_weir}");
+    assert!(c_weir > 400, "The no-build replay must visibly change pixels (got {c_weir})");
 
-    // Control 4: Close WaveScroll & remove felled stump+log -> confirms both render causally from committed state!
+    // Control 4: combined sensitivity only; not an independent test of either prop.
     let mut snap_no_scroll = live_snap.clone();
     snap_no_scroll.scroll_open = false;
     snap_no_scroll.felled_bits = 0;
@@ -732,6 +729,6 @@ fn northlight_living_live_snapshot_1080p_zero_lsb_and_causal_controls() {
     apply_live_snapshot(&vm, &mut st_static, &live_snap, false);
     let rgb_static = render_ctrl(&st_static, "ctrl_static_baseline");
     let (c_stat, s_stat) = diff_rgb(&base_rgb, &rgb_static);
-    println!("[Causal Control 5: Live NativeRig v11 bridge vs static baseline] changed_px={c_stat}/57600 sum_abs={s_stat}");
+    println!("[Causal Control 5: Live NativeRig {mode_tag} bridge vs static baseline] changed_px={c_stat}/57600 sum_abs={s_stat}");
     assert!(c_stat > 2000, "Live NativeRig bridge must visibly populate Fold Valley (got {c_stat})");
 }
