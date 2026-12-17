@@ -13,7 +13,8 @@
 
 use std::fmt;
 use wasmtime::{
-    Config, Engine, Instance, InstanceAllocationStrategy, Memory, Module, PoolingAllocationConfig,
+    Config, Engine, Instance, InstanceAllocationStrategy, Memory, Module, OptLevel,
+    PoolingAllocationConfig,
     Store, Val, ValType,
 };
 
@@ -398,7 +399,20 @@ pub struct WrelaHost {
 
 impl WrelaHost {
     pub fn new(host_cfg: HostConfig) -> Result<Self, HostError> {
+        Self::with_compile_profile(host_cfg, false)
+    }
+
+    /// Limit cold JIT work for interactive, deadline-bound observation.
+    /// Memory, validation and deterministic guest fuel remain identical.
+    pub fn new_low_latency(host_cfg: HostConfig) -> Result<Self, HostError> {
+        Self::with_compile_profile(host_cfg, true)
+    }
+
+    fn with_compile_profile(host_cfg: HostConfig, low_latency: bool) -> Result<Self, HostError> {
         let mut config = Config::new();
+        if low_latency {
+            config.cranelift_opt_level(OptLevel::None);
+        }
         config.consume_fuel(true);
         config.wasm_simd(true);
         config.wasm_relaxed_simd(false);

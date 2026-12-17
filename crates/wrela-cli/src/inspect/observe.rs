@@ -36,6 +36,7 @@ impl AlcoveCapture {
 struct NativeAlcoveProgram {
     artifact: Vec<u8>,
     program: WrelaModule,
+    workers: usize,
 }
 
 /// One renderer per local session, with no waiting HTTP caller and no
@@ -508,25 +509,40 @@ fn run_wasm_inner(
     // row in full. A state image, when required, is separate from the
     // two-page row budget. No reference pixels are supplied.
     let started = Instant::now();
-    let workers = if width * height <= 65536 {
+    let workers = if live.is_some() {
+        // Reuse the existing disjoint row stripes for the sealed observer,
+        // but keep its per-session Wasmtime pool and aggregate work bounded.
+        rayon::current_num_threads().min(4).min(height)
+    } else if width * height <= 65536 {
         1
     } else {
         rayon::current_num_threads().min(8).min(height)
     };
     let compile = || -> Result<WrelaModule, Error> {
-        let host = WrelaHost::new(HostConfig {
+        let config = HostConfig {
             max_instances: workers as u32,
             max_memory_bytes: pages * 65536,
             ..HostConfig::default()
-        })?;
+        };
+        let host = if live.is_some() {
+            WrelaHost::new_low_latency(config)?
+        } else {
+            WrelaHost::new(config)?
+        };
         Ok(host.compile(&wasm.artifact)?)
     };
     let (program, reused) = match native_program {
         Some(cache) => match cache {
-            Some(c) if c.artifact == wasm.artifact => (c.program.clone(), true),
+            Some(c) if c.artifact == wasm.artifact && c.workers == workers => {
+                (c.program.clone(), true)
+            }
             _ => {
                 let program = compile()?;
-                *cache = Some(NativeAlcoveProgram {artifact: wasm.artifact.clone(), program: program.clone()});
+                *cache = Some(NativeAlcoveProgram {
+                    artifact: wasm.artifact.clone(),
+                    program: program.clone(),
+                    workers,
+                });
                 (program, false)
             }
         },
