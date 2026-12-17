@@ -277,3 +277,6 @@ fn paid_byte_controls(opposite_mapping: bool) {
         eprintln!("pair {i}: model CE Q12 no-replay={a0}/{b0}, replay={a1}/{b1}; KT numerator factors {:?} over {denom} each", factors(a));
     }
 }
+
+#[path = "support/northlight_long_memory.rs"]
+mod northlight_long_memory;
