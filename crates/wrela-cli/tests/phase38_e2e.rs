@@ -357,6 +357,79 @@ fn worker_matches_one_shot_on_500_worlds() {
 }
 
 #[test]
+fn contract_build_v2_protects_linked_inputs_before_writing_any_artifact() {
+    let dir = std::env::temp_dir().join(format!("wrela-output-guard-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let scene = dir.join("scene");
+    std::fs::create_dir_all(scene.join("std")).unwrap();
+    std::fs::create_dir(dir.join("std")).unwrap();
+    let src = scene.join("Demo.Wrela");
+    let mid = scene.join("mid.Wrela");
+    let leaf = dir.join("std/leaf.Wrela");
+    let shadow = scene.join("std/leaf.Wrela");
+    let world = format!("import \"mid.Wrela\" as M;\n{}", source(35, 3, "+="));
+    let middle = "import \"std/leaf.Wrela\" as L;\nmodule Mid { step f() -> i32 { L__k() } }";
+    let inner = "module Leaf { step k() -> i32 { 3 } }";
+    std::fs::write(&src, &world).unwrap();
+    std::fs::write(&mid, middle).unwrap();
+    std::fs::write(&leaf, inner).unwrap();
+    let wasm = dir.join("Demo.wasm");
+    let shader = dir.join("Demo.wgsl");
+    let state = wasm.with_extension("state");
+    let manifest = wasm.with_extension("manifest.json");
+    std::fs::write(&wasm, b"last good build").unwrap();
+
+    let build = |wgsl: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_wrela"))
+            .arg("build")
+            .arg(&src)
+            .args(["--target", "v2", "--out"])
+            .arg(&wasm)
+            .arg("--wgsl-out")
+            .arg(wgsl)
+            .arg("--oracle")
+            .arg(oracle())
+            .output()
+            .unwrap()
+    };
+    let reject = |wgsl: &Path| {
+        let run = build(wgsl);
+        let err = String::from_utf8_lossy(&run.stderr);
+        assert!(!run.status.success() && err.contains("must be distinct"), "{err}");
+        assert_eq!(std::fs::read_to_string(&src).unwrap(), world);
+        assert_eq!(std::fs::read_to_string(&mid).unwrap(), middle);
+        assert_eq!(std::fs::read_to_string(&leaf).unwrap(), inner);
+        assert!(!shadow.exists() && !shader.exists());
+        assert_eq!(std::fs::read(&wasm).unwrap(), b"last good build");
+    };
+    for output in [&src, &mid, &leaf, &shadow, &wasm] {
+        reject(output);
+    }
+    assert!(!state.exists() && !manifest.exists());
+    #[cfg(unix)]
+    {
+        std::fs::hard_link(&leaf, &state).unwrap();
+        reject(&shader);
+        std::fs::remove_file(&state).unwrap();
+        std::os::unix::fs::symlink(&mid, &manifest).unwrap();
+        reject(&shader);
+        std::fs::remove_file(&manifest).unwrap();
+    }
+
+    // Positive control: the same dependency graph is buildable with disjoint outputs.
+    let run = build(&shader);
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    assert!(std::fs::read(&wasm).unwrap().starts_with(b"\0asm"));
+    for artifact in [&shader, &state, &manifest] {
+        assert!(artifact.metadata().unwrap().len() > 0);
+    }
+    assert_eq!(std::fs::read_to_string(&mid).unwrap(), middle);
+    assert_eq!(std::fs::read_to_string(&leaf).unwrap(), inner);
+    assert!(!shadow.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn browser_loads_v2_build_and_rejects_mismatches() {
     let dir = std::env::temp_dir().join(format!("browser-v2-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

@@ -19,14 +19,55 @@ use wrela_tune::oracle::{Operation, OracleClient, OracleReply, OracleWorker};
 use wrela_tune::world::World;
 
 fn distinct_outputs(source: &Path, outputs: &[&Path]) -> Result<(), Box<dyn std::error::Error>> {
-    let mut used = std::collections::HashSet::from([source.canonicalize()?]);
+    distinct_linked_outputs(source, &[], outputs)
+}
+
+// Keep the linker's exact paths, including negative lookups: creating a
+// local std override as an artifact would change the very next build.
+fn distinct_linked_outputs(
+    source: &Path,
+    imports: &[(std::path::PathBuf, bool)],
+    outputs: &[&Path],
+) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+
+    let mut used = std::collections::HashSet::new();
+    #[cfg(unix)]
+    let mut identities = std::collections::HashSet::new();
+    let inputs = std::iter::once((source, true))
+        .chain(imports.iter().map(|(path, loaded)| (path.as_path(), *loaded)));
+    for (input, loaded) in inputs {
+        if loaded {
+            used.insert(input.canonicalize()?);
+            #[cfg(unix)]
+            {
+                let m = input.metadata()?;
+                identities.insert((m.dev(), m.ino()));
+            }
+        } else if let Some(parent) = input.parent().filter(|p| p.is_dir()) {
+            let name = input.file_name().ok_or("missing import name")?;
+            used.insert(parent.canonicalize()?.join(name));
+        }
+    }
     for output in outputs {
         let path = if output.try_exists()? {
             if !output.is_file() {
                 return Err(format!("expected an output file at {}", output.display()).into());
             }
+            // Canonicalization resolves symlinks, not hard links.
+            #[cfg(unix)]
+            {
+                let m = output.metadata()?;
+                if !identities.insert((m.dev(), m.ino())) {
+                    return Err("source and artifact paths must be distinct".into());
+                }
+            }
             output.canonicalize()?
         } else {
+            if output.is_symlink() {
+                return Err(format!("dangling output symlink at {}", output.display()).into());
+            }
             let parent = output
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
@@ -979,10 +1020,22 @@ pub fn build_v2(
     wgsl_path: &Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut worker = OracleClient::discover(oracle)?.spawn_worker()?;
-    let (linked, link_inputs) = worker.link_snapshot(path, &std::fs::read(path)?, |_, _| {})?;
+    let mut imports = Vec::new();
+    let (linked, link_inputs) = worker.link_snapshot(path, &std::fs::read(path)?, |name, bytes| {
+        imports.push((name.to_owned(), bytes.is_some()));
+    })?;
     if !linked.accepted || linked.artifact.is_empty() {
         return Err(format!("cannot link world: {}", linked.metadata).into());
     }
+    let json_path = wasm_path.with_extension("manifest.json");
+    let state_path = wasm_path.with_extension("state");
+    let paths = [
+        wasm_path,
+        wgsl_path,
+        json_path.as_path(),
+        state_path.as_path(),
+    ];
+    distinct_linked_outputs(path, &imports, &paths)?;
     let src = &linked.artifact;
     let DirectBuild { abi, wasm, wgsl } = match DirectBuild::compile(&mut worker, src) {
         Ok(artifacts) => artifacts,
@@ -993,15 +1046,6 @@ pub fn build_v2(
     };
     wrela_gpu::validate_wgsl_zero_float(std::str::from_utf8(&wgsl.artifact)?)?;
     let world = World::load(&mut worker, src)?;
-    let json_path = wasm_path.with_extension("manifest.json");
-    let state_path = wasm_path.with_extension("state");
-    let paths = [
-        wasm_path,
-        wgsl_path,
-        json_path.as_path(),
-        state_path.as_path(),
-    ];
-    distinct_outputs(path, &paths)?;
     let info =
         serde_json::json!({"manifest":abi.metadata,"wasm":wasm.metadata,"wgsl":wgsl.metadata});
     std::fs::write(wasm_path, wasm.artifact)?;
