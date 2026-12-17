@@ -664,6 +664,7 @@ import WrelaBackends.Scanout
 #print axioms WrelaVerify.Optics.read_full
 #print axioms WrelaIR.WordRegion.Graph.pushFresh_eq
 #print axioms WrelaBackends.ObserveWasm.checked_roundtrip
+#print axioms WrelaBackends.ObserveWasm.checkedNativeCamera_roundtrip
 #print axioms WrelaBackends.eyePose_origin
 #print axioms WrelaVerify.Optics.spectrum_pixel_exact
 #print axioms WrelaVerify.Optics.walsh_range

@@ -799,6 +799,7 @@ required = {
     "WrelaVerify.Optics.read_full",
     "WrelaIR.WordRegion.Graph.pushFresh_eq",
     "WrelaBackends.ObserveWasm.checked_roundtrip",
+    "WrelaBackends.ObserveWasm.checkedNativeCamera_roundtrip",
     "WrelaBackends.eyePose_origin",
     "WrelaVerify.Optics.spectrum_pixel_exact",
     "WrelaVerify.Optics.walsh_range",
@@ -1095,8 +1096,8 @@ required = {
 missing = required.difference(seen_names)
 if missing:
     sys.exit(f"FAIL: missing critical contracts {sorted(missing)}")
-if seen != 1961 or unique_seen != 1961:
-    print(f"FAIL: expected exactly 1961 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
+if seen != 1962 or unique_seen != 1962:
+    print(f"FAIL: expected exactly 1962 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
     sys.exit(1)
 
 if bad:

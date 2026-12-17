@@ -82,8 +82,52 @@ theorem lens_roundtrip {rows : Nat} {m : WasmModV2} (h : packetLens rows = some 
     passesBinaryAuditV2 (encodeWasmV2 m) = true :=
   decode_encode_wasmV2 m (Option.filter_eq_some_iff.mp h).2
 
+/-- The native bounded camera occupies 28 bytes in the row page, disjoint
+    from all row planes and the read-only committed state page. -/
+def nativeCameraOffset : Nat := 4096
+
+private def cameraWord (i : Nat) : List WasmInstrV2 :=
+  [.i32Const 0, .i32Load 2 (nativeCameraOffset + 4*i)]
+
+private def nativeCameraGate : List WasmInstrV2 :=
+  let reject := [WasmInstrV2.i32Const 2, .ret]
+  let bounds := (List.range 7).flatMap fun i =>
+    let limit : Int := Int.ofNat (if i < 3 then eyeLimit else Nat.sqrt rotorLimit)
+    cameraWord i ++ [.i32Const (-limit), .i32LtS, .ifElse reject []] ++
+      cameraWord i ++ [.i32Const limit, .i32GtS, .ifElse reject []]
+  -- Each rotor component is bounded before multiplication. Their signed
+  -- squares sum to at most 4*rotorLimit, checked below the i32 sign bit.
+  let sq := fun i => cameraWord i ++ cameraWord i ++ [WasmInstrV2.i32Mul]
+  let norm := sq 3 ++ (List.range 3).flatMap (fun i => sq (i+4) ++ [.i32Add])
+  bounds ++ norm ++ [.i32Eqz, .ifElse reject []] ++
+    norm ++ [.i32Const (Int.ofNat rotorLimit), .i32GtU, .ifElse reject []]
+
+private def cameraSamples (p : ParProg) (st : TypedStepDecl) (w h crop pitch : Nat) :
+    Build Unit := do
+  let x ← emit .lane
+  let y ← binary .add (← emit (.axis 0)) (← literal crop)
+  -- Reserve axes 1..7 specifically for the compiler's own camera
+  -- parameters. They are not source storage or dynamic index calls.
+  let camera ← (List.range 7).mapM (fun i => emit (.axis (i+1)))
+  let (r,g,b) ← FilmCode.lower p st (camera ++ [x,y,← literal w,← literal h])
+  modify fun graph => {graph with writes := [r,g,b].zipIdx.map fun (v,i) => (4*pitch*(i+1),v)}
+
+private def bindCamera (r : WordRegion) : Option WordRegion := do
+  guard (r.axes == 8 && r.holds.isEmpty && r.effect.stores.isEmpty &&
+    r.effect.ports.isEmpty && r.effect.stream.isNone && r.effect.guardReg.isNone)
+  let rename := (List.range r.ops.length |>.map (·+1)).toArray
+  let ops ← r.ops.mapM fun op =>
+    match op with
+    | .axis 0 => some (.axis 0)
+    | .axis d => do
+      guard (d ≤ 7)
+      some (.gather (nativeCameraOffset + 4*(d-1)) 0)
+    | _ => WordSharing.remap rename op
+  let writes ← r.writes.mapM fun (off,k) => do return (off, ← rename[k]?)
+  return {r with axes := 1, ops := .literal 0 :: ops, writes}
+
 def rowModule (p : ParProg) (target : ObserveTarget) (cert : ScanoutCert)
-    (rows : Nat) : Option WasmModV2 := do
+    (rows : Nat) (nativeCamera : Bool := false) : Option WasmModV2 := do
   let w := cert.width
   let h := cert.height
   let q := target.pose
@@ -102,11 +146,17 @@ def rowModule (p : ParProg) (target : ObserveTarget) (cert : ScanoutCert)
   let pitch := 8 * blocksPerRow w
   let sp := p.prog.span
   let kernel ← match filmStep p.prog target.shapeName with
-    | none => pure (samples sp sh q w h ((h-rows)/2) pitch sensor)
+    | none => do
+      guard (!nativeCamera)
+      pure (samples sp sh q w h ((h-rows)/2) pitch sensor)
     | some st => do
       guard (AuthoredFilm.accepted p target cert)
-      pure (FilmCode.wasmSamples p st q w h ((h-rows)/2) pitch sensor)
-  let rays ← region sp "optical samples" w 1 kernel
+      if nativeCamera then do
+        guard (st.snapshot && !sensor && w == 160 && h == 160 && rows == 90 &&
+          target.shapeName == "northlight_walled")
+        pure (cameraSamples p st w h ((h-rows)/2) pitch)
+      else pure (FilmCode.wasmSamples p st q w h ((h-rows)/2) pitch sensor)
+  let rays ← region sp "optical samples" w (if nativeCamera then 8 else 1) kernel
   let state := AuthoredFilm.stateBytes p target
   let offset := AuthoredFilm.stateOffset p target
   guard (state % 65536 == 0 && state + offset ≤ 2^32)
@@ -115,15 +165,32 @@ def rowModule (p : ParProg) (target : ObserveTarget) (cert : ScanoutCert)
   let rays := {rays with ops := rays.ops.map fun
     | .gather off i => WordOp.gather (offset + off) i
     | op => op}
+  let rays ← if nativeCamera then do
+      guard (state == 65536 && offset == 65536 && 4*rotorLimit < 2^31 &&
+        4*pitch*4 ≤ nativeCameraOffset && nativeCameraOffset + 28 ≤ offset)
+      bindCamera rays
+    else some rays
   let walsh ← region sp "optical spectrum" (pitch/8) 0 (transform pitch sensor)
   let (a, raysSlots) ← WordCode.wasmRowCodeCompact rays
   let (b, walshSlots) ← WordCode.wasmRowCodeCompact walsh
   let count := max raysSlots walshSlots
-  return rowsModule rows count (AuthoredFilm.rowPages target + state / 65536) (a ++ b)
+  let cameraGate := if nativeCamera then nativeCameraGate else []
+  return rowsModule rows count (AuthoredFilm.rowPages target + state / 65536) (cameraGate ++ a ++ b)
 
 def checked (p : ParProg) (t : ObserveTarget) (c : ScanoutCert)
     (rows : Nat) : Option WasmModV2 :=
   (rowModule p t c rows).filter wfWasmV2
+
+def checkedNativeCamera (p : ParProg) (t : ObserveTarget) (c : ScanoutCert)
+    (rows : Nat) : Option WasmModV2 :=
+  (rowModule p t c rows true).filter wfWasmV2
+
+theorem checkedNativeCamera_roundtrip {p : ParProg} {t : ObserveTarget} {c : ScanoutCert}
+    {rows : Nat} {m : WasmModV2} (h : checkedNativeCamera p t c rows = some m) :
+    decodeAuditWasmV2 (encodeWasmV2 m) = some m ∧
+    passesBinaryAuditV2 (encodeWasmV2 m) = true := by
+  apply decode_encode_wasmV2
+  exact (Option.filter_eq_some_iff.mp h).2
 
 theorem checked_roundtrip {p : ParProg} {t : ObserveTarget} {c : ScanoutCert}
     {rows : Nat} {m : WasmModV2} (h : checked p t c rows = some m) :

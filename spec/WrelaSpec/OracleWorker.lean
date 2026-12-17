@@ -990,7 +990,8 @@ private def scanoutFrame (src : ByteArray) (opts : String)
   let src := if supplied.isEmpty then src else src.extract 0 inputSize
   let shape :: width :: height :: mode :: camera := args | return (failure "scanout options", cached)
   if mode == "sight" then return (← sightFrame src shape width height camera, cached)
-  let liveAlcove := mode == "wasm-alcove-v1"
+  let nativeCamera := mode == "wasm-alcove-uniform-v1"
+  let liveAlcove := mode == "wasm-alcove-v1" || nativeCamera
   if liveAlcove && (shape != "northlight_walled" || width != "160" ||
       height != "90" || supplied.size != 65536) then
     return (failure "invalid live Alcove extent or committed frame", cached)
@@ -1177,7 +1178,8 @@ private def scanoutFrame (src : ByteArray) (opts : String)
       ("parIRExecuted",toJson false), ("rowRefinement",toJson true),
       ("artifactHash", toJson (WrelaCore.stateHashBytes payload).toNat)] ++ info)) payload, nextCache)
   if mode == "wasm" || mode == "wasm-wht" || mode == "wasm-view" || liveAlcove then
-    let some m := WrelaBackends.ObserveWasm.checked pipe target cert rows |
+    let some m := (if nativeCamera then WrelaBackends.ObserveWasm.checkedNativeCamera
+      else WrelaBackends.ObserveWasm.checked) pipe target cert rows |
       return (diagnostic {
         code := "E9103", span := tp.span,
         message := "No exact Wasm observation for this plan or arithmetic range"}, nextCache)
@@ -1187,7 +1189,9 @@ private def scanoutFrame (src : ByteArray) (opts : String)
       ("memoryPages", toJson m.memPages), ("rowBytes",toJson (4*w)),
       ("wasmLocals", toJson m.locals.length),
       ("entry",toJson m.funcName), ("binaryRoundtrip",toJson true),
-      ("wasmExecutionProof",toJson false)] ++ info)) bytes, nextCache)
+      ("wasmExecutionProof",toJson false)] ++ (if nativeCamera then [
+        ("nativeCameraOffset",toJson WrelaBackends.ObserveWasm.nativeCameraOffset),
+        ("nativeCameraWords",toJson ((filmArgs pose w h 0 0).take 7))] else []) ++ info)) bytes, nextCache)
   if needWgsl then
     return (reply (Json.mkObj (("artifactHash", toJson (WrelaLang.fnv1a64 shader.toUTF8.data.toList).toNat) :: info)) shader.toUTF8, nextCache)
   if (mode != "reference" && mode != "reference-wht" && mode != "reference-view") || w * h > 65536 then
