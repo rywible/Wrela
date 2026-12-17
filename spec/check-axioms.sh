@@ -995,6 +995,8 @@ required = {
     "WrelaVerify.VersionedPolicy.applyAuthorizedUpgrade_conserves",
     "WrelaVerify.SparseCircuitCert.sparseCircuit_equiv_fullGrid",
     "WrelaVerify.ResourceEnvelope.r9_obstructions_and_feasible_witness",
+    "WrelaVerify.ResourceEnvelope.scout_payback_count_iff",
+    "WrelaVerify.ResourceEnvelope.scout_payback_of_floor",
     "WrelaVerify.BotanyPipeCert.prune_conserves_matter",
     "WrelaVerify.MoralInvariants.clampCertainty_strictly_lt_95pct",
     "WrelaVerify.SsmJepaCert.ssmJepa_blanket_isolation",
@@ -1141,8 +1143,8 @@ required = {
 missing = required.difference(seen_names)
 if missing:
     sys.exit(f"FAIL: missing critical contracts {sorted(missing)}")
-if seen != 2007 or unique_seen != 2007:
-    print(f"FAIL: expected exactly 2007 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
+if seen != 2009 or unique_seen != 2009:
+    print(f"FAIL: expected exactly 2009 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
     sys.exit(1)
 
 if bad:

@@ -2181,3 +2181,5 @@ import WrelaBackends.Scanout
 #print axioms WrelaVerify.StagedLedger.one_step
 #print axioms WrelaVerify.StagedLedger.reachable
 #print axioms WrelaBackends.ObserveWasm.checkedNativeStillCamera_roundtrip
+#print axioms WrelaVerify.ResourceEnvelope.scout_payback_count_iff
+#print axioms WrelaVerify.ResourceEnvelope.scout_payback_of_floor

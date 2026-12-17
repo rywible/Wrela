@@ -161,6 +161,91 @@ theorem r4_speculative_breakeven (B S p q : Nat) (hpq : p ≤ q) :
     rw [← Nat.add_mul, Nat.sub_add_cancel hpq]
   omega
 
+
+/-! ### R3/R4/R9: Fuel payback with paired observation and fallback -/
+
+/-- Ledger for **one** boundary. `pairedSubstituteFuel` may be supplied only for
+    a fully equivalent, admitted pair on that actual input. `none` means retain
+    the incumbent, including non-probed, rejected and skipped attempts.
+    Equivalence is established outside this cost model. `probeCharge` is
+    additional observation work, even on a rejection (bill conservative trap
+    reserve when exact consumption is unavailable). All costs are in the
+    same guest-fuel metric. -/
+structure ScoutFuelFrame where
+  incumbentFuel : Nat
+  pairedSubstituteFuel : Option Nat
+  probeCharge : Nat
+
+def ScoutFuelFrame.replayFuel (f : ScoutFuelFrame) : Nat :=
+  f.pairedSubstituteFuel.getD f.incumbentFuel
+
+def ScoutFuelFrame.paired (f : ScoutFuelFrame) : Bool :=
+  f.pairedSubstituteFuel.isSome
+
+/-- A cost test only: hypothetical substitution on the admitted paired rows,
+    with one-off and recurring observation billed exactly once. A tie doesn't
+    pay. Aggregate whole-arm sums retain losses from more expensive pairs. -/
+def scoutWouldRepay (oneOffCharge : Nat) (frames : List ScoutFuelFrame) : Bool :=
+  decide (
+    oneOffCharge + (frames.map ScoutFuelFrame.probeCharge).sum +
+      (frames.map ScoutFuelFrame.replayFuel).sum <
+      (frames.map ScoutFuelFrame.incumbentFuel).sum)
+
+private theorem scout_operating_floor (frames : List ScoutFuelFrame) (g : Nat)
+    (bounded : ∀ f ∈ frames, ∀ a, f.pairedSubstituteFuel = some a →
+      a + g ≤ f.incumbentFuel) :
+    (frames.map ScoutFuelFrame.replayFuel).sum + (frames.countP ScoutFuelFrame.paired) * g ≤
+      (frames.map ScoutFuelFrame.incumbentFuel).sum := by
+  induction frames with
+  | nil => simp
+  | cons f tail ih =>
+    have tailBound := ih (fun k hk a ha => bounded k (List.mem_cons_of_mem f hk) a ha)
+    cases hk : f.pairedSubstituteFuel with
+    | none =>
+      simp [ScoutFuelFrame.replayFuel, ScoutFuelFrame.paired, hk, Nat.add_assoc]
+      omega
+    | some a =>
+      have headBound := bounded f List.mem_cons_self a hk
+      simp [ScoutFuelFrame.replayFuel, ScoutFuelFrame.paired, hk, Nat.succ_mul, Nat.add_assoc]
+      omega
+
+/-- The least number needed by the uniform-floor condition. This depends on the
+    *whole interval's* observation debt; continuing probes can grow that debt.
+    No positive floor or number of qualifying future observations is inferred. -/
+theorem scout_payback_count_iff (observationDebt g qualified : Nat) (positive : 0 < g) :
+    observationDebt < qualified * g ↔ observationDebt / g + 1 ≤ qualified := by
+  rw [Nat.add_one_le_iff, Nat.div_lt_iff_lt_mul positive]
+
+/-- A sufficient condition on a finite actual or independently bounded trace.
+    `g` is an independently established lower bound on *each* admitted
+    substitution's operating fuel saving, not a measured mean, a minimum on past
+    samples extrapolated into the future, or a bound on end-to-end time.
+    The ceiling includes one-off debt and all per-frame observation (including
+    on ordinary fallbacks). The conclusion is only this trace's
+    counterfactual guest-fuel payback. -/
+theorem scout_payback_of_floor (frames : List ScoutFuelFrame)
+    (oneOffCharge observationCeiling g : Nat) (positive : 0 < g)
+    (bounded : ∀ f ∈ frames, ∀ a, f.pairedSubstituteFuel = some a →
+      a + g ≤ f.incumbentFuel)
+    (ceiling : oneOffCharge + (frames.map ScoutFuelFrame.probeCharge).sum ≤ observationCeiling)
+    (count : observationCeiling / g + 1 ≤ frames.countP ScoutFuelFrame.paired) :
+    scoutWouldRepay oneOffCharge frames = true := by
+  have charge := (scout_payback_count_iff _ _ _ positive).2 count
+  have operating := scout_operating_floor frames g bounded
+  simp only [scoutWouldRepay, decide_eq_true_eq]
+  omega
+
+-- A rejected probe still costs fuel. A 1-unit cheaper pair and 1-unit recurring
+-- check tie. Losses from slower admitted pairs are not individually truncated.
+#guard
+  !(scoutWouldRepay 0 [⟨100, some 95, 0⟩, ⟨100, none, 5⟩]) &&
+  scoutWouldRepay 0 [⟨100, some 95, 0⟩, ⟨100, none, 4⟩] &&
+  !(scoutWouldRepay 0 [⟨100, none, 0⟩]) &&
+  !(scoutWouldRepay 0 [⟨100, some 99, 1⟩]) &&
+  !(scoutWouldRepay 16 [⟨100, some 80, 0⟩, ⟨100, some 105, 0⟩]) &&
+  !(scoutWouldRepay 6 [⟨100, some 98, 0⟩, ⟨100, some 98, 0⟩, ⟨100, some 98, 0⟩]) &&
+  scoutWouldRepay 6 [⟨100, some 98, 0⟩, ⟨100, some 98, 0⟩, ⟨100, some 98, 0⟩, ⟨100, some 98, 0⟩]
+
 /-! ### R7: Connected-world halo & extensive-quantity bit-width bounds -/
 
 /-- R7 halo cells (`66³ - 64³ = 25,352`) and extensive-quantity overflow proof:

@@ -23,6 +23,7 @@ import WrelaVerify.OnlineGain
 import WrelaVerify.MindStability
 import WrelaVerify.GodelUniverse
 import WrelaVerify.GodelSearch
+import WrelaVerify.SubgoalReach
 import WrelaSpec.OracleOps
 import WrelaSpec.SightReport
 import WrelaCore.OracleOp
@@ -584,6 +585,66 @@ private def inspectSource (w : CheckedV2) (stage : String) : OracleFrame := Id.r
       ("artifactHash", toJson (WrelaCore.stateHashBytes bytes).toNat),
       ("zeroFloat", toJson (WrelaBackends.wgslTextZeroFloatAudit text))])) bytes
   | _ => return failure "stage"
+/-- Single source-bound alternative for the existing read-only Scout.
+    The compiler receives no candidate implementation or live frame. -/
+private def inspectSelectedReachShadow (w : CheckedV2) : OracleFrame := Id.run do
+  let refused := fun (status : String) =>
+    (1, (Json.mkObj [("ok",toJson false),("status",toJson status),
+      ("shadowVariant",toJson "selectedReachV1"),("executionAuthority",toJson false),
+      ("deployed",toJson false)]).compress.toUTF8, {})
+  if w.source.size > 2 * 1024 * 1024 then return refused "sourceBound"
+  let matchResult := WrelaVerify.SubgoalReach.specializeSource w.tp.raw
+  if let .error why := matchResult then return refused why
+  let .ok source := matchResult | return refused "unrecognizedSource"
+  let .ok v := prepareV2 (WrelaLang.declRenderBytes source.program 0) | return refused "candidateElaborationRejected"
+  let some l := w.layout.get | return refused "incumbentLayoutRejected"
+  let some lv := v.layout.get | return refused "candidateLayoutRejected"
+  let .ok p := w.plan.get | return refused "incumbentPlanRejected"
+  let .ok q := v.plan.get | return refused "candidatePlanRejected"
+  let bounded := fun (p : WrelaVerify.ExecutionPlan) =>
+    p.route == .wordRegions && p.regions.length ≤ 64 &&
+      (p.regions.map (·.ops.length)).sum ≤ 20000
+  if l.memLayout.totalBytes > 1024 * 1024 || !bounded p || !bounded q then
+    return refused "speculationBound"
+  let manifest := WrelaLang.cartridgeManifestCodec.encode (WrelaLang.buildCartridgeManifest w.tp l)
+  let mv := WrelaLang.cartridgeManifestCodec.encode (WrelaLang.buildCartridgeManifest v.tp lv)
+  unless manifest == mv do return refused "changedManifest"
+  unless WrelaVerify.Projection.certifyHistory w.tp l && WrelaVerify.Projection.certifyHistory v.tp lv &&
+      WrelaVerify.Floor.Billing.transfers w.tp l && WrelaVerify.Floor.Billing.transfers v.tp lv do
+    return refused "sourceAdmissionRejected"
+  let original := WrelaBackends.encodeWasmV2 p.wasm
+  let alternate := WrelaBackends.encodeWasmV2 q.wasm
+  if original.size > 2 * 1024 * 1024 then return refused "artifactBound"
+  let trial (_ : Unit) : Except String Unit := do
+    let some base := w.init.get | throw "missingInitialization"
+    let some other := v.init.get | throw "missingInitialization"
+    if (shadowDivergence base other).isSome then throw "changedInitialization"
+    unless w.decoded.get.isSome && v.decoded.get.isSome do throw "candidateDecodeRejected"
+    let some pa := p.executable? | throw "incumbentScheduleRejected"
+    let some pb := q.executable? | throw "candidateScheduleRejected"
+    unless pa.references.isEmpty && pb.references.isEmpty do throw "referenceScheduleRejected"
+    let some zero := w.zero.get | throw "missingInitialization"
+    unless base.table == zero.table && base.evalSeg == zero.evalSeg &&
+        base.scratch == zero.scratch do throw "unsupportedNativeInitialization"
+    unless (WrelaLang.evalLaws w.tp l base).all (·.2) &&
+        (WrelaLang.evalLaws v.tp lv other).all (·.2) do throw "initialSourceLawsRejected"
+  match WrelaVerify.GodelSearch.selectBytes original alternate trial with
+  | .retainNoGain => return refused "notStrictlySmaller"
+  | .retainRejected why => return refused why
+  | .smaller () =>
+    let (code, metadata, artifact) := inspectSource v "wasm"
+    let .ok fields := (jsonOf ((String.fromUTF8? metadata).getD "")).getObj? |
+      return refused "candidateArtifactRejected"
+    if code != 0 || artifact != alternate then return refused "candidateArtifactRejected"
+    return reply (Json.mkObj (fields.toList ++ [
+      ("shadowVariant",toJson "selectedReachV1"),("executionAuthority",toJson false),("deployed",toJson false),
+      ("sourceLaw",toJson (toString ``WrelaVerify.SubgoalReach.selected_exact)),
+      ("zeroAncillaryInitializationChecked",toJson true),
+      ("requiredColdPreflight",toJson "fuelBoundedWasmtimeSixSegmentsV1"),
+      ("decodedColdExecutionChecked",toJson false),
+      ("incumbentBytes",toJson original.size),("candidateBytes",toJson alternate.size)
+    ])) artifact
+
 /-- Reuse the regular manifest, binary audit, and shader metadata for
     both kernels. No entry point accepts a user-provided schedule. -/
 private def inspectAdjoint (w : CheckedV2) (opts : ByteArray) : OracleFrame := Id.run do
@@ -1584,6 +1645,8 @@ private def dispatchCached (request : OracleFrame) (cached : Option CheckedV2) :
     if op == .Inspect && opts.extract 0 6 == "parad:".toUTF8 then
       return (inspectParAD w opts, some w)
     let some stage := String.fromUTF8? opts | return (failure "utf8", some w)
+    if op == .Inspect && stage == "wasm-selected-reach-shadow" then
+      return (inspectSelectedReachShadow w, some w)
     return (inspectSource w (if op == .Check then "elab" else stage), some w)
 
 def dispatchFrame (request : OracleFrame) : OracleFrame := (dispatchCached request none none).1.1

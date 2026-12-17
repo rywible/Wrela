@@ -43,8 +43,7 @@ private structure Arm where
   decoded : WasmModV2
   codeBytes : Nat
 
-private def arm (entry source : String) : IO Arm := do
-  let raw ← checked "link" (monomorphizeWorld (← graph entry source))
+private def ofRaw (raw : DeclProg) : IO Arm := do
   let tp ← checked "elaborate" (elabDeclProg raw)
   let some layout := buildSoaLayout tp | throw (IO.userError "missing reach layout")
   let plan ← checked "actual plan" (ExecutionPlan.build tp layout)
@@ -53,6 +52,9 @@ private def arm (entry source : String) : IO Arm := do
   let encoded := encodeWasmV2 plan.wasm
   let some code := decodeAuditWasmV2 encoded | throw (IO.userError "reach artifact failed audit")
   return ⟨tp,layout,plan,scheduled,code,encoded.size⟩
+
+private def arm (entry source : String) : IO Arm := do
+  ofRaw (← checked "link" (monomorphizeWorld (← graph entry source)))
 
 private def equalAll (a b : Mem) : Bool :=
   a.state == b.state && a.input == b.input && a.output == b.output &&
@@ -162,12 +164,27 @@ def main (args : List String) : IO Unit := do
     "the signed-clamp or discriminating wrong-row check failed"
   let entry := "showcase/FrontierWorld.Wrela"
   let source ← IO.FS.readFile ("../cartridges/" ++ entry)
-  let old := "let r1 = Plan__reach_square(Plan__reach_init(adj));\n      let reachable = Plan__backward_reachable(r1, cur_state, goal_state);"
-  demand ((source.splitOn old).length == 2) "expected exactly one reachable query in real Frontier source"
-  let candidate := source.replace old
-    "let reachable = Plan__reach_selected(Plan__reach_init(adj), cur_state, goal_state);"
   let incumbent ← arm entry source
-  let proposed ← arm entry candidate
+  let raw := incumbent.tp.raw
+  let changedHelper := {raw with items := raw.items.map fun
+    | .stepDecl d => if d.name == "Plan__reach_selected" then
+        .stepDecl {d with body := .boolLit d.span false}
+      else .stepDecl d
+    | it => it}
+  let reusedSquare := {raw with items := raw.items.map fun
+    | .dynamicsDecl d => match d.name,d.body with
+        | "policy",[.forEach sp idx dom body] =>
+          .dynamicsDecl {d with body := [.forEach sp idx dom
+            (body ++ [.letS sp "other_square_use" (.var sp "r1")])]}
+        | _,_ => .dynamicsDecl d
+    | it => it}
+  let .error "sourceLawShapeChanged" := SubgoalReach.specializeSource changedHelper |
+    throw (IO.userError "the source guard did not reject the changed helper")
+  let .error "squareBindingReused" := SubgoalReach.specializeSource reusedSquare |
+    throw (IO.userError "the source guard did not reject the reused binding")
+  let .ok specialization := SubgoalReach.specializeSource raw |
+    throw (IO.userError "actual closed source did not match the checked reach specialization")
+  let proposed ← ofRaw specialization.program
   for f in [incumbent,proposed] do
     demand (Projection.certifyHistory f.tp f.layout &&
       WrelaVerify.Floor.Billing.transfers f.tp f.layout) "isolation or paid Body21 accounting regressed"

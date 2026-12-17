@@ -10,11 +10,38 @@ use std::{collections::BTreeMap, fs::File, io::BufReader, path::Path, time::Inst
 use wrela_host::{CartridgeManifest, MemoryLayout, WrelaHost, fnv1a_64};
 use wrela_tune::oracle::Operation;
 use wrela_tune::world::{
+    World,
     live::{Detector, Live, Plan},
     tape::Tape,
 };
 
 type Error = Box<dyn std::error::Error>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShadowChoice {
+    Scalar,
+    SelectedReachV1,
+}
+
+impl ShadowChoice {
+    fn stage(self) -> &'static str {
+        match self {
+            Self::Scalar => "wasm-scalar",
+            Self::SelectedReachV1 => "wasm-selected-reach-shadow",
+        }
+    }
+}
+
+struct ShadowRefusal {
+    status: &'static str,
+    cold: Option<serde_json::Value>,
+}
+
+impl From<&'static str> for ShadowRefusal {
+    fn from(status: &'static str) -> Self {
+        Self { status, cold: None }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Options<'a> {
@@ -25,7 +52,7 @@ pub(super) struct Options<'a> {
     stops: Option<&'a Path>,
     controls: Option<&'a Path>,
     acknowledge: Option<u32>,
-    shadow_stride: Option<u32>,
+    shadow_request: Option<(ShadowChoice, u32)>,
 }
 
 impl<'a> Options<'a> {
@@ -40,12 +67,17 @@ impl<'a> Options<'a> {
             }
             "--at" if self.at.is_none() => self.at = Some(value.parse()?),
             "--until" if self.until.is_none() => self.until = Some(value.parse()?),
-            "--shadow-wasm-scalar" if self.shadow_stride.is_none() => {
+            "--shadow-wasm-scalar" | "--shadow-selected-reach" if self.shadow_request.is_none() => {
                 let stride = value.parse::<u32>()?;
                 if !(1..=4096).contains(&stride) {
                     return Err("shadow stride must be 1..4096".into());
                 }
-                self.shadow_stride = Some(stride);
+                let choice = if flag == "--shadow-wasm-scalar" {
+                    ShadowChoice::Scalar
+                } else {
+                    ShadowChoice::SelectedReachV1
+                };
+                self.shadow_request = Some((choice, stride));
             }
             _ => return Err(format!("unexpected or duplicate option {flag}").into()),
         }
@@ -146,21 +178,25 @@ impl<'a> Options<'a> {
         };
         record(&mut capture, &live)?;
         let mut replicas = Replicas::load(build, live.world(), None, &mut None, None)?;
-        let (mut shadow, shadow_opening) = match self.shadow_stride {
+        let (mut shadow, shadow_opening) = match self.shadow_request {
             None => (None, None),
             Some(_) if live.attempts() == end => (
-                None, Some(json!({
+                None,
+                Some(json!({
                     "status":"noFreshForwardWork", "executionAuthority":false, "deployed":false
                 })),
             ),
-            Some(stride) => match scalar_shadow(client, build, linked, stride) {
+            Some((choice, stride)) => match prepare_shadow(client, build, linked, choice, stride) {
                 Ok(scanner) => (Some(scanner), None),
-                Err(status) => (
-                    None,
-                    Some(json!({
-                        "status":status, "executionAuthority":false, "deployed":false
-                    })),
-                ),
+                Err(refusal) => {
+                    let mut report = json!({
+                        "status":refusal.status, "executionAuthority":false, "deployed":false
+                    });
+                    if let Some(cold) = refusal.cold {
+                        report["nativeColdPreflight"] = cold;
+                    }
+                    (None, Some(report))
+                }
             },
         };
         let mut checked = 0;
@@ -231,7 +267,13 @@ impl<'a> Options<'a> {
             "dependencies":sources,"abi":build.abi.metadata,
             "wasm":build.wasm.metadata,"wgsl":build.wgsl.metadata
         });
-        if let Some(report) = shadow.map(shadow::Scanner::finish).or(shadow_opening) {
+        if let Some(mut report) = shadow.map(shadow::Scanner::finish).or(shadow_opening) {
+            if self
+                .shadow_request
+                .is_some_and(|(choice, _)| choice == ShadowChoice::SelectedReachV1)
+            {
+                report["scope"] = "selectedReachV1NativeObservationOnly".into();
+            }
             result["shadow"] = report;
         }
         println!("{}", serde_json::to_string(&result)?);
@@ -239,17 +281,18 @@ impl<'a> Options<'a> {
     }
 }
 
-fn scalar_shadow(
+fn prepare_shadow(
     client: &OracleClient,
     build: &DirectBuild,
     linked: &[u8],
+    choice: ShadowChoice,
     stride: u32,
-) -> Result<shadow::Scanner, &'static str> {
+) -> Result<shadow::Scanner, ShadowRefusal> {
     let start = Instant::now();
     // Restrict optional compiler preparation before requesting an alternative.
-    // The scalar emitter is the existing checked Lean route, not a host rewrite.
+    // Both candidate generators are checked Lean routes, not host rewrites.
     if build.wasm.metadata["route"] != "wordRegions" {
-        return Err("unsupportedRoute");
+        return Err("unsupportedRoute".into());
     }
     let manifest = CartridgeManifest::parse(&build.abi.metadata).map_err(|_| "manifestRejected")?;
     let l: MemoryLayout = manifest.layout().into();
@@ -265,30 +308,89 @@ fn scalar_shadow(
         || linked.len() > shadow::MAX_ARTIFACT_BYTES
         || build.wasm.artifact.len() > shadow::MAX_ARTIFACT_BYTES
     {
-        return Err("speculationBound");
+        return Err("speculationBound".into());
     }
     // A failed optional oracle exchange must not poison the authoritative continuation's worker.
-    let a = client
+    let mut probe = client
         .spawn_worker()
-        .and_then(|mut probe| probe.request(Operation::Inspect, linked, "wasm-scalar"))
         .map_err(|_| "shadowOracleUnavailable")?;
+    let a = probe
+        .request(Operation::Inspect, linked, choice.stage())
+        .map_err(|_| "shadowOracleUnavailable")?;
+    if !a.accepted && choice == ShadowChoice::SelectedReachV1 {
+        return Err(ShadowRefusal::from(match a.metadata["status"].as_str() {
+            Some(
+                "unsupportedSource"
+                | "sourceLawShapeChanged"
+                | "missingUniquePolicy"
+                | "ownerLaneShapeChanged"
+                | "squareBindingReused"
+                | "reachQueryShapeChanged",
+            ) => "selectedReachSourceShapeRejected",
+            Some("notStrictlySmaller") => "selectedReachNotStrictlySmaller",
+            Some("speculationBound" | "sourceBound" | "artifactBound") => "speculationBound",
+            _ => "selectedReachAdmissionRejected",
+        }));
+    }
+    let ready = match choice {
+        ShadowChoice::Scalar => a.metadata["baseline"] == "scalar",
+        ShadowChoice::SelectedReachV1 => {
+            let same = probe
+                .request(Operation::Inspect, linked, "wasm")
+                .map_err(|_| "shadowOracleUnavailable")?;
+            if !same.accepted || same.artifact != build.wasm.artifact {
+                return Err("shadowIncumbentArtifactChanged".into());
+            }
+            a.metadata["shadowVariant"] == "selectedReachV1"
+                && a.metadata["requiredColdPreflight"] == "fuelBoundedWasmtimeSixSegmentsV1"
+                && a.metadata["zeroAncillaryInitializationChecked"] == true
+                && a.metadata["decodedColdExecutionChecked"] == false
+                && a.artifact.len() < build.wasm.artifact.len()
+        }
+    };
     if !a.accepted
         || a.metadata["audit"] != true
-        || a.metadata["baseline"] != "scalar"
+        || !ready
         || a.artifact.is_empty()
         || a.artifact.len() > shadow::MAX_ARTIFACT_BYTES
     {
-        return Err("candidateArtifactRejected");
+        return Err("candidateArtifactRejected".into());
     }
     if a.artifact == build.wasm.artifact {
-        return Err("identicalArtifacts");
+        return Err("identicalArtifacts".into());
     }
     let host = WrelaHost::with_layout(l).map_err(|_| "shadowHostUnavailable")?;
-    let instance = host
+    let mut instance = host
         .instantiate_cartridge(&a.artifact, &a.metadata, manifest)
         .map_err(|_| "candidateManifestOrModuleRejected")?;
-    shadow::Scanner::start(instance, stride, start.elapsed().as_micros())
-        .map_err(|_| "shadowWorkerUnavailable")
+    if choice == ShadowChoice::Scalar {
+        return shadow::Scanner::start(instance, stride, start.elapsed().as_micros())
+            .map_err(|_| "shadowWorkerUnavailable".into());
+    }
+    let incumbent =
+        CartridgeManifest::parse(&build.abi.metadata).map_err(|_| "manifestRejected")?;
+    let initial =
+        World::load_checked(&mut probe, linked).map_err(|_| "coldInitializationRejected")?;
+    if !initial.manifest.same_manifest(&incumbent) {
+        return Err("coldManifestChanged".into());
+    }
+    let mut original = host
+        .instantiate_cartridge(&build.wasm.artifact, &build.wasm.metadata, incumbent)
+        .map_err(|_| "coldIncumbentModuleRejected")?;
+    let cold = shadow::cold_preflight(&mut original, &mut instance, &initial);
+    let report = cold.report();
+    if let Some(status) = cold.refusal {
+        return Err(ShadowRefusal {
+            status,
+            cold: Some(report),
+        });
+    }
+    shadow::Scanner::start_after(instance, stride, start.elapsed().as_micros(), Some(cold)).map_err(
+        |_| ShadowRefusal {
+            status: "shadowWorkerUnavailable",
+            cold: Some(report),
+        },
+    )
 }
 
 /// Compare one uninterrupted run to a reopened continuation. Persist the

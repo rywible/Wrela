@@ -19,7 +19,8 @@ pub(super) fn compare_segment(
     if actual.len() != reference.len() {
         return Err(format!(
             "{target} {segment} size mismatch at step {step}: got {} bytes, expected {}",
-            actual.len(), reference.len()
+            actual.len(),
+            reference.len()
         ));
     }
     if actual == reference {
@@ -423,18 +424,18 @@ fn unsigned_delay_uses_each_entering_tick_on_both_sides_of_the_sign_bit() {
 /// never a Live handle or the original CPU/GPU replica. Aggregate counters
 /// stay in the explicitly requested diagnostic; no frames leave this module.
 pub(super) mod shadow {
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
     use std::{
         sync::{
+            Arc,
             atomic::{AtomicU8, Ordering},
             mpsc::{self, SyncSender, TrySendError},
-            Arc,
         },
         thread::{self, JoinHandle},
         time::Instant,
     };
     use wrela_host::{MemoryLayout, WrelaInstance};
-    use wrela_tune::world::live::CommitReceipt;
+    use wrela_tune::world::{World, live::CommitReceipt};
 
     pub const MAX_LAYOUT_BYTES: usize = 1024 * 1024;
     pub const MAX_ARTIFACT_BYTES: usize = 2 * 1024 * 1024;
@@ -464,6 +465,101 @@ pub(super) mod shadow {
         pub fn captured_bytes(&self) -> usize {
             self.before.len() + self.after.len()
         }
+    }
+
+    /// Distinct from the interpreter's initialized-prefix evidence. Only the
+    /// locally metered native comparison can fund and admit this optional Scout.
+    #[derive(Default)]
+    pub struct ColdPrice {
+        pub refusal: Option<&'static str>,
+        segment: Option<&'static str>,
+        matched: u32,
+        incumbent: u64,
+        candidate: u64,
+        reserved: u64,
+    }
+
+    impl ColdPrice {
+        fn charge(&self) -> u64 {
+            self.incumbent + self.candidate + self.reserved
+        }
+
+        pub fn report(&self) -> Value {
+            json!({
+                "backend":"Wasmtime", "pairedColdFramesMatched":self.matched,
+                "coldScratchPoisonChecked":self.matched == 2,
+                "incumbentGuestFuel":self.incumbent, "candidateGuestFuel":self.candidate,
+                "reservedOnRejectedNativeStep":self.reserved, "totalGuestFuelCharge":self.charge(),
+                "firstDivergentSegment":self.segment, "refusal":self.refusal,
+                "decodedColdExecutionChecked":false
+            })
+        }
+    }
+
+    pub fn cold_preflight(
+        incumbent: &mut WrelaInstance,
+        candidate: &mut WrelaInstance,
+        initial: &World<'_>,
+    ) -> ColdPrice {
+        let mut price = ColdPrice::default();
+        let l = incumbent.layout();
+        if l != candidate.layout()
+            || l.total_bytes() > MAX_LAYOUT_BYTES
+            || initial.observations()["elapsedSteps"] != 0
+        {
+            price.refusal = Some("coldFrameShapeRejected");
+            return price;
+        }
+        // Lean checked equal initialization with zero table, evaluation and
+        // scratch. Preserve its exact persistent bytes, never a live snapshot.
+        let mut frame = vec![0; l.total_bytes()];
+        frame[..l.input_offset()].copy_from_slice(initial.state());
+        frame[l.input_offset()..l.table_offset()].copy_from_slice(initial.input());
+        frame[l.output_offset()..l.eval_offset()].copy_from_slice(initial.output());
+        for poison in [0, 0xa5] {
+            frame[l.scratch_offset()..].fill(poison);
+            let mut pair = [0; 2];
+            for (arm, vm) in [&mut *incumbent, &mut *candidate].into_iter().enumerate() {
+                if SESSION_FUEL - price.charge() < STEP_FUEL {
+                    price.refusal = Some("coldFuelReservationUnavailable");
+                    return price;
+                }
+                if vm.restore_state_region(&frame).is_err() {
+                    price.refusal = Some("coldRestoreRejected");
+                    return price;
+                }
+                let Ok(fuel) = vm.step_v2(STEP_FUEL) else {
+                    price.reserved += STEP_FUEL;
+                    price.refusal = Some("coldNativeStepRejected");
+                    return price;
+                };
+                pair[arm] = fuel;
+                if arm == 0 {
+                    price.incumbent += fuel;
+                } else {
+                    price.candidate += fuel;
+                }
+            }
+            let n = l.total_bytes();
+            price.segment = first_divergent_segment(
+                l,
+                &incumbent.linear_memory()[..n],
+                &candidate.linear_memory()[..n],
+            );
+            if price.segment.is_some() {
+                price.refusal = Some("coldSuccessorDiverged");
+                return price;
+            }
+            price.matched += 1;
+            if pair[1] == 0 || pair[1] >= pair[0] {
+                price.refusal = Some("coldFuelNotStrictlyLower");
+                return price;
+            }
+        }
+        if SESSION_FUEL - price.charge() < STEP_FUEL {
+            price.refusal = Some("coldLeftNoLiveFuelReservation");
+        }
+        price
     }
 
     /// Exactly one captured/queued/running sample may exist at once. Losing
@@ -503,7 +599,7 @@ pub(super) mod shadow {
     }
 
     impl Ledger {
-        fn probe(&mut self, vm: &mut WrelaInstance, job: &Job) {
+        fn probe(&mut self, vm: &mut WrelaInstance, job: &Job, setup_fuel: u64) {
             let Job {
                 boundary, sample, ..
             } = job;
@@ -511,7 +607,7 @@ pub(super) mod shadow {
                 self.stop = Some("attemptLimit");
                 return;
             }
-            let remaining = SESSION_FUEL - self.metered - self.trap_reserve;
+            let remaining = SESSION_FUEL - setup_fuel - self.metered - self.trap_reserve;
             if remaining < STEP_FUEL {
                 // Do not bias the pair by executing with a smaller cap late in the run.
                 self.stop = Some("remainingFuelBelowProbeReservation");
@@ -553,7 +649,7 @@ pub(super) mod shadow {
             self.candidate += fuel;
             if self.attempted >= MAX_ATTEMPTS {
                 self.stop = Some("attemptLimit");
-            } else if SESSION_FUEL - self.metered - self.trap_reserve < STEP_FUEL {
+            } else if SESSION_FUEL - setup_fuel - self.metered - self.trap_reserve < STEP_FUEL {
                 self.stop = Some("remainingFuelBelowProbeReservation");
             }
         }
@@ -588,13 +684,30 @@ pub(super) mod shadow {
         submitted: u64,
         captured_bytes: u64,
         setup_us: u128,
+        cold: Option<ColdPrice>,
     }
 
     impl Scanner {
-        pub fn start(mut vm: WrelaInstance, stride: u32, setup_us: u128) -> std::io::Result<Self> {
+        pub fn start(vm: WrelaInstance, stride: u32, setup_us: u128) -> std::io::Result<Self> {
+            Self::start_after(vm, stride, setup_us, None)
+        }
+
+        pub fn start_after(
+            mut vm: WrelaInstance,
+            stride: u32,
+            setup_us: u128,
+            cold: Option<ColdPrice>,
+        ) -> std::io::Result<Self> {
             if stride == 0 || vm.layout().total_bytes() > MAX_LAYOUT_BYTES {
                 return Err(std::io::Error::other("invalid shadow bounds"));
             }
+            if cold
+                .as_ref()
+                .is_some_and(|c| c.refusal.is_some() || c.matched != 2)
+            {
+                return Err(std::io::Error::other("unadmitted cold preflight"));
+            }
+            let setup_fuel = cold.as_ref().map_or(0, ColdPrice::charge);
             let slot = Arc::new(AtomicU8::new(OPEN));
             let (tx, rx) = mpsc::sync_channel::<Job>(1);
             let worker = thread::Builder::new()
@@ -604,7 +717,7 @@ pub(super) mod shadow {
                     let mut probe_us = 0;
                     while let Ok(job) = rx.recv() {
                         let start = Instant::now();
-                        ledger.probe(&mut vm, &job);
+                        ledger.probe(&mut vm, &job, setup_fuel);
                         probe_us += start.elapsed().as_micros();
                         if ledger.stop.is_some() {
                             job.ticket.slot.store(STOPPED, Ordering::Release);
@@ -624,6 +737,7 @@ pub(super) mod shadow {
                 submitted: 0,
                 captured_bytes: 0,
                 setup_us,
+                cold,
             })
         }
 
@@ -695,6 +809,13 @@ pub(super) mod shadow {
                 "guestFuelReservationPerAttempt":STEP_FUEL, "guestFuelSessionLimit":SESSION_FUEL,
                 "status":if result.is_some() {"finished"} else {"workerFailed"}
             });
+            if let Some(cold) = &self.cold {
+                out["nativeColdPreflight"] = cold.report();
+                if let Some((l, _)) = &result {
+                    out["totalScoutGuestFuelCharge"] =
+                        (cold.charge() + l.metered + l.trap_reserve).into();
+                }
+            }
             if let Some((l, probe_us)) = result {
                 out["attempts"] = l.attempted.into();
                 out["matched"] = l.matched.into();
@@ -798,8 +919,7 @@ pub(super) mod shadow {
             src.artifact
         }
 
-        #[test]
-        fn actual_frontier_weather_controls_feed_only_fresh_shadow_receipts() {
+        fn frontier_shadow(stage: &str, selected: bool) {
             let client = OracleClient::discover(None).unwrap();
             let mut worker = client.spawn_worker().unwrap();
             let mut unobserved = client.spawn_worker().unwrap();
@@ -810,10 +930,21 @@ pub(super) mod shadow {
             let abi = worker.request(Operation::Inspect, &src, "abi").unwrap();
             let manifest = CartridgeManifest::parse(&abi.metadata).unwrap();
             let old = worker.request(Operation::Inspect, &src, "wasm").unwrap();
-            let alt = worker
-                .request(Operation::Inspect, &src, "wasm-scalar")
-                .unwrap();
-            assert!(old.accepted && alt.accepted && old.artifact != alt.artifact);
+            let alt = worker.request(Operation::Inspect, &src, stage).unwrap();
+            let status = alt.metadata["status"].as_str().unwrap_or("missing");
+            assert!(
+                old.accepted && alt.accepted && old.artifact != alt.artifact,
+                "optional Frontier artifact was not admitted: {status}"
+            );
+            if selected {
+                assert_eq!(alt.metadata["shadowVariant"], "selectedReachV1");
+                assert_eq!(
+                    alt.metadata["requiredColdPreflight"],
+                    "fuelBoundedWasmtimeSixSegmentsV1"
+                );
+                assert_eq!(alt.metadata["decodedColdExecutionChecked"], false);
+                assert!(alt.artifact.len() < old.artifact.len());
+            }
             let host = WrelaHost::with_layout(manifest.layout().into()).unwrap();
             let bind = |a: &wrela_tune::oracle::OracleReply| {
                 host.instantiate_cartridge(
@@ -824,8 +955,7 @@ pub(super) mod shadow {
                 .unwrap()
             };
             let mut original = bind(&old);
-            let mut scout = Scanner::start(bind(&alt), 1, 0).unwrap();
-            let mut control = Scanner::start(bind(&alt), 1, 0).unwrap();
+            let mut treatment = bind(&alt);
             let events: Vec<_> = [0x0027_2b01u32, 0x0f9b_1219, 0x1a3f_bb08]
                 .into_iter()
                 .enumerate()
@@ -841,6 +971,19 @@ pub(super) mod shadow {
                 detectors: &[],
             };
             let mut live = Live::start(&mut worker, plan).unwrap();
+            let cold = selected.then(|| {
+                let mut frozen = bind(&old);
+                let mut tie = bind(&old);
+                let equal = cold_preflight(&mut frozen, &mut tie, live.world());
+                assert_eq!(equal.refusal, Some("coldFuelNotStrictlyLower"));
+                assert_eq!(equal.matched, 1);
+                assert!(equal.charge() > 0);
+                let cold = cold_preflight(&mut frozen, &mut treatment, live.world());
+                assert_eq!(cold.refusal, None);
+                cold
+            });
+            let mut scout = Scanner::start_after(treatment, 1, 0, cold).unwrap();
+            let mut control = Scanner::start(bind(&alt), 1, 0).unwrap();
             original.state_mut().copy_from_slice(live.world().state());
             original.input_mut().copy_from_slice(live.world().input());
             original.output_mut().copy_from_slice(live.world().output());
@@ -850,9 +993,10 @@ pub(super) mod shadow {
             assert!(scout.reserve(0).is_none());
             // A reserved, but rolled-back, boundary must not become a probe.
             let ticket = scout.reserve(1).unwrap();
-            assert!(live
-                .advance_receipted(|_, _| Err("withhold this transition".into()))
-                .is_err());
+            assert!(
+                live.advance_receipted(|_, _| Err("withhold this transition".into()))
+                    .is_err()
+            );
             assert_eq!(live.tick(), 0);
             drop(ticket);
             for i in 0..3 {
@@ -892,7 +1036,35 @@ pub(super) mod shadow {
                     "boundary":5, "reason":"differentSuccessor", "segment":"scratch"
                 })
             );
-            println!("Frontier scalar matched three fresh frames; independent scratch mutant rejected");
+            if selected {
+                let incumbent: u64 = s["matchedIncumbentGuestFuel"]
+                    .as_str()
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let candidate = s["matchedCandidateGuestFuel"].as_u64().unwrap();
+                assert!(0 < candidate && candidate < incumbent);
+                assert_eq!(s["nativeColdPreflight"]["pairedColdFramesMatched"], 2);
+                let charge = s["totalScoutGuestFuelCharge"].as_u64().unwrap();
+                assert!(charge > candidate && charge <= SESSION_FUEL);
+                println!(
+                    "Selected reach matched three fresh frames; Wasmtime fuel {incumbent} -> {candidate} (including preflight, scout charge {charge})"
+                );
+            } else {
+                println!(
+                    "Frontier scalar matched three fresh frames; independent scratch mutant rejected"
+                );
+            }
+        }
+
+        #[test]
+        fn actual_frontier_weather_controls_feed_only_fresh_shadow_receipts() {
+            frontier_shadow("wasm-scalar", false);
+        }
+
+        #[test]
+        fn checked_selected_reach_shadow_measures_real_fresh_frontier_commits() {
+            frontier_shadow("wasm-selected-reach-shadow", true);
         }
 
         #[test]
