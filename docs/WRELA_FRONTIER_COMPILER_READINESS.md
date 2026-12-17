@@ -54,6 +54,8 @@ At the first sample the center ray is at `(0,0,−1024)`. After translation, `65
 
 ## C2. Separate checking, execution and deployment
 
+**Shadow schedule inspection.** Run `wrela inspect cartridges/bench_v2/phase31_rev_physics.Wrela --stage schedule-shadow` on a matching CLI and oracle. This checks one adjacent join at a time on the live ordered WGSL plan and reports the first legal reduction in dispatch count (including the tick dispatch). It emits metadata only. It does not run hardware, install a candidate, change the selected plan, inspect world memory, or change simulated work. `--out`, `--verify`, snapshots, and tick or viewport flags are rejected. `retainIncumbent`, `unsupportedRoute`, and `speculationBound` are non-winning observations, not failures to launch a backend. The Lean proof covers projected integer commit words with valid inputs and grids. It does not certify wall-clock gains; measure those separately on admitted hardware.
+
 **Latest paired retest.** All twelve sources passed `check`. Eleven ran two ticks under `--verify par`. For the large stencil we attempted the build and inspected lowering without running a tick. Three direct builds succeeded and ran three ticks with hardware verification. Nine builds returned a direct-lowering diagnostic. Each row used its own clean output paths. The first snapshot admitted only the two literal cases.
 
 | Input | Typed versus ParIR | Direct V2 build | Hardware result or source inspection |

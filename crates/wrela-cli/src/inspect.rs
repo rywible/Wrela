@@ -283,8 +283,23 @@ fn run(args: &[String]) -> Result<bool, Box<dyn std::error::Error>> {
             | "laws"
             | "isolation"
             | "lens"
+            | "schedule-shadow"
     ) {
         return Err(format!("unknown inspection stage {stage}").into());
+    }
+    if stage == "schedule-shadow" {
+        // Inspection-only: do not accept artifact output, state injection, timing, or execution flags.
+        let options = &args[2..];
+        let metadata_only = match options {
+            [flag, _] => flag == "--stage",
+            [a, _, b, _] => {
+                (a == "--stage" && b == "--oracle") || (a == "--oracle" && b == "--stage")
+            }
+            _ => false,
+        };
+        if !metadata_only {
+            return Err("schedule-shadow accepts only --stage and optional --oracle".into());
+        }
     }
     if horizon.is_some() && !matches!(stage, "ad" | "lens" | "sight") {
         return Err("inspection horizon requires --stage ad, lens or sight".into());

@@ -19,6 +19,46 @@ fn tmp_dir(tag: &str) -> PathBuf {
 }
 
 #[test]
+fn schedule_shadow_is_linked_source_metadata_only() {
+    let root = repo_root();
+    let source = root.join("cartridges/bench_v2/phase31_rev_physics.Wrela");
+    let run = |flags: &[&str]| {
+        Command::new(wrela_bin())
+            .current_dir(&root)
+            .arg("inspect")
+            .arg(&source)
+            .args(["--stage", "schedule-shadow"])
+            .args(flags)
+            .output()
+            .expect("wrela inspect schedule-shadow")
+    };
+    let out = run(&[]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let data: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(data["status"], "shadowCandidate");
+    assert_eq!(data["incumbentDispatches"], 3);
+    assert_eq!(data["candidateDispatches"], 2);
+    assert_eq!(data["deployed"], false);
+    assert_eq!(data["hardwareExecuted"], false);
+    let dir = tmp_dir("schedule_shadow");
+    let artifact = dir.join("candidate.wgsl");
+    let output = artifact.to_str().unwrap();
+    for flags in [
+        ["--out", output],
+        ["--verify", "hardware"],
+        ["--snapshot", output],
+        ["--ticks", "2"],
+        ["--stage", "schedule-shadow"],
+    ] {
+        let rejected = run(&flags);
+        assert_eq!(rejected.status.code(), Some(2), "{flags:?}");
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("accepts only --stage"));
+        assert!(!artifact.exists());
+    }
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
 fn wrela_build_compiles_std_math_and_dst_cartridges() {
     let root = repo_root();
     let dir = tmp_dir("build");
