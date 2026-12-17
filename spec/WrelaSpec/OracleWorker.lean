@@ -1178,14 +1178,13 @@ def framedWorker : IO UInt32 := do
     sources (`oldSrc`, `newSrc`):
     1. Elaborates BOTH sources through `WrelaVerify.ExecutionPlan.checkSource` (fail-closed on any
        parse/type/blanket/locality error).
-    2. Enforces static Lyapunov + Q12 fan-in `MindStability` on BOTH ASTs.
+    2. Runs `MindStability` diagnostics on both ASTs; only recognized configurations are checked.
     3. Enforces `BlanketScope` non-degradation (`Projection.certifyHistory`: never weakens isolation,
        and if `requireBlanket = true` requires BOTH worlds to certify `BlanketScope`!).
-    4. Runs BOTH worlds for `ticks` live steps via `WrelaLang.evalDeclStep` and verifies exact
-       `0-LSB` `WrelaCore.stateHash` parity.
-    5. Decides acceptance strictly through kernel-proved `WrelaVerify.GodelUniverse.godelSwitchDecide`
-       checking immutable constitution tag match (`claimedTag == expectedTag`) and strict compute
-       cost improvement (`newMac < oldMac`). -/
+    4. Compares only the final 64-bit state-segment hashes after `ticks` from initialization.
+       Neither byte equality nor trace equivalence follows from matching hashes.
+    5. `GodelUniverse.godelSwitchDecide` compares tag inputs and checks `newMac < oldMac`
+       on supplied counts. It does not authenticate a constitution or meter execution. -/
 structure GodelSwitchOutcome where
   accepted : Bool
   expectedTag : UInt64
@@ -1242,13 +1241,13 @@ def godelSwitchCheckSources (oldSrc newSrc : ByteArray)
           oldStateHash := oldHash, newStateHash := newHash }
       let ok := WrelaVerify.GodelUniverse.godelSwitchDecide prop
       let reason :=
-        if ok then "accepted: verified Tier-A self-rewrite (0-LSB state parity, MindStability, BlanketScope, Constitution tag, MAC drop)"
-        else if claimedTag != expectedTag then "rejected: constitution tag mismatch (wireheading blocked)"
+        if ok then "accepted: Tier-A endpoint state hashes match and supplied MAC count decreases"
+        else if claimedTag != expectedTag then "rejected: constitution tag inputs differ"
         else if !oldStabOk then s!"rejected: old world failed MindStability ({oldStabErr.getD ""})"
         else if !newStabOk then s!"rejected: new world failed MindStability ({newStabErr.getD ""})"
         else if !oldBlanketOk || !newBlanketOk then "rejected: BlanketScope isolation weakened or uncertified"
-        else if oldHash != newHash then s!"rejected: 0-LSB stateHash divergence ({oldHash.toNat} != {newHash.toNat})"
-        else s!"rejected: computeCostMac did not strictly improve ({newMac} >= {oldMac})"
+        else if oldHash != newHash then s!"rejected: endpoint stateHash divergence ({oldHash.toNat} != {newHash.toNat})"
+        else s!"rejected: supplied MAC count did not strictly improve ({newMac} >= {oldMac})"
       { accepted := ok, expectedTag, claimedTag, oldMac, newMac, ticks,
         oldStabilityOk := oldStabOk, newStabilityOk := newStabOk,
         oldBlanketOk, newBlanketOk,
@@ -1287,9 +1286,10 @@ structure GodelSwitchTierCOutcome where
   deriving Repr
 
 /-- Executable fail-closed Tier-C gear-selection checker (`#642` §2):
-    elaborates BOTH baseline and candidate `.Wrela` worlds, enforces BOTH `E9301` Lyapunov
-    and `E9302` μP width-invariant bounds on BOTH worlds, enforces `BlanketScope` non-degradation,
-    and decides acceptance strictly through kernel-proved `GodelUniverse.tierCHoeffdingDecide`! -/
+    elaborates both sources, runs `MindStability` diagnostics on recognized configurations,
+    checks `BlanketScope` non-degradation (or both certificates on request),
+    and checks the supplied summary via `GodelUniverse.tierCHoeffdingDecide`. The oracle
+    neither runs the trials nor validates the sampling assumptions. -/
 def godelSwitchTierCCheckSources (baseSrc candSrc : ByteArray)
     (expectedTag claimedTag : UInt64)
     (baseLossQ12 candLossQ12 : Int) (nSamples rangeQ12 logInvDeltaQ12 : Nat)
@@ -1323,8 +1323,8 @@ def godelSwitchTierCCheckSources (baseSrc candSrc : ByteArray)
           baseLossQ12, candLossQ12 }
       let ok := WrelaVerify.GodelUniverse.tierCHoeffdingDecide prop
       let reason :=
-        if ok then "accepted: verified Tier-C Azuma-Hoeffding gear upgrade (MindStability E9301/E9302, BlanketScope, Constitution tag, pure-int confidence margin)"
-        else if claimedTag != expectedTag then "rejected: constitution tag mismatch (wireheading blocked)"
+        if ok then "accepted: Tier-C supplied summary satisfies the integer Hoeffding margin"
+        else if claimedTag != expectedTag then "rejected: constitution tag inputs differ"
         else if !baseStabOk then
           let (c, m) := baseStabErr.getD ("E9301", "")
           s!"rejected: base gear failed {c} ({m})"
@@ -1340,14 +1340,32 @@ def godelSwitchTierCCheckSources (baseSrc candSrc : ByteArray)
         baseStabilityOk := baseStabOk, candStabilityOk := candStabOk,
         baseBlanketOk, candBlanketOk, reason }
 
+/-- Upper bound on what a positive decision establishes, independent of the verdict.
+    A rejected source can stop before any comparison. The blanket flags report the
+    configured policy, not necessarily two independent history certificates. -/
+private def godelEvidenceScope (expectedInput claimedInput : Option UInt64) (requireBlanket : Bool)
+    (details : List (String × Json)) : Json :=
+  Json.mkObj ([
+    ("deploymentAuthority", toJson false),
+    ("traceCompared", toJson false),
+    ("tagCheck", toJson "equalityOnly"),
+    ("stabilityCheck", toJson "staticSourceDiagnostics"),
+    ("expectedTagSource", toJson (if expectedInput.isSome then "caller" else "canonicalDefault")),
+    ("claimedTagSource", toJson (if claimedInput.isSome then "caller" else "expectedTagDefault")),
+    ("blanketPolicy", toJson (if requireBlanket then "requireBoth" else "nonDegradation"))
+  ] ++ details)
+
 /-- Live CLI entrypoint:
     Tier A: `wrela-oracle godel-switch --old F1 --new F2 --old-mac N --new-mac M [--tag HEX] [--claimed-tag HEX] [--ticks T] [--require-blanket]`
     Tier C: `wrela-oracle godel-switch --tier-c --old F1 --new F2 --base-bpb-q12 A --cand-bpb-q12 B --samples N --range-q12 R [--log-inv-delta-q12 L] [--tag HEX] [--claimed-tag HEX] [--require-blanket]` -/
 def godelSwitchCmd (args : List String) : IO UInt32 := do
   let canonicalTag := WrelaVerify.GodelUniverse.canonicalConstitution.constitutionTag
-  let expectedTag := (flagVal args "--tag" >>= parseHexOrDecU64).getD canonicalTag
-  let claimedTag := (flagVal args "--claimed-tag" >>= parseHexOrDecU64).getD expectedTag
+  let expectedInput := flagVal args "--tag" >>= parseHexOrDecU64
+  let claimedInput := flagVal args "--claimed-tag" >>= parseHexOrDecU64
+  let expectedTag := expectedInput.getD canonicalTag
+  let claimedTag := claimedInput.getD expectedTag
   let requireBlanket := hasFlag args "--require-blanket"
+  let scope := godelEvidenceScope expectedInput claimedInput requireBlanket
   if hasFlag args "--tier-c" then
     match flagVal args "--old", flagVal args "--new",
           flagVal args "--base-bpb-q12" >>= parseNat,
@@ -1355,7 +1373,8 @@ def godelSwitchCmd (args : List String) : IO UInt32 := do
           flagVal args "--samples" >>= parseNat,
           flagVal args "--range-q12" >>= parseNat with
     | some oldPath, some newPath, some baseBpb, some candBpb, some nSamples, some rangeQ12 =>
-      let logInvDelta := (flagVal args "--log-inv-delta-q12" >>= parseNat).getD 18864
+      let logInput := flagVal args "--log-inv-delta-q12" >>= parseNat
+      let logInvDelta := logInput.getD 18864
       match ← readFileBytes oldPath, ← readFileBytes newPath with
       | some baseSrc, some candSrc =>
         let res := godelSwitchTierCCheckSources baseSrc candSrc expectedTag claimedTag
@@ -1363,6 +1382,12 @@ def godelSwitchCmd (args : List String) : IO UInt32 := do
         let j := Json.mkObj [
           ("ok", toJson true),
           ("tier", toJson "C"),
+          ("evidenceScope", scope [
+            ("comparison", toJson "integerHoeffdingMargin"),
+            ("lossSampleRangeSource", toJson "callerSummary"),
+            ("logInvDeltaSource", toJson (if logInput.isSome then "caller" else "default")),
+            ("trialsReproduced", toJson false)
+          ]),
           ("accepted", toJson res.accepted),
           ("expectedTag", toJson ("0x" ++ hexU64 res.expectedTag.toNat)),
           ("claimedTag", toJson ("0x" ++ hexU64 res.claimedTag.toNat)),
@@ -1395,6 +1420,12 @@ def godelSwitchCmd (args : List String) : IO UInt32 := do
         let j := Json.mkObj [
           ("ok", toJson true),
           ("tier", toJson "A"),
+          ("evidenceScope", scope [
+            ("comparison", toJson "endpointStateHash64"),
+            ("initialState", toJson "sourceInitialization"),
+            ("macSource", toJson "caller"),
+            ("costMeasured", toJson false)
+          ]),
           ("accepted", toJson res.accepted),
           ("expectedTag", toJson ("0x" ++ hexU64 res.expectedTag.toNat)),
           ("claimedTag", toJson ("0x" ++ hexU64 res.claimedTag.toNat)),

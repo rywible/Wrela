@@ -75,6 +75,56 @@ for imported in (False, True):
 print("ok V2 standalone and imported mind admission")
 PYEOF
 
+# A scope describes what acceptance can establish, not the verdict itself.
+python3 - "$EXE" "$TMP" <<'PYEOF'
+import json, pathlib, subprocess, sys
+exe, tmp = sys.argv[1], pathlib.Path(sys.argv[2])
+old, new = tmp / 'old.Wrela', tmp / 'new.Wrela'
+for path, k in [(old, 1), (new, 2)]:
+    path.write_text(f"""world Bounce {{
+      index I = fin(1); clock fast = @1x; field x[I] : i32 = 0;
+      dynamics bounce @fast (locality: 0, rewind: none) {{
+        for i: I {{ store x[i] = {k} - x[i]; }}
+      }}
+    }}""")
+
+def check(tier, accepted, *args):
+    result = subprocess.run([exe, 'godel-switch', '--old', str(old), '--new', str(new), *args],
+                            stdout=subprocess.PIPE, timeout=15)
+    row = json.loads(result.stdout)
+    assert result.returncode == (0 if accepted else 2), row
+    assert row['ok'] is True and row['tier'] == tier and row['accepted'] is accepted, row
+    scope = row['evidenceScope']
+    assert scope['deploymentAuthority'] is False and scope['traceCompared'] is False, row
+    assert scope['tagCheck'] == 'equalityOnly' and scope['stabilityCheck'] == 'staticSourceDiagnostics', row
+    return row
+
+# Different traces meet again at tick 2. A claimed cost change alone flips the result.
+a = ['--old-mac', '2', '--new-mac', '1']
+odd = check('A', False, *a, '--ticks', '1')
+even = check('A', True, *a, '--ticks', '2')
+flat = check('A', False, '--old-mac', '2', '--new-mac', '2', '--ticks', '2')
+assert odd['oldStateHash'] != odd['newStateHash'] and even['oldStateHash'] == even['newStateHash']
+scope = even['evidenceScope']
+assert scope == odd['evidenceScope'] == flat['evidenceScope']
+assert scope['comparison'] == 'endpointStateHash64' and scope['initialState'] == 'sourceInitialization'
+assert scope['macSource'] == 'caller' and scope['costMeasured'] is False
+assert scope['expectedTagSource'] == 'canonicalDefault' and scope['claimedTagSource'] == 'expectedTagDefault'
+assert scope['blanketPolicy'] == 'nonDegradation'
+strict = check('A', False, *a, '--ticks', '2', '--require-blanket')
+assert strict['evidenceScope']['blanketPolicy'] == 'requireBoth' and not strict['oldBlanketOk']
+
+# No trials are supplied. The summary alone can pass or fail the margin.
+c = ['--tier-c', '--base-bpb-q12', '16800', '--samples', '64', '--range-q12', '16384',
+     '--tag', '0x2', '--claimed-tag', '2']
+scope = check('C', True, *c, '--cand-bpb-q12', '13600')['evidenceScope']
+assert scope == check('C', False, *c, '--cand-bpb-q12', '16300')['evidenceScope']
+assert scope['comparison'] == 'integerHoeffdingMargin' and scope['trialsReproduced'] is False
+assert scope['lossSampleRangeSource'] == 'callerSummary' and scope['logInvDeltaSource'] == 'default'
+assert scope['expectedTagSource'] == scope['claimedTagSource'] == 'caller'
+print('ok godel-switch evidence scope')
+PYEOF
+
 # eval is deterministic and reports masks
 printf '@step fn step() { state[0] = 42; }\n' > "$TMP/step.wrela"
 head -c 1024 /dev/zero > "$TMP/zero.bin"
