@@ -322,18 +322,22 @@ def nonnegativeBody (acc : String) : TypedExpr → Option TypedExpr
 
 /-- Eager backends must mask before loading as well as after. The local
     carrying the address and the inlined index use the same sequence. -/
-private def indexedWord (env : Env) (sp : Span) (name dom : String) (ty : DeclTy) (idx : Nat) :
-    Build Nat := do
+private def guardedDenseRead (env : Env) (sp : Span) (dom : String) (idx : Nat)
+    (storageFor : Env → Build Nat) : Build Nat := do
   let some n := domainCardOf env.p.prog.env dom | unsupported sp "Missing index domain"
   unless env.endpoints.isEmpty && env.indices.isEmpty && (env.p.prog.env.findPool dom).isNone &&
       n > 0 && n < 4294967296 do
     unsupported sp "Stored indices require a dense word domain"
-  let base ← address {env with dom,card := n} sp name ty
+  let base ← storageFor {env with dom,card := n}
   modify fun g => {g with sharedReads := (base,sp) :: g.sharedReads}
   let valid ← binary .lt idx (← literal n)
   let z ← literal 0
   let safe ← emit (.choose valid idx z)
   emit (.choose valid (← emit (.gather base safe)) z)
+
+private def indexedWord (env : Env) (sp : Span) (name dom : String) (ty : DeclTy) (idx : Nat) :
+    Build Nat :=
+  guardedDenseRead env sp dom idx (fun owner => address owner sp name ty)
 
 /-- Floor division by a positive magnitude on the complemented numerator
     implements Euclidean division for negative dividends. Using unsigned
@@ -385,7 +389,17 @@ def lowerExpr (env : Env) : Nat → TypedExpr → Build Nat
     | .entityField sp ty _ _ name dom (.var _ _ _ _ i) fld =>
       unless dom == env.dom do unsupported sp "Cross-domain entity read"
       readHalf (← packedAddress env sp ("entity." ++ name ++ "." ++ fld) i ty) env.prev
-    | .indexGet sp (.idx dest) _ _ key owner (.var _ _ _ _ i) =>
+    | .indexGet sp (.idx dest) _ _ key owner (.var _ ty _ _ i) =>
+      if let some bound := env.locals.lookup i then
+        unless ty == .idx owner && (env.foldIndices.lookup i).isNone do
+          unsupported sp "Shadowed or mismatched index field owner"
+        -- The gathered bits are an index value, not permission to access
+        -- another column. Any later dereference checks its own range.
+        return ← guardedDenseRead env sp owner bound fun source => do
+          let some col := env.p.layout.findCol ("field." ++ key) |
+            unsupported sp "Missing stored index column"
+          unless col.elemTy == .idx dest do unsupported sp "Stored index type differs from layout"
+          indexStorage source sp key dest
       unless owner == env.dom && i == env.lane && (env.locals.lookup i).isNone &&
           (env.foldIndices.lookup i).isNone && env.indices.isEmpty && env.endpoints.isEmpty do
         unsupported sp "Expected a same-owner index field"

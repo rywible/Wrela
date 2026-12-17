@@ -618,6 +618,7 @@ fn northlight_living_end_to_end_causal_chain_chop_charcoal_mine_smelt_steel_weir
     // backends must preserve the board and reject a second startup budget.
     let mut wrap_vm = spawn_cpu();
     wrap_vm.state_mut().copy_from_slice(vm.state());
+    wrap_vm.input_mut().copy_from_slice(vm.input());
     wrap_vm.output_mut().copy_from_slice(vm.output());
     let tick_col = abi.metadata["columns"]
         .as_array()
