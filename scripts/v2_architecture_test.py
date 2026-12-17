@@ -100,6 +100,46 @@ class Controls(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "control changed"):
                 review_change.verify_controls(root, files)
 
+    def test_tcb_rust_lock_rejects_unauthorized_src_sidecars_and_wgsl(self):
+        with TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            # Clean allowlisted TCB tree passes (comments mentioning forbidden names are ignored).
+            mind = root / "crates/wrela-gpu/src/mind_gpu.rs"
+            mind.parent.mkdir(parents=True)
+            mind.write_text("//! ZERO real_mind::* and ZERO @compute WGSL.\npub fn ok() -> i32 { 0 }\n")
+            host_lib = root / "crates/wrela-host/src/lib.rs"
+            host_lib.parent.mkdir(parents=True)
+            host_lib.write_text("pub mod wmind04_io;\n")
+            gate.check_tcb_rust_lock(root)
+
+            # Negative control 1: unauthorized new `.rs` file under `crates/wrela-host/src/`.
+            rogue = root / "crates/wrela-host/src/rogue_neural_sidecar.rs"
+            rogue.write_text("pub fn sneak() -> i32 { 42 }\n")
+            with self.assertRaisesRegex(AssertionError, "unauthorized .rs file"):
+                gate.check_tcb_rust_lock(root)
+            rogue.unlink()
+
+            # Negative control 2: hand-written `@compute` WGSL in `crates/wrela-gpu/src/mind_gpu.rs`.
+            mind.write_text('pub const BAD: &str = "@compute @workgroup_size(64) fn bad() {}";\n')
+            with self.assertRaisesRegex(AssertionError, "hand-written WGSL"):
+                gate.check_tcb_rust_lock(root)
+            mind.write_text("pub fn ok() -> i32 { 0 }\n")
+
+            # Negative control 3: forbidden sidecar import/declaration anywhere in `crates/`.
+            host_lib.write_text("pub mod real_mind;\n")
+            with self.assertRaisesRegex(AssertionError, "forbidden deleted sidecar"):
+                gate.check_tcb_rust_lock(root)
+            host_lib.write_text("pub mod wmind04_io;\n")
+
+            # Negative control 4: forbidden `MindGpuEngine` or `northlight_v8b_assets` in tests.
+            bad_test = root / "crates/wrela-cli/tests/sneak.rs"
+            bad_test.parent.mkdir(parents=True)
+            bad_test.write_text("fn t() { let _ = northlight_v8b_assets::x(); }\n")
+            with self.assertRaisesRegex(AssertionError, "forbidden deleted sidecar"):
+                gate.check_tcb_rust_lock(root)
+            bad_test.unlink()
+            gate.check_tcb_rust_lock(root)
+
 
 if __name__ == "__main__":
     unittest.main()
