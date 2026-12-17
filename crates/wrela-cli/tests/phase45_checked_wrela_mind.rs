@@ -1,6 +1,7 @@
-//! Phase 45 Option B (Track 2A, `@real-mind` M16): Single-Source Checked `.Wrela`
-//! `ByteLatentBackbone` + `BennaFusiCascade4` + Lyapunov Interiority + `idx<Expert>`
-//! Sparse MoE + Single-Graph `ParAD` + Deterministic Boltzmann CDF Role-Swap Clarity.
+//! Phase 45 Option B (Track 2A/2B, `@real-mind` M16 + M17): Single-Source Checked `.Wrela`
+//! `ByteLatentBackbone` + `BennaFusiCascade4` + Lyapunov Interiority + Exact Integer muP
+//! Width-Transfer (`d_fast in {128, 256, 384, 512, 2048}`) + `idx<Expert>` Sparse MoE +
+//! Single-Graph `ParAD` + Deterministic Boltzmann CDF Role-Swap Clarity.
 //!
 //! Verified 100% end-to-end against `cartridges/std/byte_latent_mind.Wrela`:
 //! 1. `wrela check`, `wrela prove --v2 --require-all --require-integer` (3/3 static proofs:
@@ -14,11 +15,17 @@
 //!    zero visual leakage across extreme world visual perturbations, while open-blanket resident
 //!    strictly separates distinct visual observations.
 //! 4. Direct module-import (`import "std/byte_latent_mind.Wrela" as ByteLatentMind;`) Wasmtime ==
-//!    Vulkan/Metal WGSL `0-LSB` parity across ALL 15 exported `ByteLatentMind__*` steps locked with
-//!    `@foundation` M17 (`#623`) & `@semantics` `MindAction` (`#624`), `0-LSB` match to Rust
+//!    Vulkan/Metal WGSL `0-LSB` parity across ALL 15 M16 exported `ByteLatentMind__*` steps locked
+//!    with `@foundation` M17 (`#623`) & `@semantics` `MindAction` (`#624`), `0-LSB` match to Rust
 //!    `BennaFusiCascade4::step_one`, 500-tick Lyapunov forever-interior stress & mutant rejection,
 //!    type-indexed `idx<Expert>` per-expert isolation (6/8 non-routed experts 0-LSB untouched!),
 //!    `DeltaNet` associative convergence, and Boltzmann CDF non-degenerate support + Role-Swap Clarity!
+//! 5. M17 Full-Trunk & Exact Integer muP (`#639`/`#641`/`#642`) Gate: ALL 12 new M17
+//!    `ByteLatentMind__*` steps verified `0-LSB` Wasmtime == Vulkan/Metal WGSL across
+//!    `d_fast in {128, 256, 384, 512, 2048}`, width-invariant readout logits (< 0.03% drift across
+//!    16x width!), 500-tick `lyapunov_bias_step` (`R_bb=256`) & `mup_hidden_momentum_step`
+//!    (`d=2048` non-zero error-feedback Lower Wall!), plus live `wrela-oracle check-module`
+//!    passing `byte_latent_mind.Wrela` and rejecting Mutant 6a/6b with `E9301`!
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -848,5 +855,347 @@ world ModuleAbiHarness {
     eprintln!(
         "[M16 CHECKED WRELA TEST 4 PASS] idx<Expert> isolation exact across 24 ticks ({} distinct active experts, 6/8 inactive 0-LSB untouched) | ALL 15 ByteLatentMind__* steps 0-LSB Wasmtime==WGSL==Rust | 500-tick Lyapunov (R=256 & R=4096) strictly interior | DeltaNet recall={dn_out}/2400 | Boltzmann CDF support=4/4 | Role-Swap Clarity good={cl_good} vs loop={cl_loop}!",
         distinct_active_experts.len()
+    );
+}
+
+// ============================================================================
+// TEST 5: M17 Full-Trunk `#641` + Exact Integer muP `#642` Width-Transfer Gate
+//         (0-LSB Wasmtime == Vulkan/Metal WGSL across d in {128,256,384,512,2048},
+//          500-tick Bias & Wide-d Momentum Error-Feedback + Live E9301 Mutant 6!)
+// ============================================================================
+
+#[test]
+fn m17_mup_width_transfer_all_scales_0lsb_and_e9301_mutant_rejection() {
+    let ctx = GpuContext::acquire().expect("GPU adapter (Vulkan/Metal) required");
+    let mut w = spawn_worker();
+
+    // --- 5a. Direct Module-Import Harness Testing ALL 12 New M17 `#641`/`#642` Steps ---
+    let m17_harness = r#"
+import "std/byte_latent_mind.Wrela" as ByteLatentMind;
+
+world M17MupAbiHarness {
+  clock fast = @1x;
+  index Lane = fin(1);
+
+  channel in_op[cap: 4] : i32 @input;
+  channel in_a[cap: 4] : i32 @input;
+  channel in_b[cap: 4] : i32 @input;
+  channel in_c[cap: 4] : i32 @input;
+  channel in_d[cap: 4] : i32 @input;
+
+  field op_lat[Lane] : i32 = 0 @world;
+  field a_lat[Lane] : i32 = 0 @world;
+  field b_lat[Lane] : i32 = 0 @world;
+  field c_lat[Lane] : i32 = 0 @world;
+  field d_lat[Lane] : i32 = 0 @world;
+
+  // Stateful Lyapunov bias register (R=256, wd=6, max=2)
+  field bias_b[Lane] : i32 = 250 @mind;
+
+  // Stateful muP wide-d=2048 hidden weight + i32 momentum error-feedback register
+  field mup_u0[Lane] : i32 = 0 @mind;
+  field mup_mom[Lane] : i32 = 0 @mind;
+  field mup_last_delta[Lane] : i32 = 0 @mind;
+  field mup_last_eff_lr[Lane] : i32 = 0 @mind;
+  field mup_nonzero_steps[Lane] : i32 = 0 @mind;
+
+  // Outputs for scale_lyapunov_radius, muP scales, byte_head_logit_q12, CE, S4, adjoint, vec_add
+  field out_rad_1024[Lane] : i32 = 0 @mind;
+  field out_rad_256[Lane] : i32 = 0 @mind;
+  field out_mup_hid_fwd[Lane] : i32 = 0 @mind;
+  field out_mup_inv_sqrt[Lane] : i32 = 0 @mind;
+  field out_mup_hid_lr[Lane] : i32 = 0 @mind;
+  field out_mup_ro_fwd[Lane] : i32 = 0 @mind;
+  field out_bh_logit[Lane] : i32 = 0 @mind;
+  field out_ce_tgt_sal[Lane] : i32 = 0 @mind;
+  field out_ce_nontgt[Lane] : i32 = 0 @mind;
+  field out_s4_fwd_run[Lane] : i32 = 0 @mind;
+  field out_s4_fwd_rst[Lane] : i32 = 0 @mind;
+  field out_s4_bwd_dhp[Lane] : i32 = 0 @mind;
+  field out_s4_bwd_dproj[Lane] : i32 = 0 @mind;
+  field out_s4_bwd_dmed[Lane] : i32 = 0 @mind;
+  field out_s4_bwd_rst[Lane] : i32 = 0 @mind;
+  field out_adj_tgt[Lane] : i32 = 0 @mind;
+  field out_vec_add[Lane] : i32 = 0 @mind;
+
+  dynamics latch @fast (locality: 0, rewind: none) {
+    pop op = in_op;
+    pop a = in_a;
+    pop b = in_b;
+    pop c = in_c;
+    pop d = in_d;
+    for l: Lane {
+      store op_lat[l] = op;
+      store a_lat[l] = a;
+      store b_lat[l] = b;
+      store c_lat[l] = c;
+      store d_lat[l] = d;
+    }
+  }
+
+  dynamics eval_m17 @fast (locality: 0, rewind: none) {
+    for l: Lane {
+      let op = op_lat[l];
+      let a = a_lat[l];
+      let b = b_lat[l];
+      let c = c_lat[l];
+      let d = d_lat[l];
+
+      // op == 1: scale & muP sweep (a = fan_in, b = raw_dot, c = bias, d = base_lr_q12)
+      store out_rad_1024[l] = if op == 1 { ByteLatentMind__scale_lyapunov_radius(1024, a) } else { out_rad_1024[l] };
+      store out_rad_256[l] = if op == 1 { ByteLatentMind__scale_lyapunov_radius(256, a) } else { out_rad_256[l] };
+      store out_mup_hid_fwd[l] = if op == 1 { ByteLatentMind__mup_hidden_fwd_scale_q12(a) } else { out_mup_hid_fwd[l] };
+      store out_mup_inv_sqrt[l] = if op == 1 { ByteLatentMind__fan_in_inv_sqrt_q12(a) } else { out_mup_inv_sqrt[l] };
+      store out_mup_hid_lr[l] = if op == 1 { ByteLatentMind__mup_hidden_lr_q12(d, a) } else { out_mup_hid_lr[l] };
+      store out_mup_ro_fwd[l] = if op == 1 { ByteLatentMind__mup_readout_fwd_scale_q12(a) } else { out_mup_ro_fwd[l] };
+      store out_bh_logit[l] = if op == 1 { ByteLatentMind__byte_head_logit_q12(b, c, a) } else { out_bh_logit[l] };
+
+      // op == 2: 500-tick Lyapunov bias stress (a = grad_sum, b = bt_tokens, c = lr_q12)
+      store bias_b[l] = if op == 2 {
+        ByteLatentMind__lyapunov_bias_step(bias_b[l], a, b, c, 6, 2, 256)
+      } else { bias_b[l] };
+
+      // op == 3: Wide-d=2048 muP hidden momentum step with i32 error-feedback
+      //          (a = grad, b = base_lr_q12, c = fan_in, d = clamp_abs)
+      let mu = if op == 3 {
+        ByteLatentMind__mup_hidden_momentum_step(
+          mup_u0[l], mup_mom[l], a, b, 64, c, 7, 4, d
+        )
+      } else { pack8_i32(mup_mom[l], 0, 0, 0, 0, mup_last_eff_lr[l], 0, 0) };
+      let nm = lane8_i32(mu, 0);
+      let dr = lane8_i32(mu, 1);
+      let elr = lane8_i32(mu, 5);
+      store mup_mom[l] = nm;
+      store mup_u0[l] = mup_u0[l] + dr;
+      store mup_last_delta[l] = if op == 3 { dr } else { mup_last_delta[l] };
+      store mup_last_eff_lr[l] = elr;
+      store mup_nonzero_steps[l] = mup_nonzero_steps[l] + (if op == 3 && dr != 0 { 1 } else { 0 });
+
+      // op == 4: Exact CE salient grad, S4 fwd/bwd (run vs reset), adjoint target, vec_add
+      let bwd_run = if op == 4 {
+        ByteLatentMind__s4_fast_bwd_step(b, c, d, 0)
+      } else { pack8_i32(out_s4_bwd_dhp[l], out_s4_bwd_dproj[l], out_s4_bwd_dmed[l], 0, 0, 0, 0, 0) };
+      let bwd_rst = if op == 4 {
+        ByteLatentMind__s4_fast_bwd_step(b, c, d, 1)
+      } else { pack8_i32(out_s4_bwd_rst[l], 0, 0, 0, 0, 0, 0, 0) };
+      store out_ce_tgt_sal[l] = if op == 4 { ByteLatentMind__ce_salient_grad_q14(a, 1, 1) } else { out_ce_tgt_sal[l] };
+      store out_ce_nontgt[l] = if op == 4 { ByteLatentMind__ce_salient_grad_q14(a, 0, 0) } else { out_ce_nontgt[l] };
+      store out_s4_fwd_run[l] = if op == 4 { ByteLatentMind__s4_fast_fwd_step(b, c, d, 0) } else { out_s4_fwd_run[l] };
+      store out_s4_fwd_rst[l] = if op == 4 { ByteLatentMind__s4_fast_fwd_step(b, c, d, 1) } else { out_s4_fwd_rst[l] };
+      store out_s4_bwd_dhp[l] = lane8_i32(bwd_run, 0);
+      store out_s4_bwd_dproj[l] = lane8_i32(bwd_run, 1);
+      store out_s4_bwd_dmed[l] = lane8_i32(bwd_run, 2);
+      store out_s4_bwd_rst[l] = lane8_i32(bwd_rst, 0);
+      store out_adj_tgt[l] = if op == 4 { ByteLatentMind__adjoint_target_step(1200, -1024, 2, 4096) } else { out_adj_tgt[l] };
+      store out_vec_add[l] = if op == 4 { ByteLatentMind__vec_add_clamp_step(3000, 2500, 4096) } else { out_vec_add[l] };
+    }
+  }
+}
+"#;
+
+    let h_linked = link_inline(&mut w, m17_harness);
+    let (mut vm, mut gpu, _) = build_wasm_and_gpu(&mut w, &h_linked, &ctx);
+
+    let run_op = |vm: &mut WrelaInstance,
+                  gpu: &mut WrelaGpuSession,
+                  op: i32,
+                  a: i32,
+                  b: i32,
+                  c: i32,
+                  d: i32| {
+        assert!(vm.push_channel("in_op", &op.to_le_bytes()).unwrap());
+        assert!(vm.push_channel("in_a", &a.to_le_bytes()).unwrap());
+        assert!(vm.push_channel("in_b", &b.to_le_bytes()).unwrap());
+        assert!(vm.push_channel("in_c", &c.to_le_bytes()).unwrap());
+        assert!(vm.push_channel("in_d", &d.to_le_bytes()).unwrap());
+        gpu.write_frame(vm.state(), vm.input(), vm.output()).unwrap();
+        vm.step_v2(100_000_000).unwrap();
+        gpu.run(1);
+        assert_eq!(
+            gpu.read_state().unwrap().as_slice(),
+            vm.state(),
+            "0-LSB divergence in M17MupAbiHarness (op={op}, a={a})!"
+        );
+    };
+
+    // 5a-i. Exact muP width-transfer sweep across d_fast in {128, 256, 384, 512, 2048}
+    let scale_cases = [
+        // (d_fast, exp_r1024, exp_r256, exp_hid_fwd, exp_hid_lr_for_1024, exp_ro_fwd, exp_logit_for_d256_plus_120)
+        (128, 1024, 256, 4096, 1024, 4096, 32_888),
+        (256, 768, 192, 2896, 512, 2048, 32_888),
+        (384, 512, 128, 2372, 341, 1365, 32_880),
+        (512, 512, 128, 2048, 256, 1024, 32_888),
+        (2048, 512, 128, 1024, 64, 256, 32_887),
+    ];
+    let mut logits_by_width = Vec::new();
+    for (d_fast, exp_r1024, exp_r256, exp_hf, exp_lr, exp_ro, exp_logit) in scale_cases {
+        let raw_dot = (d_fast * 256).min(524_287);
+        run_op(&mut vm, &mut gpu, 1, d_fast, raw_dot, 120, 1024);
+        assert_eq!(vm.read_field::<i32>("out_rad_1024", 0).unwrap(), exp_r1024);
+        assert_eq!(vm.read_field::<i32>("out_rad_256", 0).unwrap(), exp_r256);
+        assert_eq!(vm.read_field::<i32>("out_mup_hid_fwd", 0).unwrap(), exp_hf);
+        assert_eq!(vm.read_field::<i32>("out_mup_inv_sqrt", 0).unwrap(), exp_hf);
+        assert_eq!(vm.read_field::<i32>("out_mup_hid_lr", 0).unwrap(), exp_lr);
+        assert_eq!(vm.read_field::<i32>("out_mup_ro_fwd", 0).unwrap(), exp_ro);
+        let logit = vm.read_field::<i32>("out_bh_logit", 0).unwrap();
+        assert_eq!(logit, exp_logit, "muP readout logit mismatch at d={d_fast}");
+        assert!(logit.abs() <= 65_536);
+        logits_by_width.push((d_fast, logit));
+    }
+    // Width-invariance check across 16x width jump (128 -> 2048): max spread <= 16 Q12 (< 0.05%)!
+    let min_l = logits_by_width.iter().map(|&(_, v)| v).min().unwrap();
+    let max_l = logits_by_width.iter().map(|&(_, v)| v).max().unwrap();
+    assert!(
+        max_l - min_l <= 16,
+        "muP readout failed O(1) width invariance across 128..2048: {logits_by_width:?}"
+    );
+
+    // 5a-ii. 500-tick Lyapunov bias stress (`R_bb=256, wd=6, max=2`) under adversarial gradients:
+    //        MUST remain strictly inside [-256, 256] (eliminating the `bb: 182->516` runaway!).
+    for step in 0..500usize {
+        let adv_g = if step < 250 { -65_536 } else { 65_535 };
+        run_op(&mut vm, &mut gpu, 2, adv_g, 64, 4096, 0);
+        let b_val = vm.read_field::<i32>("bias_b", 0).unwrap();
+        assert!(
+            b_val.abs() <= 256,
+            "lyapunov_bias_step escaped R=256 on step {step}: b={b_val}"
+        );
+    }
+    let bias_final = vm.read_field::<i32>("bias_b", 0).unwrap();
+
+    // 5a-iii. Wide-d=2048 muP hidden momentum step with i32 error-feedback:
+    //         Proves BOTH Lower Wall (non-zero Delta u under modest gradient, ZERO dead-rock
+    //         underflow!) AND Upper Wall (strictly inside [-512, 512] forever without post-clamp!).
+    for step in 0..200usize {
+        let g = if step < 100 { -16_000 } else { 16_000 };
+        run_op(&mut vm, &mut gpu, 3, g, 1024, 2048, 512);
+        let u0 = vm.read_field::<i32>("mup_u0", 0).unwrap();
+        assert!(
+            u0.abs() <= 512,
+            "mup_hidden_momentum_step(d=2048, R=512) escaped interior on step {step}: u0={u0}"
+        );
+    }
+    let mup_nz = vm.read_field::<i32>("mup_nonzero_steps", 0).unwrap();
+    let mup_eff_lr = vm.read_field::<i32>("mup_last_eff_lr", 0).unwrap();
+    assert_eq!(mup_eff_lr, 64, "expected mup_hidden_lr(1024, 2048) == 64");
+    assert!(
+        mup_nz >= 150,
+        "wide-d=2048 muP error-feedback underflowed to dead rock: nonzero_steps={mup_nz}"
+    );
+
+    // 5a-iv. Exact CE salient grad, S4 fwd/bwd (run vs episode reset), adjoint target & vec_add
+    // p_q15 = 8192 (0.25): target+salient -> ((8192-32768)>>1)*2 = -24576; non-target -> 8192>>1 = 4096
+    // S4: h_prev=4000, u_in=1000, a_q15=24576 (0.75) -> run=(3000+250)=3250, rst=250
+    // S4 bwd: dh_next=4000, dx=1000, a_q15=24576 -> dh_i=5000, dh_prev=3750, d_proj=1250, d_med=2250; rst dh_prev=750
+    run_op(&mut vm, &mut gpu, 4, 8192, 4000, 1000, 24576);
+    assert_eq!(vm.read_field::<i32>("out_ce_tgt_sal", 0).unwrap(), -24_576);
+    assert_eq!(vm.read_field::<i32>("out_ce_nontgt", 0).unwrap(), 4_096);
+    assert_eq!(vm.read_field::<i32>("out_s4_fwd_run", 0).unwrap(), 3_250);
+    assert_eq!(vm.read_field::<i32>("out_s4_fwd_rst", 0).unwrap(), 250);
+    assert_eq!(vm.read_field::<i32>("out_s4_bwd_dhp", 0).unwrap(), 3_750);
+    assert_eq!(vm.read_field::<i32>("out_s4_bwd_dproj", 0).unwrap(), 1_250);
+    assert_eq!(vm.read_field::<i32>("out_s4_bwd_dmed", 0).unwrap(), 2_250);
+    assert_eq!(vm.read_field::<i32>("out_s4_bwd_rst", 0).unwrap(), 750);
+    assert_eq!(vm.read_field::<i32>("out_adj_tgt", 0).unwrap(), 1_456);
+    assert_eq!(vm.read_field::<i32>("out_vec_add", 0).unwrap(), 4_096);
+
+    // --- 5b. Live `wrela-oracle check-module` All-Tensor Lyapunov + Fan-In Gate & Mutant 6 ---
+    let mind_path = repo_root().join("cartridges/std/byte_latent_mind.Wrela");
+    let dep_mt = format!(
+        "std/mind_trainer.Wrela={}",
+        repo_root().join("cartridges/std/mind_trainer.Wrela").display()
+    );
+    let dep_pl = format!(
+        "std/pred_lang.Wrela={}",
+        repo_root().join("cartridges/std/pred_lang.Wrela").display()
+    );
+
+    let ok_chk = Command::new(oracle_bin())
+        .args([
+            "check-module",
+            "--source",
+            mind_path.to_str().unwrap(),
+            "--dep",
+            &dep_mt,
+            "--dep",
+            &dep_pl,
+        ])
+        .output()
+        .expect("run wrela-oracle check-module on valid byte_latent_mind.Wrela");
+    assert!(
+        ok_chk.status.success(),
+        "valid byte_latent_mind.Wrela failed check-module:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&ok_chk.stdout),
+        String::from_utf8_lossy(&ok_chk.stderr)
+    );
+
+    // Mutant 6a: violate medium byte_head Lyapunov step cap (`max_step = 16 > R >> 7 = 6`) -> MUST reject E9301!
+    let base_src = std::fs::read_to_string(&mind_path).expect("read byte_latent_mind.Wrela");
+    let mut6a_src = base_src.replace(
+        "step bh_medium_mind_max_step() -> i32 { 4 }",
+        "step bh_medium_mind_max_step() -> i32 { 16 }",
+    );
+    assert_ne!(mut6a_src, base_src, "Mutant 6a needle not found");
+    let tmp_dir = std::env::temp_dir();
+    let mut6a_path = tmp_dir.join(format!("wrela_m17_mut6a_{}.Wrela", std::process::id()));
+    std::fs::write(&mut6a_path, &mut6a_src).expect("write mut6a");
+    let mut6a_out = Command::new(oracle_bin())
+        .args([
+            "check-module",
+            "--source",
+            mut6a_path.to_str().unwrap(),
+            "--dep",
+            &dep_mt,
+            "--dep",
+            &dep_pl,
+        ])
+        .output()
+        .expect("run check-module on Mutant 6a");
+    let _ = std::fs::remove_file(&mut6a_path);
+    let mut6a_combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&mut6a_out.stdout),
+        String::from_utf8_lossy(&mut6a_out.stderr)
+    );
+    assert!(
+        !mut6a_out.status.success() && mut6a_combined.contains("E9301"),
+        "Mutant 6a (bh_medium_mind_max_step=16) MUST be rejected with E9301! got: {mut6a_combined}"
+    );
+
+    // Mutant 6b: violate medium byte_head fan-in activation rail (`fan_in = 2048` -> L_inf = 786432 > 131072) -> MUST reject E9301!
+    let mut6b_src = base_src.replace(
+        "step bh_medium_mind_fan_in() -> i32 { 256 }",
+        "step bh_medium_mind_fan_in() -> i32 { 2048 }",
+    );
+    assert_ne!(mut6b_src, base_src, "Mutant 6b needle not found");
+    let mut6b_path = tmp_dir.join(format!("wrela_m17_mut6b_{}.Wrela", std::process::id()));
+    std::fs::write(&mut6b_path, &mut6b_src).expect("write mut6b");
+    let mut6b_out = Command::new(oracle_bin())
+        .args([
+            "check-module",
+            "--source",
+            mut6b_path.to_str().unwrap(),
+            "--dep",
+            &dep_mt,
+            "--dep",
+            &dep_pl,
+        ])
+        .output()
+        .expect("run check-module on Mutant 6b");
+    let _ = std::fs::remove_file(&mut6b_path);
+    let mut6b_combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&mut6b_out.stdout),
+        String::from_utf8_lossy(&mut6b_out.stderr)
+    );
+    assert!(
+        !mut6b_out.status.success() && mut6b_combined.contains("E9301"),
+        "Mutant 6b (bh_medium_mind_fan_in=2048) MUST be rejected with E9301! got: {mut6b_combined}"
+    );
+
+    eprintln!(
+        "[M17 CHECKED WRELA TEST 5 PASS] GPU={} | ALL 12 new M17 #641/#642 steps 0-LSB Wasmtime==WGSL | muP width-invariant logits across d=128..2048: {logits_by_width:?} (spread={} <= 16) | 500-tick lyapunov_bias_step strictly interior (|b|<=256, final={bias_final}) | d=2048 muP error-feedback active ({mup_nz}/200 non-zero steps, eff_lr={mup_eff_lr}, |u0|<=512) | live wrela-oracle check-module PASS + Mutant 6a/6b REJECTED with E9301!",
+        ctx.info.name,
+        max_l - min_l
     );
 }
