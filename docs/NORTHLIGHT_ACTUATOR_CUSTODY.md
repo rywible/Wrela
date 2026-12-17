@@ -1,0 +1,7 @@
+# Actuator custody before contact
+
+`wrela inspect cartridges/showcase/NorthlightLiving.Wrela --stage isolation` reports egress field names, not current values. The Lean selector is generic: it accepts neutral-initialized `@actuator i32` fields with exactly one direct store by their own-index blanket policy, and uses the existing private-history checker to reject other writers and writes through aliases. The theorem binds each listed field to this store shape and equal histories under equal private initialization and permitted owner deliveries.
+
+This is source-only evidence. It does not verify a sensor's physical producer, authenticate a checkpoint, contain a motor request, or authorize an action. In particular, a restored value is not a fresh owner decision. A future consumer must bind the requested action to a verified transition of the same owner at the same committed boundary, require current physical contact, and validate its resource debit before recording any result. No cached or restored motor word may substitute for that transition.
+
+The current Northlight action lanes are still external controls; the listed writer is authored, not learned. Before testing invention, connect a certified, paid Body21 consumer to the owner transition and test disconnected, altered geometry, foreign-owner and replayed requests. A resident-led claim then requires learned action selection from physical observations and independent transfer and negative controls.

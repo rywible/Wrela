@@ -712,6 +712,7 @@ import WrelaBackends.Scanout
 #print axioms WrelaVerify.Projection.private_step
 #print axioms WrelaVerify.Projection.private_history
 #print axioms WrelaVerify.Projection.certifyHistory_sound
+#print axioms WrelaVerify.ActuatorEgress.custody_history
 #print axioms WrelaLang.iterateStable_eq
 #print axioms WrelaLang.scanTokenWith_eq
 #print axioms WrelaBackends.SharedWords.packed_bounds

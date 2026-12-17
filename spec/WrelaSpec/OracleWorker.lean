@@ -17,6 +17,7 @@ import WrelaVerify.ColumnWasm
 import WrelaVerify.SourceLaws
 import WrelaVerify.FloorPayment
 import WrelaVerify.PrivateHistory
+import WrelaVerify.ActuatorEgress
 import WrelaVerify.OnlineGain
 import WrelaVerify.MindStability
 import WrelaVerify.GodelUniverse
@@ -263,6 +264,14 @@ private def inspectSource (w : CheckedV2) (stage : String) : OracleFrame := Id.r
       ("privateWords", fields fun f => f.blanket == .mind && f.ty == .i32),
       ("privateAndIntentFields", fields WrelaVerify.Projection.privateField),
       ("privateHistory",toJson (WrelaVerify.Projection.certifyHistory tp lay)),
+      ("actuatorEgress", Json.mkObj [
+        ("fields", toJson (WrelaVerify.ActuatorEgress.listed tp lay)),
+        ("proof", toJson (toString ``WrelaVerify.ActuatorEgress.custody_history)),
+        ("scope", toJson "sole own-index writer; identical initial owner state and delivered sensor packets"),
+        ("physicalProducerVerified", toJson false),
+        ("executionAuthority", toJson false),
+        ("freshness", toJson "staticSourceOnlyNoCommittedActuation")
+      ]),
       ("settlement",settlementInfo tp lay),
       ("physicalDependencies",toJson false)]
   let manifest := WrelaLang.buildCartridgeManifest tp lay

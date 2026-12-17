@@ -214,6 +214,63 @@ assert p.returncode == 0 and row['status'] == 'unsupportedRoute', row
 print("ok production WGSL + shadow schedule receipt")
 PYEOF
 
+# Custody fixture: synthetic stimulus is not a resident policy or a physical producer.
+python3 - "$EXE" "$TMP" <<'PYEOF'
+import json, pathlib, subprocess, sys
+exe, tmp = sys.argv[1], pathlib.Path(sys.argv[2])
+src = tmp / "egress.Wrela"
+body = """world MotorCustody {
+  index A = fin(2); clock fast = @1x;
+  channel host_word[cap: 8] : i32 @input;
+  field own_contact[A] : i32 = 0 @sensorium;
+  field hand_pulse[A] : i32 = 0 @actuator;
+  field external_trace[A] : i32 = 0 @world;
+  dynamics consume @fast (locality: 0, rewind: none) {
+    pop raw = host_word;
+    for a: A { store external_trace[a] = raw; }
+  }
+  dynamics release @fast blanket(a) (locality: 0, rewind: none) {
+    for a: A { store hand_pulse[a] = own_contact[a]; }
+  }
+}"""
+def check(code, *, admitted=True):
+    src.write_text(code)
+    p = subprocess.run([exe, "inspect", "--source", str(src), "--stage", "isolation"],
+                       capture_output=True, timeout=15)
+    row = json.loads(p.stdout)
+    if admitted:
+        assert p.returncode == 0 and row["ok"] is True, row
+        scope = row["actuatorEgress"]
+        assert scope["physicalProducerVerified"] is False and scope["executionAuthority"] is False, scope
+        assert scope["freshness"] == "staticSourceOnlyNoCommittedActuation", scope
+        assert scope["proof"].endswith(".custody_history"), scope
+        return row
+    assert p.returncode == 1 and row["ok"] is False, row
+    return row
+assert check(body)["actuatorEgress"]["fields"] == ["hand_pulse"]
+renamed = body.replace("hand_pulse", "choose").replace("own_contact", "observation")
+assert check(renamed)["actuatorEgress"]["fields"] == ["choose"]
+# Solo writer with duplicated own-lane stores can preserve privacy, but is not a single-shot egress.
+twice = check(body.replace("= own_contact[a];", "= own_contact[a]; store hand_pulse[a] = 11;"))
+assert twice["privateHistory"] and twice["actuatorEgress"]["fields"] == [], twice
+# A bare injected host word must not be presented as an owner's choice.
+injected = check(body.replace("store external_trace[a] = raw;", "store hand_pulse[a] = raw;"))
+assert not injected["privateHistory"] and injected["actuatorEgress"]["fields"] == [], injected
+# Actuator tags do not permit another lane or a seeded action.
+cross = check(body.replace("for a: A { store hand_pulse[a] = own_contact[a]; }",
+                           "for b: A { store hand_pulse[b] = 11; }"), admitted=False)
+assert cross["code"] == "E3005", cross
+assert check(body.replace("hand_pulse[A] : i32 = 0", "hand_pulse[A] : i32 = 11"))["actuatorEgress"]["fields"] == []
+# A direct channel pop in the owner kernel either fails elaboration or is denied custody.
+direct = body.replace("store hand_pulse[a] = own_contact[a];", "pop raw = host_word; store hand_pulse[a] = raw;")
+src.write_text(direct)
+p = subprocess.run([exe, "inspect", "--source", str(src), "--stage", "isolation"], capture_output=True, timeout=15)
+row = json.loads(p.stdout)
+assert (p.returncode == 1 and row["ok"] is False) or (
+    p.returncode == 0 and not row["privateHistory"] and row["actuatorEgress"]["fields"] == []), row
+print("ok sole-owner actuator custody")
+PYEOF
+
 # eval is deterministic and reports masks
 printf '@step fn step() { state[0] = 42; }\n' > "$TMP/step.wrela"
 head -c 1024 /dev/zero > "$TMP/zero.bin"
