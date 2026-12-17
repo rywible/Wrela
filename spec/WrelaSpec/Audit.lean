@@ -2196,3 +2196,6 @@ import WrelaBackends.Scanout
 #print axioms WrelaVerify.StepChoice.word_choice
 #print axioms WrelaVerify.StepChoice.splice_dispatch
 #print axioms WrelaVerify.StepChoice.preserves_refresh
+#print axioms WrelaVerify.ReachCycle.forced_two_cycle_steps
+#print axioms WrelaVerify.ReachCycle.signed_lane_mask
+#print axioms WrelaVerify.ResourceEnvelope.scout_fully_metered_obstruction

@@ -51,3 +51,32 @@ for the authoritative comparison. It does not accept a candidate file or
 offer CPU-only verified advance. The CPU unit tests exercise the native
 observation path, not that hardware gate. The optional report gives aggregate
 fuel, counters and the first divergent segment, not any private frame bytes.
+
+### The current query is not evidence of learned reachability
+
+The active Frontier policy ORs one forward cycle edge into each adjacency
+row, then sets its destination to (current + 2) & 7. The checked row
+product always finds those two mandatory edges, irrespective of any learned
+adjacency values, owner or trace. This is a defect in the evidence, not an
+invitation to replace planning by a constant. ReachCycle proves the exact
+finite predicate and signed masks; the smoke checks the linked helper bodies,
+eight authored row expressions and real source/target bindings. It refuses a
+removed edge, a relabelled goal or a second square consumer. With no optional
+edges, deleting either required arc gives a reachable=false test. No folded
+artifact or new Scout/plan policy is made available.
+
+This does not say the rest of policy or physical response is constant. A
+meaningful next planner experiment needs an actually contingent affordance,
+such as a local route whose edges arise from the same owner's paid accepted
+movements (and can be blocked or invalidated by the current physical chart).
+Workshop contact from a different owner, mere intent, an obstructed sweep, a
+no-response site and an expired observation cannot establish an edge.
+A receipt for a local effect is not proof of a new route or of global reach.
+
+Also note the finite fuel obstruction in
+WrelaVerify.ResourceEnvelope.scout_fully_metered_obstruction. If every
+admitted candidate is executed again as a separately charged full observer
+probe and is at least half as costly as the incumbent on every admitted frame,
+those same frames cannot pay for the probing, even with zero setup cost.
+An exact cheaper local witness can inform the next bounded investigation,
+not a deployment or a forecast extrapolated from sampled savings.

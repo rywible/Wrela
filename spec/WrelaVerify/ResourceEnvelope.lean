@@ -246,6 +246,38 @@ theorem scout_payback_of_floor (frames : List ScoutFuelFrame)
   !(scoutWouldRepay 6 [⟨100, some 98, 0⟩, ⟨100, some 98, 0⟩, ⟨100, some 98, 0⟩]) &&
   scoutWouldRepay 6 [⟨100, some 98, 0⟩, ⟨100, some 98, 0⟩, ⟨100, some 98, 0⟩, ⟨100, some 98, 0⟩]
 
+/-- Directly re-running every candidate in a charged observer and then
+    hypothetically replaying the same candidate is not free. If no pair
+    saves its own trial cost, no longer trace can buy back the overhead.
+    No statement about future programs, mJ, or wall time. -/
+theorem scout_fully_metered_obstruction (oneOff : Nat) (frames : List ScoutFuelFrame)
+    (underDouble : ∀ f ∈ frames, ∀ a, f.pairedSubstituteFuel = some a →
+      a ≤ f.probeCharge ∧ f.incumbentFuel ≤ 2 * a) :
+    scoutWouldRepay oneOff frames = false := by
+  have over : (frames.map ScoutFuelFrame.incumbentFuel).sum ≤
+      (frames.map ScoutFuelFrame.replayFuel).sum +
+      (frames.map ScoutFuelFrame.probeCharge).sum := by
+    clear oneOff
+    induction frames with
+    | nil => simp
+    | cons f fs ih =>
+      have tail := ih (fun k hk => underDouble k (List.mem_cons_of_mem f hk))
+      cases hs : f.pairedSubstituteFuel with
+      | none =>
+        simp only [List.map_cons, List.sum_cons, ScoutFuelFrame.replayFuel, hs, Option.getD_none]
+        omega
+      | some fuel =>
+        obtain ⟨charge, old⟩ := underDouble f List.mem_cons_self fuel hs
+        simp only [List.map_cons, List.sum_cons, ScoutFuelFrame.replayFuel, hs, Option.getD_some]
+        omega
+  simp [scoutWouldRepay]
+  omega
+
+#guard !(scoutWouldRepay 0 [⟨100, some 50, 50⟩])
+#guard scoutWouldRepay 0 [⟨100, some 49, 49⟩]
+#guard !(scoutWouldRepay 2 [⟨100, some 49, 49⟩])
+
+
 /-! ### R7: Connected-world halo & extensive-quantity bit-width bounds -/
 
 /-- R7 halo cells (`66³ - 64³ = 25,352`) and extensive-quantity overflow proof:

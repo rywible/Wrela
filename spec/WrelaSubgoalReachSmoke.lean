@@ -6,6 +6,7 @@ import WrelaVerify.ExecutionPlan
 import WrelaVerify.FloorPayment
 import WrelaVerify.PrivateHistory
 import WrelaVerify.SubgoalReach
+import WrelaVerify.ReachCycle
 
 open WrelaCore WrelaLang WrelaIR WrelaVerify WrelaBackends
 
@@ -153,6 +154,16 @@ private def publicOffset (f : Arm) (name : String) : IO Nat := do
   demand (c.seg == .state && c.elemBytes == 4 && c.card > 0) "unexpected public fixture column"
   return c.off
 
+private def changePolicyLet (p : DeclProg) (name : String) (f : DeclExpr → DeclExpr) : DeclProg :=
+  {p with items := p.items.map fun
+    | .dynamicsDecl d => match d.name,d.body with
+        | "policy", [.forEach sp idx dom body] =>
+          .dynamicsDecl {d with body := [.forEach sp idx dom (body.map fun
+            | .letS s n e => .letS s n (if n == name then f e else e)
+            | stmt => stmt)]}
+        | _,_ => .dynamicsDecl d
+    | it => it}
+
 def main (args : List String) : IO Unit := do
   let sink ← IO.getStdout
   let native := args == ["--native-fuel-fixture"]
@@ -178,6 +189,21 @@ def main (args : List String) : IO Unit := do
             (body ++ [.letS sp "other_square_use" (.var sp "r1")])]}
         | _,_ => .dynamicsDecl d
     | it => it}
+  let .ok () := ReachCycle.checkLiveShape raw |
+    throw (IO.userError "the active Frontier's exact forced cycle dependency was not recognized")
+  let edgeRemoved := changePolicyLet raw "adj" fun
+    | .call sp "pack8_i32" (.binop _ _ fromGraph _ :: rest) =>
+      .call sp "pack8_i32" (fromGraph :: rest)
+    | x => x
+  let goalChanged := changePolicyLet raw "goal_state" fun e => .lit e.span 3
+  for mutant in [edgeRemoved,goalChanged] do
+    let _ ← checked "drifted source is still valid" (elabDeclProg mutant)
+    let .ok _ := SubgoalReach.specializeSource mutant |
+      throw (IO.userError "drift must still satisfy the general selected-row law")
+    let .error "cycleDependencyShapeRejected" := ReachCycle.checkLiveShape mutant |
+      throw (IO.userError "a removed authored edge or changed goal kept the vacuity certificate")
+  let .error "squareBindingReused" := ReachCycle.checkLiveShape reusedSquare |
+    throw (IO.userError "cycle diagnosis must not ignore another use of the square")
   let .error "sourceLawShapeChanged" := SubgoalReach.specializeSource changedHelper |
     throw (IO.userError "the source guard did not reject the changed helper")
   let .error "squareBindingReused" := SubgoalReach.specializeSource reusedSquare |
