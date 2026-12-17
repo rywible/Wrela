@@ -656,9 +656,32 @@ pub enum ApiError {
     },
 }
 
+/// Local opt-in is fixed at startup. Neither profile accepts a camera or
+/// an extent from the HTTP request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlcoveExtent {
+    Standard,
+    Still,
+}
+
+impl AlcoveExtent {
+    pub const fn width(self) -> usize {
+        match self { Self::Standard => ALCOVE_OBSERVE_WIDTH, Self::Still => 320 }
+    }
+
+    pub const fn height(self) -> usize {
+        match self { Self::Standard => ALCOVE_OBSERVE_HEIGHT, Self::Still => 180 }
+    }
+
+    pub const fn bmp_len(self) -> usize {
+        54 + self.width() * self.height() * 3
+    }
+}
+
 /// Fixed local observation payload. No world or mind bytes cross HTTP.
 #[derive(Clone)]
 pub struct AlcoveFrame {
+    pub extent: AlcoveExtent,
     pub tick: u64,
     pub header_tick: u32,
     pub position_mm: [i32; 3],
@@ -1611,28 +1634,28 @@ fn write_alcove_empty(stream: &mut TcpStream, status: &str) -> std::io::Result<(
 }
 
 fn write_alcove_bmp(stream: &mut TcpStream, session: u64, frame: &AlcoveFrame) -> std::io::Result<()> {
-    const ROW: usize = ALCOVE_OBSERVE_WIDTH * 3;
-    const RGB_SIZE: usize = ROW * ALCOVE_OBSERVE_HEIGHT;
+    let row = frame.extent.width() * 3;
+    let rgb_size = row * frame.extent.height();
     const OFFSET: u32 = 54;
-    if frame.rgb.len() != RGB_SIZE || ROW % 4 != 0 {
+    if frame.rgb.len() != rgb_size || row % 4 != 0 {
         return write_alcove_empty(stream, "503 Service Unavailable");
     }
     let mut bmp = [0u8; OFFSET as usize];
     bmp[..2].copy_from_slice(b"BM");
-    bmp[2..6].copy_from_slice(&(OFFSET + RGB_SIZE as u32).to_le_bytes());
+    bmp[2..6].copy_from_slice(&(OFFSET + rgb_size as u32).to_le_bytes());
     bmp[10..14].copy_from_slice(&OFFSET.to_le_bytes());
     bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
-    bmp[18..22].copy_from_slice(&(ALCOVE_OBSERVE_WIDTH as i32).to_le_bytes());
+    bmp[18..22].copy_from_slice(&(frame.extent.width() as i32).to_le_bytes());
     // Negative height is the BMP top-down orientation; no optical transform.
-    bmp[22..26].copy_from_slice(&(-(ALCOVE_OBSERVE_HEIGHT as i32)).to_le_bytes());
+    bmp[22..26].copy_from_slice(&(-(frame.extent.height() as i32)).to_le_bytes());
     bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
     bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
-    bmp[34..38].copy_from_slice(&(RGB_SIZE as u32).to_le_bytes());
+    bmp[34..38].copy_from_slice(&(rgb_size as u32).to_le_bytes());
     let [x,y,z] = frame.position_mm;
     let [dx,dy,dz] = frame.look_dir_q14;
     write!(stream,
         "HTTP/1.1 200 OK\r\nContent-Type: image/bmp\r\nCache-Control: no-store\r\nCross-Origin-Resource-Policy: same-origin\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nX-Wrela-Session: {session:016x}\r\nX-Wrela-World-Tick: {}\r\nX-Wrela-Header-Tick: {}\r\nX-Wrela-Position-MM: {x},{y},{z}\r\nX-Wrela-Look-Q14: {dx},{dy},{dz}\r\nConnection: close\r\n\r\n",
-        bmp.len() + RGB_SIZE, frame.tick, frame.header_tick
+        bmp.len() + rgb_size, frame.tick, frame.header_tick
     )?;
     stream.write_all(&bmp)?;
     let mut bgr = frame.rgb.clone();

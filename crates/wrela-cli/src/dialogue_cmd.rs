@@ -48,7 +48,7 @@ use wrela_host::{CartridgeManifest, WrelaHost, WrelaInstance};
 use wrela_tune::oracle::{Operation, OracleClient, OracleWorker};
 use wrela_tune::world::World;
 use wrela_web::dialogue_server::{
-    AcousticArrivalDto, AlcoveFramePoll, ApiError, ByteLatentTelemetryDto, ChatterRequest, ChatterResponse,
+    AcousticArrivalDto, AlcoveExtent, AlcoveFramePoll, ApiError, ByteLatentTelemetryDto, ChatterRequest, ChatterResponse,
     CheckpointRequest, CheckpointResponse, ChessActionResponse, ChessCapturedPieceDto,
     ChessRequest, ChessResidentViewDto, ChessStateDto, ChunkPagerSummaryDto,
     DialogueSessionBackend, DialogueSessionServer, EnergyLedgerDto, LibraryCatalogDto,
@@ -59,7 +59,7 @@ use wrela_web::dialogue_server::{
     ResidentTalkOutcomeDto, ScrollRequest, ScrollResponse, ScrollShelfSummaryDto, SessionStateDto,
     SleepReportDto, SleepRequest, SleepResponse, TalkRequest, TalkResponse, TokenDto,
     ValleyActionRequest, ValleyActionResponse, ValleyAgentSnapshotDto, ValleySiteSnapshotDto,
-    VillageInfoDto, VillageZoneDto, VisitorReplyDisposition, ALCOVE_OBSERVE_HEIGHT, ALCOVE_OBSERVE_WIDTH,
+    VillageInfoDto, VillageZoneDto, VisitorReplyDisposition,
     DIR_Q14_ONE,
 };
 
@@ -540,11 +540,19 @@ impl NorthlightWrelaBackend {
         &mut self,
         oracle_bin: Option<&Path>,
     ) -> Result<(), String> {
+        self.enable_alcove_profile(oracle_bin, AlcoveExtent::Standard)
+    }
+
+    fn enable_alcove_profile(
+        &mut self,
+        oracle_bin: Option<&Path>,
+        extent: AlcoveExtent,
+    ) -> Result<(), String> {
         if self.alcove_observer.is_some() {
             return Err("live Alcove observer is already running".into());
         }
         let oracle = OracleClient::discover(oracle_bin).map_err(|e| e.to_string())?;
-        self.alcove_observer = Some(AlcoveWorker::new(oracle, Arc::clone(&self.world_linked))
+        self.alcove_observer = Some(AlcoveWorker::new(oracle, Arc::clone(&self.world_linked), extent)
             .map_err(|e| e.to_string())?);
         Ok(())
     }
@@ -1179,11 +1187,14 @@ impl DialogueSessionBackend for NorthlightWrelaBackend {
 
     fn poll_alcove_frame(&mut self) -> AlcoveFramePoll {
         let tick = self.current_tick();
+        let Ok(position_mm) = self.committed_visitor_position() else {
+            return AlcoveFramePoll::Unavailable;
+        };
         let state = self.world_vm.state();
         let pose = AlcovePose {
             tick,
             header_tick: u32::from_le_bytes(state[..4].try_into().expect("V2 state header")),
-            position_mm: self.human_pos_mm,
+            position_mm,
             look_dir_q14: self.human_look_q14,
         };
         match &mut self.alcove_observer {
@@ -3149,9 +3160,6 @@ fn run_self_check(
     res
 }
 
-const REPL_ALCOVE_BMP_LEN: usize = 54 + ALCOVE_OBSERVE_WIDTH * ALCOVE_OBSERVE_HEIGHT * 3;
-const REPL_ALCOVE_RESPONSE_LIMIT: usize = REPL_ALCOVE_BMP_LEN + 4096;
-
 struct ReplAlcoveFrame {
     session: u64,
     tick: u64,
@@ -3161,7 +3169,9 @@ struct ReplAlcoveFrame {
     bmp: Vec<u8>,
 }
 
-fn wait_repl_alcove_frame(addr: SocketAddr) -> Result<ReplAlcoveFrame, String> {
+fn wait_repl_alcove_frame(addr: SocketAddr, extent: AlcoveExtent) -> Result<ReplAlcoveFrame, String> {
+    let expected_bmp = extent.bmp_len();
+    let response_limit = expected_bmp + 4096;
     if !addr.ip().is_loopback() {
         return Err("the checked Alcove observer requires loopback".into());
     }
@@ -3178,9 +3188,9 @@ fn wait_repl_alcove_frame(addr: SocketAddr) -> Result<ReplAlcoveFrame, String> {
         write!(stream, "GET /api/alcove.bmp HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
             .map_err(|e| e.to_string())?;
         let mut response = Vec::new();
-        stream.take(REPL_ALCOVE_RESPONSE_LIMIT as u64 + 1)
+        stream.take(response_limit as u64 + 1)
             .read_to_end(&mut response).map_err(|e| e.to_string())?;
-        if response.len() > REPL_ALCOVE_RESPONSE_LIMIT {
+        if response.len() > response_limit {
             return Err("the Alcove response exceeded its fixed transport limit".into());
         }
         let split = response.windows(4).position(|part| part == b"\r\n\r\n")
@@ -3205,12 +3215,12 @@ fn wait_repl_alcove_frame(addr: SocketAddr) -> Result<ReplAlcoveFrame, String> {
         };
         let bmp = &response[split + 4..];
         if !matches!(get("Content-Type"), Some("image/bmp"))
-            || get("Content-Length").and_then(|n| n.parse::<usize>().ok()) != Some(REPL_ALCOVE_BMP_LEN)
-            || bmp.len() != REPL_ALCOVE_BMP_LEN
+            || get("Content-Length").and_then(|n| n.parse::<usize>().ok()) != Some(expected_bmp)
+            || bmp.len() != expected_bmp
             || &bmp[..2] != b"BM"
             || &bmp[10..14] != 54u32.to_le_bytes().as_slice()
-            || &bmp[18..22] != (ALCOVE_OBSERVE_WIDTH as i32).to_le_bytes().as_slice()
-            || &bmp[22..26] != (-(ALCOVE_OBSERVE_HEIGHT as i32)).to_le_bytes().as_slice()
+            || &bmp[18..22] != (extent.width() as i32).to_le_bytes().as_slice()
+            || &bmp[22..26] != (-(extent.height() as i32)).to_le_bytes().as_slice()
             || &bmp[28..30] != 24u16.to_le_bytes().as_slice()
         {
             return Err("not the expected lossless checked Alcove frame".into());
@@ -3238,7 +3248,7 @@ fn parse_repl_triplet<'a>(mut words: impl Iterator<Item = &'a str>) -> Option<[i
     words.next().is_none().then_some(result)
 }
 
-fn save_repl_alcove_frame(addr: SocketAddr, name: &str) -> Result<(u16, String), String> {
+fn save_repl_alcove_frame(addr: SocketAddr, name: &str, extent: AlcoveExtent) -> Result<(u16, String), String> {
     let path = Path::new(name);
     if !path.extension().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("bmp")) {
         return Err("use /frame <new-file.bmp>".into());
@@ -3246,7 +3256,7 @@ fn save_repl_alcove_frame(addr: SocketAddr, name: &str) -> Result<(u16, String),
     if path.try_exists().map_err(|e| e.to_string())? {
         return Err("frame destination already exists; choose a new name".into());
     }
-    let frame = wait_repl_alcove_frame(addr)?;
+    let frame = wait_repl_alcove_frame(addr, extent)?;
     let file = fs::OpenOptions::new().write(true).create_new(true).open(path);
     let mut file = file.map_err(|e| format!("create {}: {e}", path.display()))?;
     file.write_all(&frame.bmp).map_err(|e| format!("write {}: {e}", path.display()))?;
@@ -3414,7 +3424,7 @@ fn repl_voice_keeps_owner_and_query_explicit_and_rejects_bad_controls() {
     }
 }
 
-fn run_repl(addr: SocketAddr) {
+fn run_repl(addr: SocketAddr, extent: AlcoveExtent) {
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     for line in stdin.lock().lines().map_while(Result::ok) {
@@ -3426,7 +3436,7 @@ fn run_repl(addr: SocketAddr) {
             break;
         }
         let res = if trimmed == "/frame" || trimmed.starts_with("/frame ") {
-            save_repl_alcove_frame(addr, trimmed.strip_prefix("/frame").unwrap_or("").trim())
+            save_repl_alcove_frame(addr, trimmed.strip_prefix("/frame").unwrap_or("").trim(), extent)
         } else if let Some((cmd, rest)) = trimmed.split_once(' ').filter(|(name, _)|
             matches!(*name, "/move" | "/step" | "/look")) {
             match parse_repl_triplet(rest.split_ascii_whitespace()) {
@@ -3509,6 +3519,7 @@ pub fn run_dialogue_cli(args: &[String]) -> ExitCode {
     let mut repl = false;
     let mut check = false;
     let mut alcove_observer = false;
+    let mut alcove_still = false;
     let mut bind_addr = "127.0.0.1:8787".to_string();
     let mut oracle_bin: Option<PathBuf> = None;
     let mut checkpoint_dir: Option<PathBuf> = None;
@@ -3519,7 +3530,7 @@ pub fn run_dialogue_cli(args: &[String]) -> ExitCode {
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "usage: wrela dialogue [--world northlight-living] [--gpu] [--mind PATH] [--bind ADDR] [--oracle PATH] [--checkpoint-dir DIR] [--alcove-observer] [--repl] [--check]"
+                    "usage: wrela dialogue [--world northlight-living] [--gpu] [--mind PATH] [--bind ADDR] [--oracle PATH] [--checkpoint-dir DIR] [--alcove-observer | --alcove-still] [--repl] [--check]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -3527,6 +3538,7 @@ pub fn run_dialogue_cli(args: &[String]) -> ExitCode {
             "--repl" => repl = true,
             "--check" => check = true,
             "--alcove-observer" => alcove_observer = true,
+            "--alcove-still" => alcove_still = true,
             "--village" => {}
             "--mind" => {
                 i += 1;
@@ -3579,8 +3591,15 @@ pub fn run_dialogue_cli(args: &[String]) -> ExitCode {
         i += 1;
     }
 
-    if alcove_observer && !bind_addr.parse::<SocketAddr>().is_ok_and(|addr| addr.ip().is_loopback()) {
-        eprintln!("error: --alcove-observer requires a numeric loopback bind (127.0.0.1 or [::1])");
+    if alcove_still && (alcove_observer || check) {
+        eprintln!("error: --alcove-still is an exclusive live observer profile");
+        return ExitCode::from(2);
+    }
+    let extent = if alcove_still { AlcoveExtent::Still } else { AlcoveExtent::Standard };
+    if (alcove_observer || alcove_still) &&
+        !bind_addr.parse::<SocketAddr>().is_ok_and(|addr| addr.ip().is_loopback())
+    {
+        eprintln!("error: the Alcove observer requires a numeric loopback bind (127.0.0.1 or [::1])");
         return ExitCode::from(2);
     }
 
@@ -3617,8 +3636,8 @@ pub fn run_dialogue_cli(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    if alcove_observer {
-        if let Err(e) = backend.enable_alcove_observer(oracle_bin.as_deref()) {
+    if alcove_observer || alcove_still {
+        if let Err(e) = backend.enable_alcove_profile(oracle_bin.as_deref(), extent) {
             eprintln!("error: init checked Alcove observer failed: {e}");
             return ExitCode::from(1);
         }
@@ -3642,12 +3661,12 @@ pub fn run_dialogue_cli(args: &[String]) -> ExitCode {
             "gpu": use_gpu,
             "adapter": adapter,
             "runtime_mind": "ParAD/WMIND04",
-            "alcove_observer": alcove_observer.then(|| format!("{}/api/alcove.bmp", server.base_url()))
+            "alcove_observer": (alcove_observer || alcove_still).then(|| format!("{}/api/alcove.bmp", server.base_url()))
         })
     );
 
     if repl {
-        run_repl(addr);
+        run_repl(addr, extent);
         server.shutdown();
         return ExitCode::SUCCESS;
     }
@@ -3724,10 +3743,38 @@ fn live_alcove_follows_the_session_pose_without_mutating_its_frame() {
     for (rgb, bgr) in images[1].chunks_exact(3).zip(bmp[54..].chunks_exact(3)) {
         assert_eq!(rgb, &[bgr[2], bgr[1], bgr[0]]);
     }
-    let frame = wait_repl_alcove_frame(server.local_addr()).unwrap();
+    let frame = wait_repl_alcove_frame(server.local_addr(), AlcoveExtent::Standard).unwrap();
     assert_eq!(frame.position, position);
     assert_eq!(frame.look, [-16384, 0, 0]);
     assert_eq!(frame.bmp, bmp);
+    server.shutdown();
+}
+
+#[test]
+fn live_alcove_still_uses_the_same_loopback_route_and_committed_pose() {
+    let bundle = CompiledNorthlightBundle::compile(None).expect("bound Northlight bundle");
+    let mut backend = NorthlightWrelaBackend::new(&bundle, false, None).expect("Northlight");
+    backend.enable_alcove_profile(None, AlcoveExtent::Still).unwrap();
+    let snapshot = backend.get_state();
+    let before = backend.world_state_hash();
+    let look = [14654, 0, 7327];
+    let turn = backend.look_human(LookRequest { dir_q14: Some(look), target_mm: None }).unwrap();
+    assert_eq!(backend.world_state_hash(), before, "camera selection changed the committed world");
+    let server = DialogueSessionServer::start("127.0.0.1:0", Box::new(backend)).unwrap();
+    // The regular request path may not choose a size or override the pose.
+    let mut reject = TcpStream::connect(server.local_addr()).unwrap();
+    write!(reject, "GET /api/alcove.bmp?width=160 HTTP/1.1\r\nHost: {}\r\n\r\n",
+        server.local_addr()).unwrap();
+    let mut invalid = Vec::new();
+    reject.read_to_end(&mut invalid).unwrap();
+    assert!(invalid.starts_with(b"HTTP/1.1 400 Bad Request"));
+    let frame = wait_repl_alcove_frame(server.local_addr(), AlcoveExtent::Still).unwrap();
+    assert_eq!(frame.bmp.len(), 172_854);
+    assert_eq!(frame.position, turn.position_mm);
+    assert_eq!(frame.look, look);
+    assert_eq!(frame.tick, snapshot.tick);
+    assert_eq!(frame.tick, turn.tick);
+    assert!(wait_repl_alcove_frame(server.local_addr(), AlcoveExtent::Standard).is_err());
     server.shutdown();
 }
 
@@ -3742,7 +3789,7 @@ fn repl_alcove_rejects_ambiguous_pose_and_existing_destination() {
     let path = std::env::temp_dir().join(format!("wrela-alcove-{}-{stamp}.bmp", std::process::id()));
     fs::write(&path, b"do not overwrite").unwrap();
     let addr = "127.0.0.1:1".parse().unwrap();
-    let error = save_repl_alcove_frame(addr, path.to_str().unwrap()).unwrap_err();
+    let error = save_repl_alcove_frame(addr, path.to_str().unwrap(), AlcoveExtent::Standard).unwrap_err();
     assert!(error.contains("already exists"), "{error}");
     assert_eq!(fs::read(&path).unwrap(), b"do not overwrite");
     fs::remove_file(path).unwrap();

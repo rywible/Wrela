@@ -1260,10 +1260,12 @@ private def scanoutFrame (src : ByteArray) (opts : String)
   let src := if supplied.isEmpty then src else src.extract 0 inputSize
   let shape :: width :: height :: mode :: camera := args | return (failure "scanout options", cached)
   if mode == "sight" then return (← sightFrame src shape width height camera, cached)
-  let nativeCamera := mode == "wasm-alcove-uniform-v1"
-  let liveAlcove := mode == "wasm-alcove-v1" || nativeCamera
-  if liveAlcove && (shape != "northlight_walled" || width != "160" ||
-      height != "90" || supplied.size != 65536) then
+  let still := mode == "wasm-alcove-uniform-still-v2" || mode == "wasm-alcove-still-v2"
+  let nativeCamera := mode == "wasm-alcove-uniform-v1" || mode == "wasm-alcove-uniform-still-v2"
+  let liveAlcove := mode == "wasm-alcove-v1" || nativeCamera || still
+  let (liveWidth,liveHeight) := if still then ("320","180") else ("160","90")
+  if liveAlcove && (shape != "northlight_walled" || width != liveWidth ||
+      height != liveHeight || supplied.size != 65536) then
     return (failure "invalid live Alcove extent or committed frame", cached)
   if mode == "multipass-wgsl" || mode == "multipass-wgsl-view" ||
       mode == "multipass-wasm" || mode == "multipass-wasm-view" then
@@ -1375,6 +1377,17 @@ private def scanoutFrame (src : ByteArray) (opts : String)
         (filmStep tp shape).any (·.snapshot) do
       return (failure "no checked live Northlight observer", nextCache)
     let m : WrelaCore.Mem := ⟨supplied, .empty, .empty, .empty, .empty, .empty⟩
+    if still then
+      let poseFields := ["visitor_pose_x_mm_v1","visitor_pose_y_mm_v1","visitor_pose_z_mm_v1"]
+      let visitorFields := poseFields.all fun name =>
+        (tp.env.findField name).any (fun f => f.ty == .i32 && f.dom == "Basin" && f.blanket == .world) &&
+        (lay.findCol ("field." ++ name)).any (fun c =>
+          c.seg == .state && c.elemTy == .i32 && c.card == 1 && c.elemBytes == 4)
+      unless visitorFields do return (failure "missing checked committed visitor position", nextCache)
+      let actual := poseFields.map fun name =>
+        WrelaLang.fromTwosComp .i32 (WrelaLang.readColU32 lay m ("field." ++ name) 0)
+      unless (camera.take 3).map String.toInt? == actual.map some do
+        return (failure "still pose does not match committed visitor position", nextCache)
     let wall := WrelaLang.readColU32 lay m "field.wall_present" 0 != 0
     let some geometry := WrelaLang.shapeNamed tp (if wall then "northlight_walled" else "northlight_open") |
       return (failure "missing Northlight collision shape", nextCache)
@@ -1455,7 +1468,8 @@ private def scanoutFrame (src : ByteArray) (opts : String)
       ("parIRExecuted",toJson false), ("rowRefinement",toJson true),
       ("artifactHash", toJson (WrelaCore.stateHashBytes payload).toNat)] ++ info)) payload, nextCache)
   if mode == "wasm" || mode == "wasm-wht" || mode == "wasm-view" || liveAlcove then
-    let some m := (if nativeCamera then WrelaBackends.ObserveWasm.checkedNativeCamera
+    let some m := (if nativeCamera && still then WrelaBackends.ObserveWasm.checkedNativeStillCamera
+      else if nativeCamera then WrelaBackends.ObserveWasm.checkedNativeCamera
       else WrelaBackends.ObserveWasm.checked) pipe target cert rows |
       return (diagnostic {
         code := "E9103", span := tp.span,
@@ -1467,7 +1481,8 @@ private def scanoutFrame (src : ByteArray) (opts : String)
       ("wasmLocals", toJson m.locals.length),
       ("entry",toJson m.funcName), ("binaryRoundtrip",toJson true),
       ("wasmExecutionProof",toJson false)] ++ (if nativeCamera then [
-        ("nativeCameraOffset",toJson WrelaBackends.ObserveWasm.nativeCameraOffset),
+        ("nativeCameraOffset",toJson (if still then WrelaBackends.ObserveWasm.nativeStillCameraOffset
+          else WrelaBackends.ObserveWasm.nativeCameraOffset)),
         ("nativeCameraWords",toJson ((filmArgs pose w h 0 0).take 7))] else []) ++ info)) bytes, nextCache)
   if needWgsl then
     return (reply (Json.mkObj (("artifactHash", toJson (WrelaLang.fnv1a64 shader.toUTF8.data.toList).toNat) :: info)) shader.toUTF8, nextCache)

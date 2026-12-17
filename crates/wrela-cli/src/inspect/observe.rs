@@ -11,7 +11,7 @@ type Error = Box<dyn std::error::Error>;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 use wrela_tune::oracle::{Operation, OracleClient, OracleWorker};
-use wrela_web::dialogue_server::{AlcoveFrame, AlcoveFramePoll, ALCOVE_OBSERVE_HEIGHT, ALCOVE_OBSERVE_WIDTH};
+use wrela_web::dialogue_server::{AlcoveExtent, AlcoveFrame, AlcoveFramePoll};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AlcovePose {
@@ -22,6 +22,7 @@ pub(crate) struct AlcovePose {
 }
 
 struct AlcoveCapture {
+    extent: AlcoveExtent,
     pose: AlcovePose,
     state: Arc<[u8]>,
 }
@@ -40,6 +41,7 @@ struct NativeAlcoveProgram {
 /// One renderer per local session, with no waiting HTTP caller and no
 /// queued backlog. Exact state/pose comparisons stay inside the backend.
 pub(crate) struct AlcoveWorker {
+    extent: AlcoveExtent,
     send: mpsc::SyncSender<AlcoveCapture>,
     receive: mpsc::Receiver<(AlcoveCapture, Option<AlcoveFrame>)>,
     active: bool,
@@ -48,10 +50,14 @@ pub(crate) struct AlcoveWorker {
 }
 
 impl AlcoveWorker {
-    pub(crate) fn new(client: OracleClient, linked: Arc<[u8]>) -> std::io::Result<Self> {
+    pub(crate) fn new(
+        client: OracleClient,
+        linked: Arc<[u8]>,
+        extent: AlcoveExtent,
+    ) -> std::io::Result<Self> {
         let mut compiler: Option<OracleWorker> = None;
         let mut compiled = None;
-        Self::spawn(move |capture| {
+        Self::spawn(extent, move |capture| {
             // A fresh Lean process must read and elaborate the exact linked cartridge.
             // Recheck the exact pose/state even when the sealed row program is resident.
             let budget = if compiler.is_some() { 3 } else { 8 };
@@ -60,8 +66,8 @@ impl AlcoveWorker {
                 compiler = client.spawn_worker().ok();
             }
             let result = request_alcove(compiler.as_mut()?, &client, &linked, capture, deadline, true)
-                .and_then(|wasm| run_wasm_inner(wasm, false, None, &capture.state, Some(deadline),
-                    Some(&mut compiled)).ok())
+                .and_then(|wasm| run_wasm_inner(wasm, false, None, &capture.state,
+                    Some((deadline, capture.extent)), Some(&mut compiled)).ok())
                 .filter(|_| Instant::now() < deadline)
                 .map(|(rgb, _)| rgb);
             if result.is_none() {
@@ -71,7 +77,8 @@ impl AlcoveWorker {
         })
     }
 
-    fn spawn(mut render: impl FnMut(&AlcoveCapture) -> Option<Vec<u8>> + Send + 'static)
+    fn spawn(extent: AlcoveExtent,
+        mut render: impl FnMut(&AlcoveCapture) -> Option<Vec<u8>> + Send + 'static)
         -> std::io::Result<Self>
     {
         let (send, pending) = mpsc::sync_channel::<AlcoveCapture>(1);
@@ -79,6 +86,7 @@ impl AlcoveWorker {
         std::thread::Builder::new().name("wrela-alcove-observer".to_owned()).spawn(move || {
             while let Ok(capture) = pending.recv() {
                 let image = render(&capture).map(|rgb| AlcoveFrame {
+                    extent: capture.extent,
                     tick: capture.pose.tick,
                     header_tick: capture.pose.header_tick,
                     position_mm: capture.pose.position_mm,
@@ -90,7 +98,7 @@ impl AlcoveWorker {
                 }
             }
         })?;
-        Ok(Self { send, receive, active: false, cache: None, retry_at: Instant::now() })
+        Ok(Self { extent, send, receive, active: false, cache: None, retry_at: Instant::now() })
     }
 
     pub(crate) fn poll(&mut self, pose: AlcovePose, state: &[u8]) -> AlcoveFramePoll {
@@ -119,7 +127,7 @@ impl AlcoveWorker {
         if state.len() != 65_536 || Instant::now() < self.retry_at {
             return AlcoveFramePoll::Unavailable;
         }
-        if self.send.try_send(AlcoveCapture { pose, state: Arc::from(state) }).is_ok() {
+        if self.send.try_send(AlcoveCapture { extent: self.extent, pose, state: Arc::from(state) }).is_ok() {
             self.active = true;
             AlcoveFramePoll::Pending
         } else {
@@ -131,9 +139,16 @@ impl AlcoveWorker {
 
 #[test]
 fn alcove_worker_drops_stale_work_without_queueing_a_backlog() {
+    for extent in [AlcoveExtent::Standard, AlcoveExtent::Still] {
+        check_alcove_worker_stale(extent);
+    }
+}
+
+#[cfg(test)]
+fn check_alcove_worker_stale(extent: AlcoveExtent) {
     let (started, events) = mpsc::channel();
     let (release, permits) = mpsc::channel();
-    let mut worker = AlcoveWorker::spawn(move |capture| {
+    let mut worker = AlcoveWorker::spawn(extent, move |capture| {
         started.send(capture.pose).unwrap();
         permits.recv().ok()?;
         Some(vec![10, 20, 30])
@@ -166,6 +181,7 @@ fn alcove_worker_drops_stale_work_without_queueing_a_backlog() {
     let deadline = Instant::now() + Duration::from_secs(1);
     loop {
         if let AlcoveFramePoll::Ready(frame) = worker.poll(turned, &state) {
+            assert_eq!(frame.extent, extent);
             assert_eq!(frame.look_dir_q14, turned.look_dir_q14);
             assert_eq!(frame.header_tick, turned.header_tick);
             break;
@@ -194,7 +210,12 @@ fn request_alcove(
     let mut input = Vec::with_capacity(linked.len() + capture.state.len());
     input.extend_from_slice(linked);
     input.extend_from_slice(&capture.state);
-    let mode = if native_camera { "wasm-alcove-uniform-v1" } else { "wasm-alcove-v1" };
+    let mode = match (capture.extent, native_camera) {
+        (AlcoveExtent::Standard, true) => "wasm-alcove-uniform-v1",
+        (AlcoveExtent::Standard, false) => "wasm-alcove-v1",
+        (AlcoveExtent::Still, true) => "wasm-alcove-uniform-still-v2",
+        (AlcoveExtent::Still, false) => "wasm-alcove-still-v2",
+    };
     let opts = format!(
         "snapshot-v1
 {}
@@ -208,7 +229,7 @@ northlight_walled
 {dx}
 {dy}
 {dz}",
-        linked.len(), ALCOVE_OBSERVE_WIDTH, ALCOVE_OBSERVE_HEIGHT
+        linked.len(), capture.extent.width(), capture.extent.height()
     );
     oracle.compare_current(client, Operation::Scanout, &input, &opts,
                            || Instant::now() < deadline).ok()?
@@ -226,65 +247,85 @@ fn native_alcove_camera_reuses_one_module_and_matches_specialized_words() {
     let state = Arc::<[u8]>::from(
         wrela_tune::world::World::load_checked(&mut oracle, &link.artifact).unwrap().state()
     );
-    let mut cache = None;
     // Include oblique, negative and antipodal directions; no synthetic
     // pixels or manually constructed camera rotation supply the comparison.
-    for (i, (position_mm, look_dir_q14)) in [
-        ([-12000, 2400, -6000], [16384, 0, 0]),
-        ([-12000, 2400, -6000], [-16384, 0, 0]),
-        ([-12001, 2300, -5999], [102, -27, -16383]),
-        ([0, 8000, 0], [0, 14189, 8192]),
-    ].into_iter().enumerate() {
-        let capture = AlcoveCapture {
-            pose: AlcovePose { tick: 0, header_tick: 0, position_mm, look_dir_q14 },
-            state: Arc::clone(&state),
-        };
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let fixed = request_alcove(&mut oracle, &client, &link.artifact, &capture, deadline, false)
-            .expect("checked fixed camera");
-        let dynamic = request_alcove(&mut oracle, &client, &link.artifact, &capture, deadline, true)
-            .expect("checked native camera");
-        same_request(&fixed.metadata,&dynamic.metadata).unwrap();
-        let (reference, fixed_report) =
-            run_wasm_inner(fixed, false, None, &capture.state, Some(deadline), None).unwrap();
-        let camera = native_camera_page(&dynamic.metadata).unwrap();
-        if i == 1 {
-            // An otherwise valid receipt cannot authorize a changed commit
-            // merely because a compiled kernel is already resident.
-            let mut stale = capture.state.to_vec();
-            stale[0] ^= 1;
-            let receipt = OracleReply {
-                accepted: dynamic.accepted,
-                metadata: dynamic.metadata.clone(),
-                artifact: dynamic.artifact.clone(),
-                wgsl_source: String::new(),
+    for extent in [AlcoveExtent::Standard, AlcoveExtent::Still] {
+        let mut cache = None;
+        for (i, (position_mm, look_dir_q14)) in [
+            ([-12000, 2400, -6000], [16384, 0, 0]),
+            ([-12000, 2400, -6000], [-16384, 0, 0]),
+            ([-12001, 2300, -5999], [102, -27, -16383]),
+            ([0, 8000, 0], [0, 14189, 8192]),
+        ].into_iter().enumerate() {
+            // The existing low reference supports multiple checked probe poses;
+            // a sealed still must use the committed visitor position in this state.
+            let position_mm = if extent == AlcoveExtent::Still { [0, 8000, 0] } else { position_mm };
+            let capture = AlcoveCapture {
+                extent,
+                pose: AlcovePose { tick: 0, header_tick: 0, position_mm, look_dir_q14 },
+                state: Arc::clone(&state),
             };
-            assert!(run_wasm_inner(receipt, false, None, &stale, Some(deadline),
-                Some(&mut cache)).is_err());
-        }
-        let image = run_wasm_inner(dynamic, false, None, &capture.state, Some(deadline),
-            Some(&mut cache)).unwrap();
-        assert_eq!(reference, image.0, "fixed vs resident scanout at pose {i}");
-        assert_eq!(image.1["jitReused"], i != 0, "resident kernel changed across the camera poses");
-        eprintln!("native Alcove pose {i}: fixed JIT {}us, resident JIT {}us, resident execute {}us",
-            fixed_report["compileUs"], image.1["compileUs"], image.1["executeUs"]);
-        if i == 0 {
-            let mut vm = cache.as_ref().unwrap().program.instantiate().unwrap();
-            let camera_page = NATIVE_ALCOVE_CAMERA_OFFSET..NATIVE_ALCOVE_CAMERA_OFFSET + 28;
-            // The native entry has its own bounds in addition to trusted
-            // camera transport. A rejection must not write a partial row.
-            let mut invalid = [camera; 3];
-            invalid[0][12..].fill(0);
-            invalid[1][..4].copy_from_slice(&8193i32.to_le_bytes());
-            invalid[2][12..].fill(0);
-            invalid[2][12..16].copy_from_slice(&1448i32.to_le_bytes());
-            invalid[2][16..20].copy_from_slice(&1448i32.to_le_bytes());
-            for words in invalid {
-                vm.linear_memory_mut()[camera_page.clone()].copy_from_slice(&words);
-                vm.linear_memory_mut()[..640].fill(87);
-                let ret = vm.call_args("observe", &[ReturnVal::I32(0)], 150_000_000).unwrap();
-                assert_eq!(ret.return_val, Some(ReturnVal::I32(2)));
-                assert!(vm.linear_memory()[..640].iter().all(|&byte| byte == 87));
+            if i == 0 && extent == AlcoveExtent::Still {
+                let forged = AlcoveCapture {
+                    extent,
+                    pose: AlcovePose { position_mm: [100, 8000, 0], ..capture.pose },
+                    state: Arc::clone(&state),
+                };
+                let limit = Instant::now() + Duration::from_secs(3);
+                let denied = request_alcove(&mut oracle, &client, &link.artifact, &forged, limit, true)
+                    .expect("checked refusal");
+                assert!(!denied.accepted);
+                assert!(denied.metadata.to_string().contains("committed visitor position"));
+            }
+            let deadline = Instant::now() + Duration::from_secs(if extent == AlcoveExtent::Still { 8 } else { 3 });
+            let fixed = request_alcove(&mut oracle, &client, &link.artifact, &capture, deadline, false)
+                .expect("checked fixed camera");
+            let dynamic = request_alcove(&mut oracle, &client, &link.artifact, &capture, deadline, true)
+                .expect("checked native camera");
+            same_request(&fixed.metadata,&dynamic.metadata).unwrap();
+            let (reference, fixed_report) =
+                run_wasm_inner(fixed, false, None, &capture.state, Some((deadline, extent)), None).unwrap();
+            let camera = native_camera_page(&dynamic.metadata, extent).unwrap();
+            if i == 1 {
+                // An otherwise valid receipt cannot authorize a changed commit
+                // merely because a compiled kernel is already resident.
+                let mut stale = capture.state.to_vec();
+                stale[0] ^= 1;
+                let receipt = OracleReply {
+                    accepted: dynamic.accepted,
+                    metadata: dynamic.metadata.clone(),
+                    artifact: dynamic.artifact.clone(),
+                    wgsl_source: String::new(),
+                };
+                assert!(run_wasm_inner(receipt, false, None, &stale, Some((deadline, extent)),
+                    Some(&mut cache)).is_err());
+            }
+            let image = run_wasm_inner(dynamic, false, None, &capture.state, Some((deadline, extent)),
+                Some(&mut cache)).unwrap();
+            assert_eq!(reference, image.0, "fixed vs resident scanout at pose {i}");
+            assert_eq!(image.1["jitReused"], i != 0, "resident kernel changed across the camera poses");
+            eprintln!("native Alcove pose {i}: fixed JIT {}us, resident JIT {}us, resident execute {}us",
+                fixed_report["compileUs"], image.1["compileUs"], image.1["executeUs"]);
+            if i == 0 {
+                let mut vm = cache.as_ref().unwrap().program.instantiate().unwrap();
+                let slot = camera_offset(extent);
+                let camera_page = slot..slot + 28;
+                let row_bytes = 4 * extent.width();
+                // The native entry has its own bounds in addition to trusted
+                // camera transport. A rejection must not write a partial row.
+                let mut invalid = [camera; 3];
+                invalid[0][12..].fill(0);
+                invalid[1][..4].copy_from_slice(&8193i32.to_le_bytes());
+                invalid[2][12..].fill(0);
+                invalid[2][12..16].copy_from_slice(&1448i32.to_le_bytes());
+                invalid[2][16..20].copy_from_slice(&1448i32.to_le_bytes());
+                for words in invalid {
+                    vm.linear_memory_mut()[camera_page.clone()].copy_from_slice(&words);
+                    vm.linear_memory_mut()[..row_bytes].fill(87);
+                    let ret = vm.call_args("observe", &[ReturnVal::I32(0)], 150_000_000).unwrap();
+                    assert_eq!(ret.return_val, Some(ReturnVal::I32(2)));
+                    assert!(vm.linear_memory()[..row_bytes].iter().all(|&byte| byte == 87));
+                }
             }
         }
     }
@@ -371,10 +412,15 @@ pub(super) fn run_wasm(
     run_wasm_inner(wasm, sensor, spectra, state, None, None)
 }
 
-const NATIVE_ALCOVE_CAMERA_OFFSET: usize = 4096;
+fn camera_offset(extent: AlcoveExtent) -> usize {
+    match extent {
+        AlcoveExtent::Standard => 4096,
+        AlcoveExtent::Still => 8192,
+    }
+}
 
-fn native_camera_page(m: &Value) -> Result<[u8; 28], Error> {
-    if m["nativeCameraOffset"].as_u64() != Some(NATIVE_ALCOVE_CAMERA_OFFSET as u64) {
+fn native_camera_page(m: &Value, extent: AlcoveExtent) -> Result<[u8; 28], Error> {
+    if m["nativeCameraOffset"].as_u64() != Some(camera_offset(extent) as u64) {
         return Err("wrong native camera location".into());
     }
     let words: [i32; 7] = serde_json::from_value(m["nativeCameraWords"].clone())?;
@@ -392,9 +438,10 @@ fn run_wasm_inner(
     sensor: bool,
     spectra: Option<&[u8]>,
     state: &[u8],
-    deadline: Option<Instant>,
+    live: Option<(Instant, AlcoveExtent)>,
     native_program: Option<&mut Option<NativeAlcoveProgram>>,
 ) -> Result<(Vec<u8>, Value), Error> {
+    let deadline = live.map(|(deadline, _)| deadline);
     let m = &wasm.metadata;
     let width = dimension(m, "width")?;
     let height = dimension(m, "height")?;
@@ -422,18 +469,21 @@ fn run_wasm_inner(
     {
         return Err("invalid observation module".into());
     }
-    if deadline.is_some() &&
-        (width != 160 || height != 90 || state.len() != 65_536 || pages != 2 ||
-         m["filmEntry"] != "northlight_walled_pixel" || m["filmPlanChecked"] != true ||
-         m["authoredFilm"] != true) {
-        return Err("wrong live observation artifact".into());
+    if let Some((_, extent)) = live {
+        if width != extent.width() || height != extent.height() ||
+            m["filmHeight"] != width || state.len() != 65_536 || pages != 2 ||
+            m["filmEntry"] != "northlight_walled_pixel" || m["filmPlanChecked"] != true ||
+            m["authoredFilm"] != true {
+            return Err("wrong live observation artifact".into());
+        }
     }
     let camera = if native_program.is_some() {
-        if deadline.is_none() || sensor || spectra.is_some() || 4 * row > NATIVE_ALCOVE_CAMERA_OFFSET
-            || NATIVE_ALCOVE_CAMERA_OFFSET + 28 > row_pages * 65536 {
+        let (_, extent) = live.ok_or("camera requires a sealed live profile")?;
+        let slot = camera_offset(extent);
+        if sensor || spectra.is_some() || 4 * row > slot || slot + 28 > row_pages * 65536 {
             return Err("wrong live camera transport".into());
         }
-        Some(native_camera_page(m)?)
+        Some((slot, native_camera_page(m, extent)?))
     } else {
         if !m["nativeCameraOffset"].is_null() || !m["nativeCameraWords"].is_null() {
             return Err("native camera parameters require a local live admission".into());
@@ -497,9 +547,8 @@ fn run_wasm_inner(
             }
             let offset = row_pages * 65536;
             vm.linear_memory_mut()[offset..].copy_from_slice(state);
-            let camera_page = NATIVE_ALCOVE_CAMERA_OFFSET..NATIVE_ALCOVE_CAMERA_OFFSET + 28;
-            if let Some(words) = camera {
-                vm.linear_memory_mut()[camera_page.clone()].copy_from_slice(&words);
+            if let Some((slot, words)) = camera {
+                vm.linear_memory_mut()[slot..slot + words.len()].copy_from_slice(&words);
             }
             let mut fuel = 0;
             for (j, dst) in stripe.chunks_exact_mut(width * stride).enumerate() {
@@ -544,8 +593,8 @@ fn run_wasm_inner(
             if &vm.linear_memory()[offset..] != state {
                 return Err("Wasm observation changed the world snapshot".into());
             }
-            if let Some(words) = camera {
-                if vm.linear_memory()[camera_page] != words {
+            if let Some((slot, words)) = camera {
+                if vm.linear_memory()[slot..slot + words.len()] != words {
                     return Err("Wasm observation changed the verified camera".into());
                 }
             }

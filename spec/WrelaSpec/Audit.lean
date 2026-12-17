@@ -2167,3 +2167,4 @@ import WrelaBackends.Scanout
 #print axioms WrelaVerify.StagedLedger.kept
 #print axioms WrelaVerify.StagedLedger.one_step
 #print axioms WrelaVerify.StagedLedger.reachable
+#print axioms WrelaBackends.ObserveWasm.checkedNativeStillCamera_roundtrip

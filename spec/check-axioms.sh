@@ -1112,6 +1112,7 @@ required = {
     "WrelaVerify.StagedLedger.kept",
     "WrelaVerify.StagedLedger.one_step",
     "WrelaVerify.StagedLedger.reachable",
+    "WrelaBackends.ObserveWasm.checkedNativeStillCamera_roundtrip",
     "WrelaVerify.ProofDesk.sum_exact",
     "WrelaVerify.ProofDesk.multiple_exact",
     "WrelaVerify.SolarAccounting.byte_step_width",
@@ -1127,8 +1128,8 @@ required = {
 missing = required.difference(seen_names)
 if missing:
     sys.exit(f"FAIL: missing critical contracts {sorted(missing)}")
-if seen != 1993 or unique_seen != 1993:
-    print(f"FAIL: expected exactly 1993 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
+if seen != 1994 or unique_seen != 1994:
+    print(f"FAIL: expected exactly 1994 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
     sys.exit(1)
 
 if bad:
