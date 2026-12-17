@@ -2199,3 +2199,5 @@ import WrelaBackends.Scanout
 #print axioms WrelaVerify.ReachCycle.forced_two_cycle_steps
 #print axioms WrelaVerify.ReachCycle.signed_lane_mask
 #print axioms WrelaVerify.ResourceEnvelope.scout_fully_metered_obstruction
+#print axioms WrelaLang.compactStateDeps_contains
+#print axioms WrelaLang.compactStateDeps_shear

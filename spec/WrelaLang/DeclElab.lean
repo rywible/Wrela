@@ -76,7 +76,20 @@ inductive StateDep where
   | varDep (name : String)
   | fieldDep (name : String)
   | entityDep (ent : String) (fld : String)
-  deriving Repr, DecidableEq, BEq
+  deriving Repr, DecidableEq, BEq, ReflBEq, LawfulBEq
+
+/-- Dependency paths are not evidence of distinct reads. Collapse aliases
+    at every binding boundary, before later references can duplicate them.
+    Shear and scatter admission test membership, never path multiplicity. -/
+def compactStateDeps (xs : List StateDep) : List StateDep := xs.eraseDups
+
+theorem compactStateDeps_contains (xs : List StateDep) (d : StateDep) :
+    (compactStateDeps xs).contains d = xs.contains d := by
+  simp [compactStateDeps]
+
+theorem compactStateDeps_shear (xs extra : List StateDep) (d : StateDep) :
+    (compactStateDeps (xs ++ extra)).contains d = (xs.contains d || extra.contains d) := by
+  rw [compactStateDeps_contains, List.contains_append]
 
 def shearTargetDep : ShearTarget → StateDep
   | .varT v => .varDep v
@@ -461,7 +474,7 @@ def LocalCtx.pushLocal (ctx : LocalCtx) (nm : String) (ty : DeclTy)
     (isLoopVar : Bool := false) (isExprLocal : Bool := false) : LocalCtx :=
   { ctx with
     locals := {
-      name := nm, ty := ty, clk := clk, stateBacked := stateBacked, deps := deps,
+      name := nm, ty := ty, clk := clk, stateBacked := stateBacked, deps := compactStateDeps deps,
       bindDepth := ctx.loopDepth, boundInBlanket := ctx.blanketBound,
       isCollection := isCollection, isLoopVar := isLoopVar, isExprLocal := isExprLocal } :: ctx.locals,
     edgeBindings := ctx.edgeBindings.filter (fun (eu, ev, _) => eu != nm && ev != nm) }
@@ -487,7 +500,7 @@ def updateVarAfterShear : List LocalVar → String → ClockId → List StateDep
   | lv :: rest, v, rhsClk, extra =>
       if lv.name == v then
         let newClk := match ClockId.join lv.clk rhsClk with | some c => c | none => lv.clk
-        { lv with deps := lv.deps ++ extra, stateBacked := false, clk := newClk } :: rest
+        { lv with deps := compactStateDeps (lv.deps ++ extra), stateBacked := false, clk := newClk } :: rest
       else lv :: updateVarAfterShear rest v rhsClk extra
 
 def LocalCtx.onShearVar (ctx : LocalCtx) (v : String) (rhsClk : ClockId) (extra : List StateDep) : LocalCtx :=

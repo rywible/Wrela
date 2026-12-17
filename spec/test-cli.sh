@@ -75,6 +75,41 @@ for imported in (False, True):
 print("ok V2 standalone and imported mind admission")
 PYEOF
 
+# Aliasing is a set of possible dependencies, not an exponentially
+# repeated bag of syntactic paths. Check the positive and negative sides.
+python3 - "$EXE" "$TMP" <<'PYEOF'
+import json, pathlib, subprocess, sys
+exe, tmp = sys.argv[1], pathlib.Path(sys.argv[2])
+path = tmp / "aliases.Wrela"
+prefix = """world Dependencies {
+  index I = fin(4);
+  clock fast = @1x;
+  field x[I] : i32 = 1;
+  field y[I] : i32 = 2;
+  dynamics d @fast (locality: 0, rewind: landauer) {
+    for i:I {
+"""
+def check(block, alias):
+    path.write_text(prefix + block + "\n    }\n  }\n}\n")
+    p = subprocess.run([exe, "inspect", "--source", str(path), "--stage", "elab"],
+                       capture_output=True, timeout=15)
+    m = json.loads(p.stdout)
+    if alias:
+        assert p.returncode == 1 and m["ok"] is False and m["code"] == "E3008", m
+    else:
+        assert p.returncode == 0 and m["ok"] is True and m["checked"] is True, m
+
+# A diamond repeats one named leaf but cannot erase a distant target.
+for leaf in ["x", "y"]:
+    chain = [f"let a0 = {leaf}[i];"]
+    for n in range(1, 17):
+        chain.append(f"let a{n} = a{n-1} + a{n-1};")
+    check("\n".join(chain + ["shear x[i] += a16;"]), leaf == "x")
+    check(f"let tmp = 0; shear tmp ^= {leaf}[i]; shear x[i] ^= tmp;", leaf == "x")
+check("let x0 = 10; let y0 = x0; shear x0 += (let x0 = 0; y0);", True)
+print("ok transitive repeated aliases, mutated local and nested shadow")
+PYEOF
+
 # A scope describes what acceptance can establish, not the verdict itself.
 python3 - "$EXE" "$TMP" <<'PYEOF'
 import json, pathlib, subprocess, sys
