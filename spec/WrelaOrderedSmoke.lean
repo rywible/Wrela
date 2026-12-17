@@ -1,6 +1,6 @@
 /- C3.2. Fusing and splitting must preserve the source's same-lane order.
    A second read of frozen x0 has the right shape and the wrong value. -/
-import WrelaVerify.PlanLowering
+import WrelaVerify.OrderedArtifact
 
 open WrelaVerify WrelaVerify.Shader WrelaLang WrelaIR WrelaBackends WrelaCore
 
@@ -44,6 +44,17 @@ private def check (ty : String) (fused frozen : Bool) : IO Unit := do
   let beforeSplit : Direct.Dispatch := ⟨a,[overlap],1⟩
   unless left.valid && right.valid && !beforeSplit.valid do
     throw (IO.userError "missed a cross-dispatch alias")
+  let shadow := ExecutionPlan.shadowOrderedJoins ls code
+  unless shadow.isSome == !fused do throw (IO.userError "wrong shadow eligibility")
+  let mutation := { code with first := { code.first with first := { a with rhs := .bits 99 } } }
+  unless mutation.valid && (ExecutionPlan.shadowOrderedJoins ls mutation).isNone do
+    throw (IO.userError "shadow accepted a structurally valid changed operand")
+  let oversized := { code with rest := List.replicate 64 code.first }
+  unless (ExecutionPlan.shadowOrderedJoins ls oversized).isNone do
+    throw (IO.userError "shadow exceeded pass limit")
+  if let some proposal := shadow then
+    unless proposal.index == 0 && proposal.code.passes.length == 1 do
+      throw (IO.userError "wrong shadow choice")
   let some x := l.findCol "field.x" | throw (IO.userError "missing x")
   let some y := l.findCol "field.y" | throw (IO.userError "missing y")
   let some shader := decodeWgslText (emitWgslText p.shader) | throw (IO.userError "decode")
@@ -63,6 +74,12 @@ private def check (ty : String) (fused frozen : Bool) : IO Unit := do
       throw (IO.userError "wrong first witness")
     demand (view m) x y a b (BitVec.ofNat 32 t)
     demand next x y a b (BitVec.ofNat 32 t)
+    if let some proposal := shadow then
+      let gridOrders := proposal.code.passes.map (fun pass => (grid (pass.groups * 256)).reverse)
+        ++ [[(0 : Word)]]
+      let some actual := executeText (emitWgslText proposal.code.shader) gridOrders h |
+        throw (IO.userError "shadow shader decoding or execution failed")
+      demand actual x y a b (BitVec.ofNat 32 t)
     h := next
 
 def main : IO Unit := do

@@ -176,6 +176,44 @@ for bad in ([], ['--ticks', '0'], ['--ticks', '65'], ['--ticks', 'junk'],
 print('ok godel-switch evidence scope')
 PYEOF
 
+# The normal WGSL path is unchanged; the shadow path returns metadata only.
+python3 - "$EXE" "$TMP" <<'PYEOF'
+import json, pathlib, subprocess, sys
+exe, tmp = sys.argv[1], pathlib.Path(sys.argv[2])
+src, wgsl, unused = tmp / 'ordered.Wrela', tmp / 'ordered.wgsl', tmp / 'shadow.wgsl'
+body = """world Ordered {
+  index I = fin(35); clock base = @1x;
+  field x[I] : i32 = 3; field y[I] : i32 = 5;
+  dynamics shift @base (locality: 0, rewind: landauer) {
+    for i: I { shear x[i] += y[i]; shear y[i] ^= x[i]; }
+  }
+"""
+def run(stage, target=None):
+    args = [exe, 'inspect', '--source', str(src), '--stage', stage]
+    if target is not None:
+        args += ['--out', str(target)]
+    p = subprocess.run(args, capture_output=True, timeout=15)
+    return p, json.loads(p.stdout)
+src.write_text(body + '}')
+assert run('wgsl', wgsl)[0].returncode == 0
+before = wgsl.read_bytes()
+p, row = run('schedule-shadow', unused)
+assert row['ok'] is True and row['status'] == 'shadowCandidate', row
+assert not unused.exists(), row        # An --out request cannot install a candidate.
+assert p.returncode == 1 and row['deployed'] is False and row['hardwareExecuted'] is False, row
+assert row['incumbentDispatches'] == 3 and row['candidateDispatches'] == 2, row
+assert row['incumbentArtifactHash'] != row['candidateArtifactHash'] and row['joinedAt'] == 0, row
+assert run('wgsl', wgsl)[0].returncode == 0 and wgsl.read_bytes() == before
+src.write_text(body + 'tune generic { shift: fuse; }}')
+p, row = run('schedule-shadow')
+assert p.returncode == 0 and row['status'] == 'retainIncumbent' and row['incumbentDispatches'] == 2, row
+src.write_text(body.replace('rewind: landauer', 'rewind: none')
+                   .replace('shear x[i] += y[i]; shear y[i] ^= x[i];', 'store x[i] = y[i];') + '}')
+p, row = run('schedule-shadow')
+assert p.returncode == 0 and row['status'] == 'unsupportedRoute', row
+print("ok production WGSL + shadow schedule receipt")
+PYEOF
+
 # eval is deterministic and reports masks
 printf '@step fn step() { state[0] = 42; }\n' > "$TMP/step.wrela"
 head -c 1024 /dev/zero > "$TMP/zero.bin"

@@ -565,6 +565,7 @@ import WrelaBackends.Scanout
 #print axioms WrelaVerify.loadInput_wf
 #print axioms WrelaVerify.ExecutionPlan.ordered_selection
 #print axioms WrelaVerify.ExecutionPlan.ordered_execution
+#print axioms WrelaVerify.ExecutionPlan.ordered_valid_program_execution
 #print axioms WrelaVerify.Columns.column_storage
 #print axioms WrelaVerify.Columns.decode_word
 #print axioms WrelaVerify.Columns.read_word

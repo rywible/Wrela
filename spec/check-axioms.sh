@@ -700,6 +700,7 @@ required = {
     "WrelaVerify.loadInput_wf",
     "WrelaVerify.ExecutionPlan.ordered_selection",
     "WrelaVerify.ExecutionPlan.ordered_execution",
+    "WrelaVerify.ExecutionPlan.ordered_valid_program_execution",
     "WrelaVerify.Columns.column_storage",
     "WrelaVerify.Columns.decode_word",
     "WrelaVerify.Columns.read_word",
@@ -1076,8 +1077,8 @@ required = {
 missing = required.difference(seen_names)
 if missing:
     sys.exit(f"FAIL: missing critical contracts {sorted(missing)}")
-if seen != 1942 or unique_seen != 1942:
-    print(f"FAIL: expected exactly 1942 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
+if seen != 1943 or unique_seen != 1943:
+    print(f"FAIL: expected exactly 1943 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
     sys.exit(1)
 
 if bad:

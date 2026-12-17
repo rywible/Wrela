@@ -7,6 +7,7 @@ import WrelaBackends.Readout
 import WrelaBackends.LineTile
 import WrelaBackends.ParADCode
 import WrelaVerify.ExecutionPlan
+import WrelaVerify.OrderedArtifact
 import WrelaVerify.ParAD
 import WrelaVerify.HistoryLaw
 import WrelaVerify.RankArtifact
@@ -197,6 +198,48 @@ private def settlementInfo (tp : WrelaLang.TypedDeclProg) (lay : WrelaLang.SoaLa
     ("theorem",if ok then toJson (toString ``WrelaVerify.Floor.settled_action) else Json.null),
     ("bound",if ok then toJson (toString ``WrelaVerify.Floor.admissible) else Json.null)]
 
+/-- Observe only public compiler artifacts. This stage has no memory, input
+    tape, backend or permission to install a schedule. -/
+private def inspectScheduleShadow (w : CheckedV2) (lay : WrelaLang.SoaLayout) : OracleFrame := Id.run do
+  let .ok plan := w.plan.get | return failure "schedule-shadow"
+  let receipt := fun fields => reply (Json.mkObj ([
+    ("ok", toJson true), ("stage", toJson "schedule-shadow"),
+    ("deployed", toJson false), ("hardwareExecuted", toJson false),
+    ("candidateSpace", toJson "singleAdjacentOrderedDispatchJoin"),
+    ("artifactIdentity", toJson "fnv1a64CompilerBytesNotAuthentication"),
+    ("objective", toJson "WGSLDispatchesPerStepIncludingTick")
+  ] ++ fields))
+  unless plan.route == .orderedColumns do
+    return receipt [("status", toJson "unsupportedRoute")]
+  let tp := w.tp
+  let .ok cells := tp.dynamics.mapM (WrelaVerify.Columns.lower tp lay) |
+    return failure "schedule-shadow column lowering"
+  let .ok base := WrelaBackends.Direct.check plan.program |
+    return failure "schedule-shadow incumbent"
+  let dispatches := base.passes.length
+  let incumbent := WrelaBackends.emitWgslText plan.shader
+  unless WrelaVerify.Columns.accepts cells base &&
+      base.passes.map (·.groups) == plan.groups &&
+      WrelaBackends.emitWgslText base.shader == incumbent do
+    return failure "schedule-shadow incumbent binding"
+  let identity := [
+    ("incumbentDispatches", toJson (dispatches + 1)),
+    ("incumbentArtifactHash", toJson ("0x" ++ hexU64 (WrelaCore.stateHashBytes incumbent.toUTF8).toNat))
+  ]
+  let some proposal := WrelaVerify.ExecutionPlan.shadowOrderedJoins cells base |
+    return receipt (identity ++ [
+      ("status", toJson (if WrelaVerify.ExecutionPlan.shadowWithinBudget base then "retainIncumbent" else "speculationBound"))
+    ])
+  let candidate := WrelaBackends.emitWgslText proposal.code.shader
+  return receipt (identity ++ [
+    ("status", toJson "shadowCandidate"),
+    ("candidateDispatches", toJson (proposal.code.passes.length + 1)),
+    ("joinedAt", toJson proposal.index),
+    ("candidateArtifactHash", toJson ("0x" ++ hexU64 (WrelaCore.stateHashBytes candidate.toUTF8).toNat)),
+    ("proof", toJson (toString ``WrelaVerify.ExecutionPlan.ordered_valid_program_execution)),
+    ("proofScope", toJson "decoded integer state words at each commit for valid grids and inputs")
+  ])
+
 private def inspectSource (w : CheckedV2) (stage : String) : OracleFrame := Id.run do
   let tp := w.tp
   let info := [("ok", toJson true), ("checked", toJson true), ("world", toJson tp.name)]
@@ -206,6 +249,7 @@ private def inspectSource (w : CheckedV2) (stage : String) : OracleFrame := Id.r
       ("laws", toJson tp.laws.length), ("probes", toJson tp.probes.length),
       ("topologies", toJson (tp.env.topologies.map (jsonOf ∘ topoEntryJsonCli)))]
   let some lay := w.layout.get | return failure "layout"
+  if stage == "schedule-shadow" then return inspectScheduleShadow w lay
   if stage == "isolation" then
     let k := WrelaVerify.Projection.policySlot tp
     let fields := fun (select : WrelaLang.FieldInfo → Bool) =>
