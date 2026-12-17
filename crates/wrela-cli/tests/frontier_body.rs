@@ -587,3 +587,119 @@ fn hearing_requires_paid_range_and_both_referent_paths() {
         }
     }
 }
+#[test]
+fn layer_a_reads_current_same_owner_charge_on_audio_page() {
+    use wrela_host::{CartridgeManifest, WrelaHost};
+    use wrela_tune::world::{
+        live::{Live, Plan},
+        tape::Tape,
+    };
+
+    let client =
+        OracleClient::discover(Some(&root().join("spec/.lake/build/bin/wrela-oracle"))).unwrap();
+    let fresh = "Moral__layer_a_floor(base_cmd, lane24(sample, 12))";
+    let old = "Moral__layer_a_floor(base_cmd, cur_energy)";
+    for (name, compare_stale) in [("EmbodiedFrontier", true), ("FrontierWorld", false)] {
+        let path = root().join(format!("cartridges/showcase/{name}.Wrela"));
+        let source = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(source.matches(fresh).count(), 1);
+        for stale in [false, true].into_iter().filter(|a| !*a || compare_stale) {
+            // Only the constitution's final energy input differs. This is
+            // a falsifier, not a new sensor or host-injected motor command.
+            let arm = if stale {
+                source.replace(fresh, old)
+            } else {
+                source.clone()
+            };
+            let mut compiler = client.spawn_worker().unwrap();
+            let src = link(&mut compiler, &path, &arm);
+            let isolation = compiler
+                .request(Operation::Inspect, &src, "isolation")
+                .unwrap();
+            assert_eq!(isolation.metadata["privateHistory"], true);
+            assert_eq!(
+                isolation.metadata["actuatorEgress"]["paidHandoff"]["proved"],
+                true
+            );
+            let abi = compiler.request(Operation::Inspect, &src, "abi").unwrap();
+            let artifact = compiler.request(Operation::Inspect, &src, "wasm").unwrap();
+            assert!(abi.accepted && artifact.accepted);
+            let manifest = CartridgeManifest::parse(&abi.metadata).unwrap();
+            let mut vm = WrelaHost::with_layout(manifest.layout().into())
+                .unwrap()
+                .instantiate_cartridge(&artifact.artifact, &artifact.metadata, manifest)
+                .unwrap();
+
+            let events = if name == "FrontierWorld" {
+                (0..18u32)
+                    .map(|at| {
+                        serde_json::json!({"at":at,"channel":"env_drive",
+                    "bytes":(8u32 | 43<<8 | 245<<16).to_le_bytes()})
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                vec![]
+            };
+            let tape: Tape =
+                serde_json::from_value(serde_json::json!({"version":1,"ticks":18,"events":events}))
+                    .unwrap();
+            let plan = Plan {
+                linked: &src,
+                dependencies: arm.as_bytes(),
+                tape: &tape,
+                detectors: &[],
+            };
+            let mut authority = client.spawn_worker().unwrap();
+            let mut live = Live::start(&mut authority, plan).unwrap();
+            vm.state_mut().copy_from_slice(live.world().state());
+            vm.input_mut().copy_from_slice(live.world().input());
+            vm.output_mut().copy_from_slice(live.world().output());
+            let mut healthy_paid_audio = false;
+            for tick in 1..=18u32 {
+                let entering = [0, 1, 2, 3].map(|i| ledger(live.world(), i));
+                let receipt = live
+                    .advance_receipted(|events, candidate| {
+                        for e in events {
+                            assert!(vm.push_channel(&e.channel, &e.bytes).unwrap());
+                        }
+                        vm.step_v2(2_000_000).map_err(|e| e.to_string())?;
+                        assert!(
+                            vm.state() == candidate.state()
+                                && vm.input() == candidate.input()
+                                && vm.output() == candidate.output()
+                        );
+                        Ok(())
+                    })
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(receipt.boundary(), u64::from(tick));
+                let w = live.world();
+                for (a, [charge, reserve, ..]) in entering.into_iter().enumerate() {
+                    let packet: [i16; 24] = w.read_field("Sense__sensorium", a).unwrap();
+                    let action = word(w, "Body__action", a);
+                    let after = ledger(w, a);
+                    assert_eq!(i32::from(packet[12]), charge);
+                    if !stale && charge <= 5 {
+                        assert_eq!(action, 0);
+                    }
+                    if packet[15] == 1 && charge > 5 && action > 0 {
+                        healthy_paid_audio = true;
+                        assert!(charge - after[0] > 0);
+                    }
+                    if name == "EmbodiedFrontier" && tick == 18 && a == 0 {
+                        assert_eq!((charge, packet[15], word(w, "Mind__energy", a)), (5, 1, 8));
+                        assert_eq!(action, if stale { 15 } else { 0 });
+                        assert_eq!(
+                            charge + reserve - after[0] - after[1],
+                            if stale { 2 } else { 1 }
+                        );
+                    }
+                }
+            }
+            assert!(
+                healthy_paid_audio,
+                "{name} must not pass by refusing every action"
+            );
+        }
+    }
+}

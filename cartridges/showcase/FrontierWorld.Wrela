@@ -365,7 +365,8 @@ world FrontierWorld {
         Sense__gate(power, lane8(wht, 4)), Sense__gate(power, lane8(wht, 5)),
         Sense__gate(power, lane8(wht, 6)), Sense__gate(power, lane8(wht, 7)),
         Sense__gate(valid, depth), Sense__gate(power, scroll_sight[a] & 255),
-        Sense__gate(power, workshop_local_response[a]), Sense__gate(power, kiln_local_sample(touching, stock)), 0, 0, Sense__gate(power, mask), lo16(page),
+        Sense__gate(power, workshop_local_response[a]), Sense__gate(power, kiln_local_sample(touching, stock)),
+        Sense__gate(power, Body__charge[a]), 0, Sense__gate(power, mask), lo16(page),
         Sense__gate(power, if audio { Sense__mode(pressure, 0) } else { 0 }),
         Sense__gate(power, if audio { Sense__mode(pressure, 4) } else { 0 }),
         Sense__gate(power, if audio { Sense__mode(pressure, 8) } else { 0 }),
@@ -519,7 +520,9 @@ world FrontierWorld {
           let alt = 1 + (((prev_act ^ best_b ^ next_sg) & 255) * 19 >> 8);
           if alt == 11 { 12 } else { alt }
         } } } } };
-      let gated_cmd = if pause == 1 { 0 } else { Moral__layer_a_floor(base_cmd, cur_energy) };
+      // Constitutional admission uses current own charge on both pages;
+      // the held estimate still drives the ordinary deliberation above.
+      let gated_cmd = if pause == 1 { 0 } else { Moral__layer_a_floor(base_cmd, lane24(sample, 12)) };
       store Mind__command[a] = gated_cmd;
       store Mind__force[a] = if pause == 1 || next_rest > 0 { 1 } else { 1 + (best_b & 3) };
       store Mind__aperture[a] = 1 + (next_sg & 7);
