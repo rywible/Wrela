@@ -19,6 +19,30 @@ module WorldRegions {
     (clamp(coord, 0, (side - 1) << 10) + 512) >> 10
   }
 
+  // Area of one 4 m square footprint over a same-pitch surveyed chart.
+  // x/z are its centre in destination Q8 metres, width/height in cells
+  // (1..32768). Return four absolute addresses then their Q20 areas.
+  // Zero-area slots use -1. Reject the whole footprint if any positive
+  // area falls beyond the finite chart: edge extension is for display,
+  // not ownership. This is area only, not mass or a clock certificate.
+  step chart_overlap_q20(x:i32, z:i32, width:i32, height:i32)->fiber8<i32> {
+    let ix = x >> 10;
+    let iz = z >> 10;
+    let u = x & 1023;
+    let v = z & 1023;
+    let valid = width > 0 && width <= 32768 && height > 0 && height <= 32768 &&
+      ix >= 0 && iz >= 0 && ix < width && iz < height &&
+      (u == 0 || ix + 1 < width) && (v == 0 || iz + 1 < height);
+    let at = iz * width + ix;
+    if valid {
+      pack8_i32(at,
+        if u > 0 { at + 1 } else { -1 },
+        if v > 0 { at + width } else { -1 },
+        if u > 0 && v > 0 { at + width + 1 } else { -1 },
+        (1024-u)*(1024-v), u*(1024-v), (1024-u)*v, u*v)
+    } else { pack8_i32(-1, -1, -1, -1, 0, 0, 0, 0) }
+  }
+
   // W4, one directed face through a carrier with a fixed Courant
   // denominator d. For 0 <= n <= d and 0 <= credit < d the quotient
   // never exceeds the available amount. Credit is fractional entitlement,
