@@ -1,6 +1,11 @@
 //! Live two-way Human <-> Resident Talk/Point HTTP/JSON + SSE session server
 //! for `wrela-web` (`DialogueSessionServer`).
 //!
+//! `/api/events` returns a finite SSE batch. Reconnect with the last opaque
+//! `id` in Last-Event-ID; numeric `?since=N` is for same-session polling only.
+//! On `history-gap`, discard continuity assumptions and refresh public state.
+//! Any events following that marker are retained history, not new replies.
+//!
 //! Boundary hygiene:
 //! - Strictly pure JSON + Server-Sent Events (`text/event-stream`); contains
 //!   zero embedded browser markup/scripts and keeps all SHA-256 pinned files
@@ -15,6 +20,8 @@
 //!   `DialogueSessionBackend`.
 
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::hash::{BuildHasher, RandomState};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -832,9 +839,21 @@ pub struct ValleyActionResponse {
     pub snapshot: NorthlightLiveSnapshotDto,
 }
 
+const EVENT_HISTORY: usize = 512;
+
+/// Polling with ?since=N is relative to this server. EventSource reconnects
+/// carry the opaque, session-scoped id emitted with the last dispatched event.
+enum EventCursor {
+    Retained,
+    Since(u64),
+    Resume { session: u64, seq: u64 },
+    LegacyId,
+}
+
 struct ServerShared {
     backend: Box<dyn DialogueSessionBackend>,
-    events: Vec<SessionEventDto>,
+    session: u64,
+    events: VecDeque<SessionEventDto>,
     next_seq: u64,
 }
 
@@ -842,15 +861,57 @@ impl ServerShared {
     fn push_event(&mut self, tick: u64, kind: &str, payload: serde_json::Value) {
         let seq = self.next_seq;
         self.next_seq += 1;
-        self.events.push(SessionEventDto {
+        if self.events.len() == EVENT_HISTORY {
+            self.events.pop_front();
+        }
+        self.events.push_back(SessionEventDto {
             seq,
             tick,
             kind: kind.to_string(),
             payload,
         });
-        if self.events.len() > 512 {
-            self.events.remove(0);
+    }
+
+    /// A finite batch, never a subscription that blocks the next talk request.
+    /// Report discontinuities before the retained suffix, including an empty
+    /// new session. The reset id resumes at the *start* of that suffix.
+    fn event_batch(&self, cursor: EventCursor) -> String {
+        let latest = self.next_seq - 1;
+        let floor = self.events.front().map_or(latest, |e| e.seq - 1);
+        let mut body = String::new();
+        let (after, gap) = match cursor {
+            EventCursor::Retained => (floor, None),
+            EventCursor::LegacyId => (floor, Some("unscoped_id")),
+            EventCursor::Resume { session, .. } if session != self.session => {
+                (floor, Some("session_changed"))
+            }
+            EventCursor::Since(seq) | EventCursor::Resume { seq, .. } => {
+                if seq < floor {
+                    (floor, Some("history_expired"))
+                } else if seq > latest {
+                    (floor, Some("cursor_ahead"))
+                } else {
+                    (seq, None)
+                }
+            }
+        };
+        if let Some(reason) = gap {
+            let data = serde_json::json!({
+                "reason": reason, "resume_after": floor, "latest": latest,
+            });
+            body.push_str(&format!(
+                "id: {:016x}:{floor}\nevent: history-gap\ndata: {data}\n\n",
+                self.session
+            ));
         }
+        for ev in self.events.iter().filter(|e| e.seq > after) {
+            let data = serde_json::to_string(ev).expect("event contains only JSON values");
+            body.push_str(&format!(
+                "id: {:016x}:{}\nevent: {}\ndata: {data}\n\n",
+                self.session, ev.seq, ev.kind
+            ));
+        }
+        body
     }
 }
 
@@ -874,7 +935,9 @@ impl DialogueSessionServer {
         let stop_loop = Arc::clone(&stop);
         let shared = Arc::new(Mutex::new(ServerShared {
             backend,
-            events: Vec::new(),
+            // Transport nonce only: not a world identity, credential or proof.
+            session: RandomState::new().hash_one(()),
+            events: VecDeque::with_capacity(EVENT_HISTORY),
             next_seq: 1,
         }));
 
@@ -937,7 +1000,13 @@ impl Drop for DialogueSessionServer {
 }
 
 fn handle_connection(mut stream: TcpStream, shared: &Arc<Mutex<ServerShared>>) {
-    let Ok((method, target, body)) = read_http_request(&mut stream) else {
+    let Ok(HttpRequest {
+        method,
+        target,
+        body,
+        last_event_id,
+    }) = read_http_request(&mut stream)
+    else {
         let _ = write_json_response(
             &mut stream,
             400,
@@ -953,7 +1022,7 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<Mutex<ServerShared>>) {
     };
 
     if method == "OPTIONS" {
-        let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Last-Event-ID\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         let _ = stream.write_all(resp.as_bytes());
         return;
     }
@@ -1034,17 +1103,13 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<Mutex<ServerShared>>) {
             }
         }
         ("GET", "/api/events") => {
-            let since = parse_since_query(query);
-            let events: Vec<SessionEventDto> = {
-                let guard = shared.lock().unwrap();
-                guard
-                    .events
-                    .iter()
-                    .filter(|e| e.seq > since)
-                    .cloned()
-                    .collect()
+            let Ok(cursor) = event_cursor(query, last_event_id.as_deref()) else {
+                let err = ApiError::BadRequest("invalid event cursor".into());
+                let _ = write_api_error(&mut stream, err);
+                return;
             };
-            let _ = write_sse_response(&mut stream, &events);
+            let batch = shared.lock().unwrap().event_batch(cursor);
+            let _ = write_sse_response(&mut stream, &batch);
         }
         ("POST", "/api/move") => match serde_json::from_slice::<MoveRequest>(&body) {
             Ok(req) => {
@@ -1339,23 +1404,38 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<Mutex<ServerShared>>) {
     }
 }
 
-fn parse_since_query(query: Option<&str>) -> u64 {
-    let Some(q) = query else {
-        return 0;
-    };
-    for pair in q.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            if k == "since" {
-                if let Ok(n) = v.parse::<u64>() {
-                    return n;
-                }
-            }
-        }
+fn event_cursor(query: Option<&str>, last_id: Option<&str>) -> Result<EventCursor, ()> {
+    // EventSource keeps the original URL on automatic reconnect.
+    if let Some(id) = last_id {
+        let Some((nonce, seq)) = id.split_once(':') else {
+            // A pre-upgrade numeric id has no trustworthy session identity.
+            id.parse::<u64>().map_err(|_| ())?;
+            return Ok(EventCursor::LegacyId);
+        };
+        return Ok(EventCursor::Resume {
+            session: u64::from_str_radix(nonce, 16).map_err(|_| ())?,
+            seq: seq.parse().map_err(|_| ())?,
+        });
     }
-    0
+    let mut since = query.unwrap_or_default().split('&').filter_map(|pair| {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        (key == "since").then_some(value)
+    });
+    match (since.next(), since.next()) {
+        (None, _) => Ok(EventCursor::Retained),
+        (Some(n), None) => n.parse().map(EventCursor::Since).map_err(|_| ()),
+        _ => Err(()),
+    }
 }
 
-fn read_http_request(stream: &mut TcpStream) -> std::io::Result<(String, String, Vec<u8>)> {
+struct HttpRequest {
+    method: String,
+    target: String,
+    body: Vec<u8>,
+    last_event_id: Option<String>,
+}
+
+fn read_http_request(stream: &mut TcpStream) -> std::io::Result<HttpRequest> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut request_line = String::new();
     let n = reader.read_line(&mut request_line)?;
@@ -1376,6 +1456,7 @@ fn read_http_request(stream: &mut TcpStream) -> std::io::Result<(String, String,
         .to_string();
 
     let mut content_length: usize = 0;
+    let mut last_event_id = None;
     loop {
         let mut line = String::new();
         let read = reader.read_line(&mut line)?;
@@ -1385,6 +1466,13 @@ fn read_http_request(stream: &mut TcpStream) -> std::io::Result<(String, String,
         if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case("content-length") {
                 content_length = v.trim().parse::<usize>().unwrap_or(0);
+            } else if k.trim().eq_ignore_ascii_case("last-event-id") {
+                if last_event_id.replace(v.trim().to_string()).is_some() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "duplicate Last-Event-ID",
+                    ));
+                }
             }
         }
     }
@@ -1399,7 +1487,12 @@ fn read_http_request(stream: &mut TcpStream) -> std::io::Result<(String, String,
     if content_length > 0 {
         reader.read_exact(&mut body)?;
     }
-    Ok((method, target, body))
+    Ok(HttpRequest {
+        method,
+        target,
+        body,
+        last_event_id,
+    })
 }
 
 fn write_json_response<T: Serialize>(
@@ -1418,12 +1511,7 @@ fn write_json_response<T: Serialize>(
     stream.flush()
 }
 
-fn write_sse_response(stream: &mut TcpStream, events: &[SessionEventDto]) -> std::io::Result<()> {
-    let mut body = String::new();
-    for ev in events {
-        let data = serde_json::to_string(ev).unwrap_or_else(|_| "{}".to_string());
-        body.push_str(&format!("id: {}\nevent: {}\ndata: {}\n\n", ev.seq, ev.kind, data));
-    }
+fn write_sse_response(stream: &mut TcpStream, body: &str) -> std::io::Result<()> {
     let header = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
@@ -1655,7 +1743,20 @@ mod tests {
         path: &str,
         body: Option<&str>,
     ) -> (u16, String) {
+        request_with_id(addr, method, path, body, None)
+    }
+
+    fn request_with_id(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+        last_id: Option<&str>,
+    ) -> (u16, String) {
         let mut stream = TcpStream::connect(addr).expect("connect test server");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
         let payload = body.unwrap_or("");
         let req = if body.is_some() {
             format!(
@@ -1663,7 +1764,10 @@ mod tests {
                 payload.len()
             )
         } else {
-            format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+            let id = last_id
+                .map(|s| format!("Last-Event-ID: {s}\r\n"))
+                .unwrap_or_default();
+            format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{id}Connection: close\r\n\r\n")
         };
         stream.write_all(req.as_bytes()).unwrap();
         let mut raw = String::new();
@@ -1719,6 +1823,91 @@ mod tests {
         assert!(sse.contains("event: talk"));
 
         server.shutdown();
+    }
+
+    #[test]
+    fn eventsource_reconnects_are_per_consumer_and_detect_restarts() {
+        let start = || {
+            DialogueSessionServer::start(
+                "127.0.0.1:0",
+                Box::new(MockTransportBackend {
+                    tick: 0,
+                    fail_energy: false,
+                }),
+            )
+            .unwrap()
+        };
+        let server = start();
+        let addr = server.local_addr();
+        let path = "/api/events?since=0";
+        let resume = |at, id| request_with_id(at, "GET", path, None, Some(id));
+        let post = |at, text| {
+            let payload = serde_json::json!({ "text": text }).to_string();
+            assert_eq!(http_request(at, "POST", "/api/talk", Some(&payload)).0, 200);
+        };
+        fn id(batch: &str) -> &str {
+            batch.lines().next().unwrap().strip_prefix("id: ").unwrap()
+        }
+
+        post(addr, "first");
+        let (status, first) = http_request(addr, "GET", path, None);
+        assert_eq!(status, 200);
+        assert!(first.contains("event: talk"));
+        assert_eq!(resume(addr, id(&first)), (200, String::new()));
+        post(addr, "second");
+        let (tail, whole) = thread::scope(|scope| {
+            let a = scope.spawn(|| resume(addr, id(&first)));
+            let b = scope.spawn(|| http_request(addr, "GET", "/api/events", None));
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        assert_eq!(tail.0, 200);
+        assert!(tail.1.contains("second") && !tail.1.contains("first"));
+        assert_eq!(whole, (200, format!("{first}{}", tail.1)));
+        assert_eq!(http_request(addr, "GET", "/api/events?since=1", None), tail);
+        assert_eq!(resume(addr, id(&tail.1)), (200, String::new()));
+        assert!(resume(addr, "1").1.contains("unscoped_id"));
+        assert_eq!(resume(addr, "invalid").0, 400);
+        assert_eq!(http_request(addr, "GET", "/api/events?since=no", None).0, 400);
+        server.shutdown();
+
+        // Equal sequence numbers in two server sessions do not identify the same turn.
+        let restarted = start();
+        post(restarted.local_addr(), "new");
+        let (status, body) = resume(restarted.local_addr(), id(&first));
+        assert_eq!(status, 200);
+        let (reset, replay) = body.split_once("\n\n").unwrap();
+        assert!(reset.contains("event: history-gap") && reset.contains("session_changed"));
+        assert!(replay.contains("event: talk") && replay.contains("new"));
+        assert_eq!(resume(restarted.local_addr(), id(reset)).1, replay);
+        restarted.shutdown();
+    }
+
+    #[test]
+    fn history_gap_precedes_retained_suffix_only_for_discontinuous_cursors() {
+        let mut shared = ServerShared {
+            backend: Box::new(MockTransportBackend {
+                tick: 0,
+                fail_energy: false,
+            }),
+            session: 42,
+            events: VecDeque::new(),
+            next_seq: 1,
+        };
+        for tick in 1..=EVENT_HISTORY as u64 + 1 {
+            shared.push_event(tick, "move", serde_json::json!({ "tick": tick }));
+        }
+        let retained = shared.event_batch(EventCursor::Retained);
+        assert_eq!(retained.matches("event: move").count(), EVENT_HISTORY);
+        assert!(retained.starts_with("id: 000000000000002a:2\n"));
+        let batch = |seq| shared.event_batch(EventCursor::Resume { session: 42, seq });
+        assert_eq!(batch(1), retained);
+        for (seq, reason) in [(0, "history_expired"), (u64::MAX, "cursor_ahead")] {
+            let body = batch(seq);
+            let (reset, replay) = body.split_once("\n\n").unwrap();
+            assert!(reset.starts_with("id: 000000000000002a:1\nevent: history-gap\n"));
+            assert!(reset.contains(reason));
+            assert_eq!(replay, retained);
+        }
     }
 
     #[test]
