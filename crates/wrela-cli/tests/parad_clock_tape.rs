@@ -10,6 +10,8 @@ use wrela_tune::oracle::{Operation, OracleClient};
 
 #[path = "support/parad_deltanet_forward.rs"]
 mod deltanet_forward;
+#[path = "support/parad_paid_reply_frame.rs"]
+mod paid_reply_frame;
 
 const SOURCE: &str = r#"
 import "std/mind_trainer.Wrela" as MindTrainer;

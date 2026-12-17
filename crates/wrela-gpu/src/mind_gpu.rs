@@ -2589,8 +2589,9 @@ pub fn run_compiled_mup_sleep_step(
     })
 }
 
-/// Strictly read-only evaluation over a byte sequence using the EXACT SAME `.Wrela`-compiled
-/// 4-clock forward + softmax CE kernels (`0-LSB` GPU == Wasmtime, ZERO train/eval drift!).
+/// Read-only evaluation using the same checked forward and softmax CE kernels.
+/// Sequences longer than the selected window are evaluated as independent
+/// rows, not as one continuous recurrent history.
 pub fn eval_compiled_mup_bytes(
     backend: &mut WrelaComputeBackend,
     ckpt: &Wmind04Checkpoint,
@@ -2721,6 +2722,155 @@ pub fn generate_compiled_boltzmann_reply_observed(
     ).map(|(observation, _)| observation)
 }
 
+/// The bounded whole-origin variant is for the live caller that already
+/// owns checked per-resident speech receipts. No private raw draft is exposed.
+pub fn generate_compiled_paid_reply_observed(
+    backend: &mut WrelaComputeBackend,
+    ckpt: &Wmind04Checkpoint,
+    heard: &[u8],
+    max_bytes: usize,
+    num_drafts: usize,
+    seed: u64,
+) -> Result<CompiledReplyObservation, GpuError> {
+    let budget = PaidReplyFrameBudget::admit(backend, heard.len(), max_bytes, num_drafts)?;
+    generate_reply_with_context(
+        backend, ckpt, heard, max_bytes, num_drafts, seed, true,
+        ReplyFrameContext::Paid(budget), choose_compiled_reply_byte, |_, _| {},
+    ).map(|(observation, _)| observation)
+}
+
+/// Admit the bounded live profile before a dialogue session can accept
+/// a physical speech transaction. Generic ParAD runners keep their old ABI.
+pub fn verify_compiled_paid_reply_profile(
+    backend: &mut WrelaComputeBackend,
+) -> Result<(), GpuError> {
+    PaidReplyFrameBudget::admit(backend, 128, 24, 4).map(|_| ())
+}
+
+struct PaidReplyFrameBudget {
+    origin_width: usize,
+    peak_width: usize,
+    draw_limit: usize,
+    draft_count: usize,
+    draw_frames: usize,
+    ranked_drafts: usize,
+    decode_remaining: usize,
+    rank_remaining: usize,
+}
+
+fn invalid_paid_frame() -> GpuError {
+    GpuError::InvalidLayout("unadmitted or exhausted paid reply frame".into())
+}
+
+impl PaidReplyFrameBudget {
+    fn admit(
+        backend: &mut WrelaComputeBackend,
+        heard: usize, max_bytes: usize, num_drafts: usize,
+    ) -> Result<Self, GpuError> {
+        let narrow = |n| i32::try_from(n).map_err(|_| invalid_paid_frame());
+        let requested = [narrow(heard)?, narrow(max_bytes)?, narrow(num_drafts)?];
+        let (out, _) = backend.dispatch(
+            "paid_reply_frame_plan_main", "parad_paid_reply_frame_plan",
+            &[0; 12], &requested, &[0], None, None, 8, 0, 1, 1,
+        )?;
+        let [1, origin @ 3..=130, peak @ 8..=154, decode, rank, p @ 1..=128,
+            c @ 1..=24, b @ 1..=4] = out.as_slice()
+        else {
+            return Err(invalid_paid_frame());
+        };
+        let origin_width = *origin as usize;
+        let peak_width = *peak as usize;
+        let draw_limit = *c as usize;
+        let draft_count = *b as usize;
+        let rank_width = origin_width + draw_limit;
+        // Cross-check the wire shape and rectangular capacity, not the
+        // checked source's per-round pricing formula.
+        if [*p, *c, *b] != requested
+            || origin_width != heard + 2
+            || peak_width != rank_width.max(8)
+            || !(1..=draft_count * draw_limit * peak_width).contains(&(*decode as usize))
+            || !(1..=draft_count * rank_width).contains(&(*rank as usize))
+        {
+            return Err(invalid_paid_frame());
+        }
+        Ok(Self {
+            origin_width,
+            peak_width,
+            draw_limit,
+            draft_count,
+            draw_frames: 0,
+            ranked_drafts: 0,
+            decode_remaining: *decode as usize,
+            rank_remaining: *rank as usize,
+        })
+    }
+}
+
+enum ReplyFrameContext {
+    LegacyTail,
+    Paid(PaidReplyFrameBudget),
+}
+
+impl ReplyFrameContext {
+    // Host boundary enforcement, not a user-facing compute tariff.
+    fn draft_frame(&mut self, seqs: &[Vec<u8>]) -> Result<(Vec<i32>, Vec<usize>, usize), GpuError> {
+        let largest = seqs.iter().map(Vec::len).max().ok_or_else(invalid_paid_frame)?;
+        let width = match self {
+            Self::LegacyTail => largest.min(128).max(8),
+            Self::Paid(budget) => {
+                let width = largest.max(8);
+                let origin = budget.origin_width;
+                if seqs.len() != budget.draft_count
+                    || budget.draw_frames >= budget.draw_limit
+                    || budget.ranked_drafts != 0
+                    || width > budget.peak_width
+                    || seqs.iter().any(|s|
+                        !(origin..=origin + budget.draw_frames).contains(&s.len())
+                            || s.first() != Some(&0x02) || s.get(origin - 1) != Some(&0x1f))
+                {
+                    return Err(invalid_paid_frame());
+                }
+                budget.decode_remaining = budget.decode_remaining
+                    .checked_sub(budget.draft_count * width)
+                    .ok_or_else(invalid_paid_frame)?;
+                budget.draw_frames += 1;
+                width
+            }
+        };
+        let mut meta = vec![0x300; seqs.len() * width];
+        let mut rows = vec![0; seqs.len()];
+        for (d, s) in seqs.iter().enumerate() {
+            let start = match self {
+                Self::LegacyTail => s.len().saturating_sub(width),
+                Self::Paid(_) => 0, // keep the original reset and every heard pulse
+            };
+            let row = &s[start..];
+            for (i, &word) in row.iter().enumerate() {
+                meta[d * width + i] = i32::from(word) | if i == 0 { 256 } else { 0 };
+            }
+            rows[d] = d * width + row.len() - 1;
+        }
+        Ok((meta, rows, width))
+    }
+
+    fn score_window(&mut self, inputs: usize) -> Result<usize, GpuError> {
+        match self {
+            Self::LegacyTail => Ok(128),
+            Self::Paid(budget) => {
+                if budget.draw_frames == 0 || budget.ranked_drafts >= budget.draft_count
+                    || !(budget.origin_width..=budget.origin_width + budget.draw_frames).contains(&inputs)
+                {
+                    return Err(invalid_paid_frame());
+                }
+                budget.rank_remaining = budget.rank_remaining
+                    .checked_sub(inputs).ok_or_else(invalid_paid_frame)?;
+                budget.ranked_drafts += 1;
+                Ok(inputs) // one same-origin input window, no disjoint scoring tiles
+            }
+        }
+    }
+}
+
 // Preserve the live sampler's exact historical word map. It deliberately
 // does not introduce another mixing stage into already-seeded trajectories.
 fn choose_compiled_reply_byte(
@@ -2747,6 +2897,25 @@ fn generate_reply_with_readout(
     num_drafts: usize,
     seed: u64,
     selected_rows: bool,
+    choose: impl FnMut(&mut WrelaComputeBackend, usize, &[i32; 8], &mut u64) -> Result<usize, GpuError>,
+    observe_draw: impl FnMut(usize, u8),
+) -> Result<(CompiledReplyObservation, Option<usize>), GpuError> {
+    generate_reply_with_context(
+        backend, ckpt, prompt, max_bytes, num_drafts, seed, selected_rows,
+        ReplyFrameContext::LegacyTail, choose, observe_draw,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn generate_reply_with_context(
+    backend: &mut WrelaComputeBackend,
+    ckpt: &Wmind04Checkpoint,
+    prompt: &[u8],
+    max_bytes: usize,
+    num_drafts: usize,
+    seed: u64,
+    selected_rows: bool,
+    mut context: ReplyFrameContext,
     mut choose: impl FnMut(&mut WrelaComputeBackend, usize, &[i32; 8], &mut u64) -> Result<usize, GpuError>,
     mut observe_draw: impl FnMut(usize, u8),
 ) -> Result<(CompiledReplyObservation, Option<usize>), GpuError> {
@@ -2761,6 +2930,11 @@ fn generate_reply_with_readout(
         v.push(0x1Fu8);
         v
     };
+    if let ReplyFrameContext::Paid(budget) = &context {
+        if budget.origin_width != base_prefix.len() {
+            return Err(invalid_paid_frame());
+        }
+    }
     let mut seqs: Vec<Vec<u8>> = (0..drafts).map(|_| base_prefix.clone()).collect();
     let mut gens: Vec<Vec<u8>> = (0..drafts).map(|_| Vec::with_capacity(max_bytes)).collect();
     let mut done: Vec<bool> = vec![false; drafts];
@@ -2771,18 +2945,7 @@ fn generate_reply_with_readout(
         if done.iter().all(|&f| f) {
             break;
         }
-        let t_len = seqs.iter().map(|s| s.len()).max().unwrap_or(1).min(128).max(8);
-        let mut meta = vec![0x300i32; drafts * t_len];
-        let mut last_idx = vec![0usize; drafts];
-        for d in 0..drafts {
-            let s = &seqs[d];
-            let take = s.len().min(t_len);
-            let start = s.len() - take;
-            for i in 0..take {
-                meta[d * t_len + i] = (s[start + i] as i32) | if i == 0 { 256 } else { 0 };
-            }
-            last_idx[d] = d * t_len + take - 1;
-        }
+        let (meta, last_idx, t_len) = context.draft_frame(&seqs)?;
         let Forward4 { logits, .. } =
             run_compiled_forward_4clock(
                 backend, ckpt, &meta, drafts, t_len, false,
@@ -2813,7 +2976,8 @@ fn generate_reply_with_readout(
     for d in 0..drafts {
         let mut full = seqs[d].clone();
         full.push(0x03);
-        let ev = eval_compiled_mup_bytes(backend, ckpt, &full, 128, false)?;
+        let window = context.score_window(full.len() - 1)?;
+        let ev = eval_compiled_mup_bytes(backend, ckpt, &full, window, false)?;
         observed.evaluated_drafts += 1;
         let text: String = gens[d]
             .iter()
@@ -3565,5 +3729,149 @@ mod coarse_credit_tests {
         let separately = cpu.dense_outer_grad(&[1], &[8192], 1, 1, 1, 14, 524_287).unwrap();
         assert_eq!(separately, [0]);
         assert_eq!(shared_fast_outer(&mut cpu, vec![1], vec![8192], &[1], &[8192], 1, 1).unwrap(), [1]);
+    }
+}
+
+#[cfg(test)]
+mod paid_reply_custody_tests {
+    use super::causal_trajectory_tests::fixtures;
+    use super::*;
+
+
+    #[test]
+    fn missing_paid_profile_does_not_change_generic_wasmtime_admission() {
+        // Generic Wasmtime memory-only fixture. Live readiness, not the
+        // public runner constructor, requires the new checked export.
+        let wasm = [
+            0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0, // header
+            5, 3, 1, 0, 2, // enough memory for the small planner ABI
+            7, 10, 1, 6, b'm', b'e', b'm', b'o', b'r', b'y', 2, 0,
+        ];
+        let mut backend = WrelaComputeBackend::Wasm(ParADWasmRunner::new(&wasm).unwrap());
+        assert!(matches!(
+            verify_compiled_paid_reply_profile(&mut backend),
+            Err(GpuError::InvalidLayout(msg)) if msg.contains("parad_paid_reply_frame_plan")
+        ));
+    }
+
+    #[test]
+    fn malformed_or_disordered_reply_frames_do_not_spend_a_valid_reservation() {
+        let mut policy = ReplyFrameContext::Paid(PaidReplyFrameBudget {
+            origin_width: 3,
+            peak_width: 8,
+            draw_limit: 2,
+            draft_count: 4,
+            draw_frames: 0,
+            ranked_drafts: 0,
+            decode_remaining: 64,
+            rank_remaining: 20,
+        });
+        let start = vec![2, b'p', 31];
+        let mut rows = vec![start.clone(); 4];
+        assert!(policy.score_window(3).is_err());
+        assert!(policy.draft_frame(&rows[..3]).is_err());
+        rows[0].push(b'a'); // An unpadded overrun, despite fitting padded width eight.
+        assert!(policy.draft_frame(&rows).is_err());
+        rows[0] = vec![2, b'p', 0];
+        assert!(policy.draft_frame(&rows).is_err());
+        rows[0] = start.clone();
+        let (packed, ends, width) = policy.draft_frame(&rows).unwrap();
+        assert_eq!(width, 8);
+        assert_eq!(ends, [2, 10, 18, 26]);
+        assert_eq!(&packed[..8], &[258, 112, 31, 768, 768, 768, 768, 768]);
+        rows[1].push(b'a'); // Draft 0 stopped; it still occupies one padded row.
+        assert_eq!(policy.draft_frame(&rows).unwrap().1, [2, 11, 18, 26]);
+        assert!(policy.draft_frame(&rows).is_err());
+        assert!(policy.score_window(6).is_err()); // Max actual input is five.
+        for size in [3, 4, 3, 3] {
+            assert_eq!(policy.score_window(size).unwrap(), size);
+        }
+        assert!(policy.score_window(3).is_err()); // Spare entries do not buy a fifth rank.
+        let ReplyFrameContext::Paid(b) = policy else { unreachable!() };
+        assert_eq!((b.decode_remaining, b.rank_remaining), (0, 7));
+    }
+
+    fn trace(
+        vm: &mut WrelaComputeBackend,
+        ckpt: &Wmind04Checkpoint,
+        heard: &[u8],
+        context: ReplyFrameContext,
+    ) -> (String, usize, usize, usize, Option<usize>, Vec<(usize, u8)>) {
+        let mut raw = Vec::new();
+        let (obs, winner) = generate_reply_with_context(
+            vm, ckpt, heard, 3, 4, 0x9f0, true, context,
+            choose_compiled_reply_byte, |d, b| raw.push((d, b)),
+        ).unwrap();
+        (obs.display_candidate, obs.evaluated_drafts, obs.displayable_drafts,
+         obs.stopped_drafts, winner, raw)
+    }
+
+    #[test]
+    #[ignore = "requires actual paid replay controls and fresh checked ParAD Wasm"]
+    fn paid_reply_keeps_old_short_trajectories_and_retains_long_receipts() {
+        let (wasm, minds) = fixtures();
+        let mut vm = WrelaComputeBackend::Wasm(ParADWasmRunner::new(&wasm).unwrap());
+        for input in [(129, 24, 4), (128, 25, 4), (128, 24, 5)] {
+            assert!(PaidReplyFrameBudget::admit(&mut vm, input.0, input.1, input.2).is_err());
+        }
+        let short = b"cnambobpmdn";
+        for ckpt in minds {
+            let short_budget = PaidReplyFrameBudget::admit(&mut vm, short.len(), 3, 4).unwrap();
+            assert_eq!(
+                trace(&mut vm, &ckpt, short, ReplyFrameContext::LegacyTail),
+                trace(&mut vm, &ckpt, short, ReplyFrameContext::Paid(short_budget)),
+                "short raw draws/disposition/winner changed",
+            );
+            for already_drawn in [0, 4, 23] {
+                let a: Vec<_> = std::iter::once(2)
+                    .chain((0..128).map(|i| b"mnopabcd"[(i*i + 3*i + 2) & 7]))
+                    .chain(std::iter::once(31))
+                    .chain((0..already_drawn).map(|i| b"pamocbnd"[i & 7]))
+                    .collect();
+                let mut b = a.clone();
+                // The exact physical difference is one *received* prefix
+                // byte, not an added score token. The old window discards it.
+                b[1] = if a[1] == b'a' { b'b' } else { b'a' };
+                let seqs = [a.clone(), b];
+                let frame = |policy: &mut ReplyFrameContext| {
+                    let (meta, rows, width) = policy.draft_frame(&seqs).unwrap();
+                    (meta, rows, width)
+                };
+                let (old_meta, old_rows, old_width) = frame(&mut ReplyFrameContext::LegacyTail);
+                assert_eq!(&old_meta[..old_width], &old_meta[old_width..]);
+                let old = run_compiled_forward_4clock(
+                    &mut vm, &ckpt, &old_meta, 2, old_width, false, Some(&old_rows),
+                ).unwrap();
+                assert_eq!(&old.logits[..BYTE_VOCAB], &old.logits[BYTE_VOCAB..]);
+
+                let budget = PaidReplyFrameBudget::admit(&mut vm, 128, 24, 2).unwrap();
+                let mut policy = ReplyFrameContext::Paid(budget);
+                for earlier in 0..already_drawn {
+                    let previous: Vec<_> = seqs.iter().map(|s| s[..130 + earlier].to_vec()).collect();
+                    policy.draft_frame(&previous).unwrap();
+                }
+                let (new_meta, new_rows, new_width) = frame(&mut policy);
+                assert_eq!(new_width, a.len());
+                for (packed, bytes) in new_meta.chunks_exact(new_width).zip(&seqs) {
+                    assert_eq!(packed[0], 0x102, "keep the original reset");
+                    assert_eq!(&packed[1..], bytes[1..].iter().copied().map(i32::from).collect::<Vec<_>>());
+                }
+                let exact = run_compiled_forward_4clock(
+                    &mut vm, &ckpt, &new_meta, 2, new_width, false, Some(&new_rows),
+                ).unwrap();
+                assert_ne!(&exact.logits[..BYTE_VOCAB], &exact.logits[BYTE_VOCAB..]);
+
+                let mut scored = a;
+                scored.push(3); // same EOS rank target as incumbent
+                let width = policy.score_window(scored.len() - 1).unwrap();
+                let score = eval_compiled_mup_bytes(&mut vm, &ckpt, &scored, width, false).unwrap();
+                let all = eval_compiled_mup_bytes(&mut vm, &ckpt, &scored, 256, false).unwrap();
+                assert_eq!(score.mean_bpb_q12, all.mean_bpb_q12);
+                assert_eq!(score.total_tokens, scored.len() - 1);
+                assert_eq!(score.last_logits, all.last_logits);
+                assert_eq!(score.last_logits, exact.logits[..BYTE_VOCAB],
+                    "score's final row must see precisely the decoder's original context");
+            }
+        }
     }
 }

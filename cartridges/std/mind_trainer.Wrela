@@ -442,6 +442,24 @@ module MindTrainer {
     max(1, exp2_nonpos_q15(dz_log2))
   }
 
+  // Whole-origin custody for the bounded live speech profile. Counts are
+  // logical submitted fast-row visits, including ragged storage and the
+  // minimum decode width; they are not elapsed work or an energy debit.
+  step paid_reply_frame_plan(heard: i32, draws: i32, drafts: i32) -> fiber8<i32> {
+    if heard < 1 || heard > 128 || draws < 1 || draws > 24 || drafts < 1 || drafts > 4 {
+      pack8_i32(0, 0, 0, 0, 0, 0, 0, 0)
+    } else {
+      let origin_width = heard + 2;
+      let rank_width = origin_width + draws;
+      let narrow = min(draws, max(0, 8 - origin_width));
+      // Closed form of sum_{i = 0}^{draws - 1} max(8, origin_width + i).
+      let row_offsets = (draws * (draws - 1) - narrow * (narrow - 1)) / 2;
+      let decode_rows = drafts * (8 * narrow + (draws - narrow) * origin_width + row_offsets);
+      pack8_i32(1, origin_width, max(8, rank_width), decode_rows,
+        drafts * rank_width, heard, draws, drafts)
+    }
+  }
+
   // Stable minimum over already-scored, visible drafts. The local
   // speaker's CE is not a listener model. Hidden and unused lanes share
   // the old signed MAX ceiling and can never be selected.

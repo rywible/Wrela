@@ -34,7 +34,8 @@ use wrela_flash::gutenberg_pack::{
 };
 use wrela_flash::{OpfsMemorySlabStore, FLASH_SLAB_MIN_BYTES};
 use wrela_gpu::mind_gpu::{
-    generate_compiled_boltzmann_reply_observed, run_compiled_mup_sleep_step, CompiledReplyObservation,
+    generate_compiled_paid_reply_observed, run_compiled_mup_sleep_step,
+    verify_compiled_paid_reply_profile, CompiledReplyObservation,
     ParADGpuTrainer,
     ParADWasmRunner, WrelaComputeBackend, WrelaTrunkMomenta,
 };
@@ -369,7 +370,7 @@ impl NorthlightWrelaBackend {
         mind_path: Option<&Path>,
     ) -> Result<Self, String> {
         let world_vm = bundle.world.spawn_vm()?;
-        let (world_gpu, compute_backend, gpu_adapter_name) = if use_gpu {
+        let (world_gpu, mut compute_backend, gpu_adapter_name) = if use_gpu {
             let ctx = GpuContext::acquire().map_err(|e| format!("acquire GPU context: {e}"))?;
             let adapter = ctx.info.name.clone();
             let wg = bundle.world.spawn_gpu(&ctx)?;
@@ -381,6 +382,9 @@ impl NorthlightWrelaBackend {
                 .map_err(|e| format!("ParADWasmRunner::new: {e}"))?;
             (None, WrelaComputeBackend::Wasm(runner), None)
         };
+
+        verify_compiled_paid_reply_profile(&mut compute_backend)
+            .map_err(|e| format!("Northlight requires the checked whole-origin speech profile: {e}"))?;
 
         let mut wmind_residents = Vec::with_capacity(3);
         let mut wmind_momenta = Vec::with_capacity(3);
@@ -699,7 +703,7 @@ impl NorthlightWrelaBackend {
 
     fn draft_for(&mut self, resident: usize, heard: &[u8], tick: u64) -> Result<CompiledReplyObservation, ApiError> {
         let seed = resident_reply_seed(tick, resident);
-        generate_compiled_boltzmann_reply_observed(
+        generate_compiled_paid_reply_observed(
             &mut self.compute_backend, &self.wmind_residents[resident], heard, 24, 4, seed,
         )
         .map_err(|e| ApiError::BadRequest(format!("compiled boltzmann reply: {e}")))

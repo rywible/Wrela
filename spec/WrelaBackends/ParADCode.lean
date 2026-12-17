@@ -1773,6 +1773,13 @@ private def wgslDraw8Entry (idBoltz idDraw : Nat) : String :=
 private structure DraftEntries where
   draw : Option (Nat × Nat)
   rank : Option Nat
+  frame : Option Nat
+
+private def wgslPaidReplyFrameEntry (id : Nat) : String :=
+  s!"@compute @workgroup_size(1, 1, 1)\nfn paid_reply_frame_plan_main() \{\n" ++
+  s!"  let p = w_step_{id}(bitcast<u32>(seq_inputs[0u]), bitcast<u32>(seq_inputs[1u]), bitcast<u32>(seq_inputs[2u]));\n" ++
+  String.join ((List.range 8).map fun i => s!"  bptt_scratch[{i}u] = bitcast<i32>(p.e{i});\n") ++
+  "}\n"
 
 private def wgslRank8Entry (id : Nat) : String :=
   let args := String.intercalate ", " ((List.range 9).map fun i => s!"bitcast<u32>(seq_inputs[{i}u])")
@@ -1839,7 +1846,10 @@ def compileParADWgsl (p : ParProg) : Except Diag String := do
     let rankId ← match optionalStep p.prog "draft_rank8" 9 .i32 with
       | some step => do pure (some (← ensureWgslStep p step 128))
       | none => pure none
-    let drafts : DraftEntries := { draw := drawIds, rank := rankId }
+    let frameId ← match optionalStep p.prog "paid_reply_frame_plan" 3 (.fiber8 .i32) with
+      | some step => do pure (some (← ensureWgslStep p step 128))
+      | none => pure none
+    let drafts : DraftEntries := { draw := drawIds, rank := rankId, frame := frameId }
     let tapeIds ← match clockTapeSteps p with
       | some (step, mean) => do
           let idStep ← ensureWgslStep p step 128
@@ -1865,7 +1875,8 @@ def compileParADWgsl (p : ParProg) : Except Diag String := do
     | none => ""
   return wgslHeaderAndHelpers ++ "\n" ++ stepsCode ++ "\n" ++
     wgslEntries idFwd idMask idLoss idLossGrad idAdj idMom idNs idUpd idExp2 idNegLog2 idCeGrad ++
-      extCode ++ m18Code ++ drawCode ++ tapeCode ++ (drafts.rank.map wgslRank8Entry).getD ""
+      extCode ++ m18Code ++ drawCode ++ tapeCode ++ (drafts.rank.map wgslRank8Entry).getD "" ++
+      (drafts.frame.map wgslPaidReplyFrameEntry).getD ""
 
 /-! ## 3. Zero-Float Modular Multi-Function WebAssembly Compiler -/
 
@@ -4033,6 +4044,18 @@ private def mkWasmEntryClockBroadcastPullback : FuncDef :=
         .localGet 9, .i32Const 1, .i32Add, .localSet 9, .br 0]],
       .i32Const 0 ] }
 
+private def mkWasmEntryPaidReplyFrame (id : Nat) : FuncDef :=
+  let reads := (List.range 3).flatMap fun i => [.localGet 0, .i32Load 2 (4 * i)]
+  let writes := (List.range 8).flatMap fun i =>
+    [.localGet 1, .localGet 2, .i32Load 2 (4 * i), .i32Store 2 (4 * i)]
+  { sig := { params := [], results := [.i32] }
+    locals := [.i32, .i32, .i32]
+    body := [
+      .i32Const 64, .i32Load 2 0, .localSet 0,
+      .i32Const 76, .i32Load 2 0, .localSet 1,
+      .i32Const f8ArenaStart, .globalSet 0
+    ] ++ reads ++ [.call id, .localSet 2] ++ writes ++ [.i32Const 0] }
+
 private def mkWasmEntryRank8 (id : Nat) : FuncDef :=
   { sig := { params := [], results := [.i32] }
     locals := [.i32]
@@ -4120,7 +4143,10 @@ private def compileParADWasmCore (p : ParProg) (denseVisits : Bool) : Except Dia
     let rankId ← match optionalStep p.prog "draft_rank8" 9 .i32 with
       | some step => do pure (some (← ensureWasmStep p step 128))
       | none => pure none
-    let drafts : DraftEntries := { draw := drawIds, rank := rankId }
+    let frameId ← match optionalStep p.prog "paid_reply_frame_plan" 3 (.fiber8 .i32) with
+      | some step => do pure (some (← ensureWasmStep p step 128))
+      | none => pure none
+    let drafts : DraftEntries := { draw := drawIds, rank := rankId, frame := frameId }
     let tapeIds ← match clockTapeSteps p with
       | some (step, mean) => do
           let idStep ← ensureWasmStep p step 128
@@ -4237,7 +4263,8 @@ private def compileParADWasmCore (p : ParProg) (denseVisits : Bool) : Except Dia
   let tape := match tapeIds with
     | some (idStep, idMean) => WrelaBackends.ParADTape.wasmEntries idStep idMean f8ArenaStart
     | none => []
-  let extra := tape ++ (drafts.rank.toList.map fun id => ("parad_draft_rank8", mkWasmEntryRank8 id))
+  let extra := tape ++ (drafts.rank.toList.map fun id => ("parad_draft_rank8", mkWasmEntryRank8 id)) ++
+    (drafts.frame.toList.map fun id => ("parad_paid_reply_frame_plan", mkWasmEntryPaidReplyFrame id))
   let tapeBase := baseEntry + baseEntries.length + extEntries.length + m18Entries.length +
     drawEntries.length + visitEntries.length
   let mod : ModuleDef := {
