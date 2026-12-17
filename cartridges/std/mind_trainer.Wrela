@@ -442,6 +442,35 @@ module MindTrainer {
     max(1, exp2_nonpos_q15(dz_log2))
   }
 
+  // Stable minimum over already-scored, visible drafts. The local
+  // speaker's CE is not a listener model. Hidden and unused lanes share
+  // the old signed MAX ceiling and can never be selected.
+  step draft_rank8(
+    z0: i32, z1: i32, z2: i32, z3: i32,
+    z4: i32, z5: i32, z6: i32, z7: i32, visible: i32
+  ) -> i32 {
+    let ceiling = 2147483647;
+    let a = if (visible & 1) != 0 { z0 } else { ceiling };
+    let b = if (visible & 2) != 0 { z1 } else { ceiling };
+    let c = if (visible & 4) != 0 { z2 } else { ceiling };
+    let d = if (visible & 8) != 0 { z3 } else { ceiling };
+    let e = if (visible & 16) != 0 { z4 } else { ceiling };
+    let f = if (visible & 32) != 0 { z5 } else { ceiling };
+    let g = if (visible & 64) != 0 { z6 } else { ceiling };
+    let h = if (visible & 128) != 0 { z7 } else { ceiling };
+    let m = min(min(min(a, b), min(c, d)), min(min(e, f), min(g, h)));
+    // Fold from right to left so a tie resolves to the earliest slot.
+    let pick67 = if g == m { 6 } else { 7 };
+    let pick57 = if f == m { 5 } else { pick67 };
+    let pick47 = if e == m { 4 } else { pick57 };
+    let pick37 = if d == m { 3 } else { pick47 };
+    let pick27 = if c == m { 2 } else { pick37 };
+    let pick17 = if b == m { 1 } else { pick27 };
+    let pick07 = if a == m { 0 } else { pick17 };
+    if visible < 0 || visible > 255 { -2 }
+    else { if m == ceiling { -1 } else { pick07 } }
+  }
+
   step draw_q15_byte(r: i32, bits: i32, mass: i32) -> i32 {
     (r * 256 + (bits & 255)) % mass
   }

@@ -1770,6 +1770,15 @@ private def wgslDraw8Entry (idBoltz idDraw : Nat) : String :=
   s!"  bptt_scratch[0u] = bitcast<i32>(w_step_{idDraw}(w[0u], w[1u], w[2u], w[3u], w[4u], w[5u], w[6u], w[7u], bitcast<u32>(seq_targets[0u]), bitcast<u32>(seq_targets[1u])));\n" ++
   s!"}\n"
 
+private structure DraftEntries where
+  draw : Option (Nat × Nat)
+  rank : Option Nat
+
+private def wgslRank8Entry (id : Nat) : String :=
+  let args := String.intercalate ", " ((List.range 9).map fun i => s!"bitcast<u32>(seq_inputs[{i}u])")
+  s!"@compute @workgroup_size(1, 1, 1)\nfn draft_rank8_main() \{\n" ++
+  s!"  bptt_scratch[0u] = bitcast<i32>(w_step_{id}({args}));\n}\n"
+
 private def clockTapeSteps (p : ParProg) : Option (TypedStepDecl × TypedStepDecl) := do
   let step ← optionalStep p.prog "clock_tape4_step" 7 (.fiber8 .i32)
   let mean ← optionalStep p.prog "clock_tape4_mean" 4 .i32
@@ -1781,7 +1790,7 @@ def compileParADWgsl (p : ParProg) : Except Diag String := do
   let m18Opt := resolveM18Steps p
   let deltaOpt ← if m18Opt.isSome then some <$> resolveDeltaForwardSteps p else pure none
   let drawOpt := optionalStep p.prog "boltzmann_draw8_q15" 10 .i32
-  let action : WgslM (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Option (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat) × Option (Nat × Nat × Nat × Nat × Nat × Nat × Nat × DeltaForwardIds) × Option (Nat × Nat) × Option (Nat × Nat)) := do
+  let action : WgslM (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Option (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat) × Option (Nat × Nat × Nat × Nat × Nat × Nat × Nat × DeltaForwardIds) × DraftEntries × Option (Nat × Nat)) := do
     let idFwd ← ensureWgslStep p ts.bpttForward 128
     let idMask ← ensureWgslStep p ts.bpttActiveMask 128
     let idLoss ← ensureWgslStep p ts.huberLossVal 128
@@ -1827,14 +1836,18 @@ def compileParADWgsl (p : ParProg) : Except Diag String := do
           let idDraw ← ensureWgslStep p select8 128
           pure (some (idBoltz, idDraw))
       | _, _ => pure none
+    let rankId ← match optionalStep p.prog "draft_rank8" 9 .i32 with
+      | some step => do pure (some (← ensureWgslStep p step 128))
+      | none => pure none
+    let drafts : DraftEntries := { draw := drawIds, rank := rankId }
     let tapeIds ← match clockTapeSteps p with
       | some (step, mean) => do
           let idStep ← ensureWgslStep p step 128
           let idMean ← ensureWgslStep p mean 128
           pure (some (idStep, idMean))
       | none => pure none
-    return (idFwd, idMask, idLoss, idLossGrad, idAdj, idMom, idNs, idUpd, idExp2, idNegLog2, idCeGrad, extIds, m18Ids, drawIds, tapeIds)
-  let ((idFwd, idMask, idLoss, idLossGrad, idAdj, idMom, idNs, idUpd, idExp2, idNegLog2, idCeGrad, extIds, m18Ids, drawIds, tapeIds), st) ← action.run {}
+    return (idFwd, idMask, idLoss, idLossGrad, idAdj, idMom, idNs, idUpd, idExp2, idNegLog2, idCeGrad, extIds, m18Ids, drafts, tapeIds)
+  let ((idFwd, idMask, idLoss, idLossGrad, idAdj, idMom, idNs, idUpd, idExp2, idNegLog2, idCeGrad, extIds, m18Ids, drafts, tapeIds), st) ← action.run {}
   let stepsCode := String.join st.funcsRev.reverse
   let extCode := match extIds with
     | some (idBf, idLyap, idBias, idDense, idRmsScale, idRmsBwd, idSwiglu, idMoeGate, idBoltz) =>
@@ -1844,7 +1857,7 @@ def compileParADWgsl (p : ParProg) : Except Diag String := do
     | some (idBf, _, _, _, _, _, _, _, _), some (idMupMom, idLyapBias, idCeSal, idS4Fwd, idS4Bwd, idAdjTgt, idVecAdd, delta) =>
         wgslM18Entries idExp2 idNegLog2 idBf idMupMom idLyapBias idCeSal idS4Fwd idS4Bwd idAdjTgt idVecAdd delta
     | _, _ => ""
-  let drawCode := match drawIds with
+  let drawCode := match drafts.draw with
     | some (idBoltz, idDraw) => wgslDraw8Entry idBoltz idDraw
     | none => ""
   let tapeCode := match tapeIds with
@@ -1852,7 +1865,7 @@ def compileParADWgsl (p : ParProg) : Except Diag String := do
     | none => ""
   return wgslHeaderAndHelpers ++ "\n" ++ stepsCode ++ "\n" ++
     wgslEntries idFwd idMask idLoss idLossGrad idAdj idMom idNs idUpd idExp2 idNegLog2 idCeGrad ++
-      extCode ++ m18Code ++ drawCode ++ tapeCode
+      extCode ++ m18Code ++ drawCode ++ tapeCode ++ (drafts.rank.map wgslRank8Entry).getD ""
 
 /-! ## 3. Zero-Float Modular Multi-Function WebAssembly Compiler -/
 
@@ -4020,6 +4033,13 @@ private def mkWasmEntryClockBroadcastPullback : FuncDef :=
         .localGet 9, .i32Const 1, .i32Add, .localSet 9, .br 0]],
       .i32Const 0 ] }
 
+private def mkWasmEntryRank8 (id : Nat) : FuncDef :=
+  { sig := { params := [], results := [.i32] }
+    locals := [.i32]
+    body := [.i32Const 64, .i32Load 2 0, .localSet 0, .i32Const 76, .i32Load 2 0] ++
+      ((List.range 9).flatMap fun i => [.localGet 0, .i32Load 2 (4*i)]) ++
+      [.call id, .i32Store 2 0, .i32Const 0] }
+
 private def mkWasmEntryBoltzmannDraw8 (idBoltz idDraw : Nat) : FuncDef :=
   -- 0:logits, 1:raw entropy words, 2:result, 3:invtemp, 4:max, 5:index, 6:value, 7:row valid
   { sig := { params := [], results := [.i32] }
@@ -4051,7 +4071,7 @@ private def compileParADWasmCore (p : ParProg) (denseVisits : Bool) : Except Dia
   let m18Opt := resolveM18Steps p
   let deltaOpt ← if m18Opt.isSome then some <$> resolveDeltaForwardSteps p else pure none
   let drawOpt := optionalStep p.prog "boltzmann_draw8_q15" 10 .i32
-  let action : WasmM (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Option (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat) × Option (Nat × Nat × Nat × Nat × Nat × Nat × Nat × DeltaForwardIds) × Option (Nat × Nat) × Option (Nat × Nat)) := do
+  let action : WasmM (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Option (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat) × Option (Nat × Nat × Nat × Nat × Nat × Nat × Nat × DeltaForwardIds) × DraftEntries × Option (Nat × Nat)) := do
     let idFwd ← ensureWasmStep p ts.bpttForward 128
     let idMask ← ensureWasmStep p ts.bpttActiveMask 128
     let idLoss ← ensureWasmStep p ts.huberLossVal 128
@@ -4097,14 +4117,18 @@ private def compileParADWasmCore (p : ParProg) (denseVisits : Bool) : Except Dia
           let idDraw ← ensureWasmStep p select8 128
           pure (some (idBoltz, idDraw))
       | _, _ => pure none
+    let rankId ← match optionalStep p.prog "draft_rank8" 9 .i32 with
+      | some step => do pure (some (← ensureWasmStep p step 128))
+      | none => pure none
+    let drafts : DraftEntries := { draw := drawIds, rank := rankId }
     let tapeIds ← match clockTapeSteps p with
       | some (step, mean) => do
           let idStep ← ensureWasmStep p step 128
           let idMean ← ensureWasmStep p mean 128
           pure (some (idStep, idMean))
       | none => pure none
-    return (idFwd, idMask, idLoss, idLossGrad, idAdj, idMom, idNs, idUpd, idExp2, idNegLog2, idCeGrad, extIds, m18Ids, drawIds, tapeIds)
-  let (((idFwd, idMask, idLoss, idLossGrad, idAdj, idMom, idNs, idUpd, idExp2, idNegLog2, idCeGrad, extIds, m18Ids, drawIds, tapeIds), st), _) ←
+    return (idFwd, idMask, idLoss, idLossGrad, idAdj, idMom, idNs, idUpd, idExp2, idNegLog2, idCeGrad, extIds, m18Ids, drafts, tapeIds)
+  let (((idFwd, idMask, idLoss, idLossGrad, idAdj, idMom, idNs, idUpd, idExp2, idNegLog2, idCeGrad, extIds, m18Ids, drafts, tapeIds), st), _) ←
     (action.run {}).run {}
   let userFns := st.funcs.toList
   let baseEntry := fnUserBase + userFns.length
@@ -4192,7 +4216,7 @@ private def compileParADWasmCore (p : ParProg) (denseVisits : Bool) : Except Dia
           ("parad_clock_broadcast_pullback", mBase + 14)
         ])
     | _, _ => ([], [])
-  let (drawEntries, drawExports) := match drawIds with
+  let (drawEntries, drawExports) := match drafts.draw with
     | some (idBoltz, idDraw) =>
         ([mkWasmEntryBoltzmannDraw8 idBoltz idDraw],
          [("parad_boltzmann_draw8", baseEntry + baseEntries.length + extEntries.length + m18Entries.length)])
@@ -4213,15 +4237,16 @@ private def compileParADWasmCore (p : ParProg) (denseVisits : Bool) : Except Dia
   let tape := match tapeIds with
     | some (idStep, idMean) => WrelaBackends.ParADTape.wasmEntries idStep idMean f8ArenaStart
     | none => []
+  let extra := tape ++ (drafts.rank.toList.map fun id => ("parad_draft_rank8", mkWasmEntryRank8 id))
   let tapeBase := baseEntry + baseEntries.length + extEntries.length + m18Entries.length +
     drawEntries.length + visitEntries.length
   let mod : ModuleDef := {
     memPages := 64
     globals := [{ ty := .i32, mutable := true, init := f8ArenaStart }] ++ visitGlobals
     funcs := wasmCoreFuncs ++ userFns ++ baseEntries ++ extEntries ++ m18Entries ++ drawEntries ++
-      visitEntries ++ tape.map Prod.snd
+      visitEntries ++ extra.map Prod.snd
     exports := baseExports ++ extExports ++ m18Exports ++ drawExports ++ visitExports ++
-      tape.zipIdx.map (fun ((name, _), i) => (name, tapeBase + i))
+      extra.zipIdx.map (fun ((name, _), i) => (name, tapeBase + i))
   }
   return encodeModule mod
 

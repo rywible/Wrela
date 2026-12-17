@@ -53,3 +53,21 @@ Successful load imports weights with fresh optimizer buffers. It does not rewind
 `POST /api/scroll` supports one slot (0). `list` is an occupancy query only: no tick, event or ink. `write` (alias `inscribe`) requires exactly one explicit i32 word. `read` takes no payload and returns at most one word, the chosen body's public preview. The default actor remains slot 2. A valid attempt advances the world; `ok` reports the checked actor's command receipt, not mounted custody or successful reading. Unsupported actions and malformed requests are refused before dispatch. There is no host corruption or restoration switch.
 
 `POST /api/library/read` returns an open page to the operator only after a checked shelf debit. Sealed requests, pages outside the volume or three-bit ABI, and requests for unsupported speech do not dispatch. Body glyphs are legacy previews, not evidence of seeing, speaking, or learning. Neither endpoint appends text to a replay journal.
+
+
+### Final draft selection
+
+Both emitted backends call `MindTrainer.draft_rank8` on eight signed losses
+and an eight-bit display mask. The Rust transport retains exact historical
+ASCII filtering and trimming before setting mask bits; hidden drafts never
+become public through this interface. The old strict-improvement fold starts
+at signed MAX, so a tie never displaces an earlier lane and an all-MAX or
+empty set abstains. A missing entry, invalid output, or a choice outside
+the display mask fails rather than invoking a second host selection policy.
+
+`WrelaVerify.ByteDraw.first_loss8_contract` proves minimum, first tie and
+abstention for the eight **masked** scores. It is an ordering theorem, not a
+compiler refinement theorem. The tests compare the actual emitters with the
+previous strict fold and challenge a changed source law. This still ranks
+the speaker's own cross-entropy; it does not measure a listener's knowledge,
+show fluent language or give free execution a physical price.

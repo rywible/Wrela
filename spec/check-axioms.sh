@@ -1062,6 +1062,7 @@ required = {
     "WrelaVerify.ClockTape.delayed_broadcast_contract",
     "WrelaVerify.SubgoalReach.selected_exact",
     "WrelaVerify.ByteDraw.draw_residue_contract",
+    "WrelaVerify.ByteDraw.first_loss8_contract",
     "WrelaVerify.FastResidual.conditioned_pullback",
     "WrelaVerify.MindStability.byte_q15_normalization_bounds",
     "WrelaVerify.MindStability.byte_q15_normalization_lower_bound_sharp",
@@ -1100,8 +1101,8 @@ required = {
 missing = required.difference(seen_names)
 if missing:
     sys.exit(f"FAIL: missing critical contracts {sorted(missing)}")
-if seen != 1966 or unique_seen != 1966:
-    print(f"FAIL: expected exactly 1966 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
+if seen != 1967 or unique_seen != 1967:
+    print(f"FAIL: expected exactly 1967 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
     sys.exit(1)
 
 if bad:

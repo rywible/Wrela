@@ -173,3 +173,39 @@ fn compiled_deltanet_reads_before_writing_and_uses_checked_row_law() {
         }
     }
 }
+
+// Reuse the same temporary standard library, linker and both emitters.
+// A valid but deliberately wrong tie law must change the observed result.
+// Losing the optional entry is a dispatch error, never host-side ranking.
+#[test]
+fn draft_winner_comes_from_checked_source_not_a_host_fallback() {
+    use wrela_gpu::mind_gpu::WrelaComputeBackend;
+
+    let changed = experiment(|src| {
+        src.replacen("if a == m { 0 } else { pick17 }", "if a == m { 1 } else { pick17 }", 1)
+    });
+    let missing = experiment(|src| {
+        src.replacen("step draft_rank8(", "step unbound_rank8(", 1)
+    });
+    let (wasm, wgsl) = emitted();
+    let (changed_wasm, changed_wgsl) = compile(&changed, false).unwrap();
+    let (missing_wasm, missing_wgsl) = compile(&missing, false).unwrap();
+    assert!(!missing_wgsl.contains("fn draft_rank8_main("));
+    let mut absent = WrelaComputeBackend::Wasm(ParADWasmRunner::new(&missing_wasm).unwrap());
+    assert!(absent.draft_rank8(&[0; 8], 3).is_err());
+
+    for (bytes, shader, expected) in [(wasm, wgsl, 0), (changed_wasm, changed_wgsl, 1)] {
+        assert!(validate_wgsl_zero_float(&shader).unwrap().zero_float_certified);
+        let check = |mut runner: WrelaComputeBackend| {
+            assert_eq!(runner.draft_rank8(&[3; 8], 3).unwrap(), Some(expected));
+            if expected == 1 {
+                assert!(runner.draft_rank8(&[3; 8], 1).is_err(), "mutant chose an unavailable draft");
+            }
+        };
+        check(WrelaComputeBackend::Wasm(ParADWasmRunner::new(&bytes).unwrap()));
+        if std::env::var("WRELA_RANK_WGSL").is_ok_and(|v| v == "1") {
+            let ctx = GpuContext::acquire().expect("required WGSL adapter");
+            check(WrelaComputeBackend::Gpu(ParADGpuTrainer::new(ctx, &shader).unwrap()));
+        }
+    }
+}

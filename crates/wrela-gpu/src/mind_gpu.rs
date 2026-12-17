@@ -1716,6 +1716,29 @@ impl WrelaComputeBackend {
         Ok(out)
     }
 
+    /// Transport eight signed scores and the post-display support mask.
+    /// The checked entry owns abstention, tie order and score comparison.
+    pub fn draft_rank8(
+        &mut self,
+        scores: &[i32; 8],
+        visible: u8,
+    ) -> Result<Option<usize>, GpuError> {
+        let mut words = [0i32; 9];
+        words[..8].copy_from_slice(scores);
+        words[8] = i32::from(visible);
+        let (out, _) = self.dispatch(
+            "draft_rank8_main", "parad_draft_rank8", &[0; 12],
+            &words, &[0], None, None, 1, 0, 1, 1,
+        )?;
+        match out.as_slice() {
+            [-1] => Ok(None),
+            [slot @ 0..=7] if visible & (1u8 << *slot) != 0 => Ok(Some(*slot as usize)),
+            _ => Err(GpuError::InvalidLayout(
+                "compiled draft ranking returned an invalid slot".into(),
+            )),
+        }
+    }
+
     /// One checked draw over eight preordered logits. Host transports the
     /// raw unsigned entropy word as two signed i32 bit patterns, low first.
     pub fn boltzmann_draw8(
@@ -2728,9 +2751,9 @@ fn generate_reply_with_readout(
     mut observe_draw: impl FnMut(usize, u8),
 ) -> Result<(CompiledReplyObservation, Option<usize>), GpuError> {
     let mut observed = CompiledReplyObservation::default();
-    let mut best_reply = String::new();
-    let mut best_score = i32::MAX;
-    let mut winner = None;
+    let mut scores = [0i32; 8];
+    let mut visible = 0u8;
+    let mut display = Vec::new();
     let drafts = num_drafts.clamp(1, 8);
     let base_prefix: Vec<u8> = {
         let mut v = vec![0x02u8];
@@ -2799,13 +2822,14 @@ fn generate_reply_with_readout(
             .collect();
         let trimmed = text.trim().to_string();
         observed.displayable_drafts += usize::from(!trimmed.is_empty());
-        if !trimmed.is_empty() && ev.mean_bpb_q12 < best_score {
-            best_score = ev.mean_bpb_q12;
-            best_reply = trimmed;
-            winner = Some(d);
-        }
+        scores[d] = ev.mean_bpb_q12;
+        visible |= u8::from(!trimmed.is_empty()) << d;
+        display.push(trimmed);
     }
-    observed.display_candidate = best_reply;
+    let winner = backend.draft_rank8(&scores, visible)?;
+    if let Some(slot) = winner {
+        observed.display_candidate = std::mem::take(&mut display[slot]);
+    }
     Ok((observed, winner))
 }
 

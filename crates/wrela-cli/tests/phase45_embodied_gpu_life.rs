@@ -338,6 +338,39 @@ fn clock_broadcast_pullback_matches_the_executed_causal_map() {
     exercise_clock_broadcast_pullback(&mut backend);
 }
 
+// Old strict-improvement fold, retained only as an independent test oracle.
+// Every lane can be the winner. Masked scores may be strictly better.
+fn exercise_draft_rank8(backend: &mut WrelaComputeBackend, exhaustive: bool) {
+    for scores in [
+        [0; 8],
+        [i32::MAX; 8],
+        [i32::MAX, -1, 0, 16, i32::MIN, 1, -1, i32::MIN],
+        [7, 6, 5, 4, 3, 2, 1, 0],
+    ] {
+        for mask in 0u8..=255 {
+            if !exhaustive && mask.count_ones() != 1 && !matches!(mask, 0 | 3 | 126 | 170 | 255) {
+                continue;
+            }
+            let mut expected = None;
+            let mut best = i32::MAX;
+            for (i, &loss) in scores.iter().enumerate() {
+                if mask & (1 << i) != 0 && loss < best {
+                    expected = Some(i);
+                    best = loss;
+                }
+            }
+            assert_eq!(backend.draft_rank8(&scores, mask).unwrap(), expected, "mask={mask}");
+        }
+    }
+}
+
+#[test]
+fn checked_draft_rank8_preserves_visibility_ties_and_abstention() {
+    let (_, wasm) = compile_parad_wgsl_and_wasm();
+    let mut wsm = WrelaComputeBackend::Wasm(ParADWasmRunner::new(&wasm).unwrap());
+    exercise_draft_rank8(&mut wsm, true);
+}
+
 // The old host inverse CDF is a test oracle, not a second production draw.
 fn exercise_checked_draw8(backend: &mut WrelaComputeBackend) -> Vec<usize> {
     let mut result = Vec::new();
@@ -428,6 +461,7 @@ fn phase45_m18_all_kernels_zero_lsb_gpu_equals_wasm_and_2d_dispatch_past_65535()
         "adjoint_target_shift_main",
         "vec_add_clamp_main",
         "boltzmann_cdf_weights_main",
+        "draft_rank8_main",
     ] {
         assert!(
             audit.entry_points.iter().any(|p| p == ep),
@@ -566,6 +600,7 @@ fn phase45_m18_all_kernels_zero_lsb_gpu_equals_wasm_and_2d_dispatch_past_65535()
     );
 
     assert_eq!(exercise_checked_draw8(&mut gpu), exercise_checked_draw8(&mut wsm));
+    exercise_draft_rank8(&mut gpu, false);
 
     // 6. MANDATORY 2D Workgroup Dispatch Overflow Test:
     //    `batch=32, seq=256, d_ff=512` = 4,194,304 elems = 65,536 workgroups (> WebGPU 65,535 1D limit!)
