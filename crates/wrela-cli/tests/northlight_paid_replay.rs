@@ -280,3 +280,6 @@ fn paid_byte_controls(opposite_mapping: bool) {
 
 #[path = "support/northlight_long_memory.rs"]
 mod northlight_long_memory;
+
+#[path = "support/northlight_acoustic_continuation.rs"]
+mod northlight_acoustic_continuation;
