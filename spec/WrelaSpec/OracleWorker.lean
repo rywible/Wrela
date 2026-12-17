@@ -1386,6 +1386,11 @@ private def scanoutFrame (src : ByteArray) (opts : String)
                 else ObserveTarget.humanScanout shape pose w h 8 0
   let cert : ScanoutCert := ⟨w,h,8,observeTileSramBytes 8,0,0,32,1⟩
   let pipe := buildObservePipe (lowerToParIR tp lay) target cert
+  let some horizontal := (if view && !liveAlcove then WrelaBackends.authoredViewEyeLimit pipe target
+      else some WrelaBackends.eyeLimit) |
+    return (diagnostic {
+      code := "E9104", span := tp.span,
+      message := "Invalid authored horizontal view limit; require a bounded static integer for the film"}, nextCache)
   let needWgsl := mode == "wgsl" || mode == "wgsl-wht" || mode == "wgsl-view"
   let mut filmRegisters := 0
   let mut filmFunctions := 0
@@ -1411,7 +1416,8 @@ private def scanoutFrame (src : ByteArray) (opts : String)
             code := "E9101", span := st.span,
             message := s!"Film requires {filmRegisters} registers, exceeding the 65533-register limit"}, nextCache)
         loweredFilm := some pair
-  let some shader := WrelaBackends.emitScanoutWithFilm pipe target cert (if view then some rows else none) loweredFilm modularFilm needWgsl |
+  let some shader := WrelaBackends.emitScanoutWithFilm pipe target cert (if view then some rows else none)
+      loweredFilm modularFilm needWgsl horizontal |
     return (diagnostic {
       code := "E9101", span := tp.span,
       message := "No exact shader for this shape, camera, arithmetic range or frame size"}, nextCache)
@@ -1430,7 +1436,8 @@ private def scanoutFrame (src : ByteArray) (opts : String)
     ("authoredFilm", toJson authored), ("filmEntry",toJson (if authored then shape ++ "_pixel" else "")),
     ("filmPlanChecked",toJson (if authored then true else false)),
     ("viewUniform",toJson view), ("filmHeight",toJson h),
-    ("eyeLimit",toJson WrelaBackends.eyeLimit), ("rotorLimit",toJson WrelaBackends.rotorLimit),
+    ("eyeLimit",toJson horizontal), ("eyeVerticalLimit",toJson WrelaBackends.eyeLimit),
+    ("rotorLimit",toJson WrelaBackends.rotorLimit),
     ("format", toJson (if sensor then "wht8-i32" else "rgba8")),
     ("normBits", toJson 64), ("wgslExecutionProof", toJson false), ("width", toJson w), ("height", toJson rows),
     ("sramBudget", toJson cert.sramBytes), ("deltaLsb", toJson cert.deltaLsb),

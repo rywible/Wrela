@@ -34,13 +34,69 @@ pub struct Scanout {
     pixels: wgpu::Buffer,
     pipeline: wgpu::ComputePipeline,
     bindings: wgpu::BindGroup,
-    camera: Option<wgpu::Buffer>,
+    camera: Option<ViewCamera>,
     snapshot: Option<wgpu::Buffer>,
     snapshot_bound: bool,
 }
 
+const LEGACY_EYE: u32 = 8192;
+const MAX_HORIZONTAL_EYE: u32 = 32767;
+const VIEW_EYE_MARKER: &str = "// wrela-checked-view-eye ";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ViewEyeLimit(u32);
+
+impl ViewEyeLimit {
+    /// This receives the same bytes whose artifact hash and WGSL were
+    /// checked on entry. Metadata alone cannot opt a legacy shader in.
+    fn from_emitted(info: &Value, source: &str) -> Result<Self, String> {
+        let horizontal = info["eyeLimit"]
+            .as_u64()
+            .filter(|n| (u64::from(LEGACY_EYE)..=u64::from(MAX_HORIZONTAL_EYE)).contains(n))
+            .ok_or("invalid horizontal scanout eye limit")? as u32;
+        let vertical = info.get("eyeVerticalLimit");
+        let marked = |line: &&str| line.trim_start().starts_with(VIEW_EYE_MARKER.trim_end());
+        let mut markers = source.split('\n').filter(marked);
+        let marker = markers.next();
+        if markers.next().is_some()
+            || (vertical.is_some() && vertical.and_then(Value::as_u64) != Some(u64::from(LEGACY_EYE)))
+        {
+            return Err("invalid vertical or repeated scanout eye limit".into());
+        }
+        if horizontal == LEGACY_EYE && marker.is_none() {
+            return Ok(Self(LEGACY_EYE));
+        }
+        let expected = format!("{VIEW_EYE_MARKER}xz={horizontal} y={LEGACY_EYE}");
+        if horizontal == LEGACY_EYE
+            || vertical.and_then(Value::as_u64) != Some(u64::from(LEGACY_EYE))
+            || info["viewUniform"] != true
+            || info["authoredFilm"] != true
+            || info["filmPlanChecked"] != true
+            || !info["filmEntry"].as_str().is_some_and(|s| !s.is_empty())
+            || marker != Some(expected.as_str())
+        {
+            return Err("scanout eye envelope is not bound to a checked view shader".into());
+        }
+        Ok(Self(horizontal))
+    }
+}
+
+struct ViewCamera {
+    buffer: wgpu::Buffer,
+    limit: ViewEyeLimit,
+}
+
+// MultiPass retains its original uniform envelope.
 fn camera_bytes(words: [i32; 8]) -> Result<[u8; 32], String> {
-    if words[3] != 0 || words[..3].iter().any(|x| x.unsigned_abs() > 8192) {
+    view_camera_bytes(words, ViewEyeLimit(LEGACY_EYE))
+}
+
+fn view_camera_bytes(words: [i32; 8], limit: ViewEyeLimit) -> Result<[u8; 32], String> {
+    if words[3] != 0
+        || words[0].unsigned_abs() > limit.0
+        || words[1].unsigned_abs() > LEGACY_EYE
+        || words[2].unsigned_abs() > limit.0
+    {
         return Err("camera eye outside checked volume".into());
     }
     let norm: i128 = words[4..].iter().map(|&x| i128::from(x).pow(2)).sum();
@@ -52,6 +108,64 @@ fn camera_bytes(words: [i32; 8]) -> Result<[u8; 32], String> {
         dst.copy_from_slice(&value.to_le_bytes());
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod view_eye_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn widened_uniform_needs_exact_emitted_pair_and_authored_admission() {
+        let legacy = json!({"eyeLimit":8192});
+        assert_eq!(ViewEyeLimit::from_emitted(&legacy, ""), Ok(ViewEyeLimit(8192)));
+        assert!(ViewEyeLimit::from_emitted(&json!({"eyeLimit":8192,"eyeVerticalLimit":null}), "").is_err());
+        let info = json!({"eyeLimit":30304,"eyeVerticalLimit":8192,"viewUniform":true,
+            "authoredFilm":true,"filmPlanChecked":true,"filmEntry":"gallery_pixel"});
+        let marker = "// wrela-checked-view-eye xz=30304 y=8192";
+        let shader = format!("fn scene() {{}}\n{marker}\n");
+        assert_eq!(ViewEyeLimit::from_emitted(&info, &shader), Ok(ViewEyeLimit(30304)));
+        assert!(ViewEyeLimit::from_emitted(&info, "fn scene() {}").is_err());
+        assert!(ViewEyeLimit::from_emitted(&info, "// wrela-checked-view-eye xz=30000 y=8192").is_err());
+        assert!(ViewEyeLimit::from_emitted(&info, &format!("{shader}{marker}\n")).is_err());
+        assert!(ViewEyeLimit::from_emitted(&legacy, &shader).is_err());
+        let mut missing = info.clone();
+        missing.as_object_mut().unwrap().remove("eyeVerticalLimit");
+        assert!(ViewEyeLimit::from_emitted(&missing, &shader).is_err());
+        for (name, value) in [
+            ("eyeLimit", json!(32768)),
+            ("eyeVerticalLimit", json!(8193)),
+            ("viewUniform", json!(false)),
+            ("authoredFilm", json!(false)),
+            ("filmPlanChecked", json!(false)),
+        ] {
+            let mut malformed = info.clone();
+            malformed[name] = value;
+            assert!(ViewEyeLimit::from_emitted(&malformed, &shader).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn regular_and_legacy_packing_agree_on_shared_eyes_and_keep_vertical_cap() {
+        let legacy = [8185, 850, -2310, 0, 73, 0, 0, 1021];
+        let actual = [8226, 862, -2310, 0, 73, 0, 0, 1021];
+        let wide = ViewEyeLimit(30304);
+        assert_eq!(view_camera_bytes(legacy, wide), camera_bytes(legacy));
+        assert!(view_camera_bytes(legacy, wide).is_ok());
+        assert!(camera_bytes(actual).is_err(), "legacy/multi-pass scope widened");
+        assert!(view_camera_bytes(actual, wide).is_ok());
+        assert!(view_camera_bytes([30304, -8192, -30304, 0, 0, 0, 0, 1024], wide).is_ok());
+        for bad in [
+            [30305, 0, 0, 0, 0, 0, 0, 1024],
+            [0, 0, -30305, 0, 0, 0, 0, 1024],
+            [8226, 8193, 0, 0, 0, 0, 0, 1024],
+            [8226, -8193, 0, 0, 0, 0, 0, 1024],
+            [8226, 0, 0, 1, 0, 0, 0, 1024],
+            [8226, 0, 0, 0, i32::MIN, 0, 0, 1],
+        ] {
+            assert!(view_camera_bytes(bad, wide).is_err(), "{bad:?}");
+        }
+    }
 }
 
 impl Scanout {
@@ -160,14 +274,14 @@ impl Scanout {
                 || width < height
                 || (width - height) % 2 != 0
                 || info["filmHeight"] != width
-                || info["eyeLimit"] != 8192
                 || info["rotorLimit"] != 2_097_152
             {
                 return Err("invalid view geometry".into());
             }
+            let limit = ViewEyeLimit::from_emitted(info, source)?;
             let words =
                 serde_json::from_value(info["camera"].clone()).map_err(|e| e.to_string())?;
-            let initial = camera_bytes(words)?;
+            let initial = view_camera_bytes(words, limit)?;
             let b = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("ObservePipe eye and rotor"),
                 size: 32,
@@ -175,7 +289,7 @@ impl Scanout {
                 mapped_at_creation: false,
             });
             ctx.queue.write_buffer(&b, 0, &initial);
-            Some(b)
+            Some(ViewCamera { buffer: b, limit })
         } else {
             None
         };
@@ -197,7 +311,7 @@ impl Scanout {
             ctx.queue.write_buffer(&buffer, 0, &words);
             buffer
         });
-        if let Some(input) = camera.as_ref().or(coefficients.as_ref()) {
+        if let Some(input) = camera.as_ref().map(|c| &c.buffer).or(coefficients.as_ref()) {
             entries.push(wgpu::BindGroupEntry {
                 binding: 1,
                 resource: input.as_entire_binding(),
@@ -258,11 +372,11 @@ impl Scanout {
 
     /// Upload only the bounded pose. The shader and checked scene stay resident.
     pub fn set_eye(&self, eye: [i32; 3], rotor: [i32; 4]) -> Result<(), String> {
-        let buffer = self.camera.as_ref().ok_or("scanout has a fixed camera")?;
+        let camera = self.camera.as_ref().ok_or("scanout has a fixed camera")?;
         let [x, y, z] = eye;
         let [a, b, c, d] = rotor;
-        let data = camera_bytes([x, y, z, 0, a, b, c, d])?;
-        self.ctx.queue.write_buffer(buffer, 0, &data);
+        let data = view_camera_bytes([x, y, z, 0, a, b, c, d], camera.limit)?;
+        self.ctx.queue.write_buffer(&camera.buffer, 0, &data);
         Ok(())
     }
 

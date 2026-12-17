@@ -122,4 +122,41 @@ theorem emitted_queries_safe {p : ParProg} {t : ObserveTarget} {c : ScanoutCert}
         SafeAt (resolveShapeDecl sh) v.1 v.2.1 v.2.2 :=
   scanout_queries_safe ok t.pose (emitScanout_camera ok).2.2
 
+/-- Authored wide scanout retains the same causal cone proof at the
+    admitted envelope. A narrow eye alone cannot certify a wide view. -/
+theorem bounded_film_queries_safe {p : ParProg} {t : ObserveTarget} {c : ScanoutCert}
+    {view : Option Nat} {lowered : Option ((Nat × Nat × Nat) × WrelaIR.WordRegion.Graph)}
+    {modular : Option String} {needText : Bool} {horizontal : Nat} {shader : String}
+    (ok : emitScanoutWithFilm p t c view lowered modular needText horizontal = some shader)
+    (q : Pga16Motor) (fits : checkedViewCamera q view horizontal = true)
+    (uniform : view.isSome = true) :
+    ∃ sh, opticalShape p t = some sh ∧
+      ∀ v ∈ observeCausalConePoints (evalShapeDecl3D sh) q c.width c.height,
+        SafeAt (resolveShapeDecl sh) v.1 v.2.1 v.2.2 := by
+  obtain ⟨_,sh,_,src,range⟩ := emitScanoutWithFilm_view_range ok
+  have cap := checkedViewCamera_cube fits
+  simp only [checkedViewEyeRadius, uniform, ite_true] at cap range
+  have ⟨_,_,body⟩ := distanceBound_sound _ range
+  refine ⟨sh,src,?_⟩
+  intro v h
+  exact (body _ _ _ (all_queries _ cap c.width c.height v h)).2
+
+/-- The motor translation is computed in exact Lean Int, not in the
+    shader. It remains comfortably in a signed word, and reapplication
+    to the canonical point recovers the original visitor eye. -/
+theorem wide_eye_pose_rebase {x y z : Int} (a b c d : Int)
+    (lim : Cube (x,y,z) horizontalEyeMax) :
+    let p := eyePose x y z a b c d
+    Cube (p.tx,p.ty,p.tz) (horizontalEyeMax+3072) ∧
+      p.applyPoint 0 0 (-1024) = (x,y,z) := by
+  let q : Pga16Motor := {s := d,b23 := a,b31 := b,b12 := c,tx := 0,ty := 0,tz := 0}
+  have input : Cube (0,0,-1024) 1024 := ⟨by decide, by decide, by decide⟩
+  have r := rotate_bound q input
+  refine ⟨?_, eyePose_origin x y z a b c d⟩
+  change Cube (x - (q.rotateDir 0 0 (-1024)).1,
+    y - (q.rotateDir 0 0 (-1024)).2.1,
+    z - (q.rotateDir 0 0 (-1024)).2.2) (horizontalEyeMax+3072)
+  simp only [Cube] at lim r ⊢
+  exact ⟨by omega,by omega,by omega⟩
+
 end WrelaVerify.OpticalRange

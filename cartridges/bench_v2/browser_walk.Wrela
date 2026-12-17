@@ -479,7 +479,7 @@ world BrowserWalk {
       store View__x[a] = x;
       let tz = sdf_raymarch(hull, vec3(to_fix16(x),256,to_fix16(feet)),
         vec3(0,0,clamp(zs,-256,256)),96);
-      let moving_z = clamp(feet + View__slide(View__dz[a],tz),-2310,30304);
+      let moving_z = clamp(feet + View__slide(View__dz[a],tz),-2310,gallery_eye_limit());
       let raw_z=if seated { feet-clamp(feet,-9,9) } else { moving_z };
       let zcell = index_at(survey[a],chart_site(x+28109,61952-raw_z));
       let zwood = held_at(for stake: Valley__Cell => hold(Valley__tree_cm[stake]),zcell);
@@ -3185,6 +3185,10 @@ world BrowserWalk {
       out_hdr | aa_bit
     }
   }
+
+  // Horizontal walking fits the compiler's checked fixed16 viewport.
+  // Preserve the separate vertical limit and the real terrain chart edge.
+  step gallery_eye_limit()->i32 { 30304 }
 
   // Full 8-band physical spectral + volumetric mist + Cauchy caustics + AgX/Kodak-2383 cinema film
   // with adaptive edge-aware Rotated Grid Super-Sampling (4-tap RGSS on interior desk/lamp/mullion

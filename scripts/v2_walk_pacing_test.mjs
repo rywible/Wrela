@@ -80,6 +80,37 @@ await worker.link(name => {
   return dependencies;
 });
 await worker.evaluate();
+
+// Exercise install-time binding independently of GPU scheduling. The mock
+// asset transport holds the digest equal, so this also detects a lost check
+// of the *pair* even when ordinary artifact-integrity checks pass.
+const originalView = bundleData.view;
+const originalShader = bundleData.shader;
+const narrow = JSON.parse(new TextDecoder().decode(originalView));
+const wide = {...narrow, eyeLimit:30304, eyeVerticalLimit:8192};
+const marker = "// wrela-checked-view-eye xz=30304 y=8192";
+const unpackView = (view, shader) => {
+  bundleData.view = encode(JSON.stringify(view));
+  bundleData.shader = encode(shader);
+  return worker.namespace.unpack({}, revision(1));
+};
+await unpackView(narrow, "");
+await unpackView(wide, `shader\n${marker}\n`);
+for (const [view, shader] of [
+  [wide,""], [wide,`${marker}\n${marker}\n`], [narrow,`${marker}\n`],
+  [{...wide,eyeLimit:32768},marker], [{...wide,eyeVerticalLimit:undefined},marker],
+  [{...wide,eyeVerticalLimit:8193},marker], [{...wide,eyeVerticalLimit:null},marker],
+  [wide,"// wrela-checked-view-eye xz=30000 y=8192"],
+]) await assert.rejects(unpackView(view,shader), /view and shader disagree/);
+const pose = (x,y,z,view) => worker.namespace.getPose(
+  {readField:k => ({View__x:x,View__y:y,View__z:z,View__qx:0,View__qy:0,View__qz:0,View__qw:1024})[k]}, view);
+assert.deepEqual([...pose(8185,850,-2310,narrow)],[...pose(8185,850,-2310,wide)]);
+assert.deepEqual([...pose(8226,862,-2310,wide)],[8226,862,-2310,0,0,0,0,1024]);
+assert.throws(() => pose(8226,862,-2310,narrow), /Out-of-range camera/);
+assert.throws(() => pose(30305,862,-2310,wide), /Out-of-range camera/);
+assert.throws(() => pose(8226,8193,-2310,wide), /Out-of-range camera/);
+bundleData.view = originalView;
+bundleData.shader = originalShader;
 worker.namespace.Display.create = async () => ({
   device:{lost:new Promise(() => {})}, info:{},
   prepare:async () => ({width:16,height:16}), configure:() => {},

@@ -637,6 +637,10 @@ import WrelaBackends.Scanout
 #print axioms WrelaVerify.ExecutionPlan.literal_execution
 #print axioms WrelaBackends.emitScanout_range
 #print axioms WrelaBackends.emitScanout_camera
+#print axioms WrelaBackends.horizontal_view_word_limits
+#print axioms WrelaBackends.emitScanoutWithFilm_view_range
+#print axioms WrelaVerify.OpticalRange.bounded_film_queries_safe
+#print axioms WrelaVerify.OpticalRange.wide_eye_pose_rebase
 #print axioms WrelaVerify.OpticalRange.sandwich_bound
 #print axioms WrelaVerify.OpticalRange.rotate_bound
 #print axioms WrelaVerify.OpticalRange.rotate_fits

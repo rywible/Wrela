@@ -14,6 +14,17 @@ const bytes = n => {
 const check = (ok, why) => { if (!ok) throw new Error(why); };
 const numeric = value => Number.isSafeInteger(value) && value >= -2147483648 && value < 2147483648;
 const now = () => performance.timeOrigin + performance.now();
+const validEyeLimits = view => numeric(view.eyeLimit) && view.eyeLimit >= 8192 &&
+  view.eyeLimit <= 32767 &&
+  (view.eyeVerticalLimit === 8192 || (view.eyeLimit === 8192 && view.eyeVerticalLimit === undefined));
+const eyeMarker = "// wrela-checked-view-eye ";
+const shaderEyeLimits = (view, shader) => {
+  if (!validEyeLimits(view)) return false;
+  const markers = decoder.decode(shader).split("\n").filter(
+    line => line.trimStart().startsWith(eyeMarker.trimEnd()));
+  return view.eyeLimit === 8192 ? markers.length === 0 :
+    markers.length === 1 && markers[0] === `${eyeMarker}xz=${view.eyeLimit} y=8192`;
+};
 
 export async function unpack(bundle, revision) {
   const {build, manifest, data} = await loadAssets(bundle, revision,
@@ -29,7 +40,7 @@ export async function unpack(bundle, revision) {
   const route = JSON.parse(decoder.decode(data.route));
   const tape = JSON.parse(decoder.decode(data.tape));
   check(view.viewUniform && view.scanoutCert && view.format === "rgba8" &&
-    view.deltaLsb === 0 && view.eyeLimit === 8192 && view.rotorLimit === 2097152 &&
+    view.deltaLsb === 0 && shaderEyeLimits(view, data.shader) && view.rotorLimit === 2097152 &&
     view.filmHeight === view.width && view.height <= view.width &&
     (view.width - view.height) % 2 === 0 && fnv1a64(data.shader) === BigInt(view.artifactHash),
     "The view and shader disagree");
@@ -57,7 +68,8 @@ export function getPose(world, view) {
   const eye = ["x","y","z"].map(field);
   const rotation = ["qx","qy","qz","qw"].map(field);
   const length = rotation.reduce((n,x) => n+x*x,0);
-  check(eye.every(x => numeric(x) && Math.abs(x) <= view.eyeLimit) &&
+  check(validEyeLimits(view) && eye.every((x,i) => numeric(x) &&
+    Math.abs(x) <= (i === 1 ? (view.eyeVerticalLimit ?? 8192) : view.eyeLimit)) &&
     rotation.every(numeric) && length > 0 && length <= view.rotorLimit, "Out-of-range camera");
   return [...eye, 0, ...rotation];
 }

@@ -251,6 +251,31 @@ fn orient(p:vec3i) -> vec3i {
 def eyeLimit : Nat := 8192
 def rotorLimit : Nat := 2097152
 
+/-- The authored film and its nested SDF rays use signed fixed16 entry
+    points. Keep the horizontal eye coordinates strictly inside that
+    range; retain the independent vertical and legacy bound. -/
+def horizontalEyeMax : Nat := 32767
+
+/-- Typed source may ask for a wider horizontal view for this film.
+    This is an opt-in request, never a range certificate by itself. -/
+def authoredViewEyeLimit (pipe : ParProg) (target : ObserveTarget) : Option Nat := do
+  let name := target.shapeName
+  match pipe.prog.steps.find? (·.name == name ++ "_eye_limit") with
+  | none => some eyeLimit
+  | some st =>
+    guard ((filmStep pipe.prog name).isSome && st.params.isEmpty && !st.snapshot)
+    match st.body with
+    | .lit _ .i32 _ _ n => do
+      guard (eyeLimit ≤ n && n ≤ horizontalEyeMax)
+      return n
+    | _ => none
+
+theorem horizontal_view_word_limits :
+    horizontalEyeMax + 3072 < 2^31 ∧
+    horizontalEyeMax + rayLimit + 4 = 49155 ∧
+    256 * rayLimit < 2^31 ∧
+    3 * rotorLimit * 256 < 2^31 := by decide
+
 /-- Rebase the motor about the required eye point. Rotation alone moves
     the canonical camera origin, even when its translation is zero. -/
 def eyePose (x y z a b c d : Int) : Pga16Motor :=
@@ -277,13 +302,33 @@ def cameraFits (pose : Pga16Motor) (bound : Nat) : Bool :=
   max x.natAbs (max y.natAbs z.natAbs) ≤ bound && 0 < pose.rotNormSq &&
     pose.rotNormSq.toNat ≤ rotorLimit && pose.p == 0
 
+def checkedViewEyeRadius (pose : Pga16Motor) (viewHeight : Option Nat) (horizontal : Nat) : Nat :=
+  if viewHeight.isSome then horizontal else eyeRadius pose none
+
+def checkedViewCamera (pose : Pga16Motor) (viewHeight : Option Nat) (horizontal : Nat) : Bool :=
+  cameraFits pose (checkedViewEyeRadius pose viewHeight horizontal) &&
+    (!viewHeight.isSome || (pose.applyPoint 0 0 (-1024)).2.1.natAbs ≤ eyeLimit)
+
+theorem checkedViewCamera_cube {q : Pga16Motor} {view : Option Nat} {horizontal : Nat}
+    (fits : checkedViewCamera q view horizontal = true) :
+    cameraFits q (checkedViewEyeRadius q view horizontal) = true := by
+  simp only [checkedViewCamera, Bool.and_eq_true] at fits
+  exact fits.1
+
 def opticalShape (pipe : ParProg) (target : ObserveTarget) :=
   pipe.prog.raw.items.findSome? fun
     | .shapeDecl sh => if sh.name == target.shapeName then some sh else none
     | _ => none
 
+-- Positive/negative at the old failed walk point, new rail, and unchanged
+-- vertical rail, with the real scene still checked by distanceBound below.
+#guard !(checkedViewCamera (eyePose 8226 862 (-2310) 73 0 0 1021) (some 72) eyeLimit)
+#guard checkedViewCamera (eyePose 8226 862 (-2310) 73 0 0 1021) (some 72) 30304
+#guard !(checkedViewCamera (eyePose 30305 862 (-2310) 73 0 0 1021) (some 72) 30304)
+#guard !(checkedViewCamera (eyePose 8226 8193 (-2310) 73 0 0 1021) (some 72) 30304)
+
 private def scanoutFor (sh : ShapeDecl) (code : String) (target : ObserveTarget) (cert : ScanoutCert)
-    (viewHeight : Option Nat) : Option String := do
+    (viewHeight : Option Nat) (horizontal : Nat := eyeLimit) : Option String := do
   let pose := target.pose
   let mut env := []
   let mut text := scanoutHelpers
@@ -299,12 +344,15 @@ private def scanoutFor (sh : ShapeDecl) (code : String) (target : ObserveTarget)
       let .humanScanout .. := target | none
       guard (height > 0 && height ≤ cert.height && cert.height == cert.width &&
         (cert.height-height)%2 == 0)
-      pure eyeUniform
+      -- The compiler's admitted range travels with these exact shader bytes.
+      -- Do not change legacy WGSL, including its hash, for an old envelope.
+      pure (if horizontal == eyeLimit then eyeUniform else
+        s!"// wrela-checked-view-eye xz={horizontal} y={eyeLimit}\n" ++ eyeUniform)
     | none => do
       guard ({ pose with tx := 0, ty := 0, tz := 0 } == Pga16Motor.identity)
       pure ("fn eye()->vec3i { return " ++ vecLit x y z ++ "; }\nfn orient(p:vec3i)->vec3i { return p; }\n")
   -- Include the largest possible final advance and every ±4 normal sample.
-  let first := observationRadius pose viewHeight
+  let first := checkedViewEyeRadius pose viewHeight horizontal + rayLimit
   let step := min (2 * 1048576) (body.gain * first + body.bias)
   guard (first + step + 4 ≤ body.limit)
   let main ← match target with
@@ -340,12 +388,14 @@ def emitScanoutWithFilm (pipe : ParProg) (target : ObserveTarget) (cert : Scanou
     (viewHeight : Option Nat := none)
     (lowered : Option ((Nat × Nat × Nat) × WordRegion.Graph) := none)
     (modular : Option String := none)
-    (needText : Bool := true) : Option String := do
+    (needText : Bool := true) (horizontal : Nat := eyeLimit) : Option String := do
   guard (checkScanoutCert pipe target cert && cert.defectEps == 0 && cert.losMaxSteps == 32 &&
     cert.width ≤ 8192 && cert.height ≤ 8192 &&
-    cameraFits target.pose (eyeRadius target.pose viewHeight))
+    eyeLimit ≤ horizontal && horizontal ≤ horizontalEyeMax &&
+    (horizontal == eyeLimit || (viewHeight.isSome && authoredViewEyeLimit pipe target == some horizontal)) &&
+    checkedViewCamera target.pose viewHeight horizontal)
   let sh ← opticalShape pipe target
-  let _ ← WordRegion.distanceBound (observationRadius target.pose viewHeight + 4)
+  let _ ← WordRegion.distanceBound (checkedViewEyeRadius target.pose viewHeight horizontal + rayLimit + 4)
     (resolveShapeDecl sh)
   let code ← match filmStep pipe.prog target.shapeName with
     | none => pure shadeExact
@@ -376,7 +426,31 @@ def emitScanoutWithFilm (pipe : ParProg) (target : ObserveTarget) (cert : Scanou
             ops, requested := graph.requested, axes := 11, writes := [(0,r),(4,g),(8,b)]}
           guard region.wellScoped
           pure ""
-  scanoutFor sh code target cert viewHeight
+  scanoutFor sh code target cert viewHeight horizontal
+
+/-- The artifact consumes the same horizontal bound by which admission
+    checked its complete causal shape cone, not merely its launch eye. -/
+theorem emitScanoutWithFilm_view_range {pipe : ParProg} {target : ObserveTarget} {cert : ScanoutCert}
+    {view : Option Nat} {lowered : Option ((Nat × Nat × Nat) × WordRegion.Graph)}
+    {modular : Option String} {needText : Bool} {horizontal : Nat} {shader : String}
+    (ok : emitScanoutWithFilm pipe target cert view lowered modular needText horizontal = some shader) :
+    checkedViewCamera target.pose view horizontal = true ∧
+      ∃ sh d, opticalShape pipe target = some sh ∧
+        WordRegion.distanceBound (checkedViewEyeRadius target.pose view horizontal + rayLimit + 4)
+          (resolveShapeDecl sh) = some d := by
+  unfold emitScanoutWithFilm at ok
+  cases h : opticalShape pipe target with
+  | none => simp [h, guard] at ok
+  | some sh =>
+    cases hd : WordRegion.distanceBound
+        (checkedViewEyeRadius target.pose view horizontal + rayLimit + 4) (resolveShapeDecl sh) with
+    | none => simp [h, hd, guard] at ok
+    | some d =>
+      simp only [h, guard, Bool.and_eq_true, decide_eq_true_eq] at ok
+      split at ok
+      · rename_i h
+        exact ⟨h.2, sh, d, rfl, hd⟩
+      · contradiction
 
 theorem emitScanout_camera {pipe : ParProg} {target : ObserveTarget} {cert : ScanoutCert}
     {view : Option Nat} {shader : String} (ok : emitScanout pipe target cert view = some shader) :

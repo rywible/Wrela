@@ -313,6 +313,7 @@ fn same_request(shader: &Value, other: &Value) -> Result<(), Error> {
         "viewUniform",
         "filmHeight",
         "eyeLimit",
+        "eyeVerticalLimit",
         "rotorLimit",
     ] {
         if shader[key].is_null() || other[key] != shader[key] {
