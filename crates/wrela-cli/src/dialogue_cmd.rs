@@ -31,7 +31,15 @@ use wrela_flash::gutenberg_pack::{
     LibraryAccessPolicy, LibraryPager, SEALED_EVAL_ZONE,
 };
 use wrela_flash::{OpfsMemorySlabStore, FLASH_SLAB_MIN_BYTES};
+use wrela_gpu::mind_gpu::{
+    generate_compiled_boltzmann_reply, run_compiled_mup_sleep_step, ParADGpuTrainer,
+    ParADWasmRunner, WrelaComputeBackend, WrelaTrunkMomenta,
+};
 use wrela_gpu::{validate_wgsl_zero_float, GpuContext, WrelaGpuSession};
+use wrela_host::wmind04_io::{
+    encode_wmind04_slabs, init_wmind04_tabula_rasa, load_wmind04_slabs, save_wmind04_slabs_atomic,
+    Wmind04Checkpoint, Wmind04Config,
+};
 use wrela_host::{CartridgeManifest, WrelaHost, WrelaInstance};
 use wrela_tune::oracle::{Operation, OracleClient, OracleWorker};
 use wrela_tune::world::World;
@@ -50,13 +58,40 @@ use wrela_web::dialogue_server::{
     VillageInfoDto, VillageZoneDto, DIR_Q14_ONE,
 };
 
-const SNAPSHOT_MAGIC: &[u8; 8] = b"WNLD01\0\0";
+const DEFAULT_THETA_CHUNK_Q12: i32 = 10_240;
 const RESIDENT_NAMES: [&str; 3] = ["hearth_keeper", "mill_observer", "alcove_archivist"];
+const RESIDENT_FILENAMES: [&str; 3] = [
+    "resident_0_hearth.wmind",
+    "resident_1_terrace.wmind",
+    "resident_2_alcove.wmind",
+];
+const RESIDENT_ALT_FILENAMES: [&str; 3] = ["vesper.wmind", "lumen.wmind", "cairn.wmind"];
 const RESIDENT_ZONES: [(&str, &str); 3] = [
     ("hearth", "Open Study Hearth"),
     ("terrace", "Mill & Riverbank Terrace"),
     ("alcove", "Library Alcove (Behind Stone Partition)"),
 ];
+
+const PARAD_CARTRIDGE_WRELA: &str = r#"
+import "std/mind_trainer.Wrela" as MindTrainer;
+import "std/byte_latent_mind.Wrela" as ByteLatentMind;
+
+world ParADDialogueWorld {
+  clock fast = @1x;
+  index Agent = fin(8);
+
+  field h[Agent] : i32 = 0 @mind;
+  field u[Agent] : i32 = 16 @mind;
+
+  dynamics policy @fast blanket(a) (locality: 0, rewind: none) {
+    for a: Agent {
+      shear h[a] += clamp(u[a], 0, 32767);
+    }
+  }
+
+  probe loss_probe { reduce(+, 0, for a: Agent => h[a]); }
+}
+"#;
 
 /// Generic compiled `.Wrela` cartridge bundle (Wasm32 + zero-float WGSL + ABI manifest).
 #[derive(Clone)]
@@ -148,11 +183,14 @@ impl CompiledWrelaCartridge {
     }
 }
 
-/// Pair of compiled checked `.Wrela` cartridges for live `wrela dialogue`.
+/// Pair of compiled checked `.Wrela` cartridges + Lean-compiled `ParADCode.lean`
+/// WGSL/Wasm compute kernels for live `wrela dialogue`.
 #[derive(Clone)]
 pub struct CompiledNorthlightBundle {
     pub world: CompiledWrelaCartridge,
     pub mind: CompiledWrelaCartridge,
+    pub parad_wgsl: String,
+    pub parad_wasm: Vec<u8>,
 }
 
 impl CompiledNorthlightBundle {
@@ -160,19 +198,54 @@ impl CompiledNorthlightBundle {
         let mut worker = spawn_oracle_worker(oracle_bin)?;
         let world_path = resolve_cartridge_path("cartridges/showcase/NorthlightLiving.Wrela");
         let mind_path = resolve_cartridge_path("cartridges/std/byte_latent_mind.Wrela");
+        let anchor_path = resolve_cartridge_path("cartridges/showcase/EmbodiedFrontier.Wrela");
         let world = CompiledWrelaCartridge::compile_path(&mut worker, &world_path)?;
         let mind = CompiledWrelaCartridge::compile_path(&mut worker, &mind_path)?;
-        Ok(Self { world, mind })
+        let linked = worker
+            .link_file(&anchor_path, PARAD_CARTRIDGE_WRELA.as_bytes())
+            .map_err(|e| format!("link ParADDialogueWorld: {e}"))?;
+        if !linked.accepted {
+            return Err(format!("link ParADDialogueWorld rejected: {}", linked.metadata));
+        }
+        let wgsl_rep = worker
+            .request(Operation::Inspect, &linked.artifact, "parad:wgsl:Agent:loss_probe:4")
+            .map_err(|e| format!("parad:wgsl: {e}"))?;
+        if !wgsl_rep.accepted {
+            return Err(format!("parad:wgsl rejected: {}", wgsl_rep.metadata));
+        }
+        let parad_wgsl = String::from_utf8(wgsl_rep.artifact)
+            .map_err(|e| format!("parad wgsl utf8: {e}"))?;
+        let wasm_rep = worker
+            .request(Operation::Inspect, &linked.artifact, "parad:wasm:Agent:loss_probe:4")
+            .map_err(|e| format!("parad:wasm: {e}"))?;
+        if !wasm_rep.accepted {
+            return Err(format!("parad:wasm rejected: {}", wasm_rep.metadata));
+        }
+        Ok(Self {
+            world,
+            mind,
+            parad_wgsl,
+            parad_wasm: wasm_rep.artifact,
+        })
     }
 }
 
 /// Pure-I/O TCB session backend driving compiled `NorthlightLiving.Wrela` +
-/// compiled `byte_latent_mind.Wrela` through generic Wasmtime + generic `wgpu` WGSL.
+/// compiled `byte_latent_mind.Wrela` + Lean-compiled `ParAD` `WMIND04` minds
+/// through generic Wasmtime + generic `wgpu` WGSL.
 pub struct NorthlightWrelaBackend {
     world_vm: WrelaInstance,
     world_gpu: Option<WrelaGpuSession>,
     mind_vm: WrelaInstance,
     mind_gpu: Option<WrelaGpuSession>,
+    compute_backend: WrelaComputeBackend,
+    wmind_residents: Vec<Wmind04Checkpoint>,
+    wmind_momenta: Vec<WrelaTrunkMomenta>,
+    wmind_loaded_from_disk: Vec<bool>,
+    wmind_last_bytes: Vec<usize>,
+    wmind_sleep_cycles: Vec<u64>,
+    wmind_teach_turns: Vec<usize>,
+    lived_ring: Vec<Vec<Vec<u8>>>,
     gpu_adapter_name: Option<String>,
     gpu_steps_verified_0lsb: u64,
     wall_present: bool,
@@ -199,17 +272,66 @@ impl NorthlightWrelaBackend {
         use_gpu: bool,
         checkpoint_dir: Option<PathBuf>,
     ) -> Result<Self, String> {
+        Self::new_with_mind_path(bundle, use_gpu, checkpoint_dir, None)
+    }
+
+    pub fn new_with_mind_path(
+        bundle: &CompiledNorthlightBundle,
+        use_gpu: bool,
+        checkpoint_dir: Option<PathBuf>,
+        mind_path: Option<&Path>,
+    ) -> Result<Self, String> {
         let world_vm = bundle.world.spawn_vm()?;
         let mind_vm = bundle.mind.spawn_vm()?;
-        let (world_gpu, mind_gpu, gpu_adapter_name) = if use_gpu {
+        let (world_gpu, mind_gpu, compute_backend, gpu_adapter_name) = if use_gpu {
             let ctx = GpuContext::acquire().map_err(|e| format!("acquire GPU context: {e}"))?;
             let adapter = ctx.info.name.clone();
             let wg = bundle.world.spawn_gpu(&ctx)?;
             let mg = bundle.mind.spawn_gpu(&ctx)?;
-            (Some(wg), Some(mg), Some(adapter))
+            let trainer = ParADGpuTrainer::new(ctx, &bundle.parad_wgsl)
+                .map_err(|e| format!("ParADGpuTrainer::new: {e}"))?;
+            (Some(wg), Some(mg), WrelaComputeBackend::Gpu(trainer), Some(adapter))
         } else {
-            (None, None, None)
+            let runner = ParADWasmRunner::new(&bundle.parad_wasm)
+                .map_err(|e| format!("ParADWasmRunner::new: {e}"))?;
+            (None, None, WrelaComputeBackend::Wasm(runner), None)
         };
+
+        let mut wmind_residents = Vec::with_capacity(3);
+        let mut wmind_momenta = Vec::with_capacity(3);
+        let mut wmind_loaded_from_disk = vec![false; 3];
+        let mut wmind_last_bytes = vec![0usize; 3];
+        for (idx, name) in RESIDENT_NAMES.iter().enumerate() {
+            let candidate_path: Option<PathBuf> = if let Some(mp) = mind_path {
+                if mp.is_file() {
+                    if idx == 0 {
+                        Some(mp.to_path_buf())
+                    } else {
+                        None
+                    }
+                } else if mp.is_dir() {
+                    find_resident_wmind_in_dir(mp, idx)
+                } else {
+                    return Err(format!("--mind path does not exist: {}", mp.display()));
+                }
+            } else if let Some(dir) = checkpoint_dir.as_deref() {
+                find_resident_wmind_in_dir(dir, idx)
+            } else {
+                None
+            };
+            let ckpt = if let Some(p) = candidate_path {
+                let loaded = load_wmind04_slabs(&p)
+                    .map_err(|e| format!("load WMIND04 {}: {e}", p.display()))?;
+                wmind_loaded_from_disk[idx] = true;
+                wmind_last_bytes[idx] = fs::metadata(&p).map(|m| m.len() as usize).unwrap_or(0);
+                loaded
+            } else {
+                let cfg = Wmind04Config::scale_default(2026 + idx as u64, DEFAULT_THETA_CHUNK_Q12);
+                init_wmind04_tabula_rasa(idx as u32, name, cfg)
+            };
+            wmind_momenta.push(WrelaTrunkMomenta::zeros_for(&ckpt));
+            wmind_residents.push(ckpt);
+        }
 
         let mut chunk_pager = ChunkPager::new(0x4E4C_2026_0001, 1024);
         let root_coord = ChunkCoord::new(0, 0, 0, 0);
@@ -231,6 +353,14 @@ impl NorthlightWrelaBackend {
             world_gpu,
             mind_vm,
             mind_gpu,
+            compute_backend,
+            wmind_residents,
+            wmind_momenta,
+            wmind_loaded_from_disk,
+            wmind_last_bytes,
+            wmind_sleep_cycles: vec![0; 3],
+            wmind_teach_turns: vec![0; 3],
+            lived_ring: vec![Vec::new(); 3],
             gpu_adapter_name,
             gpu_steps_verified_0lsb: 0,
             wall_present: true,
@@ -705,91 +835,48 @@ impl NorthlightWrelaBackend {
         let mut out = Vec::with_capacity(3);
         for (idx, name) in RESIDENT_NAMES.iter().enumerate() {
             let mind_idx = if idx == 2 { 1 } else { 0 };
-            let chunks = self.mind_vm.read_field::<i32>("chunks_emitted", mind_idx).unwrap_or(0).max(0) as usize;
-            let clarity = self.mind_vm.read_field::<i32>("clarity_q12", mind_idx).unwrap_or(0);
-            let slow_u = self.mind_vm.read_field::<i32>("slow_updates", mind_idx).unwrap_or(0).max(0) as u64;
+            let clarity = self
+                .mind_vm
+                .read_field::<i32>("clarity_q12", mind_idx)
+                .unwrap_or(0);
+            let ckpt = &self.wmind_residents[idx];
+            let encoded = encode_wmind04_slabs(ckpt);
+            let state_hash = fnv1a64(&encoded);
+            let params = ckpt.cfg.total_params();
             out.push(ResidentCheckpointSummaryDto {
                 resident_id: idx as u32,
                 resident_name: (*name).to_string(),
-                loaded_from_disk: false,
+                loaded_from_disk: self.wmind_loaded_from_disk[idx],
                 path: self
                     .checkpoint_dir
                     .as_ref()
-                    .map(|d| d.join("northlight_session.wnld").display().to_string())
+                    .map(|d| d.join(RESIDENT_FILENAMES[idx]).display().to_string())
                     .unwrap_or_default(),
-                checkpoint_bytes: self.world_vm.state().len() + self.mind_vm.state().len(),
-                state_hash_hex: format!("{:016x}", self.mind_state_hash() ^ ((idx as u64) + 1)),
-                learned_params: 16,
+                checkpoint_bytes: if self.wmind_last_bytes[idx] > 0 {
+                    self.wmind_last_bytes[idx]
+                } else {
+                    encoded.len()
+                },
+                state_hash_hex: format!("{state_hash:016x}"),
+                learned_params: params,
                 heard_vocab_size: 256,
-                teaching_turns: slow_u as usize,
-                sleep_cycles: self
-                    .mind_vm
-                    .read_field::<i32>("deep_updates", mind_idx)
-                    .unwrap_or(0)
-                    .max(0) as u64,
+                teaching_turns: self.wmind_teach_turns[idx],
+                sleep_cycles: self.wmind_sleep_cycles[idx],
                 kbank_active_concepts: 0,
                 kbank_unresolved_tensions: 0,
                 kbank_concepts: Vec::new(),
                 byte_latent: ByteLatentTelemetryDto {
                     has_byte_latent: true,
-                    byte_params: 16,
-                    journal_episodes: chunks,
+                    byte_params: params,
+                    journal_episodes: self.lived_ring[idx].len(),
                     library_citations: 0,
                     chunk_compression_q8: 256,
                     last_epistemic_gap_q12: clarity,
-                    last_drafts_used: 1,
+                    last_drafts_used: 4,
                 },
             });
         }
         out
-    }
-
-    fn encode_snapshot_bytes(&self) -> Vec<u8> {
-        let ws = self.world_vm.state();
-        let ms = self.mind_vm.state();
-        let mut buf = Vec::with_capacity(8 + 8 + ws.len() + ms.len() + 4);
-        buf.extend_from_slice(SNAPSHOT_MAGIC);
-        buf.extend_from_slice(&(ws.len() as u32).to_le_bytes());
-        buf.extend_from_slice(&(ms.len() as u32).to_le_bytes());
-        buf.extend_from_slice(ws);
-        buf.extend_from_slice(ms);
-        let crc = crc32_ieee(&buf);
-        buf.extend_from_slice(&crc.to_le_bytes());
-        buf
-    }
-
-    fn load_snapshot_bytes(&mut self, data: &[u8]) -> Result<(), String> {
-        if data.len() < 20 || &data[0..8] != SNAPSHOT_MAGIC {
-            return Err("invalid WNLD01 checkpoint magic".to_string());
-        }
-        let body = &data[..data.len() - 4];
-        let expected_crc = u32::from_le_bytes([
-            data[data.len() - 4],
-            data[data.len() - 3],
-            data[data.len() - 2],
-            data[data.len() - 1],
-        ]);
-        let actual_crc = crc32_ieee(body);
-        if actual_crc != expected_crc {
-            return Err(format!(
-                "CRC32 checksum mismatch (expected {expected_crc:#010x}, got {actual_crc:#010x})"
-            ));
-        }
-        let wlen = u32::from_le_bytes([data[8], data[9], data[10], data[11]]) as usize;
-        let mlen = u32::from_le_bytes([data[12], data[13], data[14], data[15]]) as usize;
-        if 16 + wlen + mlen != body.len()
-            || wlen != self.world_vm.state().len()
-            || mlen != self.mind_vm.state().len()
-        {
-            return Err("WNLD01 checkpoint state size mismatch".to_string());
-        }
-        self.world_vm.state_mut().copy_from_slice(&body[16..16 + wlen]);
-        self.mind_vm
-            .state_mut()
-            .copy_from_slice(&body[16 + wlen..16 + wlen + mlen]);
-        verify_northlight_conservation(&self.world_vm)?;
-        verify_mind_conservation(&self.mind_vm)?;
-        Ok(())
     }
 }
 
@@ -900,6 +987,7 @@ impl DialogueSessionBackend for NorthlightWrelaBackend {
         }
         let text = req.text.unwrap_or_default().trim().to_string();
         let is_readonly_query = text.starts_with('?') || text.is_empty();
+        let prompt = text.trim_start_matches('?').trim();
         let bytes: Vec<u8> = if text.is_empty() {
             b".".to_vec()
         } else {
@@ -907,7 +995,7 @@ impl DialogueSessionBackend for NorthlightWrelaBackend {
         };
         let visual = self.world_visual_signal();
 
-        // Snapshot mind state for strictly read-only '?' queries (0-LSB zero-mutation guarantee).
+        // Snapshot ByteLatentMindWorld state for strictly read-only '?' queries (0-LSB immutability).
         let mind_snapshot_pre = if is_readonly_query {
             Some(self.mind_vm.state().to_vec())
         } else {
@@ -915,7 +1003,6 @@ impl DialogueSessionBackend for NorthlightWrelaBackend {
         };
 
         // Feed raw bytes directly into compiled ByteLatentMindWorld (0-LSB GPU == Wasmtime).
-        let mut emitted_bytes_open = Vec::new();
         for (i, &b) in bytes.iter().enumerate() {
             let tgt = bytes.get(i + 1).copied().unwrap_or(b'\n');
             self.step_mind(
@@ -928,16 +1015,9 @@ impl DialogueSessionBackend for NorthlightWrelaBackend {
                 (self.current_tick() as i32).wrapping_add(i as i32),
             )
             .map_err(ApiError::BadRequest)?;
-            let pick = self.mind_vm.read_field::<i32>("draft_pick", 0).unwrap_or(0);
-            let logit = self.mind_vm.read_field::<i32>("logit_pred", 0).unwrap_or(0);
-            let ch = (b'a' + ((logit.unsigned_abs() + pick.unsigned_abs()) % 26) as u8) as char;
-            emitted_bytes_open.push(ch);
         }
-        let open_clarity = self.mind_vm.read_field::<i32>("clarity_q12", 0).unwrap_or(0);
-        let open_hfast = self.mind_vm.read_field::<i32>("h_fast", 0).unwrap_or(0);
-        let occ_hfast = self.mind_vm.read_field::<i32>("h_fast", 1).unwrap_or(0);
 
-        // Restore mind state on strictly read-only '?' queries so weights stay 0-LSB immutable!
+        // Restore ByteLatentMindWorld state on strictly read-only '?' queries (0-LSB immutable).
         if let Some(pre) = mind_snapshot_pre {
             self.mind_vm.state_mut().copy_from_slice(&pre);
         }
@@ -958,10 +1038,8 @@ impl DialogueSessionBackend for NorthlightWrelaBackend {
                 pitch_q8: 256,
             })
             .collect();
-        let open_reply: String = format!(
-            "wrela:h={open_hfast}:c={open_clarity}:{}",
-            emitted_bytes_open.iter().take(8).collect::<String>()
-        );
+
+        let tick_now = self.current_tick();
         let mut resident_outcomes = Vec::with_capacity(3);
         for idx in 0..3 {
             let occluded = self.wall_present && idx == 2;
@@ -982,12 +1060,44 @@ impl DialogueSessionBackend for NorthlightWrelaBackend {
                     })
                     .collect()
             };
+
+            // Strictly non-occluded residents generate real raw-byte replies via Lean-compiled
+            // `.Wrela` `generate_compiled_boltzmann_reply` (0-LSB GPU == Wasmtime, ZERO hardcoded
+            // fallback strings, ZERO Rust neural math!). Occluded residents receive 0 bytes & emit "".
             let reply_str = if occluded {
-                let _ = occ_hfast;
                 String::new()
             } else {
-                open_reply.clone()
+                let seed = tick_now
+                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    ^ ((idx as u64 + 1) * 0xBF58_476D_1CE4_E5B9);
+                let reply = generate_compiled_boltzmann_reply(
+                    &mut self.compute_backend,
+                    &self.wmind_residents[idx],
+                    prompt,
+                    24,
+                    4,
+                    seed,
+                )
+                .map_err(|e| ApiError::BadRequest(format!("compiled boltzmann reply: {e}")))?;
+
+                // On awake teaching turns (not read-only '?'), log framed lived episode strictly
+                // into this non-occluded resident's private replay ring buffer for circadian /sleep.
+                if !is_readonly_query {
+                    let mut framed = Vec::with_capacity(text.len() + 4);
+                    framed.push(0x02u8);
+                    framed.extend_from_slice(text.as_bytes());
+                    framed.push(0x1Fu8);
+                    framed.extend_from_slice(text.as_bytes());
+                    framed.push(0x03u8);
+                    if self.lived_ring[idx].len() >= 64 {
+                        self.lived_ring[idx].remove(0);
+                    }
+                    self.lived_ring[idx].push(framed);
+                    self.wmind_teach_turns[idx] += 1;
+                }
+                reply
             };
+
             resident_outcomes.push(ResidentTalkOutcomeDto {
                 resident_id: idx as u32,
                 resident_name: RESIDENT_NAMES[idx].to_string(),
@@ -1028,35 +1138,62 @@ impl DialogueSessionBackend for NorthlightWrelaBackend {
     }
 
     fn sleep(&mut self, req: SleepRequest) -> Result<SleepResponse, ApiError> {
-        let ticks = req.ticks.unwrap_or(4).clamp(1, 32);
+        let ticks = req.ticks.unwrap_or(2).clamp(1, 16);
         let visual = self.world_visual_signal();
-        let seed_phrase = b"northlight river stone cedar oak";
-        for step in 0..ticks {
-            let b = seed_phrase[(step as usize) % seed_phrase.len()];
-            let tgt = seed_phrase[((step as usize) + 1) % seed_phrase.len()];
-            self.step_mind(i32::from(b), i32::from(tgt), visual, true, 1024, false, step as i32)
-                .map_err(ApiError::BadRequest)?;
-        }
-        let reports = (0..3)
-            .map(|idx| {
-                let mind_idx = if idx == 2 { 1 } else { 0 };
-                SleepReportDto {
+        let target_res = req.resident_id.map(|id| (id as usize).min(2));
+        let mut reports = Vec::with_capacity(3);
+
+        for idx in 0..3 {
+            if let Some(only) = target_res {
+                if only != idx {
+                    continue;
+                }
+            }
+            let eps = self.lived_ring[idx].clone();
+            if eps.is_empty() {
+                reports.push(SleepReportDto {
                     resident_id: idx as u32,
                     sleep_ticks: ticks,
-                    episodes_replayed: ticks as usize,
-                    associations_consolidated: self
-                        .mind_vm
-                        .read_field::<i32>("slow_updates", mind_idx)
-                        .unwrap_or(0)
-                        .max(0) as usize,
-                    prototype_clusters: self
-                        .mind_vm
-                        .read_field::<i32>("chunks_emitted", mind_idx)
-                        .unwrap_or(0)
-                        .max(0) as usize,
-                }
-            })
-            .collect();
+                    episodes_replayed: 0,
+                    associations_consolidated: 0,
+                    prototype_clusters: 0,
+                });
+                continue;
+            }
+            let seq_len = 32usize;
+            let mut steps_done = 0usize;
+            for step in 0..(ticks as usize) {
+                let (token_meta, tgt_sal_meta) = pack_lived_ring_batch(&eps, seq_len, step);
+                // Step ByteLatentMindWorld with lived bytes (never a hardcoded constant string!)
+                let ep = &eps[step % eps.len()];
+                let b0 = ep.first().copied().unwrap_or(0x02);
+                let b1 = ep.get(1).copied().unwrap_or(0x03);
+                self.step_mind(i32::from(b0), i32::from(b1), visual, true, 1024, false, step as i32)
+                    .map_err(ApiError::BadRequest)?;
+                // Consolidate this resident's WMIND04 slabs strictly via Lean-compiled `.Wrela`
+                // `run_compiled_mup_sleep_step` (0-LSB GPU == Wasmtime)!
+                let _rec = run_compiled_mup_sleep_step(
+                    &mut self.compute_backend,
+                    &mut self.wmind_residents[idx],
+                    &mut self.wmind_momenta[idx],
+                    &token_meta,
+                    &tgt_sal_meta,
+                    1,
+                    seq_len,
+                    1024,
+                )
+                .map_err(|e| ApiError::BadRequest(format!("compiled sleep step: {e}")))?;
+                steps_done += 1;
+            }
+            self.wmind_sleep_cycles[idx] += 1;
+            reports.push(SleepReportDto {
+                resident_id: idx as u32,
+                sleep_ticks: ticks,
+                episodes_replayed: eps.len(),
+                associations_consolidated: steps_done,
+                prototype_clusters: eps.len(),
+            });
+        }
         Ok(SleepResponse {
             ok: true,
             tick: self.current_tick(),
@@ -1153,13 +1290,12 @@ impl DialogueSessionBackend for NorthlightWrelaBackend {
             })?;
         fs::create_dir_all(&dir)
             .map_err(|e| ApiError::BadRequest(format!("create {}: {e}", dir.display())))?;
-        let path = dir.join("northlight_session.wnld");
-        let tmp = dir.join(format!(".northlight_session.wnld.tmp.{}", std::process::id()));
-        let bytes = self.encode_snapshot_bytes();
-        fs::write(&tmp, &bytes)
-            .map_err(|e| ApiError::BadRequest(format!("write {}: {e}", tmp.display())))?;
-        fs::rename(&tmp, &path)
-            .map_err(|e| ApiError::BadRequest(format!("rename {}: {e}", path.display())))?;
+        for idx in 0..3 {
+            let path = dir.join(RESIDENT_FILENAMES[idx]);
+            let (written, _hash) = save_wmind04_slabs_atomic(&self.wmind_residents[idx], &path)
+                .map_err(|e| ApiError::BadRequest(format!("save WMIND04 {}: {e}", path.display())))?;
+            self.wmind_last_bytes[idx] = written;
+        }
         self.checkpoint_dir = Some(dir.clone());
         Ok(CheckpointResponse {
             ok: true,
@@ -1178,11 +1314,21 @@ impl DialogueSessionBackend for NorthlightWrelaBackend {
             .ok_or_else(|| {
                 ApiError::BadRequest("checkpoint load requires --checkpoint-dir or dir".to_string())
             })?;
-        let path = dir.join("northlight_session.wnld");
-        let bytes = fs::read(&path)
-            .map_err(|e| ApiError::BadRequest(format!("read {}: {e}", path.display())))?;
-        self.load_snapshot_bytes(&bytes)
-            .map_err(ApiError::BadRequest)?;
+        for idx in 0..3 {
+            let path = find_resident_wmind_in_dir(&dir, idx)
+                .ok_or_else(|| {
+                    ApiError::BadRequest(format!(
+                        "missing WMIND04 checkpoint for slot {idx} in {}",
+                        dir.display()
+                    ))
+                })?;
+            let loaded = load_wmind04_slabs(&path)
+                .map_err(|e| ApiError::BadRequest(format!("load WMIND04 {}: {e}", path.display())))?;
+            self.wmind_momenta[idx] = WrelaTrunkMomenta::zeros_for(&loaded);
+            self.wmind_residents[idx] = loaded;
+            self.wmind_loaded_from_disk[idx] = true;
+            self.wmind_last_bytes[idx] = fs::metadata(&path).map(|m| m.len() as usize).unwrap_or(0);
+        }
         self.checkpoint_dir = Some(dir.clone());
         Ok(CheckpointResponse {
             ok: true,
@@ -1902,16 +2048,47 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
     h
 }
 
-fn crc32_ieee(bytes: &[u8]) -> u32 {
-    let mut crc: u32 = 0xFFFF_FFFF;
-    for &b in bytes {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+fn find_resident_wmind_in_dir(dir: &Path, slot: usize) -> Option<PathBuf> {
+    let p1 = dir.join(RESIDENT_FILENAMES[slot]);
+    if p1.is_file() {
+        return Some(p1);
+    }
+    let p2 = dir.join(RESIDENT_ALT_FILENAMES[slot]);
+    if p2.is_file() {
+        return Some(p2);
+    }
+    None
+}
+
+fn pack_lived_ring_batch(
+    episodes: &[Vec<u8>],
+    seq_len: usize,
+    step_idx: usize,
+) -> (Vec<i32>, Vec<i32>) {
+    let mut token_meta = vec![256i32; seq_len];
+    let mut tgt_sal_meta = vec![0i32; seq_len];
+    let mut t = 0usize;
+    let mut sub = 0usize;
+    while t < seq_len {
+        let ep = &episodes[(step_idx + sub) % episodes.len()];
+        sub += 1;
+        let max_steps = ep.len().saturating_sub(1).max(1);
+        let mut in_reply = false;
+        for k in 0..max_steps {
+            if t >= seq_len {
+                break;
+            }
+            let cur_b = ep[k];
+            let nxt_b = ep[(k + 1).min(ep.len() - 1)];
+            if cur_b == 0x1F {
+                in_reply = true;
+            }
+            token_meta[t] = (cur_b as i32) | if k == 0 { 256 } else { 0 };
+            tgt_sal_meta[t] = (nxt_b as i32) | if in_reply { 256 } else { 0 };
+            t += 1;
         }
     }
-    !crc
+    (token_meta, tgt_sal_meta)
 }
 
 fn resolve_cartridge_path(rel: &str) -> PathBuf {
@@ -2088,17 +2265,32 @@ fn run_self_check(
         )?;
         let tk: TalkResponse =
             serde_json::from_str(&tk_raw).map_err(|e| format!("parse talk: {e}"))?;
-        if st_t != 200 || tk.resident_outcomes[2].response_transcript != "" {
-            return Err("BlanketScope behind-wall silence failed on /api/talk".into());
+        if st_t != 200
+            || tk.resident_outcomes[2].response_transcript != ""
+            || tk.resident_outcomes[0]
+                .response_transcript
+                .starts_with("wrela:h=")
+        {
+            return Err("BlanketScope behind-wall silence or compiled reply check failed".into());
         }
-        let (st_s, _) = http_json_request(addr, "POST", "/api/sleep", Some(r#"{"ticks":4}"#))?;
+        // Awake teaching turn populates non-occluded lived ring buffers for compiled /api/sleep!
+        let (st_aw, _) = http_json_request(
+            addr,
+            "POST",
+            "/api/talk",
+            Some(r#"{"text":"water flows downhill through stone"}"#),
+        )?;
+        if st_aw != 200 {
+            return Err(format!("awake /api/talk failed: {st_aw}"));
+        }
+        let (st_s, _) = http_json_request(addr, "POST", "/api/sleep", Some(r#"{"ticks":2}"#))?;
         if st_s != 200 {
             return Err(format!("POST /api/sleep failed: {st_s}"));
         }
         let (st_sv, _) = http_json_request(addr, "POST", "/api/checkpoint/save", Some("{}"))?;
         let (st_ld, _) = http_json_request(addr, "POST", "/api/checkpoint/load", Some("{}"))?;
         if st_sv != 200 || st_ld != 200 {
-            return Err(format!("checkpoint roundtrip failed: save={st_sv} load={st_ld}"));
+            return Err(format!("WMIND04 checkpoint roundtrip failed: save={st_sv} load={st_ld}"));
         }
 
         Ok(serde_json::json!({
@@ -2112,6 +2304,8 @@ fn run_self_check(
             "gpu": use_gpu,
             "adapter": adapter,
             "zero_rust_sim": true,
+            "wmind04_params_per_resident": Wmind04Config::scale_default(2026, DEFAULT_THETA_CHUNK_Q12).total_params(),
+            "compiled_reply_hearth": tk.resident_outcomes[0].response_transcript,
             "world_laws_proved": 10,
             "mind_laws_proved": 3,
             "felled_bits": chop.snapshot.valley_tree_felled_bits,
@@ -2214,13 +2408,14 @@ pub fn run_dialogue_cli(args: &[String]) -> ExitCode {
     let mut bind_addr = "127.0.0.1:8787".to_string();
     let mut oracle_bin: Option<PathBuf> = None;
     let mut checkpoint_dir: Option<PathBuf> = None;
+    let mut mind_path: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "usage: wrela dialogue [--world northlight-living] [--gpu] [--bind ADDR] [--oracle PATH] [--checkpoint-dir DIR] [--repl] [--check]"
+                    "usage: wrela dialogue [--world northlight-living] [--gpu] [--mind PATH] [--bind ADDR] [--oracle PATH] [--checkpoint-dir DIR] [--repl] [--check]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -2228,6 +2423,14 @@ pub fn run_dialogue_cli(args: &[String]) -> ExitCode {
             "--repl" => repl = true,
             "--check" => check = true,
             "--village" => {}
+            "--mind" => {
+                i += 1;
+                let Some(p) = args.get(i) else {
+                    eprintln!("error: --mind requires a WMIND04 file or directory path");
+                    return ExitCode::from(2);
+                };
+                mind_path = Some(PathBuf::from(p));
+            }
             "--world" => {
                 i += 1;
                 let Some(w) = args.get(i) else {
@@ -2292,7 +2495,12 @@ pub fn run_dialogue_cli(args: &[String]) -> ExitCode {
         };
     }
 
-    let backend = match NorthlightWrelaBackend::new(&bundle, use_gpu, checkpoint_dir) {
+    let backend = match NorthlightWrelaBackend::new_with_mind_path(
+        &bundle,
+        use_gpu,
+        checkpoint_dir,
+        mind_path.as_deref(),
+    ) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("error: init NorthlightWrelaBackend failed: {e}");
