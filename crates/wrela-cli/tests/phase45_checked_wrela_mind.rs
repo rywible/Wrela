@@ -1178,7 +1178,7 @@ world M17MupAbiHarness {
     // 5a-iv. Exact CE salient grad, S4 fwd/bwd (run vs episode reset), adjoint target & vec_add
     // p_q15 = 8192 (0.25): target+salient -> ((8192-32768)>>1)*2 = -24576; non-target -> 8192>>1 = 4096
     // S4: h_prev=4000, u_in=1000, a_q15=24576 (0.75) -> run=(3000+250)=3250, rst=250
-    // S4 bwd: dh_next=4000, dx=1000, a_q15=24576 -> dh_i=5000, dh_prev=3750, d_proj=1250, d_med=2250; rst dh_prev=750
+    // S4 bwd: dh_next=4000, dx=1000, a_q15=24576 -> dh_i=5000, dh_prev=3750, d_proj=1250, d_med=2250; rst dh_prev=0
     run_op(&mut vm, &mut gpu, 4, 8192, 4000, 1000, 24576);
     assert_eq!(vm.read_field::<i32>("out_ce_tgt_sal", 0).unwrap(), -24_576);
     assert_eq!(vm.read_field::<i32>("out_ce_nontgt", 0).unwrap(), 4_096);
@@ -1187,7 +1187,7 @@ world M17MupAbiHarness {
     assert_eq!(vm.read_field::<i32>("out_s4_bwd_dhp", 0).unwrap(), 3_750);
     assert_eq!(vm.read_field::<i32>("out_s4_bwd_dproj", 0).unwrap(), 1_250);
     assert_eq!(vm.read_field::<i32>("out_s4_bwd_dmed", 0).unwrap(), 2_250);
-    assert_eq!(vm.read_field::<i32>("out_s4_bwd_rst", 0).unwrap(), 750);
+    assert_eq!(vm.read_field::<i32>("out_s4_bwd_rst", 0).unwrap(), 0);
     assert_eq!(vm.read_field::<i32>("out_adj_tgt", 0).unwrap(), 1_456);
     assert_eq!(vm.read_field::<i32>("out_vec_add", 0).unwrap(), 4_096);
 

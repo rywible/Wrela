@@ -71,6 +71,26 @@ fn compile_parad_wgsl_and_wasm() -> (String, Vec<u8>) {
 }
 
 #[test]
+fn s4_reset_cuts_only_the_previous_episode() {
+    let (_, wasm) = compile_parad_wgsl_and_wasm();
+    let mut backend = WrelaComputeBackend::Wasm(ParADWasmRunner::new(&wasm).unwrap());
+
+    // At a = 1/2, the second token contributes 1/4 of its gradient to the
+    // first projection in each episode. No contribution crosses bit 8.
+    let dx = [0, 4096, -2048, -4096];
+    let meta = [1 << 8, 0, 1 << 8, 0];
+    let packed = backend
+        .s4_fast_episode_bwd(&dx, &meta, &[16384], 1, 4, 1)
+        .unwrap();
+    let separate = backend
+        .s4_fast_episode_bwd(&dx, &meta, &[16384], 2, 2, 1)
+        .unwrap();
+    assert_eq!(packed, separate);
+    assert_eq!(packed.0, [1024, 2048, -2048, -2048]);
+    assert_eq!(packed.1, [1024, 6144, -4096, -6144]);
+}
+
+#[test]
 fn phase45_m18_all_kernels_zero_lsb_gpu_equals_wasm_and_2d_dispatch_past_65535() {
     let (wgsl, wasm) = compile_parad_wgsl_and_wasm();
     let audit = validate_wgsl_zero_float(&wgsl).expect("zero-float WGSL audit");

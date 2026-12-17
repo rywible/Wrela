@@ -482,15 +482,16 @@ module ByteLatentMind {
     clamp((a * hp + one_m_a * uc) >> 15, -16384, 16384)
   }
 
-  // Exact episode-boundary-clean @fast convex S4 reverse BPTT step (#641).
+  // Fixed-point @fast convex S4 reverse BPTT step (#641).
+  // Reset cuts the edge from h_prev, not later contributions to this state.
   // Returns fiber8<i32>: [dh_prev, d_proj, d_med, dh_i, 0, 0, 0, 0].
   step s4_fast_bwd_step(dh_next: i32, dx: i32, a_q15: i32, reset_flag: i32) -> fiber8<i32> {
     let a = clamp(a_q15, 0, 32700);
     let one_m_a = 32768 - a;
     let dx_c = clamp(dx, -16384, 16384);
-    let dh_in = if reset_flag != 0 { 0 } else { clamp(dh_next, -16384, 16384) };
+    let dh_in = clamp(dh_next, -16384, 16384);
     let dh_i = clamp(dh_in + dx_c, -32768, 32767);
-    let dh_prev = clamp((a * dh_i) >> 15, -16384, 16384);
+    let dh_prev = if reset_flag != 0 { 0 } else { clamp((a * dh_i) >> 15, -16384, 16384) };
     let d_proj = clamp((one_m_a * dh_i) >> 15, -16384, 16384);
     let d_med = clamp(dx_c + d_proj, -16384, 16384);
     pack8_i32(dh_prev, d_proj, d_med, dh_i, 0, 0, 0, 0)
