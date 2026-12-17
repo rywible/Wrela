@@ -8,14 +8,15 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 use wrela_gpu::mind_gpu::{
-    dispatch_2d_wg64, eval_compiled_mup_bytes, mup_hidden_fwd_scale_q12, mup_readout_fwd_scale_q12,
+    dispatch_2d_wg64, eval_compiled_mup_bytes, mup_hidden_fwd_scale_q12, mup_hidden_radius,
+    mup_readout_fwd_scale_q12,
     run_compiled_mup_sleep_step, ParADGpuTrainer, ParADWasmRunner, WrelaComputeBackend,
-    WrelaTrunkMomenta,
+    WrelaTrunkMomenta, WrelaTrunkSyncDiffs,
 };
 use wrela_gpu::{validate_wgsl_zero_float, GpuContext};
 use wrela_host::wmind04_io::{
     decode_wmind04_slabs, init_wmind04_tabula_rasa, Cascade4Slab, Wmind04Config, BYTE_VOCAB,
-    WMIND04_MAGIC,
+    load_wmind04_slabs, Wmind04Checkpoint, WMIND04_DEVELOPMENT_MAGIC, WMIND04_MAGIC,
 };
 use wrela_host::{HostConfig, ReturnVal, WrelaHost, WrelaInstance};
 use wrela_tune::oracle::{Operation, OracleClient};
@@ -547,6 +548,110 @@ fn phase45_m18_all_kernels_zero_lsb_gpu_equals_wasm_and_2d_dispatch_past_65535()
     );
 }
 
+// Query the actual emitted event planner. Count complete deepest events
+// and trace the composed (fast -> med -> slow -> deep) delayed holds.
+// Completion alone is not a consumer. Rows are independent by design.
+fn m18_deep_exposure(
+    backend: &mut WrelaComputeBackend, meta: &[i32], width: usize,
+) -> (usize, Vec<Option<usize>>) {
+    let mut active = 0;
+    let mut first = Vec::new();
+    assert_eq!(meta.len() % width, 0);
+    for row in meta.chunks_exact(width) {
+        let mut tape = row.to_vec();
+        let mut holds = Vec::new();
+        for level in 0..3 {
+            let t = tape.len();
+            if t == 0 {
+                holds.push(Vec::new());
+                continue;
+            }
+            let cfg = [0, 0, 1, t as u32, 0, 0, 0, 0, 0, 0, 0, 0];
+            let (record, _) = backend.dispatch(
+                "clock_tape4_plan_main", "parad_clock_tape4_plan", &cfg, &tape, &[],
+                None, None, 1 + 10 * t, 0, 1, 1,
+            ).unwrap();
+            let n = usize::try_from(record[0]).unwrap();
+            assert!(n <= t);
+            if level == 2 { active += n; }
+            holds.push(record[1..1 + t].to_vec());
+            tape = record[1 + t..1 + t + n].to_vec();
+        }
+        first.push((0..width).find(|&t| {
+            let mut slot = Some(t);
+            for level in &holds {
+                slot = slot.and_then(|i| level.get(i).copied())
+                    .and_then(|i| usize::try_from(i).ok());
+            }
+            slot.is_some()
+        }));
+    }
+    (active, first)
+}
+
+fn m18_diff_counts(d: &WrelaTrunkSyncDiffs) -> [u64; 15] {
+    [
+        d.byte_head, d.b_byte_head, d.ffn_down, d.ffn_gate, d.ffn_up,
+        d.conv_proj, d.fast_in, d.byte_embed, d.conv_embed, d.fast_to_med,
+        d.med_to_fast, d.med_to_slow, d.slow_to_med, d.slow_to_deep, d.deep_to_slow,
+    ]
+}
+
+fn m18_zero_cotangent(
+    backend: &mut WrelaComputeBackend, before: &Wmind04Checkpoint, momentum: &WrelaTrunkMomenta,
+    active: usize, ce: i32,
+) -> [(Cascade4Slab, Vec<i32>); 2] {
+    assert!(active > 0, "this control is for a real deepest event");
+    let ds = before.cfg.d_slow;
+    let dd = before.cfg.d_deep;
+    [
+        (&before.cas_slow_to_deep, &momentum.slow_to_deep, ds, 8, 2, mup_hidden_radius(1024, ds)),
+        (&before.cas_deep_to_slow, &momentum.deep_to_slow, dd, 7, 1, mup_hidden_radius(256, dd)),
+    ].map(|(slab, mom, fan_in, decay, max_step, radius)| {
+        let mut slab = slab.clone();
+        let mut mom = mom.clone();
+        let zero = vec![0; slab.len()];
+        // The exact emitted optimizer does the work. Hold the real event
+        // count, entering momentum, measured CE/gain and rates fixed;
+        // only the deep cotangent is replaced.
+        backend.mup_benna_fusi_momentum(
+            &mut slab, &mut mom, &zero, 512, active, fan_in, decay, max_step, radius, ce, true,
+        ).unwrap();
+        (slab, mom)
+    })
+}
+
+fn m18_run_step_pair(
+    gpu: &mut WrelaComputeBackend, wasm: &mut WrelaComputeBackend,
+    g_ck: &mut Wmind04Checkpoint, w_ck: &mut Wmind04Checkpoint,
+    g_mom: &mut WrelaTrunkMomenta, w_mom: &mut WrelaTrunkMomenta,
+    tokens: &[i32], targets: &[i32], batch: usize, width: usize,
+) -> (i32, WrelaTrunkSyncDiffs) {
+    let g = run_compiled_mup_sleep_step(gpu, g_ck, g_mom, tokens, targets, batch, width, 1024).unwrap();
+    let w = run_compiled_mup_sleep_step(wasm, w_ck, w_mom, tokens, targets, batch, width, 1024).unwrap();
+    assert_eq!(g.mean_ce_q12, w.mean_ce_q12, "full {width}-row CE GPU != Wasm");
+    assert_eq!(g.bytes_trained, batch * width);
+    assert_eq!(g.bytes_trained, w.bytes_trained);
+    assert_eq!(m18_diff_counts(&g.diffs), m18_diff_counts(&w.diffs));
+    assert_eq!(g_ck, w_ck, "full {width}-row checkpoint GPU != Wasm");
+    assert_eq!(g_mom, w_mom, "all {width}-row momentum planes must be 0-LSB");
+    (w.mean_ce_q12, w.diffs)
+}
+
+fn m18_deviates_from_zero(
+    trained: &Wmind04Checkpoint, momentum: &WrelaTrunkMomenta, zero: &[(Cascade4Slab, Vec<i32>); 2],
+) -> [bool; 2] {
+    let learned = [
+        (&trained.cas_slow_to_deep, &momentum.slow_to_deep),
+        (&trained.cas_deep_to_slow, &momentum.deep_to_slow),
+    ];
+    std::array::from_fn(|i| {
+        let (slab, mom) = learned[i];
+        let (z_slab, z_mom) = &zero[i];
+        slab != z_slab || mom != z_mom
+    })
+}
+
 #[test]
 fn phase45_m18_full_4clock_step_zero_lsb_gpu_equals_wasm() {
     let (wgsl, wasm) = compile_parad_wgsl_and_wasm();
@@ -560,6 +665,8 @@ fn phase45_m18_full_4clock_step_zero_lsb_gpu_equals_wasm() {
     let mut g_mom = WrelaTrunkMomenta::zeros_for(&g_ck);
     let mut w_mom = g_mom.clone();
 
+    // Keep the original 64-row exposure, two updates, salience, seed and
+    // evaluation. A completed deepest event has not fed the fast row.
     let text = b"\x02water flows downhill through stone channels into the clear mountain valley\x1Fwater flows downhill\x03";
     let batch_size = 2usize;
     let seq_len = 64usize;
@@ -573,42 +680,141 @@ fn phase45_m18_full_4clock_step_zero_lsb_gpu_equals_wasm() {
         }
     }
 
-    let mut g_diffs_all = wrela_gpu::mind_gpu::WrelaTrunkSyncDiffs::default();
+    let (active, first) = m18_deep_exposure(&mut wsm, &token_meta, seq_len);
+    assert_eq!((active, first), (2, vec![None, None]));
+    let mut short = WrelaTrunkSyncDiffs::default();
     for _ in 0..2 {
-        let gr = run_compiled_mup_sleep_step(&mut gpu, &mut g_ck, &mut g_mom, &token_meta, &tgt_meta, batch_size, seq_len, 1024).unwrap();
-        let wr = run_compiled_mup_sleep_step(&mut wsm, &mut w_ck, &mut w_mom, &token_meta, &tgt_meta, batch_size, seq_len, 1024).unwrap();
-        assert_eq!(gr.mean_ce_q12, wr.mean_ce_q12, "full 4-clock mean_ce_q12 GPU != Wasm");
-        g_diffs_all.add_assign(&gr.diffs);
+        let before = w_ck.clone();
+        let before_mom = w_mom.clone();
+        let (ce, diffs) = m18_run_step_pair(
+            &mut gpu, &mut wsm, &mut g_ck, &mut w_ck, &mut g_mom, &mut w_mom,
+            &token_meta, &tgt_meta, batch_size, seq_len,
+        );
+        let zero = m18_zero_cotangent(&mut wsm, &before, &before_mom, active, ce);
+        assert_eq!(m18_deviates_from_zero(&w_ck, &w_mom, &zero), [false; 2],
+            "a 64-byte window may decay on completion but must not learn through a nonexistent deep consumer");
+        short.add_assign(&diffs);
     }
-    assert_eq!(g_ck, w_ck, "full 4-clock checkpoint state GPU != Wasm (0-LSB)!");
-    assert_eq!(g_mom.byte_head, w_mom.byte_head);
-    assert!(g_diffs_all.all_15_nonzero(), "all 15 tensors across all 4 clocks MUST update: {g_diffs_all:?}");
+    assert!(m18_diff_counts(&short)[..13].iter().all(|&n| n > 0), "{short:?}");
 
     let g_ev = eval_compiled_mup_bytes(&mut gpu, &g_ck, text, 64, false).unwrap();
     let w_ev = eval_compiled_mup_bytes(&mut wsm, &w_ck, text, 64, false).unwrap();
     assert_eq!(g_ev.mean_bpb_q12, w_ev.mean_bpb_q12);
     assert_eq!(g_ev.top1_hits, w_ev.top1_hits);
+    assert_eq!(g_ev.last_logits, w_ev.last_logits);
     assert!(g_ev.mean_bpb_q12 < 32_768, "eval bpb must drop below uniform 8.0 bpb!");
+
+    // Positive control: two contiguous 112-byte slices, with a single
+    // reset at the start of each. Use the same organically warmed readout
+    // (it is initially zero) and keep the same exact 15-way update demand.
+    let passage = b"Two people stood on the riverbank and followed the water past the bend. During the afternoon the current exposed a row of stones; they sketched where the banks narrowed and returned the next morning to check.";
+    let width = 112;
+    let mut long_tokens = Vec::new();
+    let mut long_targets = Vec::new();
+    for offset in [0, 13] {
+        for (t, pair) in passage[offset..=offset + width].windows(2).enumerate() {
+            long_tokens.push(i32::from(pair[0]) | if t == 0 { 256 } else { 0 });
+            long_targets.push(i32::from(pair[1]) | if t >= 32 { 256 } else { 0 });
+        }
+    }
+    let (active, first) = m18_deep_exposure(&mut wsm, &long_tokens, width);
+    assert_eq!((active, first), (2, vec![Some(84), Some(84)]));
+    let mut long = WrelaTrunkSyncDiffs::default();
+    let mut signal = [false; 2];
+    for _ in 0..2 {
+        let before = w_ck.clone();
+        let before_mom = w_mom.clone();
+        let (ce, diffs) = m18_run_step_pair(
+            &mut gpu, &mut wsm, &mut g_ck, &mut w_ck, &mut g_mom, &mut w_mom,
+            &long_tokens, &long_targets, batch_size, width,
+        );
+        let zero = m18_zero_cotangent(&mut wsm, &before, &before_mom, active, ce);
+        for (ever, now) in signal.iter_mut().zip(m18_deviates_from_zero(&w_ck, &w_mom, &zero)) {
+            *ever |= now;
+        }
+        long.add_assign(&diffs);
+    }
+    assert!(long.all_15_nonzero(), "all 15 tensors must update once deep has a real consumer: {long:?}");
+    assert_eq!(signal, [true; 2], "both deepest projections must differ from the exact zero-cotangent rival");
     println!(
-        "[M18 TEST 2 PASS] Full 4-clock step + eval 0-LSB GPU == Wasmtime | all15Nonzero=true | eval_bpb_q12={}",
+        "[M18 TEST 2 PASS] 64-row counterfactual and 112-row all15 + deep signal, GPU == Wasmtime, eval_bpb_q12={}",
         g_ev.mean_bpb_q12
     );
 }
 
+fn m18_unique_root(label: &str) -> PathBuf {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    std::env::temp_dir().join(format!("wrela_m18_{label}_{}_{nonce}", std::process::id()))
+}
+
+#[test]
+fn phase45_m18_scripted_training_requires_opt_in_before_any_io() {
+    let wrela_bin = PathBuf::from(env!("CARGO_BIN_EXE_wrela"));
+    let root = m18_unique_root("no_opt_in");
+    let out = root.join("output");
+    let forbidden_read = root.join("unavailable-development-library");
+    assert!(!root.exists(), "negative test root must not exist");
+    for command in ["train", "life-raise"] {
+        for flag_as_value in [false, true] {
+            let mut run = Command::new(&wrela_bin);
+            run.args([command, "--cpu", "--library"])
+                .arg(&forbidden_read)
+                .arg("--out-dir")
+                .arg(&out);
+            if flag_as_value {
+                run.args(["--resident-name", "--scripted-development"]);
+            }
+            let result = run.output().expect("spawn missing-opt-in CLI");
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert_eq!(result.status.code(), Some(2), "{command}: {stderr}");
+            assert!(stderr.contains("--scripted-development is required"), "{command}: {stderr}");
+            assert!(result.stdout.is_empty(), "{command} started reporting a run");
+            assert!(!root.exists(), "{command} touched its requested output directory");
+        }
+    }
+}
+
+#[test]
+fn phase45_m18_opted_in_development_rejects_e4_contamination_before_backend() {
+    let wrela_bin = PathBuf::from(env!("CARGO_BIN_EXE_wrela"));
+    let root = m18_unique_root("e4_control");
+    fs::create_dir(&root).unwrap();
+    let library = root.join("library");
+    fs::create_dir(&library).unwrap();
+    // Synthetic contamination marker, not content from the protected evaluation.
+    fs::write(library.join("contamination.txt"), "ARC-AGI-3 synthetic rejection marker").unwrap();
+    for backend in ["--cpu", "--gpu"] {
+        let out = root.join(&backend[2..]);
+        let bad = Command::new(&wrela_bin)
+            .args(["life-raise", "--scripted-development", backend, "--library"])
+            .arg(&library)
+            .arg("--out-dir")
+            .arg(&out)
+            .output()
+            .expect("spawn tainted life-raise");
+        let stderr = String::from_utf8_lossy(&bad.stderr);
+        assert_eq!(bad.status.code(), Some(1), "E4 must abort the opted-in run: {stderr}");
+        assert!(stderr.contains("E4 contamination rejected fail-closed"), "{stderr}");
+        assert!(bad.stdout.is_empty(), "contamination must not produce a training report");
+        assert!(!out.exists() || fs::read_dir(&out).unwrap().next().is_none());
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn phase45_m18_life_raise_cli_gpu_equals_cpu_zero_lsb_wmind04_and_tier_c() {
+    for width in ["64", "112"] {
+        m18_scripted_life(width);
+    }
+}
+
+fn m18_scripted_life(width: &str) {
     let wrela_bin = PathBuf::from(env!("CARGO_BIN_EXE_wrela"));
-    let tmp_root = std::env::temp_dir().join(format!("wrela_m18_life_{}", std::process::id()));
-    let _ = fs::remove_dir_all(&tmp_root);
+    let tmp_root = m18_unique_root(&format!("life_{width}"));
+    fs::create_dir(&tmp_root).unwrap();
     let gpu_dir = tmp_root.join("gpu_out");
     let cpu_dir = tmp_root.join("cpu_out");
-    let tainted_lib = tmp_root.join("tainted_lib");
-    fs::create_dir_all(&tainted_lib).unwrap();
-    fs::write(
-        tainted_lib.join("bad_arc.txt"),
-        "This file illegally contains arc-agi-3 private evaluation tasks.",
-    )
-    .unwrap();
     let heldout_val_path = tmp_root.join("strict_heldout_val.txt");
     fs::write(
         &heldout_val_path,
@@ -617,6 +823,7 @@ fn phase45_m18_life_raise_cli_gpu_equals_cpu_zero_lsb_wmind04_and_tier_c() {
     .unwrap();
 
     let common_args = [
+        "--scripted-development",
         "--byte-scale",
         "default",
         "--residents",
@@ -634,7 +841,7 @@ fn phase45_m18_life_raise_cli_gpu_equals_cpu_zero_lsb_wmind04_and_tier_c() {
         "--batch",
         "4",
         "--seq",
-        "64",
+        width,
         "--lr",
         "1024",
         "--seed",
@@ -671,47 +878,73 @@ fn phase45_m18_life_raise_cli_gpu_equals_cpu_zero_lsb_wmind04_and_tier_c() {
 
     let gpu_json: serde_json::Value = serde_json::from_slice(&gpu_out.stdout).expect("gpu json");
     let cpu_json: serde_json::Value = serde_json::from_slice(&cpu_out.stdout).expect("cpu json");
-    assert_eq!(gpu_json["zeroOfflineTextInjection"], true);
+    for report in [&gpu_json, &cpu_json] {
+        assert_eq!(report["zeroOfflineTextInjection"], false);
+        assert_eq!(report["evidenceScope"]["provenance"], "scriptedDevelopment");
+        assert_eq!(report["evidenceScope"]["sensoryLifeObserved"], false);
+        assert_eq!(report["evidenceScope"]["deploymentAuthority"], false);
+        assert_eq!(report["evidenceScope"]["independentValidation"], false);
+        assert_eq!(report["evidenceScope"]["validationUsedForLrSelection"], true);
+        assert_eq!(report["checkpoint"]["provenance"], "scriptedDevelopment");
+        assert!(report.get("heldOutSource").is_none());
+    }
     assert_eq!(gpu_json["zeroRustNeuralMath"], true);
-    assert_eq!(gpu_json["checkpoint"]["format"], "WMIND04");
-    assert_eq!(gpu_json["tierCCert"]["oracleCert"]["tier"], "C");
-    assert_eq!(gpu_json["residents"][0]["syncDiffs"]["all15Nonzero"], true);
+    assert_eq!(gpu_json["checkpoint"]["format"], "WMDEVEL");
+    assert_eq!(gpu_json["checkpoint"]["payloadFormat"], "WMIND04");
+    assert_eq!(gpu_json["tierCSelectionDiagnostic"]["oracleReceipt"]["tier"], "C");
+    let gpu_resident = &gpu_json["residents"][0];
+    let cpu_resident = &cpu_json["residents"][0];
+    let diffs = &gpu_resident["syncDiffs"];
+    assert_eq!(diffs, &cpu_resident["syncDiffs"]);
+    for key in [
+        "byteHead", "bByteHead", "ffnDown", "ffnGate", "ffnUp", "convProj", "fastIn",
+        "byteEmbed", "convEmbed", "fastToMed", "medToFast", "medToSlow", "slowToMed",
+    ] {
+        assert!(diffs[key].as_u64().unwrap() > 0, "width {width}: inactive {key}");
+    }
+    // 112 consumes the existing contiguous starter shelf episodes (>=112
+    // real next-byte pairs in the three shelf lanes on each of these steps).
+    // The CLI's counts alone do not separate decay from learned signal;
+    // the direct two-arm gate above applies that independent control.
+    if width == "112" {
+        assert_eq!(diffs["all15Nonzero"], true, "scripted long-window all15 regression");
+    }
+    assert_eq!(gpu_resident["scriptedDays"], 2);
+    assert_eq!(gpu_resident["scriptedCitationCount"], 8);
+    assert_eq!(gpu_resident["scriptedTrainingBytesTotal"], cpu_resident["scriptedTrainingBytesTotal"]);
 
-    let g_before = gpu_json["residents"][0]["heldOutBpbBeforeQ12"].as_i64().unwrap();
-    let g_after = gpu_json["residents"][0]["heldOutBpbAfterQ12"].as_i64().unwrap();
-    assert!(g_after < g_before, "held-out bpb MUST drop: {g_before} -> {g_after}");
+    let g_before = gpu_json["residents"][0]["validationBpbBeforeQ12"].as_i64().unwrap();
+    let g_after = gpu_json["residents"][0]["validationBpbAfterQ12"].as_i64().unwrap();
+    assert!(g_after < g_before, "scripted development validation bpb MUST drop: {g_before} -> {g_after}");
     assert_eq!(
-        gpu_json["residents"][0]["heldOutBpbAfterQ12"],
-        cpu_json["residents"][0]["heldOutBpbAfterQ12"]
+        gpu_json["residents"][0]["validationBpbAfterQ12"],
+        cpu_json["residents"][0]["validationBpbAfterQ12"]
     );
 
-    let gpu_bytes = fs::read(gpu_dir.join("M18Embodied.wmind")).expect("read gpu wmind04");
-    let cpu_bytes = fs::read(cpu_dir.join("M18Embodied.wmind")).expect("read cpu wmind04");
-    assert_eq!(&gpu_bytes[0..8], WMIND04_MAGIC);
+    for dir in [&gpu_dir, &cpu_dir] {
+        assert!(!dir.join("M18Embodied.wmind").exists(), "must not emit unlabelled fixture");
+    }
+    let gpu_bytes = fs::read(gpu_dir.join("M18Embodied.scripted-development.wmind"))
+        .expect("read gpu development wmind04");
+    let cpu_bytes = fs::read(cpu_dir.join("M18Embodied.scripted-development.wmind"))
+        .expect("read cpu development wmind04");
+    assert_eq!(&gpu_bytes[..8], WMIND04_DEVELOPMENT_MAGIC);
+    assert_eq!(&cpu_bytes[..8], WMIND04_DEVELOPMENT_MAGIC);
     assert_eq!(
         gpu_bytes, cpu_bytes,
-        "wrela life-raise --gpu (Metal/Vulkan) and --cpu (Wasmtime) MUST emit byte-identical (0-LSB) WMIND04 checkpoints!"
+        "wrela life-raise --gpu and --cpu MUST emit byte-identical development archives and 0-LSB WMIND04 payloads!"
     );
-    let dec = decode_wmind04_slabs(&gpu_bytes).expect("decode WMIND04");
+    let payload = gpu_bytes.strip_prefix(WMIND04_DEVELOPMENT_MAGIC).expect("development wrapper");
+    assert_eq!(&payload[..8], WMIND04_MAGIC);
+    let dec = decode_wmind04_slabs(payload).expect("decode inner WMIND04 in test");
     assert_eq!(dec.days_lived, 2);
-
-    // E4 ARC-AGI-3 fail-closed rejection
-    let bad = Command::new(&wrela_bin)
-        .args([
-            "life-raise",
-            "--gpu",
-            "--library",
-            tainted_lib.to_str().unwrap(),
-            "--out-dir",
-            tmp_root.join("bad_out").to_str().unwrap(),
-        ])
-        .output()
-        .expect("spawn tainted life-raise");
-    assert!(!bad.status.success(), "E4 tainted library MUST fail closed!");
+    let renamed = gpu_dir.join("resident_0_hearth.wmind");
+    fs::rename(gpu_dir.join("M18Embodied.scripted-development.wmind"), &renamed).unwrap();
+    assert_eq!(load_wmind04_slabs(&renamed).unwrap_err(), "WMIND04 bad magic");
 
     let _ = fs::remove_dir_all(&tmp_root);
     println!(
-        "[M18 TEST 3 PASS] CLI --gpu == --cpu 0-LSB WMIND04 ({} B) | bpb_q12 {} -> {} | Tier-C verified | E4 fail-closed PASS!",
+        "[M18 TEST 3 PASS] CLI --seq {width} --gpu == --cpu 0-LSB WMIND04 ({} B) | bpb_q12 {} -> {} | development Tier-C summary",
         gpu_bytes.len(),
         g_before,
         g_after

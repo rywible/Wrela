@@ -1,4 +1,5 @@
-//! Thin pure-I/O host CLI for `wrela life-raise` & `wrela train` (Irreducible TCB).
+//! Thin pure-I/O host CLI for the scripted development `life-raise` / `train` fixture.
+//! Host-authored examples and disk pages are fixtures, not deployed sensor receipts.
 //!
 //! ZERO `real_mind::*` imports. ZERO hand-written Rust neural math.
 //! Every single forward, backward, softmax CE, RMSNorm, SwiGLU, Conv8, S4, DeltaNet,
@@ -18,12 +19,13 @@ use wrela_gpu::mind_gpu::{
 use wrela_gpu::GpuContext;
 use wrela_host::fnv1a_64;
 use wrela_host::wmind04_io::{
-    init_wmind04_tabula_rasa, save_wmind04_slabs_atomic, Wmind04Checkpoint, Wmind04Config,
+    init_wmind04_tabula_rasa, save_wmind04_development_atomic, Wmind04Checkpoint, Wmind04Config,
 };
 use wrela_tune::oracle::{Operation, OracleClient};
 
 const DEFAULT_THETA_CHUNK_Q12: i32 = 10_240;
 const SEALED_EVAL_ZONE_ID: u16 = 15;
+const SCRIPTED_DEVELOPMENT: &str = "scriptedDevelopment";
 
 const PARAD_CARTRIDGE_WRELA: &str = r#"
 import "std/mind_trainer.Wrela" as MindTrainer;
@@ -106,7 +108,7 @@ struct LifeRaiseArgs {
 }
 
 #[derive(Clone, Debug)]
-struct PhysicalShelfVolume {
+struct ScriptedShelfVolume {
     volume_id: u16,
     zone_id: u16,
     _title: String,
@@ -123,7 +125,7 @@ enum EpisodeKind {
 #[derive(Clone, Debug)]
 struct RawJournalEpisode {
     kind: EpisodeKind,
-    lived_bytes: Vec<u8>,
+    bytes: Vec<u8>,
 }
 
 fn find_repo_anchor() -> PathBuf {
@@ -238,9 +240,9 @@ fn split_into_pages(text: &str, page_chars: usize) -> Vec<String> {
     pages
 }
 
-fn starter_northlight_shelves() -> Vec<PhysicalShelfVolume> {
+fn starter_northlight_shelves() -> Vec<ScriptedShelfVolume> {
     vec![
-        PhysicalShelfVolume {
+        ScriptedShelfVolume {
             volume_id: 1,
             zone_id: 0,
             _title: "Fold Valley Hydrology".into(),
@@ -250,7 +252,7 @@ fn starter_northlight_shelves() -> Vec<PhysicalShelfVolume> {
                 "Calm water reflects the afternoon sky at low angles and reveals mossy pebbles beneath the quiet surface.".into(),
             ],
         },
-        PhysicalShelfVolume {
+        ScriptedShelfVolume {
             volume_id: 2,
             zone_id: 0,
             _title: "Wooden Chess Rulebook".into(),
@@ -260,7 +262,7 @@ fn starter_northlight_shelves() -> Vec<PhysicalShelfVolume> {
                 "Careful players verify every legal square before moving a piece on the carved oak chessboard.".into(),
             ],
         },
-        PhysicalShelfVolume {
+        ScriptedShelfVolume {
             volume_id: 3,
             zone_id: 0,
             _title: "Northlight Method of Inquiry".into(),
@@ -270,7 +272,7 @@ fn starter_northlight_shelves() -> Vec<PhysicalShelfVolume> {
                 "Cite the open library shelf volume and page you actually read when reporting a claim in the study.".into(),
             ],
         },
-        PhysicalShelfVolume {
+        ScriptedShelfVolume {
             volume_id: 4,
             zone_id: 1,
             _title: "Cedar Ridge Ecology".into(),
@@ -283,7 +285,7 @@ fn starter_northlight_shelves() -> Vec<PhysicalShelfVolume> {
     ]
 }
 
-fn load_embodied_library_shelves(library_dir: Option<&Path>) -> Result<Vec<PhysicalShelfVolume>, String> {
+fn load_scripted_library_shelves(library_dir: Option<&Path>) -> Result<Vec<ScriptedShelfVolume>, String> {
     let mut shelves = starter_northlight_shelves();
     let Some(dir) = library_dir else {
         return Ok(shelves);
@@ -334,7 +336,7 @@ fn load_embodied_library_shelves(library_dir: Option<&Path>) -> Result<Vec<Physi
             .unwrap_or("shelf_volume")
             .to_string();
         let zone_id = ((next_vol as usize) % (SEALED_EVAL_ZONE_ID as usize)) as u16;
-        shelves.push(PhysicalShelfVolume {
+        shelves.push(ScriptedShelfVolume {
             volume_id: next_vol,
             zone_id,
             _title: title,
@@ -345,10 +347,10 @@ fn load_embodied_library_shelves(library_dir: Option<&Path>) -> Result<Vec<Physi
     Ok(shelves)
 }
 
-fn build_strict_zero_overlap_heldout(
+fn build_development_validation(
     heldout_path: Option<&Path>,
     library_dir: Option<&Path>,
-    shelves: &[PhysicalShelfVolume],
+    shelves: &[ScriptedShelfVolume],
 ) -> Result<(Vec<u8>, String), String> {
     let (raw_text, source_label) = if let Some(p) = heldout_path {
         let t = fs::read_to_string(p).map_err(|e| format!("read --heldout-val {}: {e}", p.display()))?;
@@ -363,13 +365,13 @@ fn build_strict_zero_overlap_heldout(
         } else {
             (
                 "Clear streams carve smooth channels along the granite slope while afternoon wind bends the alder branches beside mossy stones. An attentive observer measures each visible shadow twice before choosing which trail crosses the timber bridge safely.".to_string(),
-                "builtin-zero-overlap".to_string(),
+                "builtin-development-passage".to_string(),
             )
         }
     } else {
         (
             "Clear streams carve smooth channels along the granite slope while afternoon wind bends the alder branches beside mossy stones. An attentive observer measures each visible shadow twice before choosing which trail crosses the timber bridge safely.".to_string(),
-            "builtin-zero-overlap".to_string(),
+            "builtin-development-passage".to_string(),
         )
     };
     let clean: String = raw_text
@@ -380,7 +382,9 @@ fn build_strict_zero_overlap_heldout(
     if val_bytes.len() > 2048 {
         val_bytes.truncate(2048);
     }
-    // Fail-closed 0 shared 24-byte substring check against ALL trainable pages!
+    // Legacy 24-byte shelf-page de-duplication, not a sealed evaluation or an
+    // independence guarantee: it excludes scripted conversations and compares
+    // windows in the input passage before reconstructing the filtered bytes.
     let mut train_24: HashSet<u64> = HashSet::new();
     for sh in shelves {
         let n_train = if sh.pages.len() >= 2 {
@@ -411,23 +415,24 @@ fn build_strict_zero_overlap_heldout(
         val_bytes = filtered;
     }
     if val_bytes.len() < 32 {
-        return Err("held-out validation passage has < 32 non-overlapping bytes".into());
+        return Err("development validation passage has < 32 bytes after shelf overlap filtering".into());
     }
     Ok((val_bytes, source_label))
 }
 
-/// Pure integer episode packing (NO weights, NO matmuls, NO neural math!).
+/// Pack next-byte pairs already present in the journal. No usable pairs
+/// means no batch, never an authored substitute or a zero-filled update.
 fn pack_raw_episode_batch(
     episodes: &[RawJournalEpisode],
     batch_size: usize,
     seq_len: usize,
     batch_step: usize,
-) -> (Vec<i32>, Vec<i32>) {
+) -> Result<(Vec<i32>, Vec<i32>), String> {
     let mut ost = Vec::new();
     let mut shelf = Vec::new();
     let mut deb = Vec::new();
     for (idx, ep) in episodes.iter().enumerate() {
-        if ep.lived_bytes.len() < 2 {
+        if ep.bytes.len() < 2 {
             continue;
         }
         match ep.kind {
@@ -436,11 +441,13 @@ fn pack_raw_episode_batch(
             EpisodeKind::Debate => deb.push(idx),
         }
     }
-    let fallback = RawJournalEpisode {
-        kind: EpisodeKind::Ostensive,
-        lived_bytes: b"\x02what flows downhill\x1Fwater flows downhill through stone channels\x03".to_vec(),
-    };
-    let bt = batch_size * seq_len;
+    if ost.is_empty() && shelf.is_empty() && deb.is_empty() {
+        return Err("no usable next-byte pair in journal".into());
+    }
+    let bt = batch_size
+        .checked_mul(seq_len)
+        .filter(|&n| n > 0)
+        .ok_or_else(|| "invalid journal batch dimensions".to_string())?;
     let mut token_meta = vec![0i32; bt];
     let mut tgt_sal_meta = vec![0i32; bt];
     for b in 0..batch_size {
@@ -458,14 +465,10 @@ fn pack_raw_episode_batch(
             } else {
                 &deb
             };
-            let ep = if pool.is_empty() {
-                &fallback
-            } else {
-                let k = (batch_step * 7 + b * 3 + sub * 11) % pool.len();
-                &episodes[pool[k]]
-            };
+            let k = (batch_step * 7 + b * 3 + sub * 11) % pool.len();
+            let ep = &episodes[pool[k]];
             sub += 1;
-            let bytes = &ep.lived_bytes;
+            let bytes = &ep.bytes;
             let start_off = if matches!(ep.kind, EpisodeKind::ShelfRead) && bytes.len() > seq_len + 2 {
                 let max_off = bytes.len() - seq_len - 1;
                 (batch_step * 97 + b * 43 + sub * 29) % max_off
@@ -492,7 +495,7 @@ fn pack_raw_episode_batch(
             }
         }
     }
-    (token_meta, tgt_sal_meta)
+    Ok((token_meta, tgt_sal_meta))
 }
 
 fn has_repeat_cycle(text: &str) -> bool {
@@ -519,14 +522,24 @@ fn has_repeat_cycle(text: &str) -> bool {
 
 fn village_slot_spec(slot: u32) -> (u32, &'static str, &'static str) {
     match slot {
-        0 => (0, "Vesper", "vesper.wmind"),
-        1 => (1, "Lumen", "lumen.wmind"),
-        _ => (2, "Cairn", "cairn.wmind"),
+        0 => (0, "Vesper", "vesper"),
+        1 => (1, "Lumen", "lumen"),
+        _ => (2, "Cairn", "cairn"),
     }
 }
 
-/// Live Tier-C empirical gear certification through `wrela-oracle godel-switch --tier-c`.
-fn certify_tier_c_gear(
+fn scripted_checkpoint_basename(stem: &str) -> Result<String, String> {
+    // The filename is deliberately distinct from live directory discovery.
+    // WMIND04 bytes themselves do not carry authenticated provenance.
+    if stem.is_empty() || stem == "." || stem == ".." || stem.contains(['/', '\\']) {
+        return Err("resident name must be a nonempty filename stem".into());
+    }
+    Ok(format!("{stem}.scripted-development.wmind"))
+}
+
+/// Summarize a development LR comparison via the Oracle. The Oracle
+/// receives scores and sample counts, not a verified sensory trace.
+fn summarize_tier_c_gear(
     oracle_path: &Path,
     base_bpb_q12: i32,
     cand_bpb_q12: i32,
@@ -574,11 +587,12 @@ fn certify_tier_c_gear(
 fn parse_life_raise_args(args: &[String]) -> Result<Option<LifeRaiseArgs>, String> {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
-            "usage: wrela life-raise --out-dir <dir> [--gpu|--cpu] [--byte-scale default|medium|large]\n\
+            "usage: wrela life-raise --scripted-development --out-dir <dir> [--gpu|--cpu] [--byte-scale default|medium|large]\n\
              \x20 [--residents 1|3] [--resident-slot 0|1|2] [--library <dir>] [--heldout-val <file>]\n\
              \x20 [--days N] [--pages-per-day N] [--gpu-steps N] [--checkpoint-every N]\n\
              \x20 [--batch B] [--seq T] [--theta-chunk Q12] [--lr Q12] [--seed S]\n\
-             \x20 [--resident-name NAME] [--oracle PATH] [--tier-c-calibrate]"
+             \x20 [--resident-name NAME] [--oracle PATH] [--tier-c-calibrate]\n\
+             Scripted development only; writes *.scripted-development.wmind. --heldout-val is a legacy name for development validation."
         );
         return Ok(None);
     }
@@ -602,6 +616,7 @@ fn parse_life_raise_args(args: &[String]) -> Result<Option<LifeRaiseArgs>, Strin
     let mut resident_name_explicit = false;
     let mut oracle_bin: Option<PathBuf> = None;
     let mut tier_c_calibrate = false;
+    let mut scripted_development = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -693,13 +708,23 @@ fn parse_life_raise_args(args: &[String]) -> Result<Option<LifeRaiseArgs>, Strin
             }
             "--resident-name" => {
                 resident_name = next(&mut i, "--resident-name")?;
+                scripted_checkpoint_basename(&resident_name)?;
                 resident_name_explicit = true;
             }
             "--oracle" => oracle_bin = Some(PathBuf::from(next(&mut i, "--oracle")?)),
             "--tier-c-calibrate" => tier_c_calibrate = true,
+            "--scripted-development" => scripted_development = true,
             other => return Err(format!("unknown flag for wrela life-raise: {other}")),
         }
         i += 1;
+    }
+    // This parser is the shared entry gate. A flag consumed as an option
+    // value must never opt in. No backend/file/read-write work precedes it.
+    if !scripted_development {
+        return Err(
+            "--scripted-development is required; this command does not train on deployed sensory life"
+                .into(),
+        );
     }
     let out_dir = out_dir.ok_or_else(|| "missing required --out-dir <dir>".to_string())?;
     Ok(Some(LifeRaiseArgs {
@@ -730,8 +755,8 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
     fs::create_dir_all(&args.out_dir)
         .map_err(|e| format!("create_dir_all {}: {e}", args.out_dir.display()))?;
 
-    let shelves = load_embodied_library_shelves(args.library_dir.as_deref())?;
-    let (heldout_val_bytes, heldout_source) = build_strict_zero_overlap_heldout(
+    let shelves = load_scripted_library_shelves(args.library_dir.as_deref())?;
+    let (validation_bytes, validation_source) = build_development_validation(
         args.heldout_val_path.as_deref(),
         args.library_dir.as_deref(),
         &shelves,
@@ -768,9 +793,10 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
         };
         vec![(sid, rname, fname.to_string())]
     } else {
-        vec![(0, args.resident_name.clone(), format!("{}.wmind", args.resident_name))]
+        vec![(0, args.resident_name.clone(), args.resident_name.clone())]
     };
 
+    eprintln!("[life-raise scripted development] host-scripted examples and disk pages; not deployed sensory life");
     let ostensive_qa = [
         ("what do you see", "red cube resting on the stone desk"),
         ("what flows downhill", "water flows downhill through stone channels into the valley"),
@@ -782,9 +808,10 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
         ("what lights the study desk", "the warm brass lamp lights the oak study desk and brass astrolabe"),
     ];
 
-    // Optional Live Tier-C Gear Selection via `wrela-oracle godel-switch --tier-c`!
+    // Optional development LR selection deliberately uses the same
+    // validation bytes reported below. That is tuning, not independent evaluation.
     let mut active_lr = args.lr_q12;
-    let mut tier_c_cert = serde_json::json!(null);
+    let mut tier_c_selection = serde_json::json!(null);
     if args.tier_c_calibrate {
         let probe_cfg = args.byte_scale.config(args.seed ^ 0x71E2, args.theta_chunk_q12);
         let gear_a = (args.lr_q12 / 2).clamp(256, 4096);
@@ -793,14 +820,14 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
         for &(q, a) in &ostensive_qa {
             probe_eps.push(RawJournalEpisode {
                 kind: EpisodeKind::Ostensive,
-                lived_bytes: format!("\x02{q}\x1F{a}\x03").into_bytes(),
+                bytes: format!("\x02{q}\x1F{a}\x03").into_bytes(),
             });
         }
         for sh in shelves.iter().take(8) {
             if let Some(p0) = sh.pages.first() {
                 probe_eps.push(RawJournalEpisode {
                     kind: EpisodeKind::ShelfRead,
-                    lived_bytes: format!("\x02{}\x03", p0).into_bytes(),
+                    bytes: format!("\x02{}\x03", p0).into_bytes(),
                 });
             }
         }
@@ -808,7 +835,9 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
             let mut ck = init_wmind04_tabula_rasa(99, "TierCProbe", probe_cfg);
             let mut pm = WrelaTrunkMomenta::zeros_for(&ck);
             for st in 0..4usize {
-                let (tm, ts) = pack_raw_episode_batch(&probe_eps, args.batch_size.min(8), args.seq_len.min(64), st);
+                let (tm, ts) =
+                    pack_raw_episode_batch(&probe_eps, args.batch_size.min(8), args.seq_len.min(64), st)
+                        .map_err(|e| format!("tier-c probe batch step {st}: {e}"))?;
                 let _ = run_compiled_mup_sleep_step(
                     &mut backend,
                     &mut ck,
@@ -821,7 +850,7 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
                 )
                 .map_err(|e| format!("tier-c probe step: {e}"))?;
             }
-            let ev = eval_compiled_mup_bytes(&mut backend, &ck, &heldout_val_bytes, args.seq_len.min(128), false)
+            let ev = eval_compiled_mup_bytes(&mut backend, &ck, &validation_bytes, args.seq_len.min(128), false)
                 .map_err(|e| format!("tier-c probe eval: {e}"))?;
             Ok(ev.mean_bpb_q12)
         };
@@ -832,19 +861,19 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
         } else {
             (gear_b, bpb_b, gear_a, bpb_a)
         };
-        let cert = certify_tier_c_gear(&oracle_path, base_bpb, cand_bpb, heldout_val_bytes.len().min(2048))?;
+        let cert = summarize_tier_c_gear(&oracle_path, base_bpb, cand_bpb, validation_bytes.len().min(2048))?;
         if cert["accepted"].as_bool() == Some(true) {
             active_lr = cand_lr;
         } else {
             active_lr = base_lr;
         }
-        tier_c_cert = serde_json::json!({
+        tier_c_selection = serde_json::json!({
             "gearALr": gear_a,
             "gearABpbQ12": bpb_a,
             "gearBLr": gear_b,
             "gearBBpbQ12": bpb_b,
             "selectedLr": active_lr,
-            "oracleCert": cert,
+            "oracleReceipt": cert,
         });
     }
 
@@ -854,7 +883,7 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
     let mut resident_reports = Vec::new();
     let t_global = Instant::now();
 
-    for (r_id, r_name, ckpt_filename) in village_specs {
+    for (r_id, r_name, ckpt_stem) in village_specs {
         let r_seed = args.seed.wrapping_add(r_id as u64);
         let cfg = args.byte_scale.config(r_seed, args.theta_chunk_q12);
         let mut ckpt: Wmind04Checkpoint = init_wmind04_tabula_rasa(r_id, &r_name, cfg);
@@ -863,12 +892,12 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
         let mut total_diffs = WrelaTrunkSyncDiffs::default();
         let mut total_sleep_us = 0u64;
         let mut day_curve = Vec::new();
-        let ckpt_path = args.out_dir.join(&ckpt_filename);
+        let ckpt_path = args.out_dir.join(scripted_checkpoint_basename(&ckpt_stem)?);
 
         let val_before = eval_compiled_mup_bytes(
             &mut backend,
             &ckpt,
-            &heldout_val_bytes,
+            &validation_bytes,
             args.seq_len.min(128),
             false,
         )
@@ -876,16 +905,16 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
 
         let t_res = Instant::now();
         for day in 0..args.days {
-            // (a) Embodied ostensive dialogue episodes (ZERO offline text injection)
+            // (a) Host-authored ostensive dialogue fixtures, not sensory arrivals.
             for &(q, a) in &ostensive_qa {
                 let bytes = format!("\x02{q}\x1F{a}\x03").into_bytes();
                 ckpt.lived_bytes_total += bytes.len() as u64;
                 journal.push(RawJournalEpisode {
                     kind: EpisodeKind::Ostensive,
-                    lived_bytes: bytes,
+                    bytes,
                 });
             }
-            // (b) Voluntary open-shelf physical library reads (strictly zone < 15, excludes held-out last page)
+            // (b) Inject fixture shelf bytes directly (zone < 15; multi-page volumes omit final page).
             for k in 0..args.pages_per_day {
                 let slot = day * args.pages_per_day + (r_id as usize) + k;
                 let sh = if ext_len > 0 && (k % 12 != 0) {
@@ -910,15 +939,15 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
                 ckpt.citations.push((sh.volume_id, page_idx as u16, sh.zone_id));
                 journal.push(RawJournalEpisode {
                     kind: EpisodeKind::ShelfRead,
-                    lived_bytes: bytes,
+                    bytes,
                 });
             }
-            // (c) Peer Socratic contradiction episode
+            // (c) Host-authored debate fixture, not a peer-speech receipt.
             let deb_bytes = b"\x02what tests every hypothesis\x1Fphysical evidence beats blind rumor and tests every hypothesis\x03".to_vec();
             ckpt.lived_bytes_total += deb_bytes.len() as u64;
             journal.push(RawJournalEpisode {
                 kind: EpisodeKind::Debate,
-                lived_bytes: deb_bytes,
+                bytes: deb_bytes,
             });
             // Keep journal bounded (FIFO rolling memory window of most recent 2048 episodes)
             if journal.len() > 2048 {
@@ -930,7 +959,8 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
             let mut last_step_ce = val_before.mean_bpb_q12;
             for step in 0..args.gpu_steps {
                 let (token_meta, tgt_sal_meta) =
-                    pack_raw_episode_batch(&journal, args.batch_size, args.seq_len, day * args.gpu_steps + step);
+                    pack_raw_episode_batch(&journal, args.batch_size, args.seq_len, day * args.gpu_steps + step)
+                        .map_err(|e| format!("journal batch day={} step={step}: {e}", day + 1))?;
                 let rec = run_compiled_mup_sleep_step(
                     &mut backend,
                     &mut ckpt,
@@ -948,16 +978,16 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
             }
             ckpt.days_lived = (day + 1) as u32;
 
-            // (e) Periodic atomic `WMIND04` checkpoint & strictly read-only held-out telemetry
+            // (e) Periodic atomic development checkpoint and read-only validation telemetry.
             if args.checkpoint_every > 0
                 && ((day + 1) % args.checkpoint_every == 0)
                 && (day + 1) < args.days
             {
-                let (_sz, ck_h) = save_wmind04_slabs_atomic(&ckpt, &ckpt_path)?;
+                let (_sz, ck_h) = save_wmind04_development_atomic(&ckpt, &ckpt_path)?;
                 let mid = eval_compiled_mup_bytes(
                     &mut backend,
                     &ckpt,
-                    &heldout_val_bytes,
+                    &validation_bytes,
                     args.seq_len.min(128),
                     false,
                 )
@@ -970,7 +1000,7 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
                 let m2f_max = ckpt.cas_med_to_fast.max_abs_u0();
                 let s2m_max = ckpt.cas_slow_to_med.max_abs_u0();
                 eprintln!(
-                    "[life-raise] resident={r_name} day={}/{} val_bpb_q12={} top1_x100={} sleep_ce_q12={} norms(bh={},bb={},ffn={},cp={},m2f={},s2m={}) ckpt_hash={:#018x}",
+                    "[life-raise scripted development] resident={r_name} day={}/{} val_bpb_q12={} top1_x100={} sleep_ce_q12={} norms(bh={},bb={},ffn={},cp={},m2f={},s2m={}) ckpt_hash={:#018x}",
                     day + 1,
                     args.days,
                     mid.mean_bpb_q12,
@@ -998,11 +1028,11 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
             }
         }
 
-        // Final read-only held-out evaluation + `@slow/@deep` ablation gain + unscripted Boltzmann replies
+        // Final development validation, ablation and sampled replies to familiar prompts.
         let val_after = eval_compiled_mup_bytes(
             &mut backend,
             &ckpt,
-            &heldout_val_bytes,
+            &validation_bytes,
             args.seq_len.min(128),
             false,
         )
@@ -1010,7 +1040,7 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
         let val_ablated = eval_compiled_mup_bytes(
             &mut backend,
             &ckpt,
-            &heldout_val_bytes,
+            &validation_bytes,
             args.seq_len.min(128),
             true,
         )
@@ -1025,7 +1055,7 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
         let q3 = generate_compiled_boltzmann_reply(&mut backend, &ckpt, "what tests every hypothesis", 56, 4, r_seed ^ 3)
             .map_err(|e| format!("reply q3: {e}"))?;
 
-        let (ckpt_bytes_len, ckpt_hash) = save_wmind04_slabs_atomic(&ckpt, &ckpt_path)?;
+        let (ckpt_bytes_len, ckpt_hash) = save_wmind04_development_atomic(&ckpt, &ckpt_path)?;
         let bh_max = ckpt.cas_byte_head.max_abs_u0();
         let bb_max = ckpt.b_byte_head.iter().map(|&v| (v as i32).abs()).max().unwrap_or(0);
         let ffn_max = ckpt.cas_ffn_down.max_abs_u0();
@@ -1033,7 +1063,7 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
         let m2f_max = ckpt.cas_med_to_fast.max_abs_u0();
         let s2m_max = ckpt.cas_slow_to_med.max_abs_u0();
         eprintln!(
-            "[life-raise] resident={r_name} day={}/{} FINAL val_bpb_q12={} top1_x100={} ablation_gain_q12={} norms(bh={},bb={},ffn={},cp={},m2f={},s2m={}) ckpt_hash={:#018x}",
+            "[life-raise scripted development] resident={r_name} day={}/{} FINAL val_bpb_q12={} top1_x100={} ablation_gain_q12={} norms(bh={},bb={},ffn={},cp={},m2f={},s2m={}) ckpt_hash={:#018x}",
             args.days,
             args.days,
             val_after.mean_bpb_q12,
@@ -1064,12 +1094,12 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
             "residentName": r_name,
             "byteScale": args.byte_scale.label(),
             "totalParams": cfg.total_params(),
-            "daysLived": args.days,
-            "livedBytesTotal": ckpt.lived_bytes_total,
-            "citationsCount": ckpt.citations.len(),
-            "heldOutBpbBeforeQ12": val_before.mean_bpb_q12,
-            "heldOutBpbAfterQ12": val_after.mean_bpb_q12,
-            "heldOutTop1PctX100": top1_x100,
+            "scriptedDays": args.days,
+            "scriptedTrainingBytesTotal": ckpt.lived_bytes_total,
+            "scriptedCitationCount": ckpt.citations.len(),
+            "validationBpbBeforeQ12": val_before.mean_bpb_q12,
+            "validationBpbAfterQ12": val_after.mean_bpb_q12,
+            "validationTop1PctX100": top1_x100,
             "slowDeepAblationGainQ12": slow_deep_ablation_gain_q12,
             "dayCurve": day_curve,
             "lyapunovMaxAbs": {
@@ -1110,7 +1140,9 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
                 "q3HasRepeatCycle": has_repeat_cycle(&q3),
             },
             "checkpoint": {
-                "format": "WMIND04",
+                "format": "WMDEVEL",
+                "payloadFormat": "WMIND04",
+                "provenance": SCRIPTED_DEVELOPMENT,
                 "path": ckpt_path.display().to_string(),
                 "bytes": ckpt_bytes_len,
                 "hash": format!("{ckpt_hash:#018x}"),
@@ -1123,14 +1155,21 @@ fn run_life_raise(args: LifeRaiseArgs) -> Result<(), String> {
     let report = serde_json::json!({
         "ok": true,
         "command": "life-raise",
-        "zeroOfflineTextInjection": true,
+        "zeroOfflineTextInjection": false,
+        "evidenceScope": {
+            "provenance": SCRIPTED_DEVELOPMENT,
+            "sensoryLifeObserved": false,
+            "deploymentAuthority": false,
+            "independentValidation": false,
+            "validationUsedForLrSelection": args.tier_c_calibrate,
+        },
         "zeroRustNeuralMath": true,
         "backend": backend_label,
         "wgslHash": format!("{wgsl_hash:#018x}"),
-        "heldOutSource": heldout_source,
-        "heldOutBytes": heldout_val_bytes.len(),
+        "validationSource": validation_source,
+        "validationBytes": validation_bytes.len(),
         "selectedLrQ12": active_lr,
-        "tierCCert": tier_c_cert,
+        "tierCSelectionDiagnostic": tier_c_selection,
         "checkpoint": resident_reports.first().and_then(|r| r.get("checkpoint")).cloned().unwrap_or(serde_json::json!(null)),
         "residents": resident_reports,
         "totalElapsedMs": t_global.elapsed().as_millis() as u64,
@@ -1157,8 +1196,77 @@ pub fn run_life_raise_cli(args: &[String]) -> ExitCode {
 }
 
 pub fn run_train_cli(args: &[String]) -> ExitCode {
-    eprintln!(
-        "info: `wrela train` delegates to zero-offline-injection `wrela life-raise` under P0 Hard Cutover (#647)"
-    );
     run_life_raise_cli(args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scripted_development_must_be_an_option_not_an_option_value() {
+        let args = |parts: &[&str]| parts.iter().map(|part| (*part).to_string()).collect::<Vec<_>>();
+        for a in [
+            args(&["--out-dir", "unused"]),
+            args(&["--out-dir", "unused", "--resident-name", "--scripted-development"]),
+        ] {
+            let Err(e) = parse_life_raise_args(&a) else { panic!("should reject without opt-in"); };
+            assert!(e.starts_with("--scripted-development is required"));
+        }
+        let parsed = parse_life_raise_args(&args(&["--out-dir", "unused", "--scripted-development"]))
+            .unwrap().expect("opt-in is a standalone flag");
+        assert_eq!(parsed.out_dir, PathBuf::from("unused"));
+    }
+
+    #[test]
+    fn journal_packer_rejects_empty_and_single_byte_episodes() {
+        for journal in [
+            vec![],
+            vec![
+                RawJournalEpisode { kind: EpisodeKind::Ostensive, bytes: vec![] },
+                RawJournalEpisode { kind: EpisodeKind::ShelfRead, bytes: vec![b'x'] },
+                RawJournalEpisode { kind: EpisodeKind::Debate, bytes: vec![b'y'] },
+            ],
+        ] {
+            assert_eq!(
+                pack_raw_episode_batch(&journal, 2, 16, 8).unwrap_err(),
+                "no usable next-byte pair in journal"
+            );
+        }
+    }
+
+    #[test]
+    fn journal_packer_preserves_raw_pairs_reset_salience_and_all_single_pools() {
+        for kind in [EpisodeKind::Ostensive, EpisodeKind::ShelfRead, EpisodeKind::Debate] {
+            let journal = [
+                RawJournalEpisode { kind: EpisodeKind::Ostensive, bytes: vec![b'!'] },
+                RawJournalEpisode { kind, bytes: vec![2, b'x', 31, b'y', 3] },
+            ];
+            for step in [0, 8] {
+                let (tokens, targets) = pack_raw_episode_batch(&journal, 2, 4, step).unwrap();
+                assert_eq!(tokens, [258, 120, 31, 121].repeat(2));
+                assert_eq!(targets, [120, 31, 377, 259].repeat(2));
+            }
+            for (batch, seq) in [(0, 4), (1, 0), (usize::MAX, 2)] {
+                assert_eq!(
+                    pack_raw_episode_batch(&journal, batch, seq, 0).unwrap_err(),
+                    "invalid journal batch dimensions"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scripted_checkpoints_do_not_use_canonical_resident_basenames() {
+        for slot in 0..3 {
+            let (_, _, stem) = village_slot_spec(slot);
+            assert_eq!(
+                scripted_checkpoint_basename(stem).unwrap(),
+                format!("{stem}.scripted-development.wmind")
+            );
+        }
+        for invalid in ["", ".", "..", "../vesper", "a/b"] {
+            assert!(scripted_checkpoint_basename(invalid).is_err());
+        }
+    }
 }

@@ -9,6 +9,7 @@ use std::fs;
 use std::path::Path;
 
 pub const WMIND04_MAGIC: &[u8; 8] = b"WMIND04\0";
+pub const WMIND04_DEVELOPMENT_MAGIC: &[u8; 8] = b"WMDEVEL\0";
 pub const WMIND04_SLAB_VERSION: u32 = 4;
 pub const WMIND04_SLAB_SUBFORMAT: u32 = 2; // Pure Wrela slab-native WMIND04 container
 pub const FAST_CONV_TAPS: usize = 8;
@@ -520,7 +521,12 @@ impl<'a> Reader<'a> {
 
 /// Encode a `Wmind04Checkpoint` into canonical `WMIND04\0` binary format with IEEE CRC32 footer.
 pub fn encode_wmind04_slabs(ckpt: &Wmind04Checkpoint) -> Vec<u8> {
-    let mut out = Vec::with_capacity(ckpt.cfg.total_params() * 3 + 4096);
+    encode_wmind04_with_prefix(ckpt, &[])
+}
+
+fn encode_wmind04_with_prefix(ckpt: &Wmind04Checkpoint, prefix: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(ckpt.cfg.total_params() * 3 + 4096 + prefix.len());
+    out.extend_from_slice(prefix);
     out.extend_from_slice(WMIND04_MAGIC);
     push_u32(&mut out, WMIND04_SLAB_VERSION);
     push_u32(&mut out, WMIND04_SLAB_SUBFORMAT);
@@ -602,7 +608,8 @@ pub fn encode_wmind04_slabs(ckpt: &Wmind04Checkpoint) -> Vec<u8> {
         push_i16_vec(&mut out, ex);
     }
 
-    let crc = crc32_ieee(&out);
+    // The inner WMIND04, including its checksum, is unchanged.
+    let crc = crc32_ieee(&out[prefix.len()..]);
     push_u32(&mut out, crc);
     out
 }
@@ -796,16 +803,28 @@ pub fn decode_wmind04_slabs(bytes: &[u8]) -> Result<Wmind04Checkpoint, String> {
 
 /// Atomically persist a `Wmind04Checkpoint` via tmp-file + rename, returning `(bytes_len, fnv1a_hash)`.
 pub fn save_wmind04_slabs_atomic(ckpt: &Wmind04Checkpoint, path: &Path) -> Result<(usize, u64), String> {
+    write_checkpoint_atomic(&encode_wmind04_slabs(ckpt), path)
+}
+
+/// Keep scripted development artifacts out of the live WMIND04 decoder.
+/// The outer magic is a format discriminator, not authenticated provenance.
+pub fn save_wmind04_development_atomic(
+    ckpt: &Wmind04Checkpoint,
+    path: &Path,
+) -> Result<(usize, u64), String> {
+    write_checkpoint_atomic(&encode_wmind04_with_prefix(ckpt, WMIND04_DEVELOPMENT_MAGIC), path)
+}
+
+fn write_checkpoint_atomic(bytes: &[u8], path: &Path) -> Result<(usize, u64), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("create_dir_all {}: {e}", parent.display()))?;
         }
     }
-    let bytes = encode_wmind04_slabs(ckpt);
-    let h = crate::fnv1a_64(&bytes);
+    let h = crate::fnv1a_64(bytes);
     let tmp = path.with_extension("wmind.tmp");
-    fs::write(&tmp, &bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    fs::write(&tmp, bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
     fs::rename(&tmp, path).map_err(|e| format!("rename {} -> {}: {e}", tmp.display(), path.display()))?;
     Ok((bytes.len(), h))
 }
@@ -819,6 +838,37 @@ pub fn load_wmind04_slabs(path: &Path) -> Result<Wmind04Checkpoint, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn development_archive_retains_canonical_payload_but_is_not_a_live_checkpoint() {
+        let cfg = Wmind04Config {
+            d_fast: 8, d_med: 8, d_slow: 8, d_deep: 8, d_expert: 8,
+            num_med_experts: 2, num_slow_experts: 2,
+            ..Wmind04Config::scale_default(2026, 10240)
+        };
+        let mut ckpt = init_wmind04_tabula_rasa(0, "Development", cfg);
+        ckpt.days_lived = 2;
+        let path = std::env::temp_dir().join(format!(
+            "wrela_development_checkpoint_{}",
+            std::process::id(),
+        ));
+        let archive = path.join("vesper.scripted-development.wmind");
+        let renamed = path.join("resident_0_hearth.wmind");
+        let (written, hash) = save_wmind04_development_atomic(&ckpt, &archive).unwrap();
+        fs::rename(&archive, &renamed).unwrap();
+        let stored = fs::read(&renamed).unwrap();
+        assert_eq!(written, stored.len());
+        assert_eq!(hash, crate::fnv1a_64(&stored));
+        assert_eq!(load_wmind04_slabs(&renamed).unwrap_err(), "WMIND04 bad magic");
+        let payload = stored.strip_prefix(WMIND04_DEVELOPMENT_MAGIC).unwrap();
+        assert_eq!(&payload[..8], WMIND04_MAGIC);
+        assert_eq!(payload, encode_wmind04_slabs(&ckpt));
+
+        // The same loader and pathname accept genuine raw WMIND04.
+        save_wmind04_slabs_atomic(&ckpt, &renamed).unwrap();
+        assert_eq!(load_wmind04_slabs(&renamed).unwrap(), ckpt);
+        fs::remove_dir_all(&path).unwrap();
+    }
 
     #[test]
     fn wmind04_pure_binary_roundtrip_and_crc_fail_closed() {
