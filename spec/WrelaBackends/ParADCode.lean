@@ -3027,26 +3027,32 @@ private def wasmDenseDot (n j pA pB sum0 sum1 : Nat) (sA sB : Option Nat)
      [.localGet j, .localGet n, .i32GeU, .brIf 1] ++ tap 0 sum0 ++ advance 1 ++ [.br 0])],
    .localGet sum0, .localGet sum1, .i64Add, .localSet sum0]
 
+-- Forward and diagnostic admission read the same ABI dimension words:
+-- outputs, input width, then actual submitted rows, including padding.
+private def denseFwdShape (first : Nat) : List Op :=
+  [.i32Const 0, .i32Load 2 0, .localSet first,
+   .i32Const 4, .i32Load 2 0, .localSet (first + 1),
+   .i32Const 8, .i32Load 2 0, .localSet (first + 2)]
+
+private def denseWorkShapeGuard (first : Nat) : List Op :=
+  [first, first + 1, first + 2].flatMap fun dim =>
+    [.localGet dim, .i32Eqz,
+     .localGet dim, .i32Const (Int.ofNat DenseWork.axisMax), .i32GtU, .i32Or,
+     .ifElse .empty [.i32Const (-1), .ret] []]
+
 /-- Diagnostic Wasm uses an extra private global to count the actual inner
     taps. It rejects zero/out-of-profile dimensions before touching payload
     buffers, and returns visits only after completing every output row.
     Ordinary artifacts use the same body without any meter or cap. -/
 private def mkWasmEntryDenseFwd (idDense : Nat) (visits : Bool := false) : FuncDef :=
-  let check : Nat → List Op := fun dim =>
-    [.localGet dim, .i32Eqz,
-     .localGet dim, .i32Const (Int.ofNat DenseWork.axisMax), .i32GtU, .i32Or,
-     .ifElse .empty [.i32Const (-1), .ret] []]
-  let setup := if visits then check 0 ++ check 1 ++ check 2 ++
+  let setup := if visits then denseWorkShapeGuard 0 ++
     [.i32Const 0, .globalSet 1] else []
   let tap : List Op := if visits then [.globalGet 1, .i32Const 1, .i32Add, .globalSet 1] else []
   let result : Op := if visits then .globalGet 1 else .i32Const 0
   -- 0:m, 1:k, 2:n, 3:sh, 4:lim, 5:pre_lim, 6:use_bias, 7:p_in, 8:p_tgt, 9:p_w, 10:p_scr, 11:t, 12:r, 13:j, 14:b_val, 15:beta_q12, 16:shifted, 17:acc(i64), 18:tmp64(i64), 19:in_row, 20:w_row, 21:odd_acc(i64)
   { sig := { params := [], results := [.i32] }
     locals := List.replicate 17 .i32 ++ [.i64, .i64, .i32, .i32, .i64]
-    body := [
-      .i32Const 0, .i32Load 2 0, .localSet 0,
-      .i32Const 4, .i32Load 2 0, .localSet 1,
-      .i32Const 8, .i32Load 2 0, .localSet 2] ++ setup ++ [
+    body := denseFwdShape 0 ++ setup ++ [
       .i32Const 12, .i32Load 2 0, .localTee 3, .i32Const 30, .i32GtU, .ifElse .empty [.i32Const 30, .localSet 3] [],
       .i32Const 40, .i32Load 2 0, .localTee 4, .i32Const 1, .i32LtS, .ifElse .empty [.i32Const 1, .localSet 4] [],
       .localGet 4, .i32Const 65536, .i32GtS, .ifElse (.val .i32) [.localGet 4] [.i32Const 65536], .localSet 5,
@@ -3080,6 +3086,22 @@ private def mkWasmEntryDenseFwd (idDense : Nat) (visits : Bool := false) : FuncD
           .localGet 12, .i32Const 1, .i32Add, .localSet 12, .br 0])],
         .localGet 11, .i32Const 1, .i32Add, .localSet 11, .br 0]],
       result ] }
+
+/-- Opt-in admission for a single dense forward probe, in logical taps
+    only. No payload memory or visit counter is touched on denial. Capacity
+    is an explicit call argument, not a world balance or physical tariff.
+    -1: unsupported dimensions; -2: not enough positive credits.
+    An admitted call returns the actual visit count from the same emitter. -/
+private def mkWasmEntryDenseWorkCap (meter : Nat) : FuncDef :=
+  { sig := { params := [.i32], results := [.i32] }
+    locals := List.replicate 3 .i32
+    body := denseFwdShape 1 ++ denseWorkShapeGuard 1 ++ [
+      .localGet 0, .i32Const 0, .i32LeS,
+      .ifElse .empty [.i32Const (-2), .ret] [],
+      -- The shape guard and DenseWork.count_fits_i32 bound each product.
+      .localGet 1, .localGet 2, .i32Mul, .localGet 3, .i32Mul,
+      .localGet 0, .i32GtU, .ifElse .empty [.i32Const (-2), .ret] [],
+      .call meter ] }
 
 private def mkWasmEntryDenseBwdIn (idDense : Nat) : FuncDef :=
   -- 0:m, 1:k, 2:n, 3:sh, 4:lim, 5:pre_lim, 6:p_in, 7:p_tgt, 8:p_scr, 9:t, 10:c, 11:r, 12:beta_q12, 13:shifted, 14:acc(i64), 15:tmp64(i64), 16:w_col, 17:dy_row, 18:w_stride, 19:odd_acc(i64)
@@ -4149,7 +4171,8 @@ private def compileParADWasmCore (p : ParProg) (denseVisits : Bool) : Except Dia
         if denseVisits then
           let id := baseEntry + baseEntries.length + extEntries.length + m18Entries.length +
             drawEntries.length
-          ([mkWasmEntryDenseFwd idDense true], [("parad_probe_dense_q12_work", id)])
+          ([mkWasmEntryDenseFwd idDense true, mkWasmEntryDenseWorkCap id],
+           [("parad_probe_dense_q12_work", id), ("parad_probe_dense_q12_work_cap", id + 1)])
         else ([], [])
     | none => ([], [])
   if denseVisits && visitEntries.isEmpty then

@@ -753,7 +753,7 @@ private def inspectParAD (w : CheckedV2) (opts : ByteArray) : OracleFrame := Id.
           ("bytes", toJson bytes.size),
           ("artifactHash", toJson (WrelaCore.stateHashBytes bytes).toNat),
           ("scope", toJson "diagnostic-logical-dense-forward-visits"),
-          ("entries", toJson ["parad_probe_dense_q12_work"])])) bytes
+          ("entries", toJson ["parad_probe_dense_q12_work", "parad_probe_dense_q12_work_cap"])])) bytes
   else
     match WrelaBackends.ParADCode.compileParADWasm pp with
     | .error d => return diagnostic d

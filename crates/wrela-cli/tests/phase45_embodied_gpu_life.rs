@@ -95,6 +95,9 @@ fn dense_work_probe_counts_executed_taps() {
 
     const FWD: &str = "parad_dense_q12_fwd";
     const WORK: &str = "parad_probe_dense_q12_work";
+    const CAPPED: &str = "parad_probe_dense_q12_work_cap";
+    assert_eq!(meter.metadata["entries"].as_array().unwrap().iter()
+        .filter_map(|entry| entry.as_str()).collect::<Vec<_>>(), [WORK, CAPPED]);
     const SENTINEL: u32 = 0x5a5a;
     let host = WrelaHost::new(HostConfig {
         max_instances: 2,
@@ -103,15 +106,17 @@ fn dense_work_probe_counts_executed_taps() {
     }).unwrap();
     let plain = host.compile(&plain.artifact).unwrap();
     let meter = host.compile(&meter.artifact).unwrap();
-    assert!(!plain.exported_functions().iter().any(|name| name == WORK));
-    assert!(meter.exported_functions().iter().any(|name| name == WORK));
+    for export in [WORK, CAPPED] {
+        assert!(!plain.exported_functions().iter().any(|name| name == export));
+        assert!(meter.exported_functions().iter().any(|name| name == export));
+    }
     let mut plain = plain.instantiate().unwrap();
     let mut meter = meter.instantiate().unwrap();
 
     fn put(memory: &mut [u8], word: usize, val: u32) {
         memory[word * 4..word * 4 + 4].copy_from_slice(&val.to_le_bytes());
     }
-    let run = |vm: &mut WrelaInstance, export, t: u32, m: u32, k: u32, bias, beta| {
+    let prepare = |vm: &mut WrelaInstance, t: u32, m: u32, k: u32, bias, beta| {
         let nw = (m * k) as usize;
         let nx = (t * k) as usize;
         let no = (t * m) as usize;
@@ -140,7 +145,11 @@ fn dense_work_probe_counts_executed_taps() {
         for i in 0..no + 4 {
             put(memory, ob + i, SENTINEL);
         }
-        let ret = vm.call_args(export, &[], 2_000_000_000).unwrap().return_val;
+        (ob, no)
+    };
+    let run = |vm: &mut WrelaInstance, export, args: &[ReturnVal], t, m, k, bias, beta| {
+        let (ob, no) = prepare(vm, t, m, k, bias, beta);
+        let ret = vm.call_args(export, args, 2_000_000_000).unwrap().return_val;
         let memory = vm.linear_memory();
         for i in 0..4 {
             let at = (ob + no + i) * 4;
@@ -154,9 +163,9 @@ fn dense_work_probe_counts_executed_taps() {
         (33, 256, 128, true, 32, 1_081_344), (129, 256, 128, true, 32, 4_227_072),
         (9, 7, 1, false, 0, 63), (9, 7, 13, true, 4096, 819), (1, 1, 1024, false, 0, 1024),
     ] {
-        let (before, ref_out) = run(&mut plain, FWD, t, m, k, bias, beta);
-        let (default, out) = run(&mut meter, FWD, t, m, k, bias, beta);
-        let (visits, checked_out) = run(&mut meter, WORK, t, m, k, bias, beta);
+        let (before, ref_out) = run(&mut plain, FWD, &[], t, m, k, bias, beta);
+        let (default, out) = run(&mut meter, FWD, &[], t, m, k, bias, beta);
+        let (visits, checked_out) = run(&mut meter, WORK, &[], t, m, k, bias, beta);
         assert_eq!(before, Some(ReturnVal::I32(0)));
         assert_eq!(default, before);
         assert_eq!(out, ref_out);
@@ -164,6 +173,33 @@ fn dense_work_probe_counts_executed_taps() {
         assert!(ref_out.len() == 4 || ref_out.chunks_exact(4).any(|x| x != &ref_out[..4]));
         assert_eq!(visits, Some(ReturnVal::I32(expected)), "shape {t}×{m}×{k}");
     }
+    // Four selected live draft rows, each reading a 128-wide byte head
+    // with 256 outputs. Admission is not physical energy or a whole reply.
+    const TAPS: u32 = 131_072;
+    let (_, reference) = run(&mut plain, FWD, &[], 4, 256, 128, true, 32);
+    assert!(reference.chunks_exact(4).any(|x| x != &reference[..4]));
+    prepare(&mut meter, 4, 256, 128, true, 32);
+    let before = meter.linear_memory().to_vec();
+    for cap in [TAPS - 1, 0, u32::MAX, i32::MIN as u32] {
+        // This fuel fits the admission check but not even one output row.
+        let denied = meter.call_args(CAPPED, &[ReturnVal::I32(cap)], 1024).unwrap();
+        assert_eq!(denied.return_val, Some(ReturnVal::I32((-2i32) as u32)));
+        assert_eq!(meter.linear_memory(), before);
+    }
+    for cap in [TAPS, TAPS + 1] {
+        let (visits, out) = run(&mut meter, CAPPED, &[ReturnVal::I32(cap)], 4, 256, 128, true, 32);
+        assert_eq!(visits, Some(ReturnVal::I32(TAPS)));
+        assert_eq!(out, reference);
+    }
+
+    // The same insufficient budget must refuse even if any attempt to
+    // read the payload would trap. Use a valid shape and poison only pointers.
+    for word in 16..20 {
+        put(meter.linear_memory_mut(), word, u32::MAX);
+    }
+    let denied = meter.call_args(CAPPED, &[ReturnVal::I32(TAPS - 1)], 1024).unwrap();
+    assert_eq!(denied.return_val, Some(ReturnVal::I32((-2i32) as u32)));
+
     for dimensions in [[0, 1, 1], [1, 0, 1], [1, 1, 0], [1, 1, 1025], [1, u32::MAX, 1]] {
         let memory = meter.linear_memory_mut();
         for (i, val) in dimensions.into_iter().enumerate() {
@@ -175,6 +211,10 @@ fn dense_work_probe_counts_executed_taps() {
         // Returning -1 (not a Wasm trap) proves checks run before payload reads.
         let result = meter.call_args(WORK, &[], 2_000_000_000).unwrap();
         assert_eq!(result.return_val, Some(ReturnVal::I32(u32::MAX)));
+        let before = meter.linear_memory().to_vec();
+        let denied = meter.call_args(CAPPED, &[ReturnVal::I32(i32::MAX as u32)], 1024).unwrap();
+        assert_eq!(denied.return_val, Some(ReturnVal::I32(u32::MAX)));
+        assert_eq!(meter.linear_memory(), before);
     }
 }
 
