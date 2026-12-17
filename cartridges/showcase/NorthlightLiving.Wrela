@@ -329,12 +329,13 @@ world NorthlightLiving {
   field obs_peer_byte_v1[Agent] : i32 = 0 @sensorium;
   field obs_peer_recv_uj[Agent] : i32 = 0 @sensorium;
   field obs_peer_sees_spk[Agent] : i32 = 0 @sensorium;
-  field obs_scroll_out[Agent] : i32 = 0 @sensorium;
+  // Legacy public UI previews; never readable from BlanketScope.
+  field obs_scroll_out[Agent] : i32 = 0 @world;
   // Basin-local mounted stock identity after a paid, nearby first hit. Zero
   // means no receipt. This carries neither ink nor any external volume ID.
   field obs_mounted_stock_v1[Agent] : i32 = 0 @sensorium;
-  field obs_library_glyph[Agent] : i32 = 0 @sensorium;
-  field obs_library_zone[Agent] : i32 = -1 @sensorium;
+  field obs_library_glyph[Agent] : i32 = 0 @world;
+  field obs_library_zone[Agent] : i32 = -1 @world;
   field obs_chess_board_digest[Agent] : i32 = 0 @sensorium;
   field obs_chess_tray_count[Agent] : i32 = 0 @sensorium;
   field obs_self_energy_mj[Agent] : i32 = 20000 @sensorium;
@@ -448,6 +449,38 @@ world NorthlightLiving {
     ink != 0 && intact != 0 && writer > 0
   }
 
+  // The committed ink word defines a 4x8 physical pigment pattern, not
+  // a character code sent to a resident. Both view and body sample its
+  // material at the actual first-hit coordinate. Clamp the closed rim.
+  step mounted_ink_albedo(ink: i32, hx: i32, hy: i32, u: i32, v: i32) -> i32 {
+    let col = clamp((hx - u + 8) / 4, 0, 3);
+    let row = clamp((hy - v + 12) / 3, 0, 7);
+    let dark = ((ink >> (row * 4 + col)) & 1) != 0;
+    if dark { Cinema__pack_rgb(87, 80, 65) } else { Cinema__pack_rgb(190, 163, 117) }
+  }
+
+  // One measured contrast ray in the existing two-lane packet budget.
+  // The -Z mount face is ambient-lit in this authored slice (both direct
+  // directions lie in its plane). Return pre-film luminance, not a texel
+  // address, glyph word, decoded bit, or host preview. Zero means no sample.
+  step mounted_ink_contrast(closed: bool, admitted: bool, ink: i32,
+      ox: i32, oy: i32, oz: i32, u: i32, v: i32, aim_x: i32) -> i32 {
+    if !admitted { 0 } else {
+      let dz = resident_optical_forward_z_q8();
+      let hit = alcove_scene_hit(closed, ox, oy, oz, aim_x, 0, dz);
+      let off_x = (aim_x * (hit & 32767)) >> 8;
+      // Meter the slanted route in the same chart, not just its axial t.
+      if hit < 0 || hit + abs(off_x) > 20 ||
+          !alcove_mount_first_hit(closed, hit, ox, oy, oz, aim_x, 0, dz, u, v) {
+        0
+      } else {
+        let material = mounted_ink_albedo(ink, ox + off_x, oy, u, v);
+        let lit = Cinema__hdr_scale(Cinema__rgb_to_hdr(material), 72, 76, 84);
+        (Cinema__hdr_r(lit) + 2 * Cinema__hdr_g(lit) + Cinema__hdr_b(lit)) >> 2
+      }
+    }
+  }
+
   step alcove_inside(closed: bool, x: i32, y: i32, z: i32) -> i32 {
     let h = if closed {
       to_i32(sdf_raymarch(northlight_walled, vec3(to_fix16(x), to_fix16(y), to_fix16(z)), vec3(0, 0, 0), 1))
@@ -505,7 +538,9 @@ world NorthlightLiving {
       let partition = closed && !floor && alcove_inside(false, hx, hy, hz) == 0;
       // An unlabeled, occupied face under the normal scene light. Never
       // map the stored ink word or catalog labels directly to pixel bytes.
-      let albedo = if stock_face { Cinema__pack_rgb(190, 163, 117) } else { if floor || partition {
+      let albedo = if stock_face {
+        mounted_ink_albedo(scroll_word[basin], hx, hy, mounted_scroll_u_dm[basin], mounted_scroll_v_dm[basin])
+      } else { if floor || partition {
         let su = if floor { hx } else { hx + hz };
         let sv = if floor { hz } else { hy };
         Cinema__study_slate_mortar_v10(110, 110, 110, 136, 224,
@@ -1540,6 +1575,19 @@ world NorthlightLiving {
       let c_dig = if sees_chess { chess_board_digest[b] } else { 0 };
       let c_tray = if sees_chess { chess_tray_count[b] } else { 0 };
 
+      // Only the same-body paid and physically commissioned face can fill
+      // the two existing optical packet slots. No host-addressable gaze.
+      let ink = scroll_word[b];
+      let u = mounted_scroll_u_dm[b];
+      let v = mounted_scroll_v_dm[b];
+      let ox = to_i32((res_eye[a]).x);
+      let oy = to_i32((res_eye[a]).y);
+      let oz = to_i32((res_eye[a]).z);
+      let occupied = mounted_scroll_occupied(ink, scroll_intact[b], mounted_scroll_writer_v1[b]);
+      let optical_on = occupied && paid_mount_contact(wp != 0, agent_scroll_rd_ok[a] == 1, ox, oy, oz, u, v);
+      let ink_left = mounted_ink_contrast(wp != 0, optical_on, ink, ox, oy, oz, u, v, -32);
+      let ink_right = mounted_ink_contrast(wp != 0, optical_on, ink, ox, oy, oz, u, v, 32);
+
       store Sense__luma[a] = lu;
       store Sense__sensorium[a] = pack24(
         lo16(lane8(lu, 0)), lo16(lane8(lu, 1)), lo16(lane8(lu, 2)), lo16(lane8(lu, 3)),
@@ -1550,8 +1598,8 @@ world NorthlightLiving {
         Sense__gate(true, tree_felled_mask[c]), Sense__gate(true, s_wood),
         Sense__gate(true, s_coke), Sense__gate(true, s_iron + s_alloy * 16),
         Sense__gate(true, s_tk), Sense__gate(true, peer_heard_tok[a] & 32767),
-        Sense__gate(true, peer_recv_uj[a]), Sense__gate(true, sc_out & 32767),
-        Sense__gate(true, lib_emitted & 32767), Sense__gate(true, res_energy_mj[a]));
+        Sense__gate(true, peer_recv_uj[a]), Sense__gate(true, ink_left),
+        Sense__gate(true, ink_right), Sense__gate(true, res_energy_mj[a]));
 
       store obs_cell_x[a] = ax;
       store obs_cell_z[a] = az;
@@ -1584,13 +1632,7 @@ world NorthlightLiving {
       store obs_peer_recv_uj[a] = peer_recv_uj[a];
       store obs_peer_sees_spk[a] = peer_sees_spk[a];
       store obs_scroll_out[a] = sc_out;
-      // Current optics, committed same-basin stock and the conserved paid
-      // read event; independent of host preview/volume/payload latches.
-      let stock_occupied = mounted_scroll_occupied(scroll_word[b], scroll_intact[b], mounted_scroll_writer_v1[b]);
-      let stock_hit = paid_mount_contact(wp != 0, agent_scroll_rd_ok[a] == 1,
-        to_i32((res_eye[a]).x), to_i32((res_eye[a]).y), to_i32((res_eye[a]).z),
-        mounted_scroll_u_dm[b], mounted_scroll_v_dm[b]);
-      store obs_mounted_stock_v1[a] = if stock_occupied && stock_hit { to_i32(b) + 1 } else { 0 };
+      store obs_mounted_stock_v1[a] = if optical_on { to_i32(b) + 1 } else { 0 };
       store obs_library_glyph[a] = lib_emitted;
       store obs_library_zone[a] = lib_z;
       store obs_chess_board_digest[a] = c_dig;
@@ -1607,7 +1649,8 @@ world NorthlightLiving {
       let w_mix = (lane24(pkt, 10) + lane24(pkt, 11) + lane24(pkt, 13) + obs_local_tannin[a]) & 2147483647;
       let c_mix = (obs_site_wood[a] + (obs_site_coke[a] << 4) + (obs_site_iron[a] << 8)
         + (obs_site_alloy[a] << 12) + (obs_site_ceramic[a] << 16) + obs_site_mine_depth[a]) & 2147483647;
-      let s_mix = ((obs_peer_tok[a] * 31) ^ obs_scroll_out[a] ^ obs_library_glyph[a] ^ obs_chess_board_digest[a]) & 2147483647;
+      let ink_mix = (lane24(pkt, 21) * 31) ^ lane24(pkt, 22);
+      let s_mix = ((obs_peer_tok[a] * 31) ^ ink_mix ^ obs_chess_board_digest[a]) & 2147483647;
 
       let ssm_a = Moral__godel_clamp_param(0, 28672);
       let ssm_next = Lang__ssm_step_q15(mind_ssm_state[a], (w_mix ^ c_mix) & 4095, ssm_a, 8192);

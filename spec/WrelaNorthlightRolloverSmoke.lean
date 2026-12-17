@@ -172,15 +172,17 @@ private def atBoundary (l : SoaLayout) (m : Mem) : IO Mem := do
 -- Use actual paid actions, not a host-inserted sensor result or film-only
 -- fixture. The two comparison forks have equal coordinates and wall state.
 private def checkMountedStock (p : TypedDeclProg) (l : SoaLayout) (rs : List WordRegion) : IO Unit := do
-  let tickBoth := fun m wall cmd0 cmd2 pay => do
+  let tickWithPreview := fun m wall cmd0 cmd2 pay preview => do
     let staged ← stageValues p l m
-      [("valley_cfg", wall), ("agent_cmd0", cmd0), ("agent_cmd2", cmd2), ("shared_payload", pay)]
+      [("valley_cfg", wall), ("agent_cmd0", cmd0), ("agent_cmd2", cmd2),
+       ("shared_payload", pay), ("library_cmd", preview)]
     let source := (evalDeclStep p l staged).1
     let .ok actual := WordRegion.executeSchedule rs staged
       | throw (IO.userError "mounted stock WordRegion execution failed")
     demand (sameFrame source actual && (evalLaws p l actual).all (·.2))
       "mounted stock tick conservation or all-segment parity failed"
     pure actual
+  let tickBoth := fun m wall cmd0 cmd2 pay => tickWithPreview m wall cmd0 cmd2 pay 0
   let tick := fun m wall cmd pay => tickBoth m wall 0 cmd pay
   let boot := initDeclMem p l
   let author := fun m => readField l m "mounted_scroll_writer_v1"
@@ -241,6 +243,40 @@ private def checkMountedStock (p : TypedDeclProg) (l : SoaLayout) (rs : List Wor
   let shiftedWrongAim ← tick shiftedStock 1 4 0
   demand (receipt (← tick shiftedWrongAim 1 15 0) == 0) "aperture snapped toward moved stock"
 
+  -- Independent synthetic held-out patterns, never from a catalog. At
+  -- (0,80,40) the actual first hits are x=-2 and x=1, or cells 17 and 18.
+  -- Mutate each visible cell and an unobserved cell separately.
+  let packet := fun frame a =>
+    match readSoaVal 8 [] l frame "field.Sense__sensorium" .leech24 a with
+    | .leech24V lanes => lanes
+    | _ => []
+  let optics := fun frame a => ((packet frame a)[21]?.getD (-1), (packet frame a)[22]?.getD (-1))
+  let baseInk : Int := 109
+  let baseStock ← tick atMount 1 14 baseInk
+  let leftStock ← tick atMount 1 14 (baseInk + 2^17)
+  let rightStock ← tick atMount 1 14 (baseInk + 2^18)
+  let hiddenStock ← tick atMount 1 14 (baseInk + 2^23)
+  let baseSeen ← tick baseStock 1 15 0
+  let leftSeen ← tick leftStock 1 15 0
+  let rightSeen ← tick rightStock 1 15 0
+  let hiddenSeen ← tick hiddenStock 1 15 0
+  let (lightL,lightR) := optics baseSeen 2
+  let (inkL,clearR) := optics leftSeen 2
+  let (clearL,inkR) := optics rightSeen 2
+  demand (lightL > 0 && lightR > 0 && 0 < inkL && inkL < lightL && clearR == lightR &&
+      0 < inkR && inkR < lightR && clearL == lightL) "actual rays did not resolve independent pigment cells"
+  demand (ink hiddenStock != ink baseStock && packet hiddenSeen 2 == packet baseSeen 2)
+    "an unobserved ink edit leaked into the exact packet"
+  for unavailable in [previewRead, readEmpty, openWorld, (← tick behind 1 15 0),
+      (← tick distant 1 15 0), (← tick noPower 1 15 0), (← tick baseSeen 1 0 0)] do
+    demand (optics unavailable 2 == (0,0)) "an unavailable or expired aperture returned contrast"
+  let simultaneous ← tickBoth baseStock 1 15 15 0
+  demand (optics simultaneous 0 == (0,0) && optics simultaneous 1 == (0,0) &&
+      optics simultaneous 2 == optics baseSeen 2) "other agents acquired someone else's sample"
+  let spoof ← tickWithPreview baseStock 1 0 15 7919 (1 + 2^19)
+  demand (readField l spoof "obs_library_glyph" 2 == 7919 && packet spoof 2 == packet baseSeen 2)
+    "passive host preview affected the active resident packet"
+
   let some film := filmStep p "northlight_walled" | throw (IO.userError "authored snapshot lost")
   let view := WrelaBackends.eyePose 0 80 40 0 0 0 64
   let reverse := WrelaBackends.eyePose 0 80 70 0 64 0 0
@@ -255,6 +291,15 @@ private def checkMountedStock (p : TypedDeclProg) (l : SoaLayout) (rs : List Wor
   demand (sample shiftedStock view == sample shiftedEmpty view &&
       sample shiftedStock movedView != sample shiftedEmpty movedView)
     "film and physical aperture disagreed on the committed face-local transform"
+  let leftView := WrelaBackends.eyePose (-2) 80 40 0 0 0 64
+  let rightView := WrelaBackends.eyePose 1 80 40 0 0 0 64
+  demand (sample baseStock leftView != sample leftStock leftView &&
+      sample baseStock rightView == sample leftStock rightView &&
+      sample baseStock leftView == sample rightStock leftView &&
+      sample baseStock rightView != sample rightStock rightView &&
+      sample baseStock leftView == sample hiddenStock leftView &&
+      sample baseStock rightView == sample hiddenStock rightView)
+    "viewer and body did not share the visible pigment sampling law"
   let target := ObserveTarget.humanScanout "northlight_walled" view 9 9 8 0
   let cert : ScanoutCert := ⟨9,9,8,observeTileSramBytes 8,0,0,32,1⟩
   let pipe := buildObservePipe (lowerToParIR p l) target cert
@@ -262,7 +307,17 @@ private def checkMountedStock (p : TypedDeclProg) (l : SoaLayout) (rs : List Wor
   let lowering ← checked "stock observer modular WGSL lowering"
     (WrelaBackends.FilmModular.compile pipe film target (some 9))
   demand (lowering.isSome) "stock observer could not lower to the existing modular path"
-  IO.println "Northlight mounted stock: paid winning writer custody, same-value and moved-mount controls, all-segment parity; authored read-only view lowers"
+  IO.println "Northlight mounted stock: paid custody and two actual contrast rays; held-out pigment, occlusion and preview controls; all-segment parity and checked view"
+
+private def checkPreviewIsolation (graph : ModuleGraph) (source : String) : IO Unit := do
+  let source ← replaceOnce source "let ink_mix = (lane24(pkt, 21) * 31) ^ lane24(pkt, 22);"
+    "let ink_mix = obs_library_glyph[a];"
+  let (root, _) ← checked "preview bypass mutant parse" (declSpanParseUnit entry source.toUTF8)
+  let raw ← checked "preview bypass mutant link"
+    (monomorphizeWorld {graph with units := root :: graph.units.filter (·.path != entry)})
+  match elabDeclProg raw with
+  | .ok _ => throw (IO.userError "blanket accepted the raw host preview bypass mutant")
+  | .error d => demand (d.code == "E3005") s!"wrong preview bypass rejection: {d.code} {d.message}"
 
 def main : IO Unit := do
   checkNestedIndex
@@ -271,6 +326,7 @@ def main : IO Unit := do
   let (good, l) ← compileWorld graph
   let regions ← checked "Northlight WordRegion lowering" (WordRegion.lowerProgram (lowerToParIR good l))
   checkMountedStock good l regions
+  checkPreviewIsolation graph source
   let old ← restoreClockGuards source
   let (root, _) ← checked "clock guard mutant" (declSpanParseUnit entry old.toUTF8)
   let (bad, k) ← compileWorld { graph with units := root :: graph.units.filter (·.path != entry) }
