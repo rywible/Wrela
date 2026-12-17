@@ -107,7 +107,65 @@ private def rejectLinked (src : String) (ds : List EntryUnit) : IO Unit := do
   | .error _ => pure ()
   | .ok (s,_) => needRefusal src (closeEntry "Selector.Wrela" (s :: ds))
 
+private def needRootWordRefusal (why : String) (r : CheckM a) : IO Unit :=
+  match r with
+  | .ok _ => throw (IO.userError s!"unexpected acceptance: {why}")
+  | .error d =>
+    demand (d.code == "E2003" && (d.message.splitOn "0..4294967295").length == 2)
+      s!"wrong diagnostic for {why}: {d.code} {d.message}"
+
+private def rootWordChecks : IO Unit := do
+  -- Use the full u32 word through the actual typed transition, not a
+  -- signed-only range check or merely parser acceptance.
+  let word ← parse "Word.Wrela" r#"
+root world Word<const Bits=4294967295, const Unused=0> {
+  index Cell = fin(1);
+  clock fast = @1x;
+  field word[Cell] : u32 = 0 @world;
+  dynamics update @fast (locality: 0, rewind: none) {
+    for c:Cell { store word[c] = Bits; }
+  }
+}
+"#
+  let maximum ← parse "Max.Wrela" "root import \"Word.Wrela\" as Word<4294967295,4294967295>;"
+  for (entry,ds) in [("Word.Wrela",[word]),("Max.Wrela",[maximum,word])] do
+    let (typed,lay) ← checked (← link entry ds)
+    let m := (evalDeclStep typed lay (initDeclMem typed lay)).1
+    demand (readColU32 lay m "field.word" 0 == 4294967295) "u32 root bound narrowed or clamped"
+
+  -- Do not wait until a step reads the parameter. A root would otherwise
+  -- admit 2^32+1 as the same apparent signed and unsigned word as 1.
+  for n in [4294967296,4294967297,18446744073709551617] do
+    let inactive := "root world Bad<const Unused=" ++ toString n ++ "> { }"
+    needRootWordRefusal s!"unused default {n}" (parseEntryUnit "Bad.Wrela" inactive.toUTF8)
+    let active := s!"root import \"Word.Wrela\" as Word<{n},0>;"
+    needRootWordRefusal s!"overflow argument {n}" (parseEntryUnit "Bad.Wrela" active.toUTF8)
+    let dormant := s!"root import \"Word.Wrela\" as Word<1,{n}>;"
+    needRootWordRefusal s!"dormant argument {n}" (parseEntryUnit "Bad.Wrela" dormant.toUTF8)
+  let alias := "root world Bad<const Flag=4294967297> { step visible()->i32 { if Flag==1 {1} else {0} } }"
+  needRootWordRefusal "overflow raw default in standalone route"
+    (parseStandaloneEntry "Bad.Wrela" alias.toUTF8)
+
+  let .template path decl flat := word | throw (IO.userError "missing actual template")
+  let md := {decl with params := decl.params.map fun p =>
+    if p.name == "Unused" then {p with defaultNat := some 4294967297} else p}
+  needRootWordRefusal "directly supplied overflowing inactive default"
+    (closeEntry path [.template path md flat])
+  needRootWordRefusal "a valid selector may not conceal an overflowing authored default"
+    (closeEntry "Max.Wrela" [maximum,.template path md flat])
+  let .select selectPath imp := maximum | throw (IO.userError "missing actual selector")
+  let invalidSelector := EntryUnit.select selectPath {imp with args := [.natArg 1,.natArg 4294967297]}
+  needRootWordRefusal "directly supplied overflowing unused selector"
+    (closeEntry selectPath [invalidSelector,word])
+
+  -- Scope this contract to explicit root capabilities; ordinary module
+  -- semantics and their existing natural constant uses are unchanged.
+  let moduleWorld ← parse "Wide.Wrela" "module world Wide<const K=4294967297> { }"
+  let legacy ← link "Wide.Wrela" [moduleWorld]
+  demand (legacy.name == "Wide") "root word admission disturbed ordinary module world"
+
 def main : IO Unit := do
+  rootWordChecks
   let addr ← parse "adder.Wrela" helpers 3000
   let rootBase := 1000
   let item ← parse "Solar.Wrela" template rootBase

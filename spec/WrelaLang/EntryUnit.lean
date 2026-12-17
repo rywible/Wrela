@@ -38,6 +38,23 @@ def EntryUnit.rootTemplate? : EntryUnit → Option String
 private def onlyNaturals (args : List ModuleArg) : Bool :=
   !args.isEmpty && args.all (fun | .natArg _ => true | _ => false)
 
+/-- A root's capability tuple seeds word-valued checks. Do not accept two
+    distinct natural values that narrow to the same 32-bit word. This
+    covers the full unsigned range and leaves ordinary modules alone. -/
+private def requireRootWord (sp : Span) (n : Nat) (label : String) : CheckM Unit :=
+  unless n < 4294967296 do
+    CheckM.fail "E2003" sp s!"{label} must be in 0..4294967295; got {n}"
+
+private def checkRootDefaults (md : ModuleDecl) : CheckM Unit := do
+  for p in md.params do
+    if let some n := p.defaultNat then
+      requireRootWord p.span n s!"root default `{p.name}`"
+
+private def checkRootArguments (imp : ImportDecl) : CheckM Unit := do
+  for (arg,i) in imp.args.zipIdx do
+    if let .natArg n := arg then
+      requireRootWord imp.span n s!"root argument {i+1}"
+
 /-- Keep the old parser and its diagnostics for every ordinary source.
     A root directive occupies the entire source, including its imports. -/
 def parseEntryUnit (path : String) (bytes : ByteArray) (base : Nat := 0) :
@@ -54,6 +71,7 @@ def parseEntryUnit (path : String) (bytes : ByteArray) (base : Nat := 0) :
       if !rem.isEmpty || md.params.isEmpty then
         CheckM.fail "E2003" sp "expected one root world with defaulted constants"
       else
+        checkRootDefaults md
         let w ← standaloneDeclWorld md
         return (.template path md w,cov)
     | ⟨.ident "root", _⟩ :: (tail@(⟨.ident "import", sp⟩ :: _)) =>
@@ -62,7 +80,9 @@ def parseEntryUnit (path : String) (bytes : ByteArray) (base : Nat := 0) :
         CheckM.fail "E2003" sp "expected a single root import with explicit natural arguments"
       else if !siblingName imp.path then
         CheckM.fail "E2003" sp "root import requires a sibling .Wrela filename"
-      else return (.select path imp,cov)
+      else
+        checkRootArguments imp
+        return (.select path imp,cov)
     | _ => .error d
 
 private def instantiateRoot (md : ModuleDecl) (imp : ImportDecl) : CheckM DeclProg := do
@@ -80,6 +100,13 @@ private def instantiateRoot (md : ModuleDecl) (imp : ImportDecl) : CheckM DeclPr
 def prepareEntryGraph (path : String) (units : List EntryUnit) : CheckM ModuleGraph := do
   let raw := units.map EntryUnit.unit
   if !(units.any (·.explicit)) then return {entryPath := path, units := raw}
+  -- Callers can construct EntryUnit values directly, independently of the
+  -- byte parser. Validate before choosing a template or applying overrides.
+  for u in units do
+    match u with
+    | .ordinary _ => pure ()
+    | .template _ md _ => checkRootDefaults md
+    | .select _ imp => checkRootArguments imp
   let paths := raw.map (·.path)
   if paths.eraseDups.length != paths.length then
     CheckM.fail "E2003" Span.empty "duplicate path in configured world"
