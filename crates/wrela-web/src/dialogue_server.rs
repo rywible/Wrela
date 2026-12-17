@@ -656,6 +656,25 @@ pub enum ApiError {
     },
 }
 
+/// Fixed local observation payload. No world or mind bytes cross HTTP.
+#[derive(Clone)]
+pub struct AlcoveFrame {
+    pub tick: u64,
+    pub header_tick: u32,
+    pub position_mm: [i32; 3],
+    pub look_dir_q14: [i32; 3],
+    pub rgb: Vec<u8>,
+}
+
+pub enum AlcoveFramePoll {
+    Pending,
+    Unavailable,
+    Ready(AlcoveFrame),
+}
+
+pub const ALCOVE_OBSERVE_WIDTH: usize = 160;
+pub const ALCOVE_OBSERVE_HEIGHT: usize = 90;
+
 /// Pluggable backend trait for [`DialogueSessionServer`].
 pub trait DialogueSessionBackend: Send {
     fn get_state(&self) -> SessionStateDto;
@@ -664,6 +683,11 @@ pub trait DialogueSessionBackend: Send {
     fn point_human(&mut self, req: PointRequest) -> Result<PointResponse, ApiError>;
     fn talk(&mut self, req: TalkRequest) -> Result<TalkResponse, ApiError>;
     fn sleep(&mut self, req: SleepRequest) -> Result<SleepResponse, ApiError>;
+
+    fn poll_alcove_frame(&mut self) -> AlcoveFramePoll {
+        AlcoveFramePoll::Unavailable
+    }
+
 
     fn get_village_info(&self) -> VillageInfoDto {
         let st = self.get_state();
@@ -981,7 +1005,7 @@ impl DialogueSessionServer {
                             let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
                             let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
                             let shared_req = Arc::clone(&shared);
-                            handle_connection(stream, &shared_req);
+                            handle_connection(stream, &shared_req, addr);
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(5));
@@ -1029,12 +1053,13 @@ impl Drop for DialogueSessionServer {
     }
 }
 
-fn handle_connection(mut stream: TcpStream, shared: &Arc<Mutex<ServerShared>>) {
+fn handle_connection(mut stream: TcpStream, shared: &Arc<Mutex<ServerShared>>, bind: SocketAddr) {
     let Ok(HttpRequest {
         method,
         target,
         body,
         last_event_id,
+        host,
     }) = read_http_request(&mut stream)
     else {
         let _ = write_json_response(
@@ -1050,6 +1075,31 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<Mutex<ServerShared>>) {
         Some((p, q)) => (p, Some(q)),
         None => (target.as_str(), None),
     };
+
+    if path == "/api/alcove.bmp" {
+        let valid_host = host.as_deref().is_some_and(|h|
+            h == bind.to_string() || h == format!("localhost:{}", bind.port()));
+        let loopback = bind.ip().is_loopback() && stream.peer_addr().is_ok_and(|p| p.ip().is_loopback());
+        // Browser navigation cannot rebind a remote Host to this observer.
+        // No default permissive CORS, credentials, or RGB caches apply.
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+        if !loopback || !valid_host {
+            let _ = write_alcove_empty(&mut stream, "403 Forbidden");
+        } else if method != "GET" || query.is_some() || !body.is_empty() {
+            let _ = write_alcove_empty(&mut stream, "400 Bad Request");
+        } else {
+            let (session, frame) = {
+                let mut guard = shared.lock().unwrap();
+                (guard.session, guard.backend.poll_alcove_frame())
+            };
+            let _ = match frame {
+                AlcoveFramePoll::Pending => write_alcove_empty(&mut stream, "202 Accepted"),
+                AlcoveFramePoll::Unavailable => write_alcove_empty(&mut stream, "503 Service Unavailable"),
+                AlcoveFramePoll::Ready(frame) => write_alcove_bmp(&mut stream, session, &frame),
+            };
+        }
+        return;
+    }
 
     if method == "OPTIONS" {
         let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Last-Event-ID\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -1463,12 +1513,23 @@ struct HttpRequest {
     target: String,
     body: Vec<u8>,
     last_event_id: Option<String>,
+    host: Option<String>,
+}
+
+fn bounded_http_line(reader: &mut impl BufRead, remaining: usize) -> std::io::Result<(String, usize)> {
+    let mut line = String::new();
+    let n = reader.take((remaining + 1) as u64).read_line(&mut line)?;
+    if n > remaining || (n != 0 && !line.ends_with('\n')) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "HTTP header exceeds limit"));
+    }
+    Ok((line, n))
 }
 
 fn read_http_request(stream: &mut TcpStream) -> std::io::Result<HttpRequest> {
     let mut reader = BufReader::new(stream.try_clone()?);
-    let mut request_line = String::new();
-    let n = reader.read_line(&mut request_line)?;
+    let mut header_budget = 8192;
+    let (request_line, n) = bounded_http_line(&mut reader, header_budget)?;
+    header_budget -= n;
     if n == 0 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
@@ -1486,16 +1547,31 @@ fn read_http_request(stream: &mut TcpStream) -> std::io::Result<HttpRequest> {
         .to_string();
 
     let mut content_length: usize = 0;
+    let mut seen_length = false;
+    let mut bad_length = false;
+    let mut transfer_coded = false;
     let mut last_event_id = None;
+    let mut host = None;
+    let mut duplicate_host = false;
     loop {
-        let mut line = String::new();
-        let read = reader.read_line(&mut line)?;
+        let (line, read) = bounded_http_line(&mut reader, header_budget)?;
+        header_budget -= read;
+        if read == 0 && target.split('?').next() == Some("/api/alcove.bmp") {
+            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "unterminated observer headers"));
+        }
         if read == 0 || line == "\r\n" || line == "\n" {
             break;
         }
         if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse::<usize>().unwrap_or(0);
+                let length = v.trim().parse::<usize>();
+                bad_length |= seen_length || length.is_err();
+                seen_length = true;
+                content_length = length.unwrap_or(0);
+            } else if k.trim().eq_ignore_ascii_case("transfer-encoding") {
+                transfer_coded = true;
+            } else if k.trim().eq_ignore_ascii_case("host") {
+                duplicate_host |= host.replace(v.trim().to_owned()).is_some();
             } else if k.trim().eq_ignore_ascii_case("last-event-id") {
                 if last_event_id.replace(v.trim().to_string()).is_some() {
                     return Err(std::io::Error::new(
@@ -1507,7 +1583,9 @@ fn read_http_request(stream: &mut TcpStream) -> std::io::Result<HttpRequest> {
         }
     }
 
-    if content_length > MAX_HTTP_BODY_BYTES {
+    if content_length > MAX_HTTP_BODY_BYTES ||
+        (target.split('?').next() == Some("/api/alcove.bmp") &&
+         (content_length != 0 || bad_length || transfer_coded)) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "body exceeds limit",
@@ -1522,7 +1600,44 @@ fn read_http_request(stream: &mut TcpStream) -> std::io::Result<HttpRequest> {
         target,
         body,
         last_event_id,
+        host: if duplicate_host { None } else { host },
     })
+}
+
+fn write_alcove_empty(stream: &mut TcpStream, status: &str) -> std::io::Result<()> {
+    write!(stream, "HTTP/1.1 {status}\r\nCache-Control: no-store\r\nCross-Origin-Resource-Policy: same-origin\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+}
+
+fn write_alcove_bmp(stream: &mut TcpStream, session: u64, frame: &AlcoveFrame) -> std::io::Result<()> {
+    const ROW: usize = ALCOVE_OBSERVE_WIDTH * 3;
+    const RGB_SIZE: usize = ROW * ALCOVE_OBSERVE_HEIGHT;
+    const OFFSET: u32 = 54;
+    if frame.rgb.len() != RGB_SIZE || ROW % 4 != 0 {
+        return write_alcove_empty(stream, "503 Service Unavailable");
+    }
+    let mut bmp = [0u8; OFFSET as usize];
+    bmp[..2].copy_from_slice(b"BM");
+    bmp[2..6].copy_from_slice(&(OFFSET + RGB_SIZE as u32).to_le_bytes());
+    bmp[10..14].copy_from_slice(&OFFSET.to_le_bytes());
+    bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+    bmp[18..22].copy_from_slice(&(ALCOVE_OBSERVE_WIDTH as i32).to_le_bytes());
+    // Negative height is the BMP top-down orientation; no optical transform.
+    bmp[22..26].copy_from_slice(&(-(ALCOVE_OBSERVE_HEIGHT as i32)).to_le_bytes());
+    bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+    bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+    bmp[34..38].copy_from_slice(&(RGB_SIZE as u32).to_le_bytes());
+    let [x,y,z] = frame.position_mm;
+    let [dx,dy,dz] = frame.look_dir_q14;
+    write!(stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: image/bmp\r\nCache-Control: no-store\r\nCross-Origin-Resource-Policy: same-origin\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nX-Wrela-Session: {session:016x}\r\nX-Wrela-World-Tick: {}\r\nX-Wrela-Header-Tick: {}\r\nX-Wrela-Position-MM: {x},{y},{z}\r\nX-Wrela-Look-Q14: {dx},{dy},{dz}\r\nConnection: close\r\n\r\n",
+        bmp.len() + RGB_SIZE, frame.tick, frame.header_tick
+    )?;
+    stream.write_all(&bmp)?;
+    let mut bgr = frame.rgb.clone();
+    for px in bgr.chunks_exact_mut(3) {
+        px.swap(0, 2);
+    }
+    stream.write_all(&bgr)
 }
 
 fn write_json_response<T: Serialize>(
@@ -1813,6 +1928,42 @@ mod tests {
             .parse::<u16>()
             .unwrap();
         (status, resp_body.to_string())
+    }
+
+
+    #[test]
+    fn alcove_route_rejects_non_loopback_and_client_overrides() {
+        fn raw(addr: SocketAddr, req: &str) -> Vec<u8> {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            stream.write_all(req.as_bytes()).unwrap();
+            let mut output = Vec::new();
+            stream.read_to_end(&mut output).unwrap();
+            output
+        }
+        let local = DialogueSessionServer::start("127.0.0.1:0",
+            Box::new(MockTransportBackend { tick: 40, fail_energy: false })).unwrap();
+        let addr = local.local_addr();
+        let unavailable = raw(addr, &format!("GET /api/alcove.bmp HTTP/1.1\r\nHost: {addr}\r\n\r\n"));
+        assert!(unavailable.starts_with(b"HTTP/1.1 503 "));
+        let headers = std::str::from_utf8(&unavailable).unwrap();
+        assert!(headers.contains("Cache-Control: no-store"));
+        assert!(!headers.contains("Access-Control-Allow-Origin"));
+        assert!(raw(addr, "GET /api/alcove.bmp HTTP/1.1\r\nHost: nonlocal.invalid\r\n\r\n")
+            .starts_with(b"HTTP/1.1 403 "));
+        for (path, extra) in [("/api/alcove.bmp?x=1", ""), ("/api/alcove.bmp","Content-Length: 1\r\n"),
+                              ("/api/alcove.bmp","Transfer-Encoding: chunked\r\n")] {
+            assert!(raw(addr, &format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\n{extra}\r\n"))
+                .starts_with(b"HTTP/1.1 400 "));
+        }
+        assert!(raw(addr, &format!("GET /api/alcove.bmp HTTP/1.1\r\nHost: {addr}\r\nX-Padding: {}\r\n\r\n", "a".repeat(8192)))
+            .starts_with(b"HTTP/1.1 400 "));
+        assert_eq!(http_request(addr, "GET", "/api/state", None).0, 200);
+        let server = DialogueSessionServer::start("0.0.0.0:0",
+            Box::new(MockTransportBackend { tick: 40, fail_energy: false })).unwrap();
+        let addr = SocketAddr::from(([127,0,0,1], server.local_addr().port()));
+        assert!(raw(addr, &format!("GET /api/alcove.bmp HTTP/1.1\r\nHost: {addr}\r\n\r\n"))
+            .starts_with(b"HTTP/1.1 403 "));
     }
 
     #[test]

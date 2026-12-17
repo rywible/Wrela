@@ -5,6 +5,7 @@ pub use bench_v2::bench_v2;
 mod lens;
 pub use lens::compare_spectra;
 mod observe;
+pub(crate) use observe::{AlcovePose, AlcoveWorker};
 pub use observe::{
     run_multipass_wasm, run_multipass_wasm_ext, verify_multipass, verify_multipass_ext,
 };

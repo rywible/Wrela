@@ -8,6 +8,204 @@ use wrela_host::{fnv1a_64, HostConfig, ReturnVal};
 
 type Error = Box<dyn std::error::Error>;
 
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
+use wrela_tune::oracle::{Operation, OracleClient, OracleWorker};
+use wrela_web::dialogue_server::{AlcoveFrame, AlcoveFramePoll, ALCOVE_OBSERVE_HEIGHT, ALCOVE_OBSERVE_WIDTH};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AlcovePose {
+    pub tick: u64,
+    pub header_tick: u32,
+    pub position_mm: [i32; 3],
+    pub look_dir_q14: [i32; 3],
+}
+
+struct AlcoveCapture {
+    pose: AlcovePose,
+    state: Arc<[u8]>,
+}
+
+impl AlcoveCapture {
+    fn still_current(&self, pose: AlcovePose, state: &[u8]) -> bool {
+        self.pose == pose && self.state.as_ref() == state
+    }
+}
+
+/// One renderer per local session, with no waiting HTTP caller and no
+/// queued backlog. Exact state/pose comparisons stay inside the backend.
+pub(crate) struct AlcoveWorker {
+    send: mpsc::SyncSender<AlcoveCapture>,
+    receive: mpsc::Receiver<(AlcoveCapture, Option<AlcoveFrame>)>,
+    active: bool,
+    cache: Option<(AlcoveCapture, AlcoveFrame)>,
+    retry_at: Instant,
+}
+
+impl AlcoveWorker {
+    pub(crate) fn new(client: OracleClient, linked: Arc<[u8]>) -> std::io::Result<Self> {
+        let mut compiler: Option<OracleWorker> = None;
+        Self::spawn(move |capture| {
+            // A fresh Lean process must read and elaborate the exact linked cartridge.
+            // Cached source still needs a checked camera-specific row module.
+            let budget = if compiler.is_some() { 3 } else { 8 };
+            let deadline = Instant::now() + Duration::from_secs(budget);
+            if compiler.is_none() {
+                compiler = client.spawn_worker().ok();
+            }
+            let result = render_alcove(compiler.as_mut()?, &client, &linked, capture, deadline);
+            if result.is_none() {
+                compiler = None;
+            }
+            result
+        })
+    }
+
+    fn spawn(mut render: impl FnMut(&AlcoveCapture) -> Option<Vec<u8>> + Send + 'static)
+        -> std::io::Result<Self>
+    {
+        let (send, pending) = mpsc::sync_channel::<AlcoveCapture>(1);
+        let (complete, receive) = mpsc::sync_channel(1);
+        std::thread::Builder::new().name("wrela-alcove-observer".to_owned()).spawn(move || {
+            while let Ok(capture) = pending.recv() {
+                let image = render(&capture).map(|rgb| AlcoveFrame {
+                    tick: capture.pose.tick,
+                    header_tick: capture.pose.header_tick,
+                    position_mm: capture.pose.position_mm,
+                    look_dir_q14: capture.pose.look_dir_q14,
+                    rgb,
+                });
+                if complete.send((capture, image)).is_err() {
+                    return;
+                }
+            }
+        })?;
+        Ok(Self { send, receive, active: false, cache: None, retry_at: Instant::now() })
+    }
+
+    pub(crate) fn poll(&mut self, pose: AlcovePose, state: &[u8]) -> AlcoveFramePoll {
+        match self.receive.try_recv() {
+            Ok((capture, frame)) => {
+                self.active = false;
+                if let Some(frame) = frame {
+                    self.cache = capture.still_current(pose, state).then_some((capture, frame));
+                } else {
+                    self.cache = None;
+                    self.retry_at = Instant::now() + Duration::from_secs(1);
+                }
+            }
+            Err(mpsc::TryRecvError::Disconnected) => return AlcoveFramePoll::Unavailable,
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        if let Some((capture, frame)) = &self.cache {
+            if capture.still_current(pose, state) {
+                return AlcoveFramePoll::Ready(frame.clone());
+            }
+        }
+        self.cache = None;
+        if self.active {
+            return AlcoveFramePoll::Pending;
+        }
+        if state.len() != 65_536 || Instant::now() < self.retry_at {
+            return AlcoveFramePoll::Unavailable;
+        }
+        if self.send.try_send(AlcoveCapture { pose, state: Arc::from(state) }).is_ok() {
+            self.active = true;
+            AlcoveFramePoll::Pending
+        } else {
+            AlcoveFramePoll::Unavailable
+        }
+    }
+}
+
+
+#[test]
+fn alcove_worker_drops_stale_work_without_queueing_a_backlog() {
+    let (started, events) = mpsc::channel();
+    let (release, permits) = mpsc::channel();
+    let mut worker = AlcoveWorker::spawn(move |capture| {
+        started.send(capture.pose).unwrap();
+        permits.recv().ok()?;
+        Some(vec![10, 20, 30])
+    }).unwrap();
+    let pose = AlcovePose {
+        tick: 9, header_tick: 9, position_mm: [0, 1600, 0], look_dir_q14: [0, 0, 16384],
+    };
+    let turned = AlcovePose { look_dir_q14: [0, 0, -16384], ..pose };
+    let state = vec![0; 65_536];
+    assert!(matches!(worker.poll(pose, &state), AlcoveFramePoll::Pending));
+    let seen = events.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert!(seen == pose);
+    for _ in 0..100 {
+        assert!(matches!(worker.poll(turned, &state), AlcoveFramePoll::Pending));
+        assert!(events.try_recv().is_err(), "accepted a second job while blocked");
+    }
+    release.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        assert!(matches!(worker.poll(turned, &state), AlcoveFramePoll::Pending),
+                "returned an older pose after turning");
+        if let Ok(seen) = events.try_recv() {
+            assert!(seen == turned);
+            break;
+        }
+        assert!(Instant::now() < deadline, "latest pose was not scheduled");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    release.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        if let AlcoveFramePoll::Ready(frame) = worker.poll(turned, &state) {
+            assert_eq!(frame.look_dir_q14, turned.look_dir_q14);
+            assert_eq!(frame.header_tick, turned.header_tick);
+            break;
+        }
+        assert!(Instant::now() < deadline, "new pose did not complete");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let mut changed = state;
+    changed[4096] = 1;
+    assert!(matches!(worker.poll(turned, &changed), AlcoveFramePoll::Pending),
+            "reused an older committed state at the same pose/tick");
+    assert!(events.recv_timeout(Duration::from_secs(1)).unwrap() == turned);
+}
+
+fn render_alcove(
+    oracle: &mut OracleWorker,
+    client: &OracleClient,
+    linked: &[u8],
+    capture: &AlcoveCapture,
+    deadline: Instant,
+) -> Option<Vec<u8>> {
+    let pose = capture.pose;
+    let [x,y,z] = pose.position_mm;
+    let [dx,dy,dz] = pose.look_dir_q14;
+    let mut input = Vec::with_capacity(linked.len() + capture.state.len());
+    input.extend_from_slice(linked);
+    input.extend_from_slice(&capture.state);
+    let opts = format!(
+        "snapshot-v1
+{}
+northlight_walled
+{}
+{}
+wasm-alcove-v1
+{x}
+{y}
+{z}
+{dx}
+{dy}
+{dz}",
+        linked.len(), ALCOVE_OBSERVE_WIDTH, ALCOVE_OBSERVE_HEIGHT
+    );
+    let wasm = oracle.compare_current(client, Operation::Scanout, &input, &opts,
+                                      || Instant::now() < deadline).ok()??;
+    let rgb = run_live_alcove_wasm(wasm, &capture.state, deadline).ok()?;
+    (Instant::now() < deadline).then_some(rgb)
+}
+
+
+
 fn same_request(shader: &Value, other: &Value) -> Result<(), Error> {
     for key in [
         "shape",
@@ -83,6 +281,27 @@ pub(super) fn run_wasm(
     spectra: Option<&[u8]>,
     state: &[u8],
 ) -> Result<(Vec<u8>, Value), Error> {
+    run_wasm_inner(wasm, sensor, spectra, state, None)
+}
+
+/// Bounded read-only execution for the loopback live observer. This does
+/// not change any offline observation gate or supply reference pixels.
+pub(crate) fn run_live_alcove_wasm(
+    wasm: OracleReply,
+    state: &[u8],
+    deadline: Instant,
+) -> Result<Vec<u8>, Error> {
+    let (pixels, _) = run_wasm_inner(wasm, false, None, state, Some(deadline))?;
+    Ok(pixels)
+}
+
+fn run_wasm_inner(
+    wasm: OracleReply,
+    sensor: bool,
+    spectra: Option<&[u8]>,
+    state: &[u8],
+    deadline: Option<Instant>,
+) -> Result<(Vec<u8>, Value), Error> {
     let m = &wasm.metadata;
     let width = dimension(m, "width")?;
     let height = dimension(m, "height")?;
@@ -109,6 +328,12 @@ pub(super) fn run_wasm(
         || m["binaryRoundtrip"] != true
     {
         return Err("invalid observation module".into());
+    }
+    if deadline.is_some() &&
+        (width != 160 || height != 90 || state.len() != 65_536 || pages != 2 ||
+         m["filmEntry"] != "northlight_walled_pixel" || m["filmPlanChecked"] != true ||
+         m["authoredFilm"] != true) {
+        return Err("wrong live observation artifact".into());
     }
     if let Some(input) = spectra {
         if sensor
@@ -165,11 +390,15 @@ pub(super) fn run_wasm(
                         word.copy_from_slice(&i32::from(coefficient).to_le_bytes());
                     }
                 }
+                if deadline.is_some_and(|end| Instant::now() >= end) {
+                    return Err("live observation deadline exceeded".into());
+                }
+                let budget = if deadline.is_some() { 150_000_000 } else { 64_000_000 * width as u64 };
                 let result = vm
                     .call_args(
                         "observe",
                         &[ReturnVal::I32(y as u32)],
-                        64_000_000 * (width as u64),
+                        budget,
                     )
                     .map_err(|e| format!("observation row {y}: {e}"))?;
                 if result.return_val != Some(ReturnVal::I32(0)) {

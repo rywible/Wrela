@@ -904,6 +904,35 @@ private def sightFrame (src : ByteArray) (name width height : String) (words : L
   set (some (PairCache.mk count p q))
   return reply (SightReport.report view p q (history.map Prod.fst))
 
+
+/-- Convert the live host pose, not an arbitrary request camera. The chart
+    is the existing Northlight visitor speech chart (Euclidean division);
+    this changes units and constructs a deterministic shortest rotation
+    from +Z, including the antipodal tie. It accepts no roll override. -/
+private def alcoveVisitorCamera (x y z dx dy dz : Int) : Option (List Int) := do
+  guard (-20000 ≤ x && x ≤ 28000 && 0 ≤ y && y ≤ 16000 && -12000 ≤ z && z ≤ 32000)
+  guard (dx.natAbs ≤ 16384 && dy.natAbs ≤ 16384 && dz.natAbs ≤ 16384)
+  let h2 := dx*dx + dy*dy
+  let n2 := h2 + dz*dz
+  guard (n2 > 0)
+  let root : Int := Int.ofNat (Nat.sqrt n2.toNat)
+  let len := if root*root < n2 then root+1 else root
+  let (a,b,w) :=
+    if dz < 0 then
+      if h2 == 0 then (0,1,0)
+      -- Rationalized shortest-arc quaternion: no cancellation near −Z.
+      else (-dy*(len-dz),dx*(len-dz),h2)
+    else (-dy,dx,len+dz)
+  let top := max a.natAbs (max b.natAbs w.natAbs)
+  let scale : Int := Int.ofNat (max 1 ((top+511)/512))
+  return [x/100+120, y/100, z/100+60, a/scale, b/scale, 0, w/scale]
+
+#guard alcoveVisitorCamera (-6199) 2400 (-1) 0 0 16384 == some [58,24,59,0,0,0,512]
+#guard alcoveVisitorCamera 0 0 0 0 0 (-16384) == some [120,0,60,0,1,0,0]
+#guard (alcoveVisitorCamera 0 0 0 0 0 0).isNone
+#guard (alcoveVisitorCamera (-20001) 0 0 0 0 1).isNone
+#guard (alcoveVisitorCamera 0 0 0 16385 0 0).isNone
+
 open WrelaIR in
 private def scanoutFrame (src : ByteArray) (opts : String)
     (cached : Option CheckedV2) : StateM (Option PairCache) (OracleFrame × Option CheckedV2) := do
@@ -915,6 +944,10 @@ private def scanoutFrame (src : ByteArray) (opts : String)
   let src := if supplied.isEmpty then src else src.extract 0 inputSize
   let shape :: width :: height :: mode :: camera := args | return (failure "scanout options", cached)
   if mode == "sight" then return (← sightFrame src shape width height camera, cached)
+  let liveAlcove := mode == "wasm-alcove-v1"
+  if liveAlcove && (shape != "northlight_walled" || width != "160" ||
+      height != "90" || supplied.size != 65536) then
+    return (failure "invalid live Alcove extent or committed frame", cached)
   if mode == "multipass-wgsl" || mode == "multipass-wgsl-view" ||
       mode == "multipass-wasm" || mode == "multipass-wasm-view" then
     let view := mode == "multipass-wgsl-view" || mode == "multipass-wasm-view"
@@ -986,13 +1019,20 @@ private def scanoutFrame (src : ByteArray) (opts : String)
           ("dataOffset", toJson WrelaBackends.MultiPassFilm.wasmDataOffset),
           ("maxBandRows", toJson maxBandRows),
           ("usesExtBvh", toJson usesExtBvh), ("usesExtTex", toJson usesExtTex)] ++ baseInfo)) wasmBytes, nextCache)
-  let view := mode == "wgsl-view" || mode == "reference-view" || mode == "wasm-view" || mode == "rows-view"
+  let view := mode == "wgsl-view" || mode == "reference-view" || mode == "wasm-view" || mode == "rows-view" || liveAlcove
   let streaming := mode == "rows-view" || mode == "rows"
   let strip := if streaming then camera.take 2 else []
   let camera := if streaming then camera.drop 2 else camera
   let mut pose := WrelaLang.Pga16Motor.identity
   let mut cameraWords : List Int := [0,0,0]
-  if view then
+  if liveAlcove then
+    let [some px,some py,some pz,some dx,some dy,some dz] := camera.map String.toInt? |
+      return (failure "live Alcove requires visitor mm and Q14 look", cached)
+    let some [x,y,z,a,b,c,d] := alcoveVisitorCamera px py pz dx dy dz |
+      return (failure "live visitor pose outside Alcove chart", cached)
+    cameraWords := [x,y,z,0,a,b,c,d]
+    pose := WrelaBackends.eyePose x y z a b c d
+  else if view then
     let [some x,some y,some z,some a,some b,some c,some d] := camera.map String.toInt? |
       return (failure "view requires an eye point and a rotor", cached)
     cameraWords := [x,y,z,0,a,b,c,d]
@@ -1013,6 +1053,17 @@ private def scanoutFrame (src : ByteArray) (opts : String)
   let tp := wv.tp
   let nextCache := some wv
   let some lay := wv.layout.get | return (failure "layout", nextCache)
+  if liveAlcove then
+    unless tp.name == "NorthlightLiving" && (lay.findCol "field.wall_present").isSome &&
+        (filmStep tp shape).any (·.snapshot) do
+      return (failure "no checked live Northlight observer", nextCache)
+    let m : WrelaCore.Mem := ⟨supplied, .empty, .empty, .empty, .empty, .empty⟩
+    let wall := WrelaLang.readColU32 lay m "field.wall_present" 0 != 0
+    let some geometry := WrelaLang.shapeNamed tp (if wall then "northlight_walled" else "northlight_open") |
+      return (failure "missing Northlight collision shape", nextCache)
+    let (ex,ey,ez) := pose.applyPoint 0 0 (-1024)
+    if WrelaLang.evalShapeDecl3D geometry ex ey ez ≤ 0 then
+      return (failure "visitor eye is inside solid geometry", nextCache)
   let sensor := mode == "wgsl-wht" || mode == "reference-wht" || mode == "wasm-wht"
   let target := if sensor then ObserveTarget.agentSensorium 0 shape pose w h 8
                 else ObserveTarget.humanScanout shape pose w h 8 0
@@ -1079,7 +1130,7 @@ private def scanoutFrame (src : ByteArray) (opts : String)
       ("start",toJson start), ("first",toJson first), ("count",toJson count),
       ("parIRExecuted",toJson false), ("rowRefinement",toJson true),
       ("artifactHash", toJson (WrelaCore.stateHashBytes payload).toNat)] ++ info)) payload, nextCache)
-  if mode == "wasm" || mode == "wasm-wht" || mode == "wasm-view" then
+  if mode == "wasm" || mode == "wasm-wht" || mode == "wasm-view" || liveAlcove then
     let some m := WrelaBackends.ObserveWasm.checked pipe target cert rows |
       return (diagnostic {
         code := "E9103", span := tp.span,

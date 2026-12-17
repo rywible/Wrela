@@ -25,6 +25,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use crate::inspect::{AlcovePose, AlcoveWorker};
+
 use wrela_flash::chunk_pager::{ChunkCoord, ChunkPager, CHUNK_SIDE};
 use wrela_flash::gutenberg_pack::{
     pack_curriculum_to_cold_bank, starter_curriculum_corpus, CurriculumManifest, CurriculumStage,
@@ -45,7 +47,7 @@ use wrela_host::{CartridgeManifest, WrelaHost, WrelaInstance};
 use wrela_tune::oracle::{Operation, OracleClient, OracleWorker};
 use wrela_tune::world::World;
 use wrela_web::dialogue_server::{
-    AcousticArrivalDto, ApiError, ByteLatentTelemetryDto, ChatterRequest, ChatterResponse,
+    AcousticArrivalDto, AlcoveFramePoll, ApiError, ByteLatentTelemetryDto, ChatterRequest, ChatterResponse,
     CheckpointRequest, CheckpointResponse, ChessActionResponse, ChessCapturedPieceDto,
     ChessRequest, ChessResidentViewDto, ChessStateDto, ChunkPagerSummaryDto,
     DialogueSessionBackend, DialogueSessionServer, EnergyLedgerDto, LibraryCatalogDto,
@@ -98,6 +100,7 @@ world ParADDialogueWorld {
 #[derive(Clone)]
 pub struct CompiledWrelaCartridge {
     pub name: String,
+    linked_artifact: Arc<[u8]>,
     pub abi_json: serde_json::Value,
     pub wasm_bytes: Vec<u8>,
     pub wasm_meta: serde_json::Value,
@@ -167,6 +170,7 @@ impl CompiledWrelaCartridge {
                 .and_then(|s| s.to_str())
                 .unwrap_or("cartridge.Wrela")
                 .to_string(),
+            linked_artifact: linked.artifact.into(),
             abi_json: abi_rep.metadata,
             wasm_bytes: wasm_rep.artifact,
             wasm_meta: wasm_rep.metadata,
@@ -249,6 +253,8 @@ impl CompiledNorthlightBundle {
 /// through generic Wasmtime + generic `wgpu` WGSL.
 pub struct NorthlightWrelaBackend {
     world_vm: WrelaInstance,
+    alcove_observer: Option<AlcoveWorker>,
+    world_linked: Arc<[u8]>,
     world_gpu: Option<WrelaGpuSession>,
     compute_backend: WrelaComputeBackend,
     wmind_residents: Vec<Wmind04Checkpoint>,
@@ -420,6 +426,8 @@ impl NorthlightWrelaBackend {
 
         let mut me = Self {
             world_vm,
+            alcove_observer: None,
+            world_linked: Arc::clone(&bundle.world.linked_artifact),
             world_gpu,
             compute_backend,
             wmind_residents,
@@ -453,6 +461,20 @@ impl NorthlightWrelaBackend {
         // Tick 0 initializes the 32 carved Study chess pieces inside NorthlightLiving.Wrela.
         me.step_world([0, 0, 0], 0, 0, 0, 0)?;
         Ok(me)
+    }
+
+    /// Open a separate optional observer; the live simulation never waits on it.
+    pub fn enable_alcove_observer(
+        &mut self,
+        oracle_bin: Option<&Path>,
+    ) -> Result<(), String> {
+        if self.alcove_observer.is_some() {
+            return Err("live Alcove observer is already running".into());
+        }
+        let oracle = OracleClient::discover(oracle_bin).map_err(|e| e.to_string())?;
+        self.alcove_observer = Some(AlcoveWorker::new(oracle, Arc::clone(&self.world_linked))
+            .map_err(|e| e.to_string())?);
+        Ok(())
     }
 
     /// Opt in to a physically soundproof Alcove. Ordinary stone still
@@ -1012,6 +1034,21 @@ impl DialogueSessionBackend for NorthlightWrelaBackend {
             objects: Vec::new(),
             walls: Vec::new(),
             residents,
+        }
+    }
+
+    fn poll_alcove_frame(&mut self) -> AlcoveFramePoll {
+        let tick = self.current_tick();
+        let state = self.world_vm.state();
+        let pose = AlcovePose {
+            tick,
+            header_tick: u32::from_le_bytes(state[..4].try_into().expect("V2 state header")),
+            position_mm: self.human_pos_mm,
+            look_dir_q14: self.human_look_q14,
+        };
+        match &mut self.alcove_observer {
+            Some(worker) => worker.poll(pose, state),
+            None => AlcoveFramePoll::Unavailable,
         }
     }
 
@@ -2720,6 +2757,7 @@ pub fn run_dialogue_cli(args: &[String]) -> ExitCode {
     let mut use_gpu = false;
     let mut repl = false;
     let mut check = false;
+    let mut alcove_observer = false;
     let mut bind_addr = "127.0.0.1:8787".to_string();
     let mut oracle_bin: Option<PathBuf> = None;
     let mut checkpoint_dir: Option<PathBuf> = None;
@@ -2730,13 +2768,14 @@ pub fn run_dialogue_cli(args: &[String]) -> ExitCode {
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "usage: wrela dialogue [--world northlight-living] [--gpu] [--mind PATH] [--bind ADDR] [--oracle PATH] [--checkpoint-dir DIR] [--repl] [--check]"
+                    "usage: wrela dialogue [--world northlight-living] [--gpu] [--mind PATH] [--bind ADDR] [--oracle PATH] [--checkpoint-dir DIR] [--alcove-observer] [--repl] [--check]"
                 );
                 return ExitCode::SUCCESS;
             }
             "--gpu" => use_gpu = true,
             "--repl" => repl = true,
             "--check" => check = true,
+            "--alcove-observer" => alcove_observer = true,
             "--village" => {}
             "--mind" => {
                 i += 1;
@@ -2789,6 +2828,11 @@ pub fn run_dialogue_cli(args: &[String]) -> ExitCode {
         i += 1;
     }
 
+    if alcove_observer && !bind_addr.parse::<SocketAddr>().is_ok_and(|addr| addr.ip().is_loopback()) {
+        eprintln!("error: --alcove-observer requires a numeric loopback bind (127.0.0.1 or [::1])");
+        return ExitCode::from(2);
+    }
+
     let bundle = match CompiledNorthlightBundle::compile(oracle_bin.as_deref()) {
         Ok(b) => b,
         Err(e) => {
@@ -2810,7 +2854,7 @@ pub fn run_dialogue_cli(args: &[String]) -> ExitCode {
         };
     }
 
-    let backend = match NorthlightWrelaBackend::new_with_mind_path(
+    let mut backend = match NorthlightWrelaBackend::new_with_mind_path(
         &bundle,
         use_gpu,
         checkpoint_dir,
@@ -2822,6 +2866,12 @@ pub fn run_dialogue_cli(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    if alcove_observer {
+        if let Err(e) = backend.enable_alcove_observer(oracle_bin.as_deref()) {
+            eprintln!("error: init checked Alcove observer failed: {e}");
+            return ExitCode::from(1);
+        }
+    }
     let adapter = backend.gpu_adapter_name().unwrap_or("wasmtime-cpu").to_string();
     let server = match DialogueSessionServer::start(&bind_addr, Box::new(backend)) {
         Ok(s) => s,
@@ -2840,7 +2890,8 @@ pub fn run_dialogue_cli(args: &[String]) -> ExitCode {
             "mind_cartridge": bundle.mind.name,
             "gpu": use_gpu,
             "adapter": adapter,
-            "runtime_mind": "ParAD/WMIND04"
+            "runtime_mind": "ParAD/WMIND04",
+            "alcove_observer": alcove_observer.then(|| format!("{}/api/alcove.bmp", server.base_url()))
         })
     );
 
@@ -2856,4 +2907,64 @@ pub fn run_dialogue_cli(args: &[String]) -> ExitCode {
     }
     server.shutdown();
     ExitCode::SUCCESS
+}
+
+#[test]
+fn live_alcove_follows_the_session_pose_without_mutating_its_frame() {
+    use std::time::Instant;
+
+    let bundle = CompiledNorthlightBundle::compile(None).expect("bound Northlight bundle");
+    let mut backend = NorthlightWrelaBackend::new(&bundle, false, None).expect("Northlight");
+    backend.enable_alcove_observer(None).expect("local read-only observer");
+    let position = [-12000, 2400, -6000]; // Acoustic chart maps this to (0,24,0).
+    backend.move_human(MoveRequest { position_mm: Some(position), delta_mm: None }).unwrap();
+    let before = (backend.world_vm.state().to_vec(), backend.world_vm.input().to_vec(),
+                  backend.world_vm.output().to_vec());
+    let mut images = Vec::new();
+    for look in [[16384,0,0],[-16384,0,0]] {
+        let updated = backend.look_human(LookRequest { dir_q14: Some(look), target_mm: None }).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match backend.poll_alcove_frame() {
+                AlcoveFramePoll::Ready(frame) => {
+                    assert_eq!(frame.position_mm, updated.position_mm);
+                    assert_eq!(frame.look_dir_q14, updated.look_dir_q14);
+                    assert_eq!(frame.tick, updated.tick);
+                    assert_eq!(frame.rgb.len(), 160 * 90 * 3);
+                    images.push(frame.rgb);
+                    break;
+                }
+                AlcoveFramePoll::Unavailable => panic!("checked live frame unavailable"),
+                AlcoveFramePoll::Pending => {
+                    assert!(Instant::now() < deadline, "observer did not finish");
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+    }
+    assert_ne!(images[0], images[1], "the live visitor's look did not control pixels");
+    assert_eq!(backend.world_vm.state(), before.0);
+    assert_eq!(backend.world_vm.input(), before.1);
+    assert_eq!(backend.world_vm.output(), before.2);
+
+    // The lossless transport delivers bytes from this same live worker and pose.
+    let server = DialogueSessionServer::start("127.0.0.1:0", Box::new(backend)).unwrap();
+    let addr = server.local_addr();
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    write!(stream, "GET /api/alcove.bmp HTTP/1.1\r\nHost: {addr}\r\n\r\n").unwrap();
+    let mut reply = Vec::new();
+    stream.read_to_end(&mut reply).unwrap();
+    let split = reply.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let header = std::str::from_utf8(&reply[..split]).unwrap();
+    assert!(header.starts_with("HTTP/1.1 200 OK"));
+    assert!(header.contains("X-Wrela-Position-MM: -12000,2400,-6000"));
+    assert!(header.contains("X-Wrela-Look-Q14: -16384,0,0"));
+    let bmp = &reply[split + 4..];
+    assert_eq!(&bmp[..2], b"BM");
+    assert_eq!(bmp.len(), 54 + 160 * 90 * 3);
+    for (rgb, bgr) in images[1].chunks_exact(3).zip(bmp[54..].chunks_exact(3)) {
+        assert_eq!(rgb, &[bgr[2], bgr[1], bgr[0]]);
+    }
+    server.shutdown();
 }
