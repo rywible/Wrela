@@ -2192,3 +2192,6 @@ import WrelaBackends.Scanout
 #print axioms WrelaVerify.OpticalRange.optical_coating_exact
 #print axioms WrelaVerify.OpticalRange.prism_key_layout
 #print axioms WrelaVerify.OpticalRange.guarded_prisms_exact
+#print axioms WrelaVerify.StepChoice.source_choice
+#print axioms WrelaVerify.StepChoice.word_choice
+#print axioms WrelaVerify.StepChoice.splice_dispatch

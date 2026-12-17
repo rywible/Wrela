@@ -954,6 +954,9 @@ required = {
     "WrelaVerify.OpticalRange.optical_coating_exact",
     "WrelaVerify.OpticalRange.prism_key_layout",
     "WrelaVerify.OpticalRange.guarded_prisms_exact",
+    "WrelaVerify.StepChoice.source_choice",
+    "WrelaVerify.StepChoice.word_choice",
+    "WrelaVerify.StepChoice.splice_dispatch",
     "WrelaIR.WordSharing.checked_instruction",
     "WrelaIR.observationBounds_readOnly_stateHash",
     "WrelaIR.AuthoredFilm.rgbRows_eq",
@@ -1152,8 +1155,8 @@ required = {
 missing = required.difference(seen_names)
 if missing:
     sys.exit(f"FAIL: missing critical contracts {sorted(missing)}")
-if seen != 2018 or unique_seen != 2018:
-    print(f"FAIL: expected exactly 2018 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
+if seen != 2021 or unique_seen != 2021:
+    print(f"FAIL: expected exactly 2021 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
     sys.exit(1)
 
 if bad:

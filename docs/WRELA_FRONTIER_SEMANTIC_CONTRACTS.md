@@ -77,6 +77,21 @@ from `spec/` with `lake env lean -j1 --run WrelaModuleWorldDefaultsSmoke.lean`.
 It compares an unparameterized baseline with the default ABI and complete
 state, and checks disjoint same-source instances and refusal cases.
 
+The optional **emitter** shortcut recognizes just a pure scalar step whose
+whole body branches on equality of two nonnegative i32 literals. The full
+program and ordinary Wasm and WGSL still have to lower. For permitted dense
+regions both emitters may use a second lowering of the selected body only
+if it strictly reduces both the word count and encoded Wasm size. Reference
+execution, AD, admission limits, scalar comparisons and exposed schedule
+counts continue to use the full, unspecialized program. No runtime flag,
+mutable literal, cache hit or faster hardware is assumed.
+
+[StepChoice](../spec/WrelaVerify/StepChoice.lean) proves the source guard,
+the word equality and preservation of dispatch and destinations. These are
+local laws, not a whole-backend correctness theorem. [The focused test](../spec/WrelaStepChoiceSmoke.lean)
+replays eight steps of each branch and a dynamic control, compares all six
+memory segments between emitted arms, and rejects a malformed dead arm.
+
 ## S2. Time and replay
 
 The [layout](../spec/WrelaLang/SoaLayout.lean) currently reserves a `u32` tick. Both [DeclEval](../spec/WrelaLang/DeclEval.lean) and [ParIR](../spec/WrelaIR/ParIR.lean) currently increment it modulo 2³². At 20 Hz this wraps after 6.8096 years of 365 days.

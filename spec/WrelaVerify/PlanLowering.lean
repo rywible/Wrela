@@ -4,6 +4,7 @@ import WrelaBackends.LaneCode
 import WrelaBackends.WasmRegs
 import WrelaIR.WordEval
 import WrelaIR.LaneCheck
+import WrelaVerify.StepChoice
 
 namespace WrelaVerify
 open WrelaLang WrelaCore WrelaIR WrelaBackends
@@ -77,6 +78,8 @@ def selectPlan (tp : TypedDeclProg) (lay : SoaLayout) : CheckM ExecutionPlan := 
   let regions ← WordRegion.lowerProgram raw
   let wasm ← WordCode.wasm raw regions
   let shader ← WordCode.wgsl raw regions
+  -- Retain the admitted reference graph; specialize only the emitted pair.
+  let (wasm,shader) := (StepChoice.artifacts? raw regions wasm).getD (wasm,shader)
   return ⟨.wordRegions, raw, wasm, shader, regions.map (fun r => if r.effect.serial then 1 else wgCount256 (if r.effect.pairs then (r.card+1)/2 else r.card)), regions.length, regions⟩
 
 /-- Check the two concrete artifacts after all schedule decisions. -/

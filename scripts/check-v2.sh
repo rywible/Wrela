@@ -19,6 +19,7 @@ python3 -B scripts/v2_matrix_test.py
 (cd spec && lake env lean -j1 --run WrelaSubgoalReachSmoke.lean)
 (cd spec && lake env lean -j1 --run WrelaDeltaCreditSmoke.lean)
 (cd spec && lake env lean -j1 --run WrelaModuleWorldDefaultsSmoke.lean)
+(cd spec && lake env lean -j1 --run WrelaStepChoiceSmoke.lean)
 export WRELA_ORACLE="$PWD/spec/.lake/build/bin/wrela-oracle"
 cargo build --offline --locked -p wrela-cli -p wrela-exec
 export WRELA_EXEC="$PWD/target/debug/wrela-exec"
