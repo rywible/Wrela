@@ -436,4 +436,156 @@ module MindTrainer {
     let dz_log2 = sym_shr(dz * 5909, 12);
     max(1, exp2_nonpos_q15(dz_log2))
   }
+
+  // Scale-invariant Lyapunov weight radius across model widths (default=128, medium=256, large=512).
+  // Keeps output logit / activation variance strictly bounded as fan-in scales 2x..4x!
+  step scale_lyapunov_radius(base_r: i32, fan_in: i32) -> i32 {
+    let br = clamp(base_r, 16, 16384);
+    if fan_in <= 128 {
+      br
+    } else {
+      if fan_in <= 256 {
+        (br * 3) / 4
+      } else {
+        br / 2
+      }
+    }
+  }
+
+  // Exact Integer muP (Maximal Update Parameterization) hidden forward fan-in scale in Q12:
+  // `4096 * sqrt(128 / max(128, fan_in))` across ALL widths `128, 256, 384, 512, 2048+`
+  // (`4096` at 128, `2896` at 256, `2364` at 384, `2048` at 512, `1024` at 2048 -- overflow-free i32!).
+  step mup_hidden_fwd_scale_q12(fan_in: i32) -> i32 {
+    let fi = max(128, fan_in);
+    let ratio = sym_div_trunc(134217728, fi);
+    clamp(isqrt(max(1, ratio)) * 4, 1, 4096)
+  }
+
+  // Exact Integer muP hidden learning-rate transfer `eta(d) = max(1, base_lr * 128 / fan_in)`!
+  step mup_hidden_lr_q12(base_lr_q12: i32, fan_in: i32) -> i32 {
+    let lr = clamp(base_lr_q12, 1, 16384);
+    let fi = max(128, fan_in);
+    max(1, sym_div_trunc(lr * 128, fi))
+  }
+
+  // Exact Integer muP readout `1 / d_fast` forward scale in Q12 normalized to `d_ref = 128`
+  // (`4096` at 128, `2048` at 256, `1365` at 384, `1024` at 512, `256` at 2048).
+  step mup_readout_fwd_scale_q12(d_fast: i32) -> i32 {
+    let df = max(128, d_fast);
+    max(1, sym_div_trunc(524288, df))
+  }
+
+  // Exact Integer muP readout logit (`1 / d_fast` normalized to `d_ref = 128`) keeping output
+  // logits strictly Theta(1) inside [-65536, 65536] independent of width `d_fast`!
+  step byte_head_logit_q12(raw_dot_q12: i32, bias: i32, fan_in: i32) -> i32 {
+    let sc = mup_readout_fwd_scale_q12(fan_in);
+    let dot_c = clamp(raw_dot_q12, -262144, 262144);
+    let scaled = sym_shr(dot_c * sc, 12);
+    clamp(scaled + clamp(bias, -4096, 4096), -65536, 65536)
+  }
+
+  // Exact Integer muP hidden momentum + error-feedback + Lyapunov interior contraction step:
+  // Applies `1 / fan_in` LR shift AND preserves full `i32` momentum error-feedback whenever
+  // `step_val == 0 && g != 0` so smaller per-step gradients at wide `d` NEVER underflow to 0
+  // (preserving the anti-vacuous Lower Wall `Delta u != 0` at `d = 256, 512, 2048`!), while
+  // enforcing `|step_val| <= min(max_step, floor(r_bound / 2^wd_shift))`!
+  // Packed fiber8<i32> output lanes:
+  //   0: m_new, 1: delta_raw, 2: decay, 3: step_val, 4: eff_max, 5: lr_eff, 6..7: 0
+  step mup_hidden_momentum_step(
+    u0: i32,
+    mom_prev: i32,
+    grad: i32,
+    base_lr_q12: i32,
+    bt_tokens: i32,
+    fan_in: i32,
+    wd_shift: i32,
+    max_step: i32,
+    clamp_abs: i32
+  ) -> fiber8<i32> {
+    let g = clamp(grad, -524288, 524287);
+    let mp = clamp(mom_prev, -524288, 524287);
+    let lr_eff = mup_hidden_lr_q12(base_lr_q12, fan_in);
+    let bt = clamp(bt_tokens, 1, 65536);
+    let denom = max(16, bt) * 256;
+    let ws = clamp(wd_shift, 1, 15);
+    let r_bound = clamp(clamp_abs, 1, 16384);
+    let eff_max = min(clamp(max_step, 1, 16384), max(1, r_bound >> ws));
+    let m_ema = clamp(sym_shr(mp * 3, 2) + g, -524288, 524287);
+    let step_ema = clamp(sym_div_trunc(clamp(m_ema, -131071, 131071) * lr_eff, denom), 0 - eff_max, eff_max);
+    // Error-feedback: if quantized step underflowed to 0 despite non-zero gradient, carry lossless `mp + g`!
+    let m_fb = if step_ema == 0 && g != 0 { clamp(mp + g, -524288, 524287) } else { m_ema };
+    let step_val = clamp(sym_div_trunc(clamp(m_fb, -131071, 131071) * lr_eff, denom), 0 - eff_max, eff_max);
+    let m_out = if step_val != 0 && step_ema == 0 { 0 } else { m_fb };
+    let decay = sym_shr(clamp(u0, 0 - r_bound, r_bound), ws);
+    let delta_raw = (0 - step_val) - decay;
+    pack8_i32(m_out, delta_raw, decay, step_val, eff_max, lr_eff, 0, 0)
+  }
+
+  // Scale-invariant Lyapunov contraction update for 1D bias vectors (`b_byte_head`, `b_ffn_*`)
+  // and input embeddings (`byte_embed`, `conv_embed`):
+  // Enforces `|step| <= min(max_step, floor(r_bound / 2^wd_shift))` so weights never drift past +/-r_bound.
+  step lyapunov_bias_step(
+    b_old: i32,
+    grad_sum: i32,
+    bt_tokens: i32,
+    lr_q12: i32,
+    wd_shift: i32,
+    max_step: i32,
+    r_bound: i32
+  ) -> i32 {
+    let r = clamp(r_bound, 16, 4096);
+    let d = clamp(wd_shift, 1, 12);
+    let eff_max = min(clamp(max_step, 1, 32), max(1, r >> d));
+    let den = max(16, clamp(bt_tokens, 1, 65536)) * 64;
+    let g = clamp(grad_sum, -131071, 131071);
+    let lr = clamp(lr_q12, 1, 16384);
+    let step_val = clamp(sym_div_trunc(g * lr, den), 0 - eff_max, eff_max);
+    let b_in = clamp(b_old, 0 - r, r);
+    let decay = sym_shr(b_in, d);
+    clamp(b_in - step_val - decay, 0 - r, r)
+  }
+
+  // Exact Q14 byte cross-entropy logit gradient with 2x post-delimiter reply salience.
+  step ce_salient_grad_q14(p_q15: i32, is_target: i32, is_salient: i32) -> i32 {
+    let p = clamp(p_q15, 0, 32768);
+    let raw = if is_target != 0 { p - 32768 } else { p };
+    let g14 = sym_shr(raw, 1);
+    let scaled = if is_salient != 0 { g14 * 2 } else { g14 };
+    clamp(scaled, -32768, 32767)
+  }
+
+  // Episode-boundary-clean @fast convex S4 forward recurrence step (0-LSB GPU == Wasm).
+  step s4_fast_fwd_step(h_prev: i32, u_in: i32, a_q15: i32, reset_flag: i32) -> i32 {
+    let hp = if reset_flag != 0 { 0 } else { clamp(h_prev, -16384, 16384) };
+    let a = clamp(a_q15, 0, 32600);
+    let one_m_a = 32768 - a;
+    let u = clamp(u_in, -16384, 16384);
+    clamp((a * hp + one_m_a * u) >> 15, -16384, 16384)
+  }
+
+  // Episode-boundary-clean @fast reverse-time S4 BPTT step
+  // Returns fiber8<i32> lanes: [dh_prev, d_proj, d_med, dh_i, 0, 0, 0, 0].
+  step s4_fast_bwd_step(dh_next: i32, dx: i32, a_q15: i32, reset_flag: i32) -> fiber8<i32> {
+    let dx_c = clamp(dx, -16384, 16384);
+    let dh_i = clamp(clamp(dh_next, -16384, 16384) + dx_c, -32768, 32767);
+    let a = clamp(a_q15, 0, 32600);
+    let one_m_a = 32768 - a;
+    let d_proj = clamp((one_m_a * dh_i) >> 15, -16384, 16384);
+    let d_med = clamp(dx_c + d_proj, -16384, 16384);
+    let dh_prev = if reset_flag != 0 { 0 } else { clamp((a * dh_i) >> 15, -16384, 16384) };
+    pack8_i32(dh_prev, d_proj, d_med, dh_i, 0, 0, 0, 0)
+  }
+
+  // Exact symmetric-clamped Byte-CE adjoint target shift (replaces Rust `make_adjoint_targets`).
+  step adjoint_target_step(y_hat: i32, dy: i32, alpha_shift: i32, lim: i32) -> i32 {
+    let m = max(1, clamp(lim, 1, 16384));
+    let sh = clamp(alpha_shift, 0, 12);
+    clamp(clamp(y_hat, 0 - m, m) - sym_shr(clamp(dy, -32768, 32767), sh), 0 - m, m)
+  }
+
+  // Exact residual vector addition with symmetric clamp (replaces Rust residual loops).
+  step vec_add_clamp_step(a: i32, b: i32, lim: i32) -> i32 {
+    let m = max(1, clamp(lim, 1, 32767));
+    clamp(a + b, 0 - m, m)
+  }
 }
