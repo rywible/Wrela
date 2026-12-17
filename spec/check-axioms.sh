@@ -1049,12 +1049,25 @@ required = {
     "WrelaVerify.GodelUniverse.mutant3_med_ex0_and_frozen_trunk_rejected",
     "WrelaVerify.GodelUniverse.mutant4_blind_and_telepathic_rejected",
     "WrelaVerify.GodelUniverse.mutant5_wireheading_rejected",
+    "WrelaVerify.MindStability.all_tensors_lyapunov_forever_interior",
+    "WrelaVerify.MindStability.canonical_all_tensors_all_scales_verified",
+    "WrelaVerify.MindStability.int_cauchy_schwarz",
+    "WrelaVerify.MindStability.mup_readout_width_invariant_bounded_logit",
+    "WrelaVerify.MindStability.mup_hidden_cauchy_schwarz_width_invariant",
+    "WrelaVerify.MindStability.bounded_logit_implies_bounded_ce",
+    "WrelaVerify.MindStability.mup_error_feedback_nonvacuous_lower_wall",
+    "WrelaVerify.MindStability.mup_all_five_widths_certified",
+    "WrelaVerify.MindStability.neg_mutant6_blackwell_missing_mup_explodes",
+    "WrelaVerify.MindAction.action_all_tensor_mup_bounded_ce_sublevel",
+    "WrelaVerify.GodelUniverse.mutant6_blackwell_medium_logit_runaway_rejected",
+    "WrelaVerify.GodelUniverse.tierC_hoeffding_sound_and_produces_progressCert",
+    "WrelaVerify.GodelUniverse.neg_tierC_rejects_noisy_or_out_of_envelope_gear",
 }
 missing = required.difference(seen_names)
 if missing:
     sys.exit(f"FAIL: missing critical contracts {sorted(missing)}")
-if seen != 1918 or unique_seen != 1918:
-    print(f"FAIL: expected exactly 1918 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
+if seen != 1932 or unique_seen != 1932:
+    print(f"FAIL: expected exactly 1932 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
     sys.exit(1)
 
 if bad:

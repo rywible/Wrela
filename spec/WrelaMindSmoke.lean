@@ -78,7 +78,7 @@ def main : IO Unit := do
   let sus3 := cascadeStep 16384 sus2 256
   let sus4 := cascadeStep 16384 sus3 256
   demand (sus4.u3 > 0) "BennaFusi sustained signal consolidation"
-  IO.println "[PASS 1/6] BennaFusi: exact mass, Noether invariance, 2^-9 attenuation, sustained consolidation"
+  IO.println "[PASS 1/7] BennaFusi: exact mass, Noether invariance, 2^-9 attenuation, sustained consolidation"
 
   -- 2. MindStability + LIVE `wrela check` gate (positive + Mutant 2A/2B/2C/2D)
   let validSrc := mindWorldTemplate 256 512 6 4 128 2048 16385 4 "nxt"
@@ -98,18 +98,18 @@ def main : IO Unit := do
   demand (st2b != 0 && containsSubstr meta2b "E9301")
     s!"Mutant 2B (wd_shift=0) was not rejected with E9301: {meta2b}"
 
-  -- Mutant 2C: oversized fan-in saturates activation rail (R=4096, fanIn=128, rms=2048, rail=16384)
+  -- Mutant 2C: oversized fan-in saturates activation rail (R=4096, fanIn=128, rms=2048, rail=16384) -> E9302
   let mut2c := mindWorldTemplate 4096 8192 9 7 128 2048 16384 7 "nxt"
   let (st2c, meta2c) := runCheckFrame mut2c
-  demand (st2c != 0 && containsSubstr meta2c "E9301")
-    s!"Mutant 2C (oversized fan-in) was not rejected with E9301: {meta2c}"
+  demand (st2c != 0 && containsSubstr meta2c "E9302")
+    s!"Mutant 2C (oversized fan-in) was not rejected with E9302: {meta2c}"
 
   -- Mutant 2D: unstable literal call to lyapunov_momentum_step(..., 6, 16, 512)
   let mut2d := mindWorldTemplate 256 512 6 4 128 2048 16385 16 "nxt"
   let (st2d, meta2d) := runCheckFrame mut2d
   demand (st2d != 0 && containsSubstr meta2d "E9301")
     s!"Mutant 2D (unstable literal call) was not rejected with E9301: {meta2d}"
-  IO.println "[PASS 2/6] MindStability + LIVE `wrela check`: valid mind PASS, Mutants 2A/2B/2C/2D REJECTED (E9301)"
+  IO.println "[PASS 2/7] MindStability + LIVE `wrela check`: valid mind PASS, Mutants 2A/2B/2D (E9301) & 2C (E9302) REJECTED"
 
   -- 3. MindAdjoint + Mutant 3
   let bank : ExpertBank 2 1 1 :=
@@ -123,7 +123,7 @@ def main : IO Unit := do
   let dnRec := matVec dnS (fun i => if i.val == 0 then 1 else 0)
   demand (dnRec ⟨0, by decide⟩ == 42 && dnRec ⟨1, by decide⟩ == -17)
     "MindAdjoint DeltaNet exact orthogonal recall"
-  IO.println "[PASS 3/6] MindAdjoint: routed Fin-2 isolation, DeltaNet recall, Mutant 3 rejected"
+  IO.println "[PASS 3/7] MindAdjoint: routed Fin-2 isolation, DeltaNet recall, Mutant 3 rejected"
 
   -- 4. MindInfoPhysics + Mutant 4
   let ws : List Nat := [1000, 600, 200]
@@ -137,7 +137,7 @@ def main : IO Unit := do
   let wOpen1 := groundedPolicy { hiddenObj := 1, walled := false, aud := 7 }
   demand (wBehind0 == wBehind1 && l1Dist wBehind0 wBehind1 == 0 && l1Dist wOpen0 wOpen1 == 800)
     "MindInfoPhysics Behind-Wall zero leakage vs Open-Blanket separation (Mutant 4)"
-  IO.println "[PASS 4/6] MindInfoPhysics: Boltzmann CDF measure, Behind-Wall 0-LSB vs Open-Blanket L1=800"
+  IO.println "[PASS 4/7] MindInfoPhysics: Boltzmann CDF measure, Behind-Wall 0-LSB vs Open-Blanket L1=800"
 
   -- 5. MindAction Wake-Sleep Alternating Descent
   let a0 : ActionState := { lossCE := 100, cascade := eqState 0, searchCost := 32, beta := 1 }
@@ -147,7 +147,7 @@ def main : IO Unit := do
           mindAction aSleep < mindAction aWake && mindAction aWake < mindAction a0 &&
           mindAction { a0 with cascade := shiftState a0.cascade 777 } == mindAction a0)
     "MindAction wake-sleep alternating descent & Noether gauge invariance"
-  IO.println "[PASS 5/6] MindAction: Wake-Sleep strict descent (8448 -> 7168 -> 6144) & Noether invariance"
+  IO.println "[PASS 5/7] MindAction: Wake-Sleep strict descent (8448 -> 7168 -> 6144) & Noether invariance"
 
   -- 6. GodelUniverse + 7 Composed Morphisms + LIVE FAIL-CLOSED `godel_switch` (Mutants 1-5)
   demand (fullSevenMorphismChain.label ==
@@ -190,5 +190,63 @@ def main : IO Unit := do
   let resBlanket := godelSwitchCheckSources oldMind.toUTF8 newMind.toUTF8 tag tag 450 320 8 true
   demand (!resBlanket.accepted) "Mutant 5E (uncertified BlanketScope) not rejected!"
 
-  IO.println s!"[PASS 6/6] GodelUniverse + LIVE godel_switch: 7-morphism chain, clean Tier-A ACCEPTED (0-LSB hash=0x{hexU64 resClean.oldStateHash.toNat}, MAC 450->320), Mutants 5A-5E REJECTED FAIL-CLOSED!"
-  IO.println "ALL WrelaMindSmoke CHECKS PASSED (6/6)!"
+  IO.println s!"[PASS 6/7] GodelUniverse + LIVE godel_switch (Tier A): 7-morphism chain, clean Tier-A ACCEPTED (0-LSB hash=0x{hexU64 resClean.oldStateHash.toNat}, MAC 450->320), Mutants 5A-5E REJECTED FAIL-CLOSED!"
+
+  -- 7. `#639`/`#642`: All-Tensor Lyapunov + Exact Integer μP (5 Widths) + Mutant 6 (E9301/E9302) + LIVE Tier-C Hoeffding Gear Switch
+  for df in [128, 256, 384, 512, 2048] do
+    demand (mupReadoutConfigOk {
+      dFast := df, headRadius := 1024, biasRadius := 256,
+      inputRms := 2048, logitDiv := (df : Int) * 512, logitBound := 4352 })
+      s!"muP readout config failed at d_fast={df}"
+  demand ((mupErrorFeedbackRun 2048 1 2048).1 >= 1)
+    "muP error-feedback lower wall stalled at d_in=2048"
+
+  let mkMupWorld (df hr br rms dv lb bhMax : Int) : String :=
+    "world MindMupOptB {\n" ++
+    "  index I = fin(4);\n" ++
+    "  clock fast = @1x;\n" ++
+    "  field w[I] : i32 = 16;\n" ++
+    s!"  step bh_mind_lyapunov_radius() -> i32 \{ {hr} }\n" ++
+    s!"  step bh_mind_clamp_abs() -> i32 \{ {2 * hr} }\n" ++
+    "  step bh_mind_wd_shift() -> i32 { 7 }\n" ++
+    s!"  step bh_mind_max_step() -> i32 \{ {bhMax} }\n" ++
+    s!"  step mind_mup_d_fast() -> i32 \{ {df} }\n" ++
+    s!"  step mind_mup_head_radius() -> i32 \{ {hr} }\n" ++
+    s!"  step mind_mup_bias_radius() -> i32 \{ {br} }\n" ++
+    s!"  step mind_mup_input_rms() -> i32 \{ {rms} }\n" ++
+    s!"  step mind_mup_logit_div() -> i32 \{ {dv} }\n" ++
+    s!"  step mind_mup_logit_bound() -> i32 \{ {lb} }\n" ++
+    "  dynamics step_mind @fast (locality: 0, rewind: none) {\n" ++
+    "    for i: I { store w[i] = w[i]; }\n" ++
+    "  }\n" ++
+    "}\n"
+
+  let mupMedGood := mkMupWorld 256 1024 256 2048 (256 * 512) 4352 4
+  let mupMedCand := mkMupWorld 256 1024 256 2048 (256 * 512) 4352 3
+  let mut6MissingMup := mkMupWorld 256 1024 256 2048 4096 4352 4
+  let mut6BadBh := mkMupWorld 256 1024 256 2048 (256 * 512) 4352 16
+
+  let (stMg, metaMg) := runCheckFrame mupMedGood
+  demand (stMg == 0 && containsSubstr metaMg "\"ok\":true")
+    s!"valid muP medium world rejected: {metaMg}"
+  let (stM6a, metaM6a) := runCheckFrame mut6MissingMup
+  demand (stM6a != 0 && containsSubstr metaM6a "E9302")
+    s!"Mutant 6A (missing muP 1/d_fast scaling) not rejected with E9302: {metaM6a}"
+  let (stM6b, metaM6b) := runCheckFrame mut6BadBh
+  demand (stM6b != 0 && containsSubstr metaM6b "E9301")
+    s!"Mutant 6B (unchecked byte_head max_step=16) not rejected with E9301: {metaM6b}"
+
+  -- LIVE fail-closed Tier-C Azuma-Hoeffding gear selection
+  let tcClean := godelSwitchTierCCheckSources mupMedGood.toUTF8 mupMedCand.toUTF8 tag tag 16800 13600 64 16384 18864 false
+  demand tcClean.accepted s!"clean Tier-C gear rejected: {tcClean.reason}"
+  let tcNoisy := godelSwitchTierCCheckSources mupMedGood.toUTF8 mupMedCand.toUTF8 tag tag 16800 16300 64 16384 18864 false
+  demand (!tcNoisy.accepted) "Tier-C noisy gap accepted!"
+  let tcTag := godelSwitchTierCCheckSources mupMedGood.toUTF8 mupMedCand.toUTF8 tag (tag + 1) 16800 13600 64 16384 18864 false
+  demand (!tcTag.accepted) "Tier-C wireheading tag accepted!"
+  let tcMut6 := godelSwitchTierCCheckSources mupMedGood.toUTF8 mut6MissingMup.toUTF8 tag tag 16800 13600 64 16384 18864 false
+  demand (!tcMut6.accepted) "Tier-C out-of-envelope Mutant 6 candidate accepted!"
+  let tcZeroN := godelSwitchTierCCheckSources mupMedGood.toUTF8 mupMedCand.toUTF8 tag tag 16800 13600 0 16384 18864 false
+  demand (!tcZeroN.accepted) "Tier-C zero-sample candidate accepted!"
+
+  IO.println "[PASS 7/7] All-Tensor muP (5 widths 128..2048) + Mutant 6 (E9302 & E9301) + LIVE Tier-C Hoeffding godel_switch: clean ACCEPTED, noisy/wireheading/Mutant-6/zero-n REJECTED FAIL-CLOSED!"
+  IO.println "ALL WrelaMindSmoke CHECKS PASSED (7/7)!"

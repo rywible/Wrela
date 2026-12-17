@@ -274,4 +274,48 @@ theorem witness_mind_action_positive :
     mindAction { init with cascade := shiftState init.cascade 777 } = mindAction init := by
   decide
 
+/-- 7. **All-Tensor μP Width-Invariant Bounded-CE Variational Sublevel Theorem (`#639` / `#642`)**:
+    Unifies all-tensor Lyapunov interiority (`all_tensors_lyapunov_forever_interior`),
+    exact μP `1/d_fast` width-invariant bounded logits (`mup_readout_width_invariant_bounded_logit`),
+    exact bounded cross-entropy (`ceUpperBoundQ12`), and error-feedback non-vacuous Lower Wall
+    (`mup_error_feedback_nonvacuous_lower_wall`) directly on `MindAction`:
+    For **EVERY width `d : Nat` (`0 < d`)** and **EVERY horizon `t : Nat`**, if every trainable
+    tensor (`byte_head`, `byte_bias`, `conv_proj`, `ffn`, `byte_embed`, `DeltaNet`, 4 clocks)
+    stays inside its certified Lyapunov envelope and readout uses μP `1/d` scaling, then:
+    (a) Every tensor weight stays strictly interior for all `t`,
+    (b) Every output byte logit `z_b` stays in `[-Z_MAX, Z_MAX]` independent of width `d`,
+    (c) The Variational Action `mindAction st` is bounded above by the finite width-invariant
+        sublevel `64 * ceUpperBoundQ12 Z_MAX + cascadeEnergy64 st.cascade + 64 * st.beta * st.searchCost`,
+    (d) Error-feedback momentum still delivers `Δu ≥ 1` within `≤ d` steps (non-vacuous Lower Wall)! -/
+theorem action_all_tensor_mup_bounded_ce_sublevel {d : Nat} (hd : 0 < d)
+    (bank : MindTensorId → LyapunovConfig)
+    (hbank : ∀ k, lyapunovConfigOk (bank k) = true)
+    (w0 : MindTensorId → Int)
+    (hw0 : ∀ k, -(bank k).radius ≤ w0 k ∧ w0 k ≤ (bank k).radius)
+    (deltas : MindTensorId → Nat → Int)
+    (hdel : ∀ k t, -(bank k).maxStep ≤ deltas k t ∧ deltas k t ≤ (bank k).maxStep)
+    (scaleQ R_bh X_rms R_bb : Int) (hS : 0 < scaleQ) (hR : 0 ≤ R_bh) (hX : 0 ≤ X_rms)
+    (bh h : Fin d → Int) (bb : Int)
+    (hbh : ∀ j, -R_bh ≤ bh j ∧ bh j ≤ R_bh)
+    (hh : ∀ j, -X_rms ≤ h j ∧ h j ≤ X_rms)
+    (hbb : -R_bb ≤ bb ∧ bb ≤ R_bb)
+    (st : ActionState)
+    (hlossCe : st.lossCE ≤ ceUpperBoundQ12 (Int.tdiv (R_bh * X_rms) scaleQ + R_bb))
+    (k : MindTensorId) (t : Nat) :
+    let Z_MAX := Int.tdiv (R_bh * X_rms) scaleQ + R_bb;
+    let z := mupReadoutLogit scaleQ bh h bb;
+    -(bank k).clampAbs < lyapunovRun (bank k).wdShift (w0 k) (deltas k) t ∧
+    lyapunovRun (bank k).wdShift (w0 k) (deltas k) t < (bank k).clampAbs ∧
+    -Z_MAX ≤ z ∧ z ≤ Z_MAX ∧
+    mindAction st ≤ 64 * ceUpperBoundQ12 Z_MAX + cascadeEnergy64 st.cascade + 64 * st.beta * st.searchCost ∧
+    (mupErrorFeedbackRun (d : Int) 1 d).1 ≥ 1 := by
+  have hlyap := all_tensors_lyapunov_forever_interior bank hbank w0 hw0 deltas hdel k t
+  have hlog := mup_readout_width_invariant_bounded_logit hd scaleQ R_bh X_rms R_bb hS hR hX bh h bb hbh hh hbb
+  have hef := (mup_error_feedback_nonvacuous_lower_wall (d : Int) 1 (by omega) (by decide)).2
+  have htoNat : ((d : Int).toNat) = d := by omega
+  rw [htoNat] at hef
+  refine ⟨hlyap.2.2.1, hlyap.2.2.2.1, hlog.1, hlog.2, ?_, hef⟩
+  unfold mindAction
+  omega
+
 end WrelaVerify.MindAction

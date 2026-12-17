@@ -2023,6 +2023,16 @@ import WrelaBackends.Scanout
 #print axioms WrelaVerify.MindStability.neg_zero_wd_shift_slams_rail
 #print axioms WrelaVerify.MindStability.neg_oversized_fan_in_saturates_rail
 #print axioms WrelaVerify.MindStability.witness_mind_stability_positive
+#print axioms WrelaVerify.MindStability.all_tensors_lyapunov_forever_interior
+#print axioms WrelaVerify.MindStability.canonical_all_tensors_all_scales_verified
+#print axioms WrelaVerify.MindStability.int_cauchy_schwarz
+#print axioms WrelaVerify.MindStability.tdiv_cancel_pos_left
+#print axioms WrelaVerify.MindStability.mup_readout_width_invariant_bounded_logit
+#print axioms WrelaVerify.MindStability.mup_hidden_cauchy_schwarz_width_invariant
+#print axioms WrelaVerify.MindStability.bounded_logit_implies_bounded_ce
+#print axioms WrelaVerify.MindStability.mup_error_feedback_nonvacuous_lower_wall
+#print axioms WrelaVerify.MindStability.mup_all_five_widths_certified
+#print axioms WrelaVerify.MindStability.neg_mutant6_blackwell_missing_mup_explodes
 
 -- WrelaVerify.MindAdjoint
 #print axioms WrelaVerify.MindAdjoint.dense_vjp_exact_adjoint
@@ -2065,6 +2075,7 @@ import WrelaBackends.Scanout
 #print axioms WrelaVerify.MindAction.action_memory_geometry
 #print axioms WrelaVerify.MindAction.action_wake_sleep_alternating_descent
 #print axioms WrelaVerify.MindAction.witness_mind_action_positive
+#print axioms WrelaVerify.MindAction.action_all_tensor_mup_bounded_ce_sublevel
 
 -- WrelaVerify.GodelUniverse
 #print axioms WrelaVerify.GodelUniverse.godel_compose_closed
@@ -2077,3 +2088,6 @@ import WrelaBackends.Scanout
 #print axioms WrelaVerify.GodelUniverse.mutant3_med_ex0_and_frozen_trunk_rejected
 #print axioms WrelaVerify.GodelUniverse.mutant4_blind_and_telepathic_rejected
 #print axioms WrelaVerify.GodelUniverse.mutant5_wireheading_rejected
+#print axioms WrelaVerify.GodelUniverse.mutant6_blackwell_medium_logit_runaway_rejected
+#print axioms WrelaVerify.GodelUniverse.tierC_hoeffding_sound_and_produces_progressCert
+#print axioms WrelaVerify.GodelUniverse.neg_tierC_rejects_noisy_or_out_of_envelope_gear

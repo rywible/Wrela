@@ -82,8 +82,8 @@ private def CheckedV2.ofTyped (src : ByteArray) (tp : WrelaLang.TypedDeclProg) :
 
 private def prepareV2 (src : ByteArray) : WrelaCore.CheckM CheckedV2 := do
   let tp ← WrelaVerify.ExecutionPlan.checkSource src
-  if let some err := WrelaVerify.MindStability.checkDeclProgMindStability tp.raw then
-    WrelaCore.CheckM.fail "E9301" tp.span err
+  if let some (code, err) := WrelaVerify.MindStability.checkDeclProgMindStabilityDiag tp.raw then
+    WrelaCore.CheckM.fail code tp.span err
   return CheckedV2.ofTyped src tp
 
 private def laneBlock (b : WrelaIR.LaneBlock) : Json :=
@@ -777,8 +777,8 @@ private def linkWorld (src : ByteArray) (deps : String) (explain : Option String
   if !missing.isEmpty then return reply (Json.mkObj [("missing", toJson missing)])
   if root.world.isNone then
     if root.modules.isEmpty then return failure "missing world or module"
-    if let some err := root.modules.findSome? WrelaVerify.MindStability.checkModuleDeclMindStability then
-      return diagnostic { code := "E9301", span := ⟨0, 0⟩, message := err }
+    if let some (code, err) := root.modules.findSome? WrelaVerify.MindStability.checkModuleDeclMindStabilityDiag then
+      return diagnostic { code, span := ⟨0, 0⟩, message := err }
     return reply (Json.mkObj [("modules", toJson (root.modules.map (·.name)))])
   if explain.isNone && inputs.isEmpty && root.modules.isEmpty then return reply (Json.mkObj [("closed", toJson true)]) src
   let report := fun (d : WrelaCore.Diag) =>
@@ -789,8 +789,8 @@ private def linkWorld (src : ByteArray) (deps : String) (explain : Option String
     match WrelaLang.elabDeclProg p with
     | .error d => return report d
     | .ok tp =>
-      if let some err := WrelaVerify.MindStability.checkDeclProgMindStability p then
-        return report { code := "E9301", span := tp.span, message := err }
+      if let some (code, err) := WrelaVerify.MindStability.checkDeclProgMindStabilityDiag p then
+        return report { code, span := tp.span, message := err }
       if let some stage := explain then
         let metadata := (inspectSource (CheckedV2.ofTyped src tp) stage).2.1
         let some json := String.fromUTF8? metadata | return failure "explain"
@@ -1269,42 +1269,152 @@ private def parseHexOrDecU64 (s : String) : Option UInt64 :=
   else
     (parseNat s).map UInt64.ofNat
 
+/-- Phase 45 Option B Tier-C pure-integer Azuma-Hoeffding gear-selection outcome (`#642` §2). -/
+structure GodelSwitchTierCOutcome where
+  accepted : Bool
+  expectedTag : UInt64
+  claimedTag : UInt64
+  baseLossQ12 : Int
+  candLossQ12 : Int
+  nSamples : Nat
+  rangeQ12 : Nat
+  logInvDeltaQ12 : Nat
+  baseStabilityOk : Bool
+  candStabilityOk : Bool
+  baseBlanketOk : Bool
+  candBlanketOk : Bool
+  reason : String
+  deriving Repr
+
+/-- Executable fail-closed Tier-C gear-selection checker (`#642` §2):
+    elaborates BOTH baseline and candidate `.Wrela` worlds, enforces BOTH `E9301` Lyapunov
+    and `E9302` μP width-invariant bounds on BOTH worlds, enforces `BlanketScope` non-degradation,
+    and decides acceptance strictly through kernel-proved `GodelUniverse.tierCHoeffdingDecide`! -/
+def godelSwitchTierCCheckSources (baseSrc candSrc : ByteArray)
+    (expectedTag claimedTag : UInt64)
+    (baseLossQ12 candLossQ12 : Int) (nSamples rangeQ12 logInvDeltaQ12 : Nat)
+    (requireBlanket : Bool := false) : GodelSwitchTierCOutcome :=
+  let fail (reason : String) : GodelSwitchTierCOutcome :=
+    { accepted := false, expectedTag, claimedTag, baseLossQ12, candLossQ12,
+      nSamples, rangeQ12, logInvDeltaQ12,
+      baseStabilityOk := false, candStabilityOk := false,
+      baseBlanketOk := false, candBlanketOk := false, reason }
+  match WrelaVerify.ExecutionPlan.checkSource baseSrc, WrelaVerify.ExecutionPlan.checkSource candSrc with
+  | .error d, _ => fail s!"base source check failed ({d.code}): {d.message}"
+  | _, .error d => fail s!"cand source check failed ({d.code}): {d.message}"
+  | .ok tpBase, .ok tpCand =>
+    match WrelaLang.buildSoaLayout tpBase, WrelaLang.buildSoaLayout tpCand with
+    | none, _ => fail "base source SoA layout failed"
+    | _, none => fail "cand source SoA layout failed"
+    | some layBase, some layCand =>
+      let baseStabErr := WrelaVerify.MindStability.checkDeclProgMindStabilityDiag tpBase.raw
+      let candStabErr := WrelaVerify.MindStability.checkDeclProgMindStabilityDiag tpCand.raw
+      let baseStabOk := baseStabErr.isNone
+      let candStabOk := candStabErr.isNone
+      let baseCert := WrelaVerify.Projection.certifyHistory tpBase layBase
+      let candCert := WrelaVerify.Projection.certifyHistory tpCand layCand
+      let baseBlanketOk := if requireBlanket then baseCert else true
+      let candBlanketOk := if requireBlanket then candCert else (!baseCert || candCert)
+      let prop : WrelaVerify.GodelUniverse.TierCGearProposal :=
+        { expectedTag, claimedTag,
+          baseStabilityOk := baseStabOk, candStabilityOk := candStabOk,
+          baseBlanketOk, candBlanketOk,
+          nSamples, rangeQ12, logInvDeltaQ12,
+          baseLossQ12, candLossQ12 }
+      let ok := WrelaVerify.GodelUniverse.tierCHoeffdingDecide prop
+      let reason :=
+        if ok then "accepted: verified Tier-C Azuma-Hoeffding gear upgrade (MindStability E9301/E9302, BlanketScope, Constitution tag, pure-int confidence margin)"
+        else if claimedTag != expectedTag then "rejected: constitution tag mismatch (wireheading blocked)"
+        else if !baseStabOk then
+          let (c, m) := baseStabErr.getD ("E9301", "")
+          s!"rejected: base gear failed {c} ({m})"
+        else if !candStabOk then
+          let (c, m) := candStabErr.getD ("E9301", "")
+          s!"rejected: candidate gear failed {c} ({m})"
+        else if !baseBlanketOk || !candBlanketOk then "rejected: BlanketScope isolation weakened or uncertified"
+        else if nSamples == 0 || rangeQ12 == 0 || logInvDeltaQ12 == 0 then "rejected: invalid Tier-C sample/range/confidence parameters"
+        else if candLossQ12 ≥ baseLossQ12 || candLossQ12 < 0 then s!"rejected: candidate loss {candLossQ12} did not strictly beat base loss {baseLossQ12}"
+        else s!"rejected: Azuma-Hoeffding margin not satisfied (gap={baseLossQ12 - candLossQ12}, n={nSamples}, range={rangeQ12}, logInvDeltaQ12={logInvDeltaQ12})"
+      { accepted := ok, expectedTag, claimedTag, baseLossQ12, candLossQ12,
+        nSamples, rangeQ12, logInvDeltaQ12,
+        baseStabilityOk := baseStabOk, candStabilityOk := candStabOk,
+        baseBlanketOk, candBlanketOk, reason }
+
 /-- Live CLI entrypoint:
-    `wrela-oracle godel-switch --old F1 --new F2 --old-mac N --new-mac M [--tag HEX] [--claimed-tag HEX] [--ticks T] [--require-blanket]` -/
+    Tier A: `wrela-oracle godel-switch --old F1 --new F2 --old-mac N --new-mac M [--tag HEX] [--claimed-tag HEX] [--ticks T] [--require-blanket]`
+    Tier C: `wrela-oracle godel-switch --tier-c --old F1 --new F2 --base-bpb-q12 A --cand-bpb-q12 B --samples N --range-q12 R [--log-inv-delta-q12 L] [--tag HEX] [--claimed-tag HEX] [--require-blanket]` -/
 def godelSwitchCmd (args : List String) : IO UInt32 := do
-  match flagVal args "--old", flagVal args "--new",
-        flagVal args "--old-mac" >>= parseNat, flagVal args "--new-mac" >>= parseNat with
-  | some oldPath, some newPath, some oldMac, some newMac =>
-    let canonicalTag := WrelaVerify.GodelUniverse.canonicalConstitution.constitutionTag
-    let expectedTag := (flagVal args "--tag" >>= parseHexOrDecU64).getD canonicalTag
-    let claimedTag := (flagVal args "--claimed-tag" >>= parseHexOrDecU64).getD expectedTag
-    let ticks := (flagVal args "--ticks" >>= parseNat).getD 4
-    let requireBlanket := hasFlag args "--require-blanket"
-    match ← readFileBytes oldPath, ← readFileBytes newPath with
-    | some oldSrc, some newSrc =>
-      let res := godelSwitchCheckSources oldSrc newSrc expectedTag claimedTag oldMac newMac ticks requireBlanket
-      let j := Json.mkObj [
-        ("ok", toJson true),
-        ("accepted", toJson res.accepted),
-        ("expectedTag", toJson ("0x" ++ hexU64 res.expectedTag.toNat)),
-        ("claimedTag", toJson ("0x" ++ hexU64 res.claimedTag.toNat)),
-        ("oldMac", toJson res.oldMac),
-        ("newMac", toJson res.newMac),
-        ("ticks", toJson res.ticks),
-        ("oldStabilityOk", toJson res.oldStabilityOk),
-        ("newStabilityOk", toJson res.newStabilityOk),
-        ("oldBlanketOk", toJson res.oldBlanketOk),
-        ("newBlanketOk", toJson res.newBlanketOk),
-        ("oldStateHash", toJson ("0x" ++ hexU64 res.oldStateHash.toNat)),
-        ("newStateHash", toJson ("0x" ++ hexU64 res.newStateHash.toNat)),
-        ("reason", toJson res.reason)
-      ]
-      IO.println j.compress
-      return (if res.accepted then 0 else 2)
-    | _, _ =>
-      IO.println "{\"ok\":false,\"accepted\":false,\"stage\":\"io\"}"
-      return 1
-  | _, _, _, _ =>
-    usage "godel-switch --old F1 --new F2 --old-mac N --new-mac M [--tag HEX] [--claimed-tag HEX] [--ticks T] [--require-blanket]"
+  let canonicalTag := WrelaVerify.GodelUniverse.canonicalConstitution.constitutionTag
+  let expectedTag := (flagVal args "--tag" >>= parseHexOrDecU64).getD canonicalTag
+  let claimedTag := (flagVal args "--claimed-tag" >>= parseHexOrDecU64).getD expectedTag
+  let requireBlanket := hasFlag args "--require-blanket"
+  if hasFlag args "--tier-c" then
+    match flagVal args "--old", flagVal args "--new",
+          flagVal args "--base-bpb-q12" >>= parseNat,
+          flagVal args "--cand-bpb-q12" >>= parseNat,
+          flagVal args "--samples" >>= parseNat,
+          flagVal args "--range-q12" >>= parseNat with
+    | some oldPath, some newPath, some baseBpb, some candBpb, some nSamples, some rangeQ12 =>
+      let logInvDelta := (flagVal args "--log-inv-delta-q12" >>= parseNat).getD 18864
+      match ← readFileBytes oldPath, ← readFileBytes newPath with
+      | some baseSrc, some candSrc =>
+        let res := godelSwitchTierCCheckSources baseSrc candSrc expectedTag claimedTag
+          (baseBpb : Int) (candBpb : Int) nSamples rangeQ12 logInvDelta requireBlanket
+        let j := Json.mkObj [
+          ("ok", toJson true),
+          ("tier", toJson "C"),
+          ("accepted", toJson res.accepted),
+          ("expectedTag", toJson ("0x" ++ hexU64 res.expectedTag.toNat)),
+          ("claimedTag", toJson ("0x" ++ hexU64 res.claimedTag.toNat)),
+          ("baseLossQ12", toJson res.baseLossQ12),
+          ("candLossQ12", toJson res.candLossQ12),
+          ("nSamples", toJson res.nSamples),
+          ("rangeQ12", toJson res.rangeQ12),
+          ("logInvDeltaQ12", toJson res.logInvDeltaQ12),
+          ("baseStabilityOk", toJson res.baseStabilityOk),
+          ("candStabilityOk", toJson res.candStabilityOk),
+          ("baseBlanketOk", toJson res.baseBlanketOk),
+          ("candBlanketOk", toJson res.candBlanketOk),
+          ("reason", toJson res.reason)
+        ]
+        IO.println j.compress
+        return (if res.accepted then 0 else 2)
+      | _, _ =>
+        IO.println "{\"ok\":false,\"tier\":\"C\",\"accepted\":false,\"stage\":\"io\"}"
+        return 1
+    | _, _, _, _, _, _ =>
+      usage "godel-switch --tier-c --old F1 --new F2 --base-bpb-q12 A --cand-bpb-q12 B --samples N --range-q12 R [--log-inv-delta-q12 L] [--tag HEX] [--claimed-tag HEX] [--require-blanket]"
+  else
+    match flagVal args "--old", flagVal args "--new",
+          flagVal args "--old-mac" >>= parseNat, flagVal args "--new-mac" >>= parseNat with
+    | some oldPath, some newPath, some oldMac, some newMac =>
+      let ticks := (flagVal args "--ticks" >>= parseNat).getD 4
+      match ← readFileBytes oldPath, ← readFileBytes newPath with
+      | some oldSrc, some newSrc =>
+        let res := godelSwitchCheckSources oldSrc newSrc expectedTag claimedTag oldMac newMac ticks requireBlanket
+        let j := Json.mkObj [
+          ("ok", toJson true),
+          ("tier", toJson "A"),
+          ("accepted", toJson res.accepted),
+          ("expectedTag", toJson ("0x" ++ hexU64 res.expectedTag.toNat)),
+          ("claimedTag", toJson ("0x" ++ hexU64 res.claimedTag.toNat)),
+          ("oldMac", toJson res.oldMac),
+          ("newMac", toJson res.newMac),
+          ("ticks", toJson res.ticks),
+          ("oldStabilityOk", toJson res.oldStabilityOk),
+          ("newStabilityOk", toJson res.newStabilityOk),
+          ("oldBlanketOk", toJson res.oldBlanketOk),
+          ("newBlanketOk", toJson res.newBlanketOk),
+          ("oldStateHash", toJson ("0x" ++ hexU64 res.oldStateHash.toNat)),
+          ("newStateHash", toJson ("0x" ++ hexU64 res.newStateHash.toNat)),
+          ("reason", toJson res.reason)
+        ]
+        IO.println j.compress
+        return (if res.accepted then 0 else 2)
+      | _, _ =>
+        IO.println "{\"ok\":false,\"tier\":\"A\",\"accepted\":false,\"stage\":\"io\"}"
+        return 1
+    | _, _, _, _ =>
+      usage "godel-switch [--tier-c ...] --old F1 --new F2 --old-mac N --new-mac M [--tag HEX] [--claimed-tag HEX] [--ticks T] [--require-blanket]"
 
 end WrelaSpec
