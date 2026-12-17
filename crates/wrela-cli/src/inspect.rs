@@ -285,10 +285,11 @@ fn run(args: &[String]) -> Result<bool, Box<dyn std::error::Error>> {
             | "isolation"
             | "lens"
             | "schedule-shadow"
+            | "wasm-size-shadow"
     ) {
         return Err(format!("unknown inspection stage {stage}").into());
     }
-    if stage == "schedule-shadow" {
+    if matches!(stage, "schedule-shadow" | "wasm-size-shadow") {
         // Inspection-only: do not accept artifact output, state injection, timing, or execution flags.
         let options = &args[2..];
         let metadata_only = match options {
@@ -299,7 +300,7 @@ fn run(args: &[String]) -> Result<bool, Box<dyn std::error::Error>> {
             _ => false,
         };
         if !metadata_only {
-            return Err("schedule-shadow accepts only --stage and optional --oracle".into());
+            return Err(format!("{stage} accepts only --stage and optional --oracle").into());
         }
     }
     if horizon.is_some() && !matches!(stage, "ad" | "lens" | "sight") {

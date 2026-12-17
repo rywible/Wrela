@@ -241,6 +241,113 @@ private def inspectScheduleShadow (w : CheckedV2) (lay : WrelaLang.SoaLayout) : 
     ("proofScope", toJson "decoded integer state words at each commit for valid grids and inputs")
   ])
 
+/-- Bound the exploratory replay before emitting an alternative. Expanded
+    word visits count nested lexical folds and stencil axes; they are a
+    workload envelope, not measured time or a bound on vendor execution. -/
+private def shadowWordVisits (cap : Nat) (r : WrelaIR.WordRegion) : Nat := Id.run do
+  let mut stack := [min (cap+1) (r.card * r.width ^ r.axes)]
+  let mut work := 0
+  for op in r.ops do
+    if let .carry _ n _ := op then
+      stack := min (cap+1) (stack.headD 0 * n) :: stack
+    work := work + stack.headD 0
+    if work > cap then return cap+1
+    if let .finish .. := op then
+      stack := stack.drop 1
+  return work
+
+/-- Segment names are public. A receipt never includes values or memory digests. -/
+private def shadowDivergence (a b : WrelaCore.Mem) : Option String :=
+  let segments := [("state",a.state,b.state), ("input",a.input,b.input),
+    ("output",a.output,b.output), ("table",a.table,b.table),
+    ("eval",a.evalSeg,b.evalSeg), ("scratch",a.scratch,b.scratch)]
+  (segments.find? (fun (_, x, y) => x != y)).map (·.1)
+
+#guard
+  let m := WrelaCore.defaultMem
+  (shadowDivergence m m).isNone &&
+    shadowDivergence m {m with scratch := ⟨#[1]⟩} == some "scratch" &&
+    shadowDivergence m {m with output := ⟨#[1]⟩} == some "output"
+
+/-- Observation only. Both alternatives come from the live typed plan,
+    not from candidate source or a caller-supplied cost. Retain the selected
+    compiler plan even when the alternative is smaller and passes replay. -/
+private def inspectWasmSizeShadow (w : CheckedV2) (lay : WrelaLang.SoaLayout) : OracleFrame := Id.run do
+  let prefixSteps : Nat := 4
+  let regionCap := 64
+  let opCap := 20000
+  let visitCap := 2000000
+  let memCap := 4 * 1024 * 1024
+  let receipt := fun status compared emitted fields => reply (Json.mkObj ([
+    ("ok", toJson true), ("stage", toJson "wasm-size-shadow"),
+    ("status", toJson (status : String)), ("deployed", toJson false),
+    ("executionAuthority", toJson false), ("hardwareExecuted", toJson false),
+    ("wasmtimeExecuted", toJson false),
+    ("candidateSpace", toJson "selectedWordRegionsVsScalarEmitter"),
+    ("objective", toJson "encodedAuditWasmBytes"),
+    ("artifactIdentity", toJson "fnv1a64CompilerBytesNotAuthentication"),
+    ("alternativeEmissionsAttempted", toJson (emitted : Nat)),
+    ("matchedSteps", toJson (compared : Nat)), ("prefixLimit", toJson prefixSteps),
+    ("decodedEvaluationsLimit", toJson (2 * prefixSteps)),
+    ("initializationScope", toJson "checked source, never running world memory"),
+    ("externalInputs", toJson false),
+    ("prefixAdmission", if status == "shadowCandidate" then toJson true else
+      if status == "retainIncumbentReplayRejected" || status == "retainAlternativeReplayDiverged" then
+        toJson false else Json.null),
+    ("verificationScope", toJson "criterion: no-input initialized prefix; require both bounded audit interpreters to match all six memory segments and agree with TypedDecl and scheduled ParIR on state, input and output"),
+    ("runtimeGainMeasured", toJson false),
+    ("regionLimit", toJson regionCap), ("wordOpLimit", toJson opCap),
+    ("wordVisitsPerStepLimit", toJson visitCap), ("memoryLayoutBytesLimit", toJson memCap)
+  ] ++ fields))
+  let .ok plan := w.plan.get | return failure "wasm-size-shadow no accepted plan"
+  unless plan.route == .wordRegions do return receipt "unsupportedRoute" 0 0 []
+  let l := lay.memLayout
+  let regions := plan.regions
+  let count := (regions.map (·.ops.length)).sum
+  let observed := [
+    ("regions", toJson regions.length), ("wordOps", toJson count),
+    ("memoryLayoutBytes", toJson l.totalBytes)]
+  if regions.length > regionCap || count > opCap || l.totalBytes > memCap then
+    return receipt "speculationBound" 0 0 observed
+  let visits := (regions.map (shadowWordVisits visitCap)).sum
+  let observed := observed ++ [("wordVisitsPerStepCapped", toJson (min (visitCap+1) visits)),
+    ("auditLoopBudget", toJson plan.loopBudget)]
+  if visits > visitCap then return receipt "speculationBound" 0 0 observed
+  let original := WrelaBackends.encodeWasmV2 plan.wasm
+  let measured := observed ++ [("incumbentBytes", toJson original.size),
+    ("incumbentArtifactHash", toJson ("0x" ++ hexU64 (WrelaCore.stateHashBytes original).toNat))]
+  let .ok (alt, rs) := plan.scalarBaseline |
+    return receipt "retainScalarEmissionRejected" 0 1 measured
+  unless WrelaBackends.WordCode.Interval.verified alt plan.shader rs do
+    return receipt "retainScalarAuditRejected" 0 1 measured
+  let reduced := WrelaBackends.encodeWasmV2 alt
+  let measured := measured ++ [("alternativeBytes", toJson reduced.size)]
+  if original.size ≤ reduced.size then return receipt "retainIncumbent" 0 1 measured
+  let some code := WrelaBackends.decodeAuditWasmV2 reduced |
+    return receipt "retainScalarAuditRejected" 0 1 measured
+  let some base := WrelaBackends.decodeAuditWasmV2 original |
+    return failure "wasm-size-shadow incumbent decode"
+  let some schedule := plan.executable? | return failure "wasm-size-shadow schedule"
+  let some init := w.init.get | return failure "wasm-size-shadow init"
+  let mut before := init
+  for i in [:prefixSteps] do
+    let tick := (WrelaLang.tickLens.read before).map BitVec.toNat |>.getD 0
+    let expected := (WrelaLang.evalDeclStep w.tp lay before).1
+    let .ok par := schedule.step before |
+      return receipt "retainIncumbentReplayRejected" i 1 measured
+    let current := WrelaVerify.ExecutionPlan.evalDecoded base l before tick plan.loopBudget
+    unless WrelaVerify.ExecutionPlan.sameFrame par expected &&
+        WrelaVerify.ExecutionPlan.sameFrame current expected do
+      return receipt "retainIncumbentReplayRejected" i 1 measured
+    let next := WrelaVerify.ExecutionPlan.evalDecoded code l before tick plan.loopBudget
+    if let some seg := shadowDivergence current next then
+      return receipt "retainAlternativeReplayDiverged" i 1
+        (measured ++ [("firstDivergentSegment", toJson seg), ("firstDivergentBoundary", toJson (i+1))])
+    before := current
+  return receipt "shadowCandidate" prefixSteps 1 (measured ++ [
+    ("savedBytes", toJson (original.size - reduced.size)),
+    ("candidateArtifactHash", toJson ("0x" ++ hexU64 (WrelaCore.stateHashBytes reduced).toNat))])
+
 private def inspectSource (w : CheckedV2) (stage : String) : OracleFrame := Id.run do
   let tp := w.tp
   let info := [("ok", toJson true), ("checked", toJson true), ("world", toJson tp.name)]
@@ -251,6 +358,7 @@ private def inspectSource (w : CheckedV2) (stage : String) : OracleFrame := Id.r
       ("topologies", toJson (tp.env.topologies.map (jsonOf ∘ topoEntryJsonCli)))]
   let some lay := w.layout.get | return failure "layout"
   if stage == "schedule-shadow" then return inspectScheduleShadow w lay
+  if stage == "wasm-size-shadow" then return inspectWasmSizeShadow w lay
   if stage == "isolation" then
     let k := WrelaVerify.Projection.policySlot tp
     let fields := fun (select : WrelaLang.FieldInfo → Bool) =>

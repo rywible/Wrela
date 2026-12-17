@@ -59,6 +59,63 @@ fn schedule_shadow_is_linked_source_metadata_only() {
 }
 
 #[test]
+fn wasm_size_shadow_qualifies_current_mill_and_retains_on_scratch_divergence() {
+    let root = repo_root();
+    let mill = "cartridges/showcase/MillFrontier.Wrela";
+    let seam = "cartridges/examples/Seam.Wrela";
+    let invoke = |source: &str, stage: &str, flags: &[&str]| {
+        Command::new(wrela_bin())
+            .current_dir(&root)
+            .args(["inspect", source, "--stage", stage])
+            .args(flags)
+            .output()
+            .expect("run wrela inspection")
+    };
+    let measure = |source, stage| {
+        let output = invoke(source, stage, &[]);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+
+    let selected = measure(mill, "wasm");
+    let scalar = measure(mill, "wasm-scalar");
+    let admitted = measure(mill, "wasm-size-shadow");
+    assert_eq!(admitted["status"], "shadowCandidate", "{admitted}");
+    assert_eq!(admitted["incumbentBytes"], selected["bytes"]);
+    assert_eq!(admitted["alternativeBytes"], scalar["bytes"]);
+    let occupied = selected["bytes"].as_u64().unwrap();
+    let reduced = scalar["bytes"].as_u64().unwrap();
+    assert!(reduced < occupied);
+    assert_eq!(admitted["savedBytes"], occupied - reduced);
+    assert_eq!(admitted["prefixAdmission"], true);
+    assert_eq!(admitted["matchedSteps"], 4);
+    assert_eq!(admitted["executionAuthority"], false);
+    assert_eq!(admitted["deployed"], false);
+    assert_eq!(admitted["runtimeGainMeasured"], false);
+    assert_eq!(measure(mill, "wasm-size-shadow"), admitted);
+    assert_eq!(measure(mill, "wasm")["artifactHash"], selected["artifactHash"]);
+
+    let retained = measure(seam, "wasm-size-shadow");
+    assert_eq!(retained["status"], "retainAlternativeReplayDiverged", "{retained}");
+    assert_eq!(retained["prefixAdmission"], false);
+    assert_eq!(retained["firstDivergentSegment"], "scratch");
+    assert_eq!(retained["firstDivergentBoundary"], 1);
+    assert!(retained.get("savedBytes").is_none());
+    assert!(retained.get("candidateArtifactHash").is_none());
+
+    let directory = tmp_dir("wasm_size_shadow");
+    let forbidden = directory.join("candidate.wasm");
+    let name = forbidden.to_str().unwrap();
+    for flags in [["--out", name], ["--snapshot", name], ["--ticks", "2"], ["--verify", "hardware"]] {
+        let result = invoke(mill, "wasm-size-shadow", &flags);
+        assert_eq!(result.status.code(), Some(2), "{flags:?}");
+        assert!(String::from_utf8_lossy(&result.stderr).contains("accepts only --stage"));
+        assert!(!forbidden.exists());
+    }
+    std::fs::remove_dir(directory).unwrap();
+}
+
+#[test]
 fn wrela_build_compiles_std_math_and_dst_cartridges() {
     let root = repo_root();
     let dir = tmp_dir("build");
