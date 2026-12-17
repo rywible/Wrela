@@ -1064,12 +1064,17 @@ required = {
     "WrelaVerify.GodelUniverse.mutant6_blackwell_medium_logit_runaway_rejected",
     "WrelaVerify.GodelUniverse.tierC_hoeffding_sound_and_produces_progressCert",
     "WrelaVerify.GodelUniverse.neg_tierC_rejects_noisy_or_out_of_envelope_gear",
+    "WrelaVerify.GodelSearch.compact_exact",
+    "WrelaVerify.GodelSearch.compact_minimum",
+    "WrelaVerify.GodelSearch.stage_sound",
+    "WrelaVerify.GodelSearch.stage_complete",
+    "WrelaVerify.GodelSearch.stage_examples",
 }
 missing = required.difference(seen_names)
 if missing:
     sys.exit(f"FAIL: missing critical contracts {sorted(missing)}")
-if seen != 1934 or unique_seen != 1934:
-    print(f"FAIL: expected exactly 1934 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
+if seen != 1939 or unique_seen != 1939:
+    print(f"FAIL: expected exactly 1939 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
     sys.exit(1)
 
 if bad:

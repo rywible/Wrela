@@ -2093,3 +2093,10 @@ import WrelaBackends.Scanout
 #print axioms WrelaVerify.GodelUniverse.mutant6_blackwell_medium_logit_runaway_rejected
 #print axioms WrelaVerify.GodelUniverse.tierC_hoeffding_sound_and_produces_progressCert
 #print axioms WrelaVerify.GodelUniverse.neg_tierC_rejects_noisy_or_out_of_envelope_gear
+
+-- Atomic private patch batches, not live policy selection.
+#print axioms WrelaVerify.GodelSearch.compact_exact
+#print axioms WrelaVerify.GodelSearch.compact_minimum
+#print axioms WrelaVerify.GodelSearch.stage_sound
+#print axioms WrelaVerify.GodelSearch.stage_complete
+#print axioms WrelaVerify.GodelSearch.stage_examples

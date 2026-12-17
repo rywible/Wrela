@@ -68,6 +68,7 @@ import WrelaVerify.SparseCircuitCert
 import WrelaVerify.ResourceEnvelope
 import WrelaVerify.BotanyPipeCert
 import WrelaVerify.MoralInvariants
+import WrelaVerify.GodelSearch
 import WrelaVerify.SsmJepaCert
 import WrelaVerify.TimeWarpCert
 import WrelaVerify.ObserverRefinement
