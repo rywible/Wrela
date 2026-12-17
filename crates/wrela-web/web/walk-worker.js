@@ -227,7 +227,7 @@ function startWorker() {
   let display, actor, frame, bundle, desired = -1, active = -1;
   let paused = false, stamp, pacer, started=false, rate=1, slips=0, loading = null, busy = false;
   let cut = 0, history = [], queued = null, failed = false;
-  let displayPromise, wake, shown;
+  let displayPromise, wake, shown, submission;
   const send = (type, values = {}, transfer = []) => postMessage({type, serial:desired, ...values}, transfer);
   const fail = e => {
     paused = true;
@@ -264,6 +264,22 @@ function startWorker() {
     shown=info;
     record({sent:begin,completed:end,pose:info.pose,tick:info.tick,serial:rev});
     send("frame", {...info, completed:end, submitMs:end-begin, first});
+  }
+  function offerFrame() {
+    if (submission) return;
+    const rev = active, version = cut;
+    submission = present(false).catch(e => {
+      if (rev === desired && version === cut && !failed) fail(e);
+    }).finally(() => { submission = undefined; });
+  }
+  async function publishPaused(reason) {
+    const rev = active, version = cut;
+    const current = () => rev === desired && version === cut && !failed;
+    await submission;
+    if (!current()) return;
+    // Both readback and the reported pause refer to this same commit.
+    if (shown?.tick !== actor.tick) await present(false);
+    if (current()) send("status", {...status(), ...(reason ? {reason} : {})});
   }
   async function stage(revision, signal) {
     const serial = revision.serial;
@@ -345,8 +361,7 @@ function startWorker() {
     if (elapsed > 500) {
       paused = true;
       clockReset();
-      send("status",{...status(),reason:"Long interval. Resume to continue."});
-      return;
+      return publishPaused("Long interval. Resume to continue.");
     }
     // The same host TimeBridge as the state harness. Only the
     // scheduling rate changes. Issue every due transition in order.
@@ -365,9 +380,20 @@ function startWorker() {
       rate=next;
     }
     schedule();
-    await present(false);
+    if (paused) return publishPaused();
+    // Consuming input and advancing the TimeBridge does not wait for scanout.
+    // Only presentation is coalesced; no tick or recorded input is skipped.
+    offerFrame();
   }
   async function command(msg) {
+    if (msg.type === "paint") return paint(msg);
+    if (msg.type === "recording") {
+      if (desired === active && actor) send("recording",{...status(),tape:actor.recording(),history});
+      return;
+    }
+    // Commands that use or replace the presentation buffers cannot overlap a
+    // submission. onmessage already stops the clock for pause/supersession.
+    await submission;
     if (msg.type === "load") {
       if (failed) throw new Error("GPU lost. Reload to restart the device.");
       if (msg.revision.serial !== desired) return;
@@ -378,7 +404,6 @@ function startWorker() {
       return;
     }
     if (desired !== active || !actor) return;
-    if (msg.type === "paint") return paint(msg);
     if (msg.type === "replay" || msg.type === "reset") {
       const rev = active;
       const fresh = await Visitor.start(bundle,msg.type === "replay");
@@ -400,24 +425,16 @@ function startWorker() {
       }
       paused = msg.type === "pause";
       record({time:msg.time,op:msg.type,tick:actor.tick});
-      // A pause can preempt a later tick than the one being drawn.
-      // Publish that commit before reporting the frozen pose or bytes.
-      if (paused && shown?.tick!==actor.tick) {
-        const rev=active;
-        await present(false);
-        if (rev!==desired) return;
-      }
+      if (paused) return publishPaused();
       send("status",status());
     } else if (msg.type === "readback") {
       const rev=active;
       const rgb = await display.read(frame);
       if (rev===desired) send("pixels",{...shown,paused,rgb},[rgb.buffer]);
-    } else if (msg.type === "recording") {
-      send("recording",{...status(),tape:actor.recording(),history});
     }
   }
-  // One outstanding presentation and one pending revision. Control and
-  // pause requests preempt updates. A completion can never label a newer build.
+  // One outstanding submission and one pending revision. Paint replies
+  // acknowledge input; GPU completion never labels a newer build.
   const controls = [];
   async function drain() {
     if (busy) return;
