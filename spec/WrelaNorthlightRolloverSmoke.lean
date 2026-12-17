@@ -1,4 +1,4 @@
-/- Northlight production-cartridge regression. Run from spec/:
+/- Northlight production-cartridge rollover and mounted-stock regressions. Run from spec/:
      lake env lean -j1 --run WrelaNorthlightRolloverSmoke.lean
    Exercises DeclEval and the production WordRegion schedule, not generated Wasm/WGSL. -/
 import WrelaLang.DeclSpanParse
@@ -6,6 +6,8 @@ import WrelaLang.DeclModule
 import WrelaLang.DeclEval
 import WrelaIR.WordRegion
 import WrelaIR.WordEval
+import WrelaBackends.FilmModular
+import WrelaBackends.Scanout
 
 open WrelaCore WrelaLang WrelaIR
 
@@ -71,17 +73,21 @@ private def studyState (l : SoaLayout) (m : Mem) : List Nat :=
    ("human_energy_mj", 1), ("human_reserve_mj", 1), ("human_heat_mj", 1), ("human_acoustic_mj", 1)]
   |>.flatMap fun (name, count) => (List.range count).map (fun i => readField l m name i)
 
-private def stageInputs (p : TypedDeclProg) (l : SoaLayout) (m : Mem)
-    (cfg chess : Int) : IO Mem := do
+private def stageValues (p : TypedDeclProg) (l : SoaLayout) (m : Mem)
+    (inputs : List (String × Int)) : IO Mem := do
   let types := p.raw.items.filterMap (fun | .typeDecl t => some t | _ => none)
   let mut staged := m
-  for (name, value) in [("valley_cfg", cfg), ("chess_cmd", chess)] do
+  for (name, value) in inputs do
     let some ch := l.channels.find? (·.chanName == name)
       | throw (IO.userError s!"Northlight channel missing: {name}")
     let count := readColU32 l staged ch.countCol 0
     demand (count < ch.cap) s!"unexpected full input ring {name}"
     staged := channelPush types l staged ch (.intV value)
   return staged
+
+private def stageInputs (p : TypedDeclProg) (l : SoaLayout) (m : Mem)
+    (cfg chess : Int) : IO Mem :=
+  stageValues p l m [("valley_cfg", cfg), ("chess_cmd", chess)]
 
 private def tickWith (p : TypedDeclProg) (l : SoaLayout) (m : Mem)
     (cfg chess : Int) : IO Mem := do
@@ -163,12 +169,108 @@ private def atBoundary (l : SoaLayout) (m : Mem) : IO Mem := do
   demand (readField l m "world_tick" == boundary) "could not seed local clock"
   return m
 
+-- Use actual paid actions, not a host-inserted sensor result or film-only
+-- fixture. The two comparison forks have equal coordinates and wall state.
+private def checkMountedStock (p : TypedDeclProg) (l : SoaLayout) (rs : List WordRegion) : IO Unit := do
+  let tickBoth := fun m wall cmd0 cmd2 pay => do
+    let staged ← stageValues p l m
+      [("valley_cfg", wall), ("agent_cmd0", cmd0), ("agent_cmd2", cmd2), ("shared_payload", pay)]
+    let source := (evalDeclStep p l staged).1
+    let .ok actual := WordRegion.executeSchedule rs staged
+      | throw (IO.userError "mounted stock WordRegion execution failed")
+    demand (sameFrame source actual && (evalLaws p l actual).all (·.2))
+      "mounted stock tick conservation or all-segment parity failed"
+    pure actual
+  let tick := fun m wall cmd pay => tickBoth m wall 0 cmd pay
+  let boot := initDeclMem p l
+  let author := fun m => readField l m "mounted_scroll_writer_v1"
+  let ink := fun m => readField l m "scroll_word"
+  let receipt := fun m => readField l m "obs_mounted_stock_v1" 2
+  let previewOnly ← tick boot 1 14 5050
+  demand (ink previewOnly == 5050 && author previewOnly == 0)
+    "nonlocal legacy inscription should preserve preview without accrediting a physical writer"
+  let previewNear ← tick previewOnly 1 3 0
+  let previewRead ← tick previewNear 1 15 0
+  demand (receipt previewRead == 0 && readField l previewRead "obs_scroll_out" 2 == 5050)
+    "legacy read was treated as an optical receipt, or legacy preview changed"
+  let atMount ← tick boot 1 3 0
+  let nearby ← tick atMount 1 14 5050
+  let emptyNear ← tick atMount 1 14 0
+  demand (ink nearby == 5050 && author nearby == 3 &&
+      readField l atMount "res_energy_mj" 2 == readField l nearby "res_energy_mj" 2 + 5)
+    "paid first-hit inscription did not establish physical write custody"
+  let read ← tick nearby 1 15 1919
+  let readEmpty ← tick emptyNear 1 15 5050
+  demand (receipt read == 1 && receipt readEmpty == 0 && ink read == 5050)
+    "paid first hit failed, or incoming payload bypassed empty stock"
+  demand (readField l nearby "res_energy_mj" 2 == readField l read "res_energy_mj" 2 + 2)
+    "physical receipt did not debit the stock aperture"
+  demand (receipt (← tick read 1 0 5050) == 0) "receipt persisted without an optical action"
+  let openWorld ← tick nearby 0 15 0
+  let openEmpty ← tick emptyNear 0 15 0
+  demand (receipt openWorld == 0 && ink openWorld == 5050)
+    "old committed ink teleported after its partition was removed"
+  let behind ← tick nearby 1 3 0
+  demand (receipt (← tick behind 1 15 0) == 0) "the rear of the face admitted an optical receipt"
+  let distant ← tick nearby 1 1 0
+  demand (receipt (← tick distant 1 15 0) == 0) "out-of-range reader saw mounted stock"
+  let rem := readField l nearby "res_energy_mj" 2
+  let reserve := readField l nearby "res_reserve_mj" 2
+  let noPower := writeColU32 l nearby "field.res_energy_mj" 2 0
+  let noPower := writeColU32 l noPower "field.res_reserve_mj" 2 (reserve + rem)
+  demand (receipt (← tick noPower 1 15 0) == 0) "unpaid viewport action yielded a receipt"
+
+  -- Simultaneous same-value writes still have exactly one winner. A local
+  -- losing writer cannot bless a nonlocal winner's physical custody.
+  let contest ← tickBoth nearby 1 14 14 5050
+  demand (ink contest == 5050 && readField l contest "mounted_write_offer_v1" 2 == 3 && author contest == 0)
+    "same-value winning legacy write did not clear custody, or a losing writer certified it"
+  demand (receipt (← tick contest 1 15 0) == 0) "custody survived a nonlocal winning overwrite"
+  demand (author (← tick contest 1 14 5050) == 3) "same-value local write could not reestablish custody"
+
+  -- Move the mount within the very same supporting wall before any write.
+  -- The old sight line cannot commission it, but the physically moved body can.
+  let shifted := writeColU32 l atMount "field.mounted_scroll_u_dm" 0 40
+  let wrongAim ← tick shifted 1 14 9090
+  demand (author wrongAim == 0) "fixed origin commissioned a laterally moved mount"
+  let shiftedNear ← tick shifted 1 2 0
+  let shiftedStock ← tick shiftedNear 1 14 9090
+  let shiftedEmpty ← tick shiftedNear 1 14 0
+  demand (author shiftedStock == 3 && receipt (← tick shiftedStock 1 15 0) == 1)
+    "committed face-local offset and moved body did not agree"
+  let shiftedWrongAim ← tick shiftedStock 1 4 0
+  demand (receipt (← tick shiftedWrongAim 1 15 0) == 0) "aperture snapped toward moved stock"
+
+  let some film := filmStep p "northlight_walled" | throw (IO.userError "authored snapshot lost")
+  let view := WrelaBackends.eyePose 0 80 40 0 0 0 64
+  let reverse := WrelaBackends.eyePose 0 80 70 0 64 0 0
+  let sample := fun m pose => filmWord p l m film pose 9 9 4 4
+  demand (sample nearby view != 0 && sample nearby view != sample emptyNear view)
+    "front view did not observe the same committed mounted stock"
+  demand (sample nearby reverse == sample emptyNear reverse)
+    "occluded back face revealed ink occupancy"
+  demand (sample openWorld view == sample openEmpty view)
+    "open partition revealed a surface that is no longer present"
+  let movedView := WrelaBackends.eyePose 40 80 40 0 0 0 64
+  demand (sample shiftedStock view == sample shiftedEmpty view &&
+      sample shiftedStock movedView != sample shiftedEmpty movedView)
+    "film and physical aperture disagreed on the committed face-local transform"
+  let target := ObserveTarget.humanScanout "northlight_walled" view 9 9 8 0
+  let cert : ScanoutCert := ⟨9,9,8,observeTileSramBytes 8,0,0,32,1⟩
+  let pipe := buildObservePipe (lowerToParIR p l) target cert
+  demand (AuthoredFilm.accepted pipe target cert) "stock observer lost read-only snapshot admission"
+  let lowering ← checked "stock observer modular WGSL lowering"
+    (WrelaBackends.FilmModular.compile pipe film target (some 9))
+  demand (lowering.isSome) "stock observer could not lower to the existing modular path"
+  IO.println "Northlight mounted stock: paid winning writer custody, same-value and moved-mount controls, all-segment parity; authored read-only view lowers"
+
 def main : IO Unit := do
   checkNestedIndex
   let source ← IO.FS.readFile (cartridgeRoot / entry)
   let graph ← sourceGraph source
   let (good, l) ← compileWorld graph
   let regions ← checked "Northlight WordRegion lowering" (WordRegion.lowerProgram (lowerToParIR good l))
+  checkMountedStock good l regions
   let old ← restoreClockGuards source
   let (root, _) ← checked "clock guard mutant" (declSpanParseUnit entry old.toUTF8)
   let (bad, k) ← compileWorld { graph with units := root :: graph.units.filter (·.path != entry) }

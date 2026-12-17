@@ -107,6 +107,11 @@ world NorthlightLiving {
   field soundproof_wall[Basin] : i32 = 0 @world;
   field scroll_word[Basin] : i32 = 0 @world;
   field scroll_intact[Basin] : i32 = 1 @world;
+  // Physical mount pose (local face chart) and overwrite custody. These
+  // share the existing ink stock; no duplicate contents or material source.
+  field mounted_scroll_u_dm[Basin] : i32 = 0 @world;
+  field mounted_scroll_v_dm[Basin] : i32 = 80 @world;
+  field mounted_scroll_writer_v1[Basin] : i32 = 0 @world;
   field valley_tree_felled_bits[Basin] : i32 = 0 @world;
   field river_weir_level[Basin] : i32 = 0 @world;
   field e5_welfare_flags[Basin] : i32 = 0 @world;
@@ -286,6 +291,7 @@ world NorthlightLiving {
   field agent_spoke_ok[Agent] : i32 = 0 @world;
   field agent_scroll_wr_ok[Agent] : i32 = 0 @world;
   field agent_scroll_rd_ok[Agent] : i32 = 0 @world;
+  field mounted_write_offer_v1[Agent] : i32 = 0 @world;
   field res_chess_ok[Agent] : i32 = 0 @world;
   field res_eye[Agent] : vec3<fix16> = 0 @world;
   field luma_open[Agent] : fiber8<i16> = 0 @world;
@@ -324,6 +330,9 @@ world NorthlightLiving {
   field obs_peer_recv_uj[Agent] : i32 = 0 @sensorium;
   field obs_peer_sees_spk[Agent] : i32 = 0 @sensorium;
   field obs_scroll_out[Agent] : i32 = 0 @sensorium;
+  // Basin-local mounted stock identity after a paid, nearby first hit. Zero
+  // means no receipt. This carries neither ink nor any external volume ID.
+  field obs_mounted_stock_v1[Agent] : i32 = 0 @sensorium;
   field obs_library_glyph[Agent] : i32 = 0 @sensorium;
   field obs_library_zone[Agent] : i32 = -1 @sensorium;
   field obs_chess_board_digest[Agent] : i32 = 0 @sensorium;
@@ -385,6 +394,60 @@ world NorthlightLiving {
     }
   }
 
+  // Same authored floor/shell choice for view and occupied-surface aperture.
+  // Tag bit 15 is the floor; low bits are the existing ray distance.
+  step alcove_scene_hit(closed: bool, ox: i32, oy: i32, oz: i32, dx: i32, dy: i32, dz: i32) -> i32 {
+    let solid_t = alcove_ray(closed, ox, oy, oz, dx, dy, dz);
+    let down = max(1, 0 - dy);
+    let ground_t = if oy >= 0 && dy < 0 { (oy * 256 + down - 1) / down } else { -1 };
+    if ground_t >= 0 && ground_t <= 16384 && (solid_t < 0 || ground_t < solid_t) {
+      32768 | ground_t
+    } else { solid_t }
+  }
+
+  // A closed, front-facing mounted surface patch. Coordinates are an
+  // axis-local face chart, shared by visibility and paid optics, not a
+  // camera or body anchor. The first hit must actually reach this plane.
+  step mounted_face_first_hit(enabled: bool, scene_hit: i32,
+      ox: i32, oy: i32, oz: i32, dx: i32, dy: i32, dz: i32,
+      face_z: i32, center_u: i32, center_v: i32, half_u: i32, half_v: i32) -> bool {
+    let hit = scene_hit & 32767;
+    let hx = ox + ((dx * hit) >> 8);
+    let hy = oy + ((dy * hit) >> 8);
+    let hz = oz + ((dz * hit) >> 8);
+    enabled && scene_hit >= 0 && scene_hit < 32768 && oz < face_z && dz > 0 &&
+      hz == face_z && hx >= center_u - half_u && hx <= center_u + half_u &&
+      hy >= center_v - half_v && hy <= center_v + half_v
+  }
+
+  // The existing south partition occupies z=60 +/- 6; the near face is z=54.
+  // Restrict the entire mount to a face interior, away from edge or floor
+  // ambiguities. The authored plate dimensions do not depend on the viewer.
+  step alcove_mount_first_hit(closed: bool, scene_hit: i32,
+      ox: i32, oy: i32, oz: i32, dx: i32, dy: i32, dz: i32, u: i32, v: i32) -> bool {
+    let supported = closed && u >= -56 && u <= 56 && v >= 13 && v <= 227;
+    mounted_face_first_hit(supported, scene_hit, ox, oy, oz, dx, dy, dz, 54, u, v, 8, 12)
+  }
+
+  // The body optics in both wall states look along the same authored +Z
+  // axis. The aperture does not rotate itself toward any catalog identity.
+  step resident_optical_forward_z_q8() -> i32 { 256 }
+
+  step paid_mount_contact(closed: bool, paid: bool, ox: i32, oy: i32, oz: i32,
+      u: i32, v: i32) -> bool {
+    // This distinct 2 m optical aperture is not a change to legacy
+    // WaveScroll IO. Read and write use the same measured first hit.
+    if !closed || !paid || oz < 34 || oz >= 54 { false } else {
+      let dz = resident_optical_forward_z_q8();
+      let hit = alcove_scene_hit(closed, ox, oy, oz, 0, 0, dz);
+      hit >= 0 && hit <= 20 && alcove_mount_first_hit(closed, hit, ox, oy, oz, 0, 0, dz, u, v)
+    }
+  }
+
+  step mounted_scroll_occupied(ink: i32, intact: i32, writer: i32) -> bool {
+    ink != 0 && intact != 0 && writer > 0
+  }
+
   step alcove_inside(closed: bool, x: i32, y: i32, z: i32) -> i32 {
     let h = if closed {
       to_i32(sdf_raymarch(northlight_walled, vec3(to_fix16(x), to_fix16(y), to_fix16(z)), vec3(0, 0, 0), 1))
@@ -427,24 +490,27 @@ world NorthlightLiving {
     let dz = alcove_ray_component_q8(rz, len);
 
     let closed = wall_present[basin] != 0;
-    let solid_t = alcove_ray(closed, ox, oy, oz, dx, dy, dz);
-    let down = max(1, 0 - dy);
-    let ground_t = if oy >= 0 && dy < 0 { (oy * 256 + down - 1) / down } else { -1 };
-    let floor = ground_t >= 0 && ground_t <= 16384 && (solid_t < 0 || ground_t < solid_t);
-    let hit = if floor { ground_t } else { solid_t };
-    if rotor_sq == 0 || hit < 0 { 0 } else {
+    let scene_hit = alcove_scene_hit(closed, ox, oy, oz, dx, dy, dz);
+    let floor = scene_hit >= 32768;
+    let hit = scene_hit & 32767;
+    let occupied = mounted_scroll_occupied(scroll_word[basin], scroll_intact[basin], mounted_scroll_writer_v1[basin]);
+    let stock_face = occupied && alcove_mount_first_hit(closed, scene_hit, ox, oy, oz, dx, dy, dz,
+      mounted_scroll_u_dm[basin], mounted_scroll_v_dm[basin]);
+    if rotor_sq == 0 || scene_hit < 0 { 0 } else {
       let hx = ox + ((dx * hit) >> 8);
       let hy = if floor { 0 } else { oy + ((dy * hit) >> 8) };
       let hz = oz + ((dz * hit) >> 8);
       // Determine material at the actual intersection. Near ties between
       // independently rounded march distances cannot flicker the material.
       let partition = closed && !floor && alcove_inside(false, hx, hy, hz) == 0;
-      let albedo = if floor || partition {
+      // An unlabeled, occupied face under the normal scene light. Never
+      // map the stored ink word or catalog labels directly to pixel bytes.
+      let albedo = if stock_face { Cinema__pack_rgb(190, 163, 117) } else { if floor || partition {
         let su = if floor { hx } else { hx + hz };
         let sv = if floor { hz } else { hy };
         Cinema__study_slate_mortar_v10(110, 110, 110, 136, 224,
           (su * 256) / 10, (sv * 256) / 10) & 16777215
-      } else { Cinema__pack_rgb(196, 188, 174) };
+      } else { Cinema__pack_rgb(196, 188, 174) } };
       let xg = if floor { 0 } else { alcove_inside(closed, hx - 2, hy, hz) - alcove_inside(closed, hx + 2, hy, hz) };
       let yg = if floor { 1 } else { alcove_inside(closed, hx, hy - 2, hz) - alcove_inside(closed, hx, hy + 2, hz) };
       let zg = if floor { 0 } else { alcove_inside(closed, hx, hy, hz - 2) - alcove_inside(closed, hx, hy, hz + 2) };
@@ -1126,12 +1192,38 @@ world NorthlightLiving {
     }
   }
 
+  // A paid inscription only establishes mount custody when the same
+  // front surface would be readable from the committed optical pose.
+  dynamics stage_mounted_inscription @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let b = agent_basin[a];
+      let admitted = paid_mount_contact(wall_present[b] != 0, agent_scroll_wr_ok[a] == 1,
+        to_i32((res_eye[a]).x), to_i32((res_eye[a]).y), to_i32((res_eye[a]).z),
+        mounted_scroll_u_dm[b], mounted_scroll_v_dm[b]);
+      store mounted_write_offer_v1[a] = if admitted { to_i32(a) + 1 } else { 0 };
+    }
+  }
+
   // 4a. Update Basin Scroll persistence, felled-tree bitmask, Weir-coupled river discharge, & tick.
   dynamics step_basin @fast (locality: 0, rewind: none) {
     for b: Basin {
-      let any_wr = fold(a: Agent, acc = 0) { if agent_scroll_wr_ok[a] == 1 { 1 } else { acc } };
-      let scroll_next = if any_wr == 1 { payload_latched[b] } else { scroll_word[b] };
+      // This cartridge has exactly one Basin (fin(1)); all Agents share its slot.
+      // A single slot commits at most one write. Select the first paid
+      // writer in checked Agent order. Attempts retain their original energy
+      // cost; no charge or ink is minted by provenance bookkeeping.
+      let winner = fold(a: Agent, id = 0) {
+        if id == 0 && agent_scroll_wr_ok[a] == 1 { to_i32(a) + 1 } else { id }
+      };
+      let scroll_next = if winner != 0 { payload_latched[b] } else { scroll_word[b] };
       let scroll_kept = Know__passive_persist_glyph(scroll_next, 0, scroll_intact[b]);
+      let author = fold(a: Agent, id = 0) {
+        if to_i32(a) + 1 == winner { mounted_write_offer_v1[a] } else { id }
+      };
+      // Evaluate custody on every winning write, even same-value writes.
+      // A physically eligible losing writer cannot certify another's ink.
+      let mounted_author = if scroll_kept == 0 { 0 } else {
+        if winner != 0 { author } else { mounted_scroll_writer_v1[b] }
+      };
 
       // 16-bit felled-tree bitmask ready for Track 4B O(1) WBVH2 TLAS ext_inst_mask!
       let felled_bits = fold(st: Site, acc = 0) {
@@ -1155,6 +1247,7 @@ world NorthlightLiving {
       let e5_flags = Moral__e5_pause_markers(max_stag, 0, 16384);
 
       store scroll_word[b] = scroll_kept;
+      store mounted_scroll_writer_v1[b] = mounted_author;
       store valley_tree_felled_bits[b] = felled_bits;
       store river_weir_level[b] = w_lvl;
       store e5_welfare_flags[b] = e5_flags;
@@ -1399,13 +1492,13 @@ world NorthlightLiving {
   // 6b. Dedicated SDF optical luma passes from each resident's eye.
   dynamics optics_open @fast (locality: 0, rewind: none) {
     for a: Agent {
-      store luma_open[a] = sdf_luma8(northlight_open, res_eye[a], vec3(0, 0, 256), 0);
+      store luma_open[a] = sdf_luma8(northlight_open, res_eye[a], vec3(0, 0, to_fix16(resident_optical_forward_z_q8())), 0);
     }
   }
 
   dynamics optics_walled @fast (locality: 0, rewind: none) {
     for a: Agent {
-      store luma_walled[a] = sdf_luma8(northlight_walled, res_eye[a], vec3(0, 0, 256), 0);
+      store luma_walled[a] = sdf_luma8(northlight_walled, res_eye[a], vec3(0, 0, to_fix16(resident_optical_forward_z_q8())), 0);
     }
   }
 
@@ -1491,6 +1584,13 @@ world NorthlightLiving {
       store obs_peer_recv_uj[a] = peer_recv_uj[a];
       store obs_peer_sees_spk[a] = peer_sees_spk[a];
       store obs_scroll_out[a] = sc_out;
+      // Current optics, committed same-basin stock and the conserved paid
+      // read event; independent of host preview/volume/payload latches.
+      let stock_occupied = mounted_scroll_occupied(scroll_word[b], scroll_intact[b], mounted_scroll_writer_v1[b]);
+      let stock_hit = paid_mount_contact(wp != 0, agent_scroll_rd_ok[a] == 1,
+        to_i32((res_eye[a]).x), to_i32((res_eye[a]).y), to_i32((res_eye[a]).z),
+        mounted_scroll_u_dm[b], mounted_scroll_v_dm[b]);
+      store obs_mounted_stock_v1[a] = if stock_occupied && stock_hit { to_i32(b) + 1 } else { 0 };
       store obs_library_glyph[a] = lib_emitted;
       store obs_library_zone[a] = lib_z;
       store obs_chess_board_digest[a] = c_dig;
