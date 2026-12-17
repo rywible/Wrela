@@ -129,7 +129,35 @@ private def policyOps (f : Arm) : IO Nat := do
     | throw (IO.userError "missing active Frontier policy")
   pure region.ops.length
 
-def main : IO Unit := do
+private def appendWord (out : ByteArray) (x : Nat) : ByteArray :=
+  (List.range 4).foldl (fun b i => b.push (x >>> (8*i)).toUInt8) out
+
+private def fixtureHeader (lay : MemoryLayout) (ctrl water rows : Nat) : ByteArray :=
+  [lay.stateBytes,lay.inputBytes,lay.tableBytes,lay.outputBytes,lay.evalBytes,
+   lay.scratchBytes,lay.maxAstNodes,ctrl,water,rows].foldl appendWord "WRLM".toUTF8
+
+private def fixtureCode (out : ByteArray) (a : Arm) : ByteArray :=
+  let wasm := encodeWasmV2 a.plan.wasm
+  appendWord out wasm.size ++ wasm
+
+private def fixtureMemory (m : Mem) : ByteArray :=
+  m.state ++ m.input ++ m.table ++ m.output ++ m.evalSeg ++ m.scratch
+
+private def fixtureRow (out : ByteArray) (before after : Mem) (ctrl : Nat) : ByteArray :=
+  appendWord out ctrl ++ fixtureMemory before ++ fixtureMemory after
+
+private def publicOffset (f : Arm) (name : String) : IO Nat := do
+  let some c := f.layout.findCol ("field." ++ name) | throw (IO.userError "missing public fixture column")
+  demand (c.seg == .state && c.elemBytes == 4 && c.card > 0) "unexpected public fixture column"
+  return c.off
+
+def main (args : List String) : IO Unit := do
+  let sink ← IO.getStdout
+  let native := args == ["--native-fuel-fixture"]
+  demand (args.isEmpty || native) "expected normal smoke or a native test pipe"
+  if native then
+    demand (!(← sink.isTty) && (← (← IO.getStdin).getLine) == "selected-row-fuel-fixture/1\n")
+      "native fuel fixtures are only sent to the test pipe"
   demand ((← probe false) == 0 && (← probe true) > 0)
     "the signed-clamp or discriminating wrong-row check failed"
   let entry := "showcase/FrontierWorld.Wrela"
@@ -155,9 +183,21 @@ def main : IO Unit := do
     | throw (IO.userError "missing actual Frontier delivery")
   let mut changedDeliveries := 0
   let inputs : List Int := [0x00272b01,0x0f9b1207,0x1a3fbb08,0x40147911,0x35015402,0x5979a90b,0x1728bc00,0x1f1e0206]
+  let mut frames := ByteArray.empty
+  if native then
+    demand (incumbent.layout.memLayout == proposed.layout.memLayout)
+      "the candidate changed the native ABI"
+    frames := fixtureCode (fixtureCode (fixtureHeader incumbent.layout.memLayout
+      (← publicOffset incumbent "ctrl_word") (← publicOffset incumbent "surface_water")
+      (inputs.length + 1)) incumbent) proposed
   for v in inputs do
-    let (a,wa) ← evaluate incumbent (← forcing incumbent oldState v)
-    let (b,wb) ← evaluate proposed (← forcing proposed newState v)
+    let beforeA ← forcing incumbent oldState v
+    let beforeB ← forcing proposed newState v
+    let (a,wa) ← evaluate incumbent beforeA
+    let (b,wb) ← evaluate proposed beforeB
+    if native then
+      demand (equalAll beforeA beforeB) "fuel pair diverged before the step"
+      frames := fixtureRow frames beforeA wa v.toNat
     demand (equalAll a b && equalAll wa wb) "commit or decoded scratch diverged across Frontier arms"
     demand (readWord incumbent a "ctrl_word" 0 == v.toNat) "real weather input did not commit"
     if a.readSpan (sensor.elemSpan 0) != oldState.readSpan (sensor.elemSpan 0) then
@@ -167,4 +207,16 @@ def main : IO Unit := do
   demand (changedDeliveries > 1 && readWord incumbent oldState "surface_water" 0 !=
            readWord incumbent initState "surface_water" 0) "no changing delivery or public water response"
   demand (oldState.state != initState.state) "Frontier trajectory did not actually advance"
+  if native then
+    -- The first input and its fork differ only in the low weather byte (rain amount).
+    -- Both are actual external ring inputs into the same initialized world.
+    let rainFork := 0x00272b19
+    let before ← forcing incumbent initState rainFork
+    let (a,wa) ← evaluate incumbent before
+    let (b,wb) ← evaluate proposed before
+    demand (equalAll a b && equalAll wa wb) "rain fork did not preserve the six decoded segments"
+    demand (readWord incumbent a "ctrl_word" 0 == rainFork.toNat) "rain fork did not commit"
+    sink.write (fixtureRow frames before wa rainFork.toNat)
+    sink.flush
+    return
   IO.println s!"{queryCases.length} changing-graph/clamp controls plus a rejected wrong row; {inputs.length} paired real Frontier inputs; policy word ops {originalOps}→{proposedOps}; encoded Wasm bytes {incumbent.codeBytes}→{proposed.codeBytes}; no runtime switch or timing claim."
