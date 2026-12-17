@@ -264,7 +264,7 @@ pub struct NorthlightWrelaBackend {
     wmind_last_bytes: Vec<usize>,
     wmind_sleep_cycles: Vec<u64>,
     wmind_teach_turns: Vec<usize>,
-    lived_ring: Vec<Vec<Vec<u8>>>,
+    lived_ring: Vec<Vec<HeardEpisode>>,
     // Transport cursor only. Retain one complete physical receipt per ABI row.
     lived_next: [usize; 3],
     gpu_adapter_name: Option<String>,
@@ -286,6 +286,14 @@ pub struct NorthlightWrelaBackend {
     recent_exchanges: Vec<ResidentExchangeDto>,
     // Installed only for the isolated loopback `dialogue --check` server.
     local_reply_check: Option<Arc<Mutex<Option<LocalReplyCheck>>>>,
+}
+
+// Local sensor transport only. Overhearing a byte allows replay, not
+// using its episode as the prompt for visitor-initiated chatter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HeardEpisode {
+    bytes: Vec<u8>,
+    chatter_cue: bool,
 }
 
 #[derive(Default)]
@@ -623,8 +631,10 @@ impl NorthlightWrelaBackend {
         speaker: usize,
         peer: Option<usize>,
         bytes: &[u8],
+        journal: bool,
     ) -> Result<ResidentSpeechReceipt, ApiError> {
         let mut receipt = ResidentSpeechReceipt::default();
+        let mut opened = [false; 3];
         for (pos, byte) in bytes.iter().copied().enumerate() {
             let mut cmds = [0; 3];
             cmds[speaker] = 6;
@@ -644,8 +654,21 @@ impl NorthlightWrelaBackend {
                     (pos + 1) as u32, observed, self.world_receipt("pending_r_rad", speaker)?,
                 ));
             }
-            if let Some(peer) = peer {
-                if let Some(observed) = speech_receipt_byte(self.world_receipt("obs_peer_byte_v1", peer)?)? {
+            // Only one emitter can transact here. Capture *this* paid
+            // frame for every actual receiver, not just the named peer.
+            // Never reconstruct a private arrival from the public echo.
+            for (listener, started) in opened.iter_mut().enumerate() {
+                if listener == speaker {
+                    continue;
+                }
+                let Some(observed) = speech_receipt_byte(self.world_receipt("obs_peer_byte_v1", listener)?)? else {
+                    continue;
+                };
+                if journal {
+                    self.record_arrival(listener, observed, !*started, peer == Some(listener));
+                    *started = true;
+                }
+                if let Some(peer) = peer.filter(|&p| p == listener) {
                     receipt.peer_bytes.push(observed);
                     if visitor == Some(observed) {
                         receipt.jointly_heard_bytes.push(observed);
@@ -659,15 +682,19 @@ impl NorthlightWrelaBackend {
         Ok(receipt)
     }
 
-    fn remember_heard(&mut self, resident: usize, heard: &[u8]) {
-        if heard.is_empty() {
-            return;
+    // One episode per receiving owner and utterance, opened on that
+    // owner's first decoded pulse. Record committed prefixes immediately:
+    // later emission or inference failure cannot erase an earlier arrival.
+    fn record_arrival(&mut self, resident: usize, observed: u8, first: bool, chatter_cue: bool) {
+        let ring = &mut self.lived_ring[resident];
+        if first {
+            if ring.len() >= 64 {
+                ring.remove(0);
+                self.lived_next[resident] = self.lived_next[resident].saturating_sub(1);
+            }
+            ring.push(HeardEpisode { bytes: Vec::new(), chatter_cue });
         }
-        if self.lived_ring[resident].len() >= 64 {
-            self.lived_ring[resident].remove(0);
-            self.lived_next[resident] = self.lived_next[resident].saturating_sub(1);
-        }
-        self.lived_ring[resident].push(heard.to_vec());
+        ring.last_mut().expect("first decoded pulse opens episode").bytes.push(observed);
     }
 
     fn draft_for(&mut self, resident: usize, heard: &[u8], tick: u64) -> Result<CompiledReplyObservation, ApiError> {
@@ -1187,6 +1214,11 @@ impl DialogueSessionBackend for NorthlightWrelaBackend {
                 arrival.occluded_by_wall = self.world_receipt("obs_peer_sees_spk", idx)? == 0;
                 arrival.out_of_range = self.world_receipt("peer_below_range", idx)? != 0;
                 if let Some(observed) = speech_receipt_byte(self.world_receipt("obs_visitor_byte_v1", idx)?)? {
+                    if !query {
+                        let first = heard_bytes[idx].is_empty();
+                        self.record_arrival(idx, observed, first, true);
+                        self.wmind_teach_turns[idx] += usize::from(first);
+                    }
                     heard_bytes[idx].push(observed);
                     arrival.received_tokens.push(ReceivedTokenDto {
                         token: speech_byte_token(pulse.token_id, observed, pulse.intensity_mj as i32),
@@ -1207,14 +1239,9 @@ impl DialogueSessionBackend for NorthlightWrelaBackend {
                 CompiledReplyObservation::default()
             } else {
                 // Condition only on this resident's receipts; no fabricated reply labels.
-                let draft = self.draft_for(idx, heard, end_of_ingress)?;
-                if !query {
-                    self.remember_heard(idx, heard);
-                    self.wmind_teach_turns[idx] += 1;
-                }
-                draft
+                self.draft_for(idx, heard, end_of_ingress)?
             };
-            let response = self.speak_resident(idx, None, draft.display_candidate.as_bytes())?;
+            let response = self.speak_resident(idx, None, draft.display_candidate.as_bytes(), !query)?;
             if idx == 0 {
                 if let Some(check) = &self.local_reply_check {
                     let mut check = check.lock()
@@ -1295,7 +1322,7 @@ impl DialogueSessionBackend for NorthlightWrelaBackend {
                 // clock bands see its reset. No padding, repetition to fill,
                 // hard cut at 32 bytes, or host-generated reply labels.
                 let episode = next % eps.len();
-                let (token_meta, tgt_sal_meta) = frame_heard_episode(&eps[episode]);
+                let (token_meta, tgt_sal_meta) = frame_heard_episode(&eps[episode].bytes);
                 let seq_len = token_meta.len();
                 let _rec = run_compiled_mup_sleep_step(
                     &mut self.compute_backend,
@@ -1376,20 +1403,18 @@ impl DialogueSessionBackend for NorthlightWrelaBackend {
         let rounds = req.rounds.unwrap_or(1).clamp(1, 4);
         let mut exchanges = Vec::new();
         for _ in 0..rounds {
-            let Some(context) = self.lived_ring[speaker].last().cloned() else { break };
+            let Some(context) = self.lived_ring[speaker].iter().rev()
+                .find(|e| e.chatter_cue).map(|e| e.bytes.clone()) else { break };
             let draft = self.draft_for(speaker, &context, self.current_tick())?.display_candidate;
             if draft.is_empty() {
                 break;
             }
-            let sent = self.speak_resident(speaker, Some(listener), draft.as_bytes())?;
-            self.remember_heard(listener, &sent.peer_bytes);
+            let sent = self.speak_resident(speaker, Some(listener), draft.as_bytes(), true)?;
             let reply = if sent.peer_bytes.is_empty() {
                 ResidentSpeechReceipt::default()
             } else {
                 let draft = self.draft_for(listener, &sent.peer_bytes, self.current_tick())?.display_candidate;
-                let answer = self.speak_resident(listener, Some(speaker), draft.as_bytes())?;
-                self.remember_heard(speaker, &answer.peer_bytes);
-                answer
+                self.speak_resident(listener, Some(speaker), draft.as_bytes(), true)?
             };
             if sent.visitor_bytes.is_empty() && reply.visitor_bytes.is_empty() {
                 // The visitor did not decode any part of this exchange.
@@ -2356,7 +2381,7 @@ fn northlight_rejects_full_speech_input_without_partial_frame() {
     let cold = backend.chatter(ChatterRequest::default()).unwrap();
     assert_eq!(cold.rounds_executed, 0);
     assert!(cold.exchanges.is_empty());
-    let audible = backend.speak_resident(0, Some(1), &[0, b'B']).unwrap();
+    let audible = backend.speak_resident(0, Some(1), &[0, b'B'], true).unwrap();
     assert_eq!(audible.peer_bytes, [0, b'B']);
     assert_eq!(audible.visitor_bytes, [0, b'B']);
     assert_eq!(audible.jointly_heard_bytes, [0, b'B']);
@@ -2365,12 +2390,87 @@ fn northlight_rejects_full_speech_input_without_partial_frame() {
     for _ in 0..4 {
         backend.move_human(MoveRequest { position_mm: None, delta_mm: Some([5000, 0, 6000]) }).unwrap();
     }
-    let private = backend.speak_resident(0, Some(1), b"C").unwrap();
+    let private = backend.speak_resident(0, Some(1), b"C", true).unwrap();
     assert_eq!(private.peer_bytes, b"C");
     assert!(private.visitor_bytes.is_empty());
     assert!(private.jointly_heard_bytes.is_empty());
     assert_eq!(private.peer_energy_uj, 0);
+    assert!(backend.lived_ring[0].is_empty());
+    assert_eq!(backend.lived_ring[1], [
+        HeardEpisode { bytes: vec![0, b'B'], chatter_cue: true },
+        HeardEpisode { bytes: vec![b'C'], chatter_cue: true },
+    ]);
+    assert_eq!(backend.lived_ring[2], [
+        HeardEpisode { bytes: vec![0, b'B'], chatter_cue: false },
+        HeardEpisode { bytes: vec![b'C'], chatter_cue: false },
+    ]);
+    let unheard = backend.chatter(ChatterRequest {
+        speaker_resident_id: Some(2), ..Default::default()
+    }).unwrap();
+    assert_eq!(unheard.rounds_executed, 0);
+}
 
+#[test]
+fn paid_peer_arrivals_replay_only_in_the_receivers_own_session() {
+    let bundle = CompiledNorthlightBundle::compile(None).unwrap();
+    let run = |tail: u8, soundproof: bool| {
+        let mut session = NorthlightWrelaBackend::new(&bundle, false, None).unwrap()
+            .with_soundproof_wall(soundproof);
+        let before = session.wmind_residents.clone();
+        let bytes = [0, b'Q', 255, tail];
+        let sent = session.speak_resident(0, None, &bytes, true).unwrap();
+        assert_eq!((sent.paid_pulses, sent.cost_mj), (4,32));
+        assert!(sent.peer_bytes.is_empty() && sent.jointly_heard_bytes.is_empty());
+        assert!(session.lived_ring[0].is_empty());
+        assert_eq!(session.lived_ring[1], [
+            HeardEpisode { bytes: bytes.to_vec(), chatter_cue: false },
+        ]);
+        if soundproof {
+            assert!(session.lived_ring[2].is_empty());
+        } else {
+            assert_eq!(session.lived_ring[2], session.lived_ring[1]);
+        }
+        assert!(session.wmind_residents == before);
+        let report = session.sleep(SleepRequest { resident_id: Some(2), ticks: Some(1) }).unwrap();
+        assert_eq!(report.reports[0].trainer_batches_completed, usize::from(!soundproof));
+        assert!(session.wmind_residents[..2] == before[..2]);
+        assert_eq!(session.wmind_residents[2] == before[2], soundproof);
+        assert_eq!(session.wmind_teach_turns, [0; 3]);
+        session.wmind_residents.remove(2)
+    };
+    assert!(run(b'A', false) != run(b'B', false));
+    assert!(run(b'A', true) == run(b'B', true));
+}
+
+#[test]
+fn paid_reply_replay_respects_query_boundary_and_acoustic_order() {
+    let bundle = CompiledNorthlightBundle::compile(None).unwrap();
+    let mut session = NorthlightWrelaBackend::new(&bundle, false, None).unwrap();
+    let say = |text: &str| TalkRequest { text: Some(text.into()), ..Default::default() };
+    // Warm a single owner only through physical receipts and compiled replay.
+    session.talk(say("aaabaaabaaa")).unwrap();
+    session.sleep(SleepRequest { resident_id: Some(0), ticks: Some(4) }).unwrap();
+    let rings = session.lived_ring.clone();
+    let cursors = session.lived_next;
+    let turns = session.wmind_teach_turns.clone();
+    let query = session.talk(say("?aaa")).unwrap();
+    assert!(!query.resident_outcomes[0].response_tokens.is_empty());
+    assert!(session.lived_ring == rings);
+    assert_eq!(session.lived_next, cursors);
+    assert_eq!(session.wmind_teach_turns, turns);
+    let turn = session.talk(say("aaa")).unwrap();
+    let reply = &turn.resident_outcomes[0].response_tokens;
+    assert!(!reply.is_empty());
+    for i in [1, 2] {
+        let fresh = &session.lived_ring[i][rings[i].len()..];
+        assert_eq!(fresh.len(), 2);
+        assert_eq!(fresh[0].bytes, b"aaa");
+        assert!(fresh[0].chatter_cue);
+        assert_eq!(fresh[1].bytes.len(), reply.len());
+        assert_eq!(fresh[1].bytes.as_slice(), turn.resident_outcomes[0].response_transcript.as_bytes());
+        assert!(!fresh[1].chatter_cue);
+        assert_eq!(session.wmind_teach_turns[i], turns[i]+1);
+    }
 }
 
 fn resident_reply_seed(tick: u64, slot: usize) -> u64 {
