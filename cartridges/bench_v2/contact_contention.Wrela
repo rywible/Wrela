@@ -1,0 +1,167 @@
+// Material construction qualification. These owner policies are authored
+// stimuli, never resident behavior. Site dynamics don't know their phases.
+import "std/body_21.Wrela" as Body<Agent>;
+import "std/material_contacts.Wrela" as Contact;
+
+world ContactContention {
+  index Agent = fin(2);
+  index Pad = fin(4);
+  clock fast = @1x;
+
+  field stock[Pad] : i32 = at(0, 2) @world;
+  field hand[Agent] : i32 = 0 @world;
+  field pose[Agent] : i32 = at(1, 0) @world;
+  field at_pad[Agent] : idx<Pad> = 0 @world;
+  field priority[Pad] : i32 = 0 @world;
+  field lead[Pad] : i32 = 0 @world;
+  field accepted[Agent] : i32 = 0 @world;
+  field received_work[Pad] : i32 = 0 @world;
+  field work[Agent] : i32 = 0 @world;
+
+  field available[Agent] : i32 = 64 @world;
+  field heat[Agent] : i32 = 0 @world;
+  field paid[Agent] : i32 = 0 @world;
+  field seen_phase[Agent] : i32 = 0 @sensorium;
+  field seen_hand[Agent] : i32 = 0 @sensorium;
+  field motor[Agent] : i32 = 0 @actuator;
+
+  step right_gap() -> i32 { 0 }
+  step supply() -> i32 { 2 }
+  step pad_pos(p: i32) -> i32 { 16 * p + (if p == 2 { right_gap() } else { 0 }) }
+  step capacity(p: i32) -> i32 { if p == 0 { 2 } else { 1 } }
+  step bodies() -> i32 { 2 }
+  step half_extent() -> i32 { 8 }
+  step bid(x: i32, cmd: i32, charged: i32, carried: i32,
+           site_pad: i32, on_site: i32) -> i32 {
+    let contact = x == site_pad && Body__near(to_fix16(pad_pos(site_pad) - x * 16));
+    let grip = Body__grasp_release(cmd, 1, 0, contact);
+    Contact__material_bid(charged > 0, contact, cmd == 10, grip,
+                          carried, on_site, capacity(site_pad))
+  }
+
+  dynamics owner_stimulus @fast blanket(a) (locality: 0, rewind: none) {
+    for a: Agent {
+      let t = seen_phase[a];
+      let n = to_i32(a);
+      let has = seen_hand[a] > 0;
+      let cmd =
+        if t == 0 || (t == 1 && !has) || t == 7 { 9 } else {
+        if t == 2 || (t == 4 && has) { 1 } else {
+        if (t == 3 || t == 5) && has { 10 } else {
+        if (t == 6 || t == 8) && n == 0 { 11 } else {
+        if t == 6 && n == 1 { 5 } else { 0 } } } } };
+      store motor[a] = cmd;
+    }
+  }
+
+  dynamics body_effect @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let cmd = motor[a];
+      let bill = Body__tariff(cmd, 1);
+      let charged = if cmd >= 0 && cmd <= 20 && available[a] >= bill { bill } else { 0 };
+      let x = if charged > 0 { clamp(pose[a] + Body__thrust_u(cmd), 0, 3) } else { pose[a] };
+      store pose[a] = x;
+      store at_pad[a] = index_at(at_pad[a], x);
+      store paid[a] = charged;
+    }
+  }
+
+  // Resolve each site against its original material. Update priority only
+  // on a grant, so idle or failed actions cannot advance ownership order.
+  dynamics arbitrate @fast (locality: 0, rewind: none) {
+    for p: Pad {
+      let winner = fold(a: Agent, leading = 0) {
+        Contact__offer(leading, to_i32(a), bid(pose[a], motor[a], paid[a], hand[a], to_i32(p), stock[p]), priority[p], bodies())
+      };
+      store lead[p] = winner;
+      store priority[p] = Contact__next_priority(winner, priority[p], bodies());
+    }
+  }
+
+  dynamics stage_material @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let p = at_pad[a];
+      store accepted[a] = if lead[p] == to_i32(a) + 1 { bid(pose[a], motor[a], paid[a], hand[a], to_i32(p), stock[p]) } else { 0 };
+    }
+  }
+
+  dynamics site_transfer @fast (locality: 0, rewind: none) {
+    for p: Pad {
+      let delta = fold(a: Agent, count = 0) { if pose[a] == to_i32(p) { count + accepted[a] } else { count } };
+      store stock[p] = stock[p] + delta;
+    }
+  }
+
+  dynamics body_transfer @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      store hand[a] = hand[a] - accepted[a];
+    }
+  }
+
+  // Recompute the load edge from post-transfer contact. Removing a part
+  // removes the edge; a pulse cannot go through a remembered connection.
+  dynamics stage_work @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let p = at_pad[a];
+      let i = to_i32(p);
+      let r = index_at(p, min(3, i + 1));
+      let contact = Body__near(to_fix16(pad_pos(i) - pose[a] * 16));
+      let force = Body__contact(motor[a], contact, 1);
+      let edge = Contact__bonded(stock[p], stock[r], pad_pos(to_i32(r)) - pad_pos(i), 2 * half_extent());
+      store work[a] = Contact__transmitted(force, paid[a], edge);
+    }
+  }
+
+  dynamics settle_energy @fast (locality: 0, rewind: none) {
+    for p: Pad {
+      let arrived = fold(a: Agent, total = 0) {
+        if to_i32(p) > 0 && to_i32(p) == pose[a] + 1 { total + work[a] } else { total }
+      };
+      store received_work[p] = received_work[p] + arrived;
+    }
+  }
+
+  dynamics observe @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      store available[a] = available[a] - paid[a];
+      store heat[a] = heat[a] + paid[a] - work[a];
+      store seen_hand[a] = hand[a];
+      store seen_phase[a] = seen_phase[a] + 1;
+    }
+  }
+
+  // Expose only installed/physical state, no actor memory or motor bytes.
+  step @snapshot installed(p: idx<Pad>) -> i32 { stock[p] }
+  step @snapshot delivered_work(p: idx<Pad>) -> i32 { received_work[p] }
+
+  // A calibration cross-section (two pixels per coordinate unit), not a
+  // scene renderer. An empty socket or one-unit gap is actually empty.
+  shape cross_section(p: vec3<fix16>) -> fix16 { eval(box(64, 8, 1), p); }
+  step @snapshot section_material(p: idx<Pad>, x: i32) -> i32 {
+    if installed(p) > 0 && abs(x - 2 * pad_pos(to_i32(p))) <= 2 * half_extent() {
+      let indicator = if delivered_work(p) > 0 { 128 } else { 80 };
+      120 | (indicator << 8) | (40 << 16)
+    } else { 0 }
+  }
+  step @snapshot cross_section_pixel(ox: i32, oy: i32, oz: i32, a: i32, b: i32,
+      c: i32, d: i32, x: i32, y: i32, w: i32, h: i32, p: idx<Pad>) -> i32 {
+    section_material(index_at(p, 1), x) | section_material(index_at(p, 2), x)
+  }
+
+  law material_closed {
+    reduce(+, 0, for p: Pad => stock[p]) + reduce(+, 0, for a: Agent => hand[a]) == supply();
+  }
+  law site_capacity {
+    reduce(+, 0, for p: Pad => if stock[p] < 0 || stock[p] > capacity(to_i32(p)) { 1 } else { 0 }) == 0;
+  }
+  law single_grip_capacity {
+    reduce(+, 0, for a: Agent => if hand[a] < 0 || hand[a] > 1 { 1 } else { 0 }) == 0;
+  }
+  step starting_energy() -> i32 { 128 }
+  law energy_closed {
+    reduce(+, 0, for a: Agent => available[a] + heat[a]) +
+      reduce(+, 0, for p: Pad => received_work[p]) == starting_energy();
+  }
+  probe installed_units { reduce(+, 0, for p: Pad => if to_i32(p) > 0 { stock[p] } else { 0 }); }
+  probe effect { reduce(+, 0, for p: Pad => received_work[p]); }
+}

@@ -10,6 +10,34 @@ module MaterialContacts {
     if released && hand > 0 && stock < capacity { 1 } else { 0 }
   }
 
+  // Signed site change: +1 placement, -1 pickup. A request without
+  // physical contact and a paid tariff is ineligible.
+  step material_bid(charged: bool, touching: bool, released: bool, grip: i32,
+                    hand: i32, stock: i32, capacity: i32) -> i32 {
+    if charged && touching {
+      place(released, hand, stock, capacity) - pickup(grip, hand, stock)
+    } else { 0 }
+  }
+
+  // Fold eligible bids without mutating stock. Zero encodes no leader;
+  // body IDs are dense and owner codes are body ID + 1. A site grants at
+  // most one unit against its pre-transfer material and capacity.
+  step turn_rank(body: i32, cursor: i32, bodies: i32) -> i32 {
+    if body >= cursor { body - cursor } else { bodies - (cursor - body) }
+  }
+
+  step offer(leader: i32, body: i32, bid: i32, cursor: i32, bodies: i32) -> i32 {
+    if bid == 0 { leader } else {
+      if leader == 0 || turn_rank(body, cursor, bodies) < turn_rank(leader - 1, cursor, bodies) {
+        body + 1
+      } else { leader }
+    }
+  }
+
+  step next_priority(winner: i32, cursor: i32, bodies: i32) -> i32 {
+    if winner == 0 { cursor } else { if winner == bodies { 0 } else { winner } }
+  }
+
   step bonded(left: i32, right: i32, spacing: i32, reach: i32) -> bool {
     left > 0 && right > 0 && spacing > 0 && spacing <= reach
   }
