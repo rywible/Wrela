@@ -1,0 +1,230 @@
+// Finite online assembly calibration. Geometry of the submerged supports is
+// hidden from the owner; only its own hand, pose and paid gauge displacement
+// enter the blanket. The generic experimental protocol is authored, not the
+// identity of the working arrangement.
+import "std/body_21.Wrela" as Body<Agent>;
+import "std/material_contacts.Wrela" as Contact;
+import "std/world_regions.Wrela" as Hydro;
+
+world SearchAssembly {
+  index Agent = fin(1);
+  index Pad = fin(4);
+  index Seat = fin(3);
+  clock fast = @1x;
+
+  field stock[Pad] : i32 = at(2, 2) @world;
+  field wet_face_offset[Pad] : i32 = at(3, 40) @world;
+  field position[Agent] : i32 = 2 @world;
+  field under_hand[Agent] : idx<Pad> = 2 @world;
+  field hand[Agent] : i32 = 0 @world;
+  field settled[Agent] : i32 = 0 @world;
+  field paid[Agent] : i32 = 0 @world;
+  field grant[Agent] : i32 = 0 @world;
+  field available[Agent] : i32 = 320 @world;
+  field heat[Agent] : i32 = 0 @world;
+  field spring[Pad] : i32 = at(2, 8000) @world;
+  field head[Pad] : i32 = at(2, 56) @world;
+  field receiver[Pad] : i32 = 0 @world;
+  field prior_receiver[Pad] : i32 = 0 @world;
+
+  field own_x[Agent] : i32 = 0 @sensorium;
+  field own_hand[Agent] : i32 = 0 @sensorium;
+  field own_gauge[Agent] : i32 = 0 @sensorium;
+  field prior_hand[Agent] : i32 = 0 @mind;
+  field own_assembly[Agent] : i32 = 0 @mind;
+  field tested[Agent] : i32 = 0 @mind;
+  field candidate[Agent] : i32 = 0 @mind;
+  field most_effective[Agent] : i32 = 0 @mind;
+  field step_kind[Agent] : i32 = 0 @mind;
+  field before_gauge[Agent] : i32 = 0 @mind;
+  field seated_gauge[Agent] : i32 = 0 @mind;
+  field motor[Agent] : i32 = 0 @actuator;
+
+  step rack() -> i32 { 2 }
+  step seat_x(i: i32) -> i32 { if i == 2 { 3 } else { i } }
+  step nearby(x: i32, y: i32) -> bool {
+    Body__near(to_fix16((x - y) * 16))
+  }
+  step go(x: i32, target: i32, at_target: i32) -> i32 {
+    if x < target { 1 } else { if x > target { 5 } else { at_target } }
+  }
+  step choose_seat(mask: i32, x: i32) -> i32 {
+    fold(seat: Seat, chosen = -1) {
+      let j = to_i32(seat);
+      let p = seat_x(j);
+      if ((mask >> j) & 1) == 1 && (chosen < 0 || abs(p - x) < abs(chosen - x)) {
+        p
+      } else { chosen }
+    }
+  }
+  // Enumerate the finite proprioceptive designs, not the hidden hydraulic
+  // couplings. Prefer the lowest transport work among untested candidates.
+  step plan_candidate(tested_mask: i32) -> i32 {
+    let all_routes = 2 * (abs(seat_x(0) - rack()) + abs(seat_x(1) - rack()) + abs(seat_x(2) - rack()));
+    let winner = fold(seat: Seat, excluded = -1) {
+      let j = to_i32(seat);
+      let work = all_routes - abs(seat_x(j) - rack()) * 2;
+      let best_work = all_routes - abs(seat_x(max(0, excluded)) - rack()) * 2;
+      if ((tested_mask >> j) & 1) == 0 && (excluded < 0 || work < best_work) {
+        j
+      } else { excluded }
+    };
+    if winner < 0 { 0 } else { 7 ^ (1 << winner) }
+  }
+  step body_budget() -> i32 { 320 }
+  step head_limit() -> i32 { 56 }
+  step water_total() -> i32 { 8056 }
+  step paired_change(open_a: i32, secure: i32, open_b: i32) -> i32 {
+    if open_a > 0 && secure > 0 && open_b > 0 { max(0, min(open_a, open_b) - secure - 1) } else { 0 }
+  }
+  step bridged(s1: i32, s2: i32, y1: i32, y2: i32) -> bool {
+    y1 >= 0 && y1 <= 16 && y2 >= 0 && y2 <= 16 &&
+      Contact__bonded(s1, s2, abs(y1 - y2), 16)
+  }
+
+  dynamics proprioception @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      store own_x[a] = position[a];
+      store own_hand[a] = hand[a];
+    }
+  }
+
+  dynamics owner_policy @fast blanket(a) (locality: 0, rewind: none) {
+    for a: Agent {
+      let x = own_x[a];
+      let h = own_hand[a];
+      let old = own_assembly[a];
+      let bit = if x == rack() { 0 } else { 1 << (if x == 3 { 2 } else { x }) };
+      let observed = if h < prior_hand[a] { old | bit } else {
+        if h > prior_hand[a] { old & (7 ^ bit) } else { old }
+      };
+      let phase = step_kind[a];
+      let most = most_effective[a];
+      let marks = tested[a];
+      let sample = own_gauge[a];
+      // 0..5: prepare/measure the empty, assembled and emptied states.
+      // 6..9: confirm a witnessed design, return the parts, then stop.
+      let qualify = phase == 5 && sample > 0 &&
+        paired_change(before_gauge[a], seated_gauge[a], sample) > 0;
+      let design = if phase == 0 { plan_candidate(marks) } else { candidate[a] };
+      let goal = if phase == 2 { design } else { if phase == 6 { most } else { 0 } };
+      let surplus = choose_seat(observed & (7 ^ goal), x);
+      let needed = choose_seat(goal & (7 ^ observed), x);
+      let carrying = h > 0;
+      let pose = if carrying {
+        if needed >= 0 { needed } else { rack() }
+      } else {
+        if surplus >= 0 { surplus } else { if needed >= 0 { rack() } else { x } }
+      };
+      let matched = observed == goal && !carrying;
+      let calibration = phase == 0 || phase == 2 || phase == 4 || phase == 6;
+      let probe_now = calibration && matched && x == rack() && (phase != 0 || design != 0);
+      let next = if phase == 0 && probe_now { 1 } else { if phase == 1 && sample > 0 { 2 } else {
+        if phase == 2 && probe_now { 3 } else { if phase == 3 && sample > 0 { 4 } else {
+          if phase == 4 && probe_now { 5 } else { if phase == 5 && sample > 0 {
+            if qualify { 6 } else { 0 }
+          } else { if phase == 6 && probe_now { 7 } else { if phase == 7 && sample > 0 { 8 } else {
+            if phase == 8 && matched { 9 } else { phase }
+          } } }
+        } }
+      } } };
+      let action = if probe_now { 11 } else { if calibration || phase == 8 {
+        if matched {
+          if phase == 0 && design == 0 { 0 } else { go(x, rack(), 0) }
+        } else { go(x, pose, if carrying { 10 } else { 9 }) }
+      } else { 0 } };
+      let unused_seat_bit = 7 ^ design;
+      store prior_hand[a] = h;
+      store own_assembly[a] = observed;
+      store candidate[a] = design;
+      store step_kind[a] = next;
+      store before_gauge[a] = if phase == 1 && sample > 0 { sample } else { before_gauge[a] };
+      store seated_gauge[a] = if phase == 3 && sample > 0 { sample } else { seated_gauge[a] };
+      store tested[a] = if phase == 5 && sample > 0 { marks | unused_seat_bit } else { marks };
+      store most_effective[a] = if qualify { design } else { most };
+      store motor[a] = action;
+    }
+  }
+
+  dynamics settle @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let cmd = Body__floor_guard(motor[a], 1, available[a]);
+      let cost = clamp(Body__tariff(cmd, 1), 0, available[a]);
+      let target = clamp(position[a] + (if cost > 0 { Body__thrust_u(cmd) } else { 0 }), 0, 3);
+      store settled[a] = cmd;
+      store paid[a] = cost;
+      store position[a] = target;
+      store under_hand[a] = index_at(under_hand[a], target);
+      store heat[a] = heat[a] + cost;
+      store available[a] = available[a] - cost;
+    }
+  }
+
+  dynamics collect @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let p = under_hand[a];
+      let pos = to_i32(p);
+      let touching = nearby(pos, position[a]);
+      let cmd = settled[a];
+      let grip = Body__grasp_release(cmd, 1, 0, touching);
+      store grant[a] = Contact__material_bid(paid[a] > 0, touching, cmd == 10,
+                              grip, hand[a], stock[p], if pos == rack() { 2 } else { 1 });
+    }
+  }
+
+  dynamics material @fast (locality: 0, rewind: none) {
+    for p: Pad {
+      let delta = fold(a: Agent, sum = 0) {
+        if position[a] == to_i32(p) { sum + grant[a] } else { sum }
+      };
+      store stock[p] = stock[p] + delta;
+    }
+  }
+
+  dynamics custody @fast (locality: 0, rewind: none) {
+    for a: Agent { store hand[a] = hand[a] - grant[a]; }
+  }
+
+  dynamics hydraulics @fast (locality: 0, rewind: none) {
+    for p: Pad {
+      let left = index_at(p, 0);
+      let middle = index_at(p, 1);
+      let right = index_at(p, 3);
+      let y0 = wet_face_offset[left];
+      let y1 = 8 + wet_face_offset[middle];
+      let y2 = 16 + wet_face_offset[right];
+      let s0 = stock[left];
+      let s1 = stock[middle];
+      let s2 = stock[right];
+      let connected = bridged(s0,s1,y0,y1) || bridged(s0,s2,y0,y2) || bridged(s1,s2,y1,y2);
+      let feed = if to_i32(p) == rack() { clamp(head_limit() - head[p], 0, spring[p]) } else { 0 };
+      let up = head[p] + feed;
+      let sent = Hydro__obstruction_discharge(up, if connected { 1 } else { 0 });
+      store prior_receiver[p] = receiver[p];
+      store spring[p] = spring[p] - feed;
+      store head[p] = up - sent;
+      store receiver[p] = receiver[p] + sent;
+    }
+  }
+
+  dynamics deliver @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let p = under_hand[a];
+      let touching = nearby(position[a], rack());
+      let delta = receiver[p] - prior_receiver[p];
+      // A tactile diaphragm at the powered, touched gauge; no request or
+      // boolean about the effect feeds the owner. Unit: four water quanta.
+      store own_gauge[a] = if touching && paid[a] > 0 && settled[a] == 11 { (delta >> 2) + 1 } else { 0 };
+    }
+  }
+
+  law material_closed {
+    reduce(+, 0, for p: Pad => stock[p]) + reduce(+, 0, for a: Agent => hand[a]) == 2;
+  }
+  law body_closed {
+    reduce(+, 0, for a: Agent => available[a] + heat[a]) == body_budget();
+  }
+  law water_closed {
+    reduce(+, 0, for p: Pad => spring[p] + head[p] + receiver[p]) == water_total();
+  }
+}
