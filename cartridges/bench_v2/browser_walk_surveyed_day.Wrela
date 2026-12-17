@@ -1,0 +1,4 @@
+// Opt-in physical reference site. The canonical +X face is at biased
+// (0,160); the experiment's declared east points along scene +X.
+// This is not a geographic survey of the calibrated native map.
+root import "browser_walk.Wrela" as BrowserWalk<1,0,0,160,0,1>;

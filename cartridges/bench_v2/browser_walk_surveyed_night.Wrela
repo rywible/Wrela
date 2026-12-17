@@ -1,0 +1,3 @@
+// Same authored reference site and bearing as the day study; initial
+// source phase is offset by 13,500 deep intervals (one half-day).
+root import "browser_walk.Wrela" as BrowserWalk<1,0,0,160,13500,1>;

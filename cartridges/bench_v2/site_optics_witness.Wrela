@@ -1,0 +1,123 @@
+import "phase40_watershed.Wrela" as Valley<1,0,128,128,19508>;
+import "std/planet_solar_boundary.Wrela" as Site;
+import "std/cinema_film.Wrela" as Cinema;
+import "std/site_optics.Wrela" as Optics;
+world SiteOpticsWitness {
+  index Witness = fin(1);
+  clock fast = @1x;
+  field datum[Witness] : idx<Valley__Cell> = 0 @fast @world;
+  field epoch[Witness] : i32 = 0 @world;
+  field sky[Witness] : fiber8<i32> = 0 @world;
+  field rotated[Witness] : fiber8<i32> = 0 @world;
+  field direct_result[Witness] : fiber8<i32> = 0 @world;
+  field reflected_result[Witness] : fiber8<i32> = 0 @world;
+  field physical_radial[Witness] : i32 = -1 @world;
+  field material[Witness] : fiber8<i32> = 0 @world;
+  field pole_status[Witness] : i32 = 0 @world;
+  field invalid_status[Witness] : i32 = 0 @world;
+  field no_survey_status[Witness] : i32 = 0 @world;
+
+  field failure_bits[Witness] : i32 = 0 @world;
+  field coverage_bits[Witness] : i32 = 0 @world;
+
+  dynamics observed @fast (locality: 0, rewind: none) {
+    for c:Witness {
+      let seen=held_at(for i:Valley__Cell => hold(Valley__epoch[i]),datum[c]);
+      let solar=held_at(for i:Valley__Cell => hold(Valley__solar[i]),datum[c]);
+      let vapour=held_at(for i:Valley__Cell => hold(Valley__vapour[i]),datum[c]);
+      let ice=held_at(for i:Valley__Cell => hold(Valley__ice[i]),datum[c]);
+      let raw=Valley__committed_local_sun(seen);
+      let b=Optics__surveyed_beam(raw,1,0);
+      let counter=Optics__surveyed_beam(raw,0,1);
+      let pole=Site__local_sun_at(4,0,0,19508);
+      let invalid=Site__local_sun_at(6,0,0,19508);
+      store sky[c]=b;
+      store rotated[c]=counter;
+      store physical_radial[c]=lane8_i32(raw,1);
+      store material[c]=pack8_i32(solar,vapour,ice,
+        (clamp(256-(vapour>>1)-(ice>>1),0,256)*max(0,lane8_i32(raw,1)))>>8,0,0,0,0);
+      store pole_status[c]=lane8_i32(Optics__surveyed_beam(pole,1,0),0);
+      store invalid_status[c]=lane8_i32(Optics__surveyed_beam(invalid,1,0),0);
+      store no_survey_status[c]=lane8_i32(Optics__surveyed_beam(raw,1,1),0);
+      store epoch[c]=seen;
+    }
+  }
+  // Separate checked kernels keep locals bounded; both read the same
+  // fast stage's typed result of the physical deep held commit.
+  dynamics direct_probe @fast (locality: 0, rewind: none) {
+    for c:Witness {
+      let b=sky[c];
+      let vapour=lane8_i32(material[c],1);
+      let x=Site__direction_q8(lane8_i32(b,2));
+      let y=Site__direction_q8(lane8_i32(b,3));
+      let z=Site__direction_q8(lane8_i32(b,4));
+      let direct=Optics__solar_sky_hdr(b,255,8,0,vapour,0);
+      let wrong=Cinema__spectral_sky_hdr(255,8,0,x,y,z,vapour,0);
+      store direct_result[c]=pack8_i32(direct,wrong,Optics__direct_transmittance_q8(b),0,0,0,0,0);
+    }
+  }
+
+  dynamics reflected_probe @fast (locality: 0, rewind: none) {
+    for c:Witness {
+      let b=sky[c];
+      let vapour=lane8_i32(material[c],1);
+      let incident_y= -128;
+      let ray=Cinema__reflect_q12(4080,incident_y,0,0,4096,0);
+      let from_water=Optics__solar_sky_hdr(b,lane8_i32(ray,0)>>4,lane8_i32(ray,1)>>4,
+        lane8_i32(ray,2)>>4,vapour,0);
+      let into_ground=Optics__solar_sky_hdr(b,255,incident_y>>4,0,vapour,0);
+      store reflected_result[c]=pack8_i32(from_water,into_ground,0,0,0,0,0,0);
+    }
+  }
+
+  // All judgments stay in the checked program. A browser replay can
+  // only read the sticky verdict and completion mask; it cannot define
+  // horizon, projection, reflectance, or material agreement.
+  dynamics qualify @fast (locality: 0, rewind: none) {
+    for c:Witness {
+      let age=epoch[c];
+      let b=sky[c];
+      let rot=rotated[c];
+      let d=direct_result[c];
+      let r=reflected_result[c];
+      let m=material[c];
+      let above=lane8_i32(b,5)>0;
+      let lit=lane8_i32(d,0)>0 && lane8_i32(d,2)>0;
+      let dark=lane8_i32(d,0)==0 && lane8_i32(d,2)==0;
+      let hemi=if age==0 { lane8_i32(b,0)==0 && dark } else {
+        lane8_i32(b,0)==2 && lane8_i32(d,0)==lane8_i32(r,0) && lane8_i32(r,1)==0 &&
+        if above { lit } else { dark && lane8_i32(d,1)>0 }
+      };
+      let same=lane8_i32(b,1)==physical_radial[c] && lane8_i32(m,0)==lane8_i32(m,3);
+      let rotation=lane8_i32(rot,1)==lane8_i32(b,1) && lane8_i32(rot,5)==lane8_i32(b,5) &&
+         lane8_i32(rot,2)+lane8_i32(b,4)==0 && lane8_i32(rot,3)==lane8_i32(b,3) &&
+         lane8_i32(rot,4)==lane8_i32(b,2);
+      let valid=pole_status[c]==0 && invalid_status[c]==0 && no_survey_status[c]==0;
+      let chronology=(age!=1 || lane8_i32(b,5)<0) && (age!=4 || lane8_i32(b,5)==0) &&
+        (age!=23 || above) && (age!=50 || (above && lane8_i32(m,0)>0));
+      let verdict=(if hemi { 0 } else { 1 }) | (if same { 0 } else { 2 }) |
+        (if rotation { 0 } else { 4 }) | (if valid { 0 } else { 8 }) |
+        (if chronology { 0 } else { 16 });
+      store failure_bits[c]=failure_bits[c]|verdict;
+      let reached=(if age==1 { 1 } else { 0 }) | (if age==4 { 2 } else { 0 }) |
+        (if age==23 { 4 } else { 0 }) | (if age==50 { 8 } else { 0 });
+      store coverage_bits[c]=coverage_bits[c]|reached;
+    }
+  }
+
+  law hemisphere_direct_and_reflected @fast {
+    reduce(+,0,for c:Witness => failure_bits[c]&1)==0;
+  }
+  law same_radial_owner @fast {
+    reduce(+,0,for c:Witness => failure_bits[c]&2)==0;
+  }
+  law cardinal_covariance @fast {
+    reduce(+,0,for c:Witness => failure_bits[c]&4)==0;
+  }
+  law no_unowned_azimuth @fast {
+    reduce(+,0,for c:Witness => failure_bits[c]&8)==0;
+  }
+  law resolved_material_dawn @fast {
+    reduce(+,0,for c:Witness => failure_bits[c]&16)==0;
+  }
+}

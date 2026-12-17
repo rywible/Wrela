@@ -1,0 +1,59 @@
+// A closed observer utility; no input channels, mutable state or world
+// exports. The caller must bind the sky packet to its own committed site.
+// An artist's bearing is not an ephemeris or a calibration of a real desk.
+import "std/planet_solar_boundary.Wrela" as Boundary;
+import "std/cinema_film.Wrela" as Cinema;
+module SiteOptics {
+  // E=(ex,0,ez), U=(0,1,0), N=E cross U. Exact cardinal orientations only.
+  step cardinal_survey(ex:i32,ez:i32)->bool {
+    ((ex==1 || ex== -1) && ez==0) || (ex==0 && (ez==1 || ez== -1))
+  }
+
+  // Status 2 requires an owned geographic basis and nonpolar site.
+  // Preserve the physical radial Q8 and signed unrounded dot exactly.
+  step surveyed_beam(sky:fiber8<i32>,ex:i32,ez:i32)->fiber8<i32> {
+    if lane8_i32(sky,0)!=2 || !cardinal_survey(ex,ez) {
+      pack8_i32(0,-1,0,0,0,0,0,0)
+    } else {
+      let e=lane8_i32(sky,2);
+      let n=lane8_i32(sky,4);
+      pack8_i32(2,lane8_i32(sky,1),e*ex-n*ez,lane8_i32(sky,3),
+        e*ez+n*ex,lane8_i32(sky,5),0,0)
+    }
+  }
+
+  // Test the actual hemisphere, not rounded altitude or positive Q8
+  // radial incidence. An exact positive dot can quantize to zero.
+  step direct_visible(beam:fiber8<i32>)->bool {
+    lane8_i32(beam,0)==2 && lane8_i32(beam,5)>0
+  }
+
+  // Direct-source planar air-column approximation only. Do not call
+  // this twilight, ground bounce, an airglow model or the flux at a tilted
+  // patch. Local material normals still own their single projected factor.
+  // Checked narrow format already-bound view transport; keeping the
+  // raw above bit separate from truncated altitude prevents a new horizon.
+  step direct_transmittance_of_q8(above:bool,sy:i32)->i32 {
+    if !above { 0 } else {
+      let airmass=min(1200,56000/(max(0,sy)+48));
+      Cinema__exp_neg_q8((92*airmass)>>9)
+    }
+  }
+  step direct_transmittance_q8(beam:fiber8<i32>)->i32 {
+    direct_transmittance_of_q8(direct_visible(beam),Boundary__direction_q8(lane8_i32(beam,3)))
+  }
+
+  // Use the exact same admitted packet for primary and reflected rays.
+  // A downward ray queries scene geometry, never the local sky.
+  step solar_sky_hdr(beam:fiber8<i32>,dx:i32,dy:i32,dz:i32,vapour:i32,rain:i32)->i32 {
+    solar_sky_of_q8(direct_visible(beam),dx,dy,dz,
+      Boundary__direction_q8(lane8_i32(beam,2)), Boundary__direction_q8(lane8_i32(beam,3)),
+      Boundary__direction_q8(lane8_i32(beam,4)),vapour,rain)
+  }
+  step solar_sky_of_q8(above:bool,dx:i32,dy:i32,dz:i32,sx:i32,sy:i32,sz:i32,
+                      vapour:i32,rain:i32)->i32 {
+    if !above || dy<0 { 0 } else {
+      Cinema__spectral_sky_hdr(dx,dy,dz,sx,sy,sz,vapour,rain)
+    }
+  }
+}

@@ -1,0 +1,3 @@
+// Reference face centre, initial phase 19508, declared scene +X east.
+// The physical sky crosses its exact geometric horizon in this replay.
+root import "browser_walk.Wrela" as BrowserWalk<1,0,128,128,19508,1>;

@@ -2203,3 +2203,8 @@ import WrelaBackends.Scanout
 #print axioms WrelaLang.compactStateDeps_contains
 #print axioms WrelaLang.compactStateDeps_shear
 #print axioms WrelaLang.closeEntry_closed
+#print axioms WrelaVerify.SiteOpticsBearing.xz_preserve_dot
+#print axioms WrelaVerify.SiteOpticsBearing.xz_preserve_normSquared
+#print axioms WrelaVerify.SiteOpticsBearing.cardinal_handedness
+#print axioms WrelaVerify.SiteOpticsBearing.absent_beam_zero_incidence
+#print axioms WrelaVerify.SiteOpticsBearing.dusk_precision_witness
