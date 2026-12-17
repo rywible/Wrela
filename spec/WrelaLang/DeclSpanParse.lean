@@ -18,6 +18,7 @@
 import WrelaCore
 import WrelaLang.DeclAST
 import WrelaLang.DeclSpanLex
+import WrelaLang.DeclModule
 
 namespace WrelaLang
 
@@ -1431,12 +1432,17 @@ def parseDeclProgF (fuel : Nat) (ts : List (Spanned DeclToken)) (cov : BitVec 64
       .ok ({ name := nm, items := its, span := spanJoin sp0 rb }, r3, c2)
   | _ => failUnexpected ts "`world`"
 
-/-- Parse `<type T, index D, const N>` module parameter list. -/
-def parseModuleParamsF : Nat → Span → List (Spanned DeclToken) → BitVec 64 → CheckM (POut (List ModuleParam))
+/-- Parse normal module arguments or a runnable module world's defaulted
+    compile-time values. A world has no invocation site, so every parameter
+    in that view must have a literal default. -/
+def parseModuleParamsF (worldDefaults : Bool) : Nat → Span →
+    List (Spanned DeclToken) → BitVec 64 → CheckM (POut (List ModuleParam))
   | 0, _, ts, _ => failUnexpected ts "module parameters (fuel exhausted)"
   | fuel + 1, ltSp, ts, cov =>
       match ts with
-      | ⟨.gt, _⟩ :: _ => .ok ([], ts, cov)
+      | ⟨.gt, sp⟩ :: _ =>
+          if worldDefaults then CheckM.fail "E2003" sp "expected another defaulted world constant"
+          else .ok ([], ts, cov)
       | [] => failUnclosed ltSp [] ">"
       | _ => do
           let (kind, sp0, r0) ← match ts with
@@ -1445,28 +1451,41 @@ def parseModuleParamsF : Nat → Span → List (Spanned DeclToken) → BitVec 64
             | ⟨.ident "const", s⟩ :: r => .ok (ModuleParamKind.constParam, s, r)
             | _ => .ok (ModuleParamKind.typeParam, peekSpan ts, ts)
           let ((nm, nmSp), r1, c1) ← parseUserIdent r0 cov
-          let param : ModuleParam := { kind := kind, name := nm, span := spanJoin sp0 nmSp }
-          match r1 with
-          | ⟨.comma, _⟩ :: r2 => do
-              let (more, r3, c3) ← parseModuleParamsF fuel ltSp r2 c1
-              .ok (param :: more, r3, c3)
-          | _ => .ok ([param], r1, c1)
+          let defaults : CheckM (Option Nat × Span × List (Spanned DeclToken)) :=
+            if worldDefaults then
+              match kind, r1 with
+              | .constParam, ⟨.assign, _⟩ :: ⟨.num n, nSp⟩ :: tail =>
+                  .ok (some n, nSp, tail)
+              | _, _ => CheckM.fail "E2003" (spanJoin sp0 nmSp) "module world parameters need `const Name = natural` defaults"
+            else .ok (none, nmSp, r1)
+          let (defVal, paramEnd, rest) ← defaults
+          let param : ModuleParam := { kind, name := nm, span := spanJoin sp0 paramEnd, defaultNat := defVal }
+          match rest with
+          | ⟨.comma, _⟩ :: tail => do
+              let (more, r3, c3) ← parseModuleParamsF worldDefaults fuel ltSp tail c1
+              if worldDefaults && more.any (fun p => p.name == nm) then
+                CheckM.fail "E2003" nmSp s!"duplicate module world parameter `{nm}`"
+              else .ok (param :: more, r3, c3)
+          | _ => .ok ([param], rest, c1)
+
+def parseModuleTailF (worldDefaults : Bool) (fuel : Nat) (sp0 : Span)
+    (rest : List (Spanned DeclToken)) (cov : BitVec 64) : CheckM (POut ModuleDecl) := do
+  let ((nm, _), r1, c1) ← parseUserIdent rest cov
+  let (params, r2, c2) ← match r1 with
+    | ⟨.lt, ltSp⟩ :: r1' => do
+        let (ps, ra, ca) ← parseModuleParamsF worldDefaults fuel ltSp r1' c1
+        let (_, rb) ← expectClose ltSp .gt ">" ra
+        .ok (ps, rb, ca)
+    | _ => .ok ([], r1, c1)
+  let (lb, r2') ← expectTok .lbrace "`{`" r2
+  let (its, r3, c3) ← parseWorldItemsF fuel lb r2' c2
+  let (rb, r4) ← expectClose lb .rbrace "`}`" r3
+  .ok ({ name := nm, params := params, items := its, span := spanJoin sp0 rb }, r4, c3)
 
 /-- Parse `module Name<params> { items }`. -/
 def parseModuleDeclF (fuel : Nat) (ts : List (Spanned DeclToken)) (cov : BitVec 64) : CheckM (POut ModuleDecl) :=
   match ts with
-  | ⟨.ident "module", sp0⟩ :: rest => do
-      let ((nm, _), r1, c1) ← parseUserIdent rest cov
-      let (params, r2, c2) ← match r1 with
-        | ⟨.lt, ltSp⟩ :: r1' => do
-            let (ps, ra, ca) ← parseModuleParamsF fuel ltSp r1' c1
-            let (_, rb) ← expectClose ltSp .gt ">" ra
-            .ok (ps, rb, ca)
-        | _ => .ok ([], r1, c1)
-      let (lb, r2') ← expectTok .lbrace "`{`" r2
-      let (its, r3, c3) ← parseWorldItemsF fuel lb r2' c2
-      let (rb, r4) ← expectClose lb .rbrace "}" r3
-      .ok ({ name := nm, params := params, items := its, span := spanJoin sp0 rb }, r4, c3)
+  | ⟨.ident "module", sp0⟩ :: rest => parseModuleTailF false fuel sp0 rest cov
   | _ => failUnexpected ts "`module`"
 
 /-- Parse a complete `SourceUnit` (top-level `import`s, `module`s, and optional `world`). -/
@@ -1482,12 +1501,14 @@ def parseSourceUnitF : Nat → SourceUnit → List (Spanned DeclToken) → BitVe
       -- Both views use exactly the same item list and source spans. A plain
       -- world remains non-importable. In particular, there is no implicit
       -- visibility change for a private experiment or a held-out world.
-      | ⟨.ident "module", _⟩ :: ws@(⟨.ident "world", sp0⟩ :: _) =>
+      | ⟨.ident "module", _⟩ :: ⟨.ident "world", sp0⟩ :: tail =>
           if acc.world.isSome then
             CheckM.fail "E1002" sp0 "at most one `world` declaration is allowed per source unit"
           else do
-            let (w, r1, c1) ← parseDeclProgF fuel ws cov
-            let md : ModuleDecl := {name := w.name, items := w.items, span := w.span}
+            let (md, r1, c1) ← parseModuleTailF true fuel sp0 tail cov
+            let w ← if md.params.isEmpty then
+              .ok { name := md.name, items := md.items, span := md.span }
+            else standaloneDeclWorld md
             parseSourceUnitF fuel {acc with world := some w, modules := acc.modules ++ [md]} r1 c1
       | ⟨.ident "module", _⟩ :: _ => do
           let (md, r1, c1) ← parseModuleDeclF fuel ts cov
@@ -1518,7 +1539,17 @@ def declSpanParseUnit (path : String) (bs : ByteArray) (base : Nat := 0) :
   let fuel := toks.length * 8 + 64
   let (unit, rem, cov) ← parseSourceUnitF fuel { path := path } toks 0#64
   match rem with
-  | [] => .ok (unit, cov)
+  | [] =>
+    -- Instance parameters are local to a module world body. File-scope
+    -- imports must have the same meaning in both standalone and import
+    -- views; put a forwarding import in the body to bind its argument.
+    let names := unit.modules.flatMap fun m =>
+      m.params.filterMap fun p => if p.defaultNat.isSome then some p.name else none
+    if let some imp := unit.imports.find? fun imp => imp.args.any fun
+        | .identArg n => names.contains n
+        | _ => false then
+      CheckM.fail "E2003" imp.span "module world parameter in file-scope import; place the import inside its body"
+    else .ok (unit, cov)
   | t :: _ => CheckM.fail "E1002" t.span s!"unexpected trailing token {repr t.val}"
 
 end WrelaLang

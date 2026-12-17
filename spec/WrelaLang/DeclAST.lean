@@ -499,6 +499,7 @@ structure ModuleParam where
   kind : ModuleParamKind
   name : String
   span : Span := Span.empty
+  defaultNat : Option Nat := none
   deriving Repr, DecidableEq, BEq
 
 inductive ModuleArg where

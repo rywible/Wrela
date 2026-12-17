@@ -106,6 +106,9 @@ def SubstEnv.renameDom (env : SubstEnv) (nm : String) : String :=
 /-- Check and bind module parameters against concrete `import` arguments (`E2003`). -/
 def bindModuleParams (params : List ModuleParam) (args : List ModuleArg) (sp : Span)
     (prefixStr : String) (localDecls : List String) : CheckM SubstEnv :=
+  let args := if args.isEmpty && params.all (fun p => p.defaultNat.isSome) then
+    params.filterMap (fun p => p.defaultNat.map ModuleArg.natArg)
+  else args
   if params.length != args.length then
     CheckM.fail "E2003" sp
       s!"module argument count mismatch: expected {params.length}, got {args.length}"
@@ -389,6 +392,15 @@ def substWorldItem (env : SubstEnv) : WorldItem → WorldItem
       .testDecl { d with
         name := env.qualify d.name,
         assertions := substDeclExprList env [] d.assertions }
+
+/-- Use the normal parameter binder to produce an unqualified standalone
+    view. The imported view retains its template and original source spans. -/
+def standaloneDeclWorld (d : ModuleDecl) : CheckM DeclProg := do
+  let env ← bindModuleParams d.params [] d.span "" []
+  let items := d.items.map fun it => match it with
+    | .importDecl imp => .importDecl (substImportDecl env imp)
+    | other => substWorldItem env other
+  return { name := d.name, span := d.span, items }
 
 /-! ## 2. Acyclic DFS Module Monomorphizer (`monomorphizeWorld`) -/
 

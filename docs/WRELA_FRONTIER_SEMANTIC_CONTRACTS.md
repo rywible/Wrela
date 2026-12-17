@@ -58,6 +58,25 @@ Quantize each ordered input event once against a pinned timebase and calibration
 
 Test three replays. With no world intents, arbitrary camera motion leaves the world and sensor history unchanged. Given the same world tape, changing display rate preserves canonical state and events. Given the same view query, render profile, time, history and snapshots, compare the exact output bytes at matched sample times. Different refresh rates need not produce identical frame counts. Store view and edit context separately for authorized restore. A private UI event must never enter an agent packet.
 
+### Compile-time world configurations
+
+A runnable `module world Device<const Limit=3, const Shape=1>` has a single
+source body. Its standalone entry and an import with no arguments use the
+same complete default tuple. `import "device" as East<7,3>;` selects another
+tuple for a separate instance. An ordinary `world` still cannot be imported.
+
+Defaults are natural literals, not runtime settings. Supply either all
+arguments or none. Forward a parameter to a child import **inside** the
+body; file-scope imports cannot capture it. A lexically bound name stays
+local. Default selection does not excuse an ill-typed unused branch.
+Treat every changed tuple as a new linked program: identical field names
+are not evidence of state compatibility.
+
+Run [the importer regression](../spec/WrelaModuleWorldDefaultsSmoke.lean)
+from `spec/` with `lake env lean -j1 --run WrelaModuleWorldDefaultsSmoke.lean`.
+It compares an unparameterized baseline with the default ABI and complete
+state, and checks disjoint same-source instances and refusal cases.
+
 ## S2. Time and replay
 
 The [layout](../spec/WrelaLang/SoaLayout.lean) currently reserves a `u32` tick. Both [DeclEval](../spec/WrelaLang/DeclEval.lean) and [ParIR](../spec/WrelaIR/ParIR.lean) currently increment it modulo 2³². At 20 Hz this wraps after 6.8096 years of 365 days.

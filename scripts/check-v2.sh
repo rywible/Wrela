@@ -18,12 +18,14 @@ python3 -B scripts/v2_matrix_test.py
 (cd spec && lake env lean -j1 --run WrelaResidentTileSmoke.lean)
 (cd spec && lake env lean -j1 --run WrelaSubgoalReachSmoke.lean)
 (cd spec && lake env lean -j1 --run WrelaDeltaCreditSmoke.lean)
+(cd spec && lake env lean -j1 --run WrelaModuleWorldDefaultsSmoke.lean)
 export WRELA_ORACLE="$PWD/spec/.lake/build/bin/wrela-oracle"
 cargo build --offline --locked -p wrela-cli -p wrela-exec
 export WRELA_EXEC="$PWD/target/debug/wrela-exec"
 target/debug/wrela prove cartridges/examples/Transfer.Wrela --v2 --require-all
 target/debug/wrela run cartridges/witness/planet_chart.Wrela --verify wasm --ticks 1
 target/debug/wrela run cartridges/bench_v2/phase40_site_insolation.Wrela --verify wasm --ticks 1
+target/debug/wrela run cartridges/bench_v2/phase40_tangent_solar.Wrela --verify wasm --ticks 1
 target/debug/wrela prove cartridges/showcase/SimWorld.Wrela --v2 --require-all \
   --require-integer energy_closed
 target/debug/wrela prove cartridges/showcase/EmbodiedWorld.Wrela --v2 --require-all --require-settlement --require-payment \
