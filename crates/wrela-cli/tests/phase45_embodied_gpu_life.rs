@@ -17,6 +17,7 @@ use wrela_host::wmind04_io::{
     decode_wmind04_slabs, init_wmind04_tabula_rasa, Cascade4Slab, Wmind04Config, BYTE_VOCAB,
     WMIND04_MAGIC,
 };
+use wrela_host::{HostConfig, ReturnVal, WrelaHost, WrelaInstance};
 use wrela_tune::oracle::{Operation, OracleClient};
 
 const PARAD_CARTRIDGE_WRELA: &str = r#"
@@ -69,6 +70,111 @@ fn compile_parad_wgsl_and_wasm() -> (String, Vec<u8>) {
         .expect("parad:wasm");
     assert!(wasm_rep.accepted, "parad:wasm rejected: {}", wasm_rep.metadata);
     (wgsl, wasm_rep.artifact)
+}
+
+// Run with WRELA_ORACLE pointing to the newly built checked oracle:
+// cargo test -p wrela-cli --test phase45_embodied_gpu_life dense_work_probe_counts_executed_taps
+// CPU-only. Counts logical forward dot-product taps, not all instructions,
+// hardware work/time, simulated energy, or eligibility for resident training.
+#[test]
+fn dense_work_probe_counts_executed_taps() {
+    let mut oracle = OracleClient::discover(None).unwrap().spawn_worker().unwrap();
+    let linked = oracle.link_file(&repo_anchor(), PARAD_CARTRIDGE_WRELA.as_bytes()).unwrap();
+    assert!(linked.accepted, "{}", linked.metadata);
+    let mut inspect = |mode| {
+        let opts = format!("parad:{mode}:Agent:loss_probe:4");
+        let result = oracle.request(Operation::Inspect, &linked.artifact, &opts).unwrap();
+        assert!(result.accepted, "{}", result.metadata);
+        result
+    };
+    let plain = inspect("wasm");
+    let meter = inspect("wasm-dense-work");
+    assert_eq!(meter.metadata["scope"], "diagnostic-logical-dense-forward-visits");
+    assert_eq!(meter.metadata["adMode"], "agentInternal");
+
+    const FWD: &str = "parad_dense_q12_fwd";
+    const WORK: &str = "parad_probe_dense_q12_work";
+    const SENTINEL: u32 = 0x5a5a;
+    let host = WrelaHost::new(HostConfig {
+        max_instances: 2,
+        max_memory_bytes: 64 * 65_536,
+        ..HostConfig::default()
+    }).unwrap();
+    let plain = host.compile(&plain.artifact).unwrap();
+    let meter = host.compile(&meter.artifact).unwrap();
+    assert!(!plain.exported_functions().iter().any(|name| name == WORK));
+    assert!(meter.exported_functions().iter().any(|name| name == WORK));
+    let mut plain = plain.instantiate().unwrap();
+    let mut meter = meter.instantiate().unwrap();
+
+    fn put(memory: &mut [u8], word: usize, val: u32) {
+        memory[word * 4..word * 4 + 4].copy_from_slice(&val.to_le_bytes());
+    }
+    let run = |vm: &mut WrelaInstance, export, t: u32, m: u32, k: u32, bias, beta| {
+        let nw = (m * k) as usize;
+        let nx = (t * k) as usize;
+        let no = (t * m) as usize;
+        let wb = 16_384;
+        let xb = wb + nw + 4;
+        let bb = xb + nx + 4;
+        let ob = bb + m as usize + 4;
+        let memory = vm.linear_memory_mut();
+        for (i, v) in [m, k, t, 10, 0, 0, 0, 0, beta, 0, 32_767, u32::from(bias)]
+            .into_iter().enumerate()
+        {
+            put(memory, i, v);
+        }
+        for (i, off) in [wb, xb, bb, ob].into_iter().enumerate() {
+            put(memory, 16 + i, (off * 4) as u32);
+        }
+        // Deterministic nonzero test operands; no Rust dot product or sampler.
+        for (len, base, stride, modulus, offset) in [
+            (nw, wb, 1627, 3853, 1850), (nx, xb, 641, 3137, 1600),
+            (m as usize, bb, 95, 97, 32),
+        ] {
+            for i in 0..len {
+                put(memory, base + i, ((i * stride % modulus) as i32 - offset) as u32);
+            }
+        }
+        for i in 0..no + 4 {
+            put(memory, ob + i, SENTINEL);
+        }
+        let ret = vm.call_args(export, &[], 2_000_000_000).unwrap().return_val;
+        let memory = vm.linear_memory();
+        for i in 0..4 {
+            let at = (ob + no + i) * 4;
+            assert_eq!(memory[at..at + 4], SENTINEL.to_le_bytes());
+        }
+        (ret, memory[ob * 4..(ob + no) * 4].to_vec())
+    };
+    for (t, m, k, bias, beta, expected) in [
+        (2, 128, 128, false, 4096, 32_768), (33, 128, 128, false, 4096, 540_672),
+        (129, 128, 128, false, 4096, 2_113_536), (2, 256, 128, true, 32, 65_536),
+        (33, 256, 128, true, 32, 1_081_344), (129, 256, 128, true, 32, 4_227_072),
+        (9, 7, 1, false, 0, 63), (9, 7, 13, true, 4096, 819), (1, 1, 1024, false, 0, 1024),
+    ] {
+        let (before, ref_out) = run(&mut plain, FWD, t, m, k, bias, beta);
+        let (default, out) = run(&mut meter, FWD, t, m, k, bias, beta);
+        let (visits, checked_out) = run(&mut meter, WORK, t, m, k, bias, beta);
+        assert_eq!(before, Some(ReturnVal::I32(0)));
+        assert_eq!(default, before);
+        assert_eq!(out, ref_out);
+        assert_eq!(checked_out, ref_out);
+        assert!(ref_out.len() == 4 || ref_out.chunks_exact(4).any(|x| x != &ref_out[..4]));
+        assert_eq!(visits, Some(ReturnVal::I32(expected)), "shape {t}×{m}×{k}");
+    }
+    for dimensions in [[0, 1, 1], [1, 0, 1], [1, 1, 0], [1, 1, 1025], [1, u32::MAX, 1]] {
+        let memory = meter.linear_memory_mut();
+        for (i, val) in dimensions.into_iter().enumerate() {
+            put(memory, i, val);
+        }
+        for word in 16..20 {
+            put(memory, word, u32::MAX);
+        }
+        // Returning -1 (not a Wasm trap) proves checks run before payload reads.
+        let result = meter.call_args(WORK, &[], 2_000_000_000).unwrap();
+        assert_eq!(result.return_val, Some(ReturnVal::I32(u32::MAX)));
+    }
 }
 
 #[test]

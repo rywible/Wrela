@@ -568,7 +568,7 @@ private def inspectParAD (w : CheckedV2) (opts : ByteArray) : OracleFrame := Id.
   let [_, kind, agentDom, probeName, horizonStr] := stage.splitOn ":"
     | return failure "parad stage"
   let some horizon := horizonStr.toNat? | return failure "parad horizon"
-  unless (kind == "wgsl" || kind == "wasm") && horizon > 0 do
+  unless (kind == "wgsl" || kind == "wasm" || kind == "wasm-dense-work") && horizon > 0 do
     return failure "parad artifact"
   let some lay := w.layout.get | return failure "layout"
   let ppRaw := WrelaIR.lowerToParIR w.tp lay
@@ -607,6 +607,16 @@ private def inspectParAD (w : CheckedV2) (opts : ByteArray) : OracleFrame := Id.
           ("bytes", toJson bytes.size),
           ("artifactHash", toJson (WrelaCore.stateHashBytes bytes).toNat),
           ("entries", toJson ["bptt_fwd_bwd_main", "grad_reduce_main", "muon_ortho_update_main", "e8_requant_main"])])) bytes
+  else if kind == "wasm-dense-work" then
+    match WrelaBackends.ParADCode.compileParADWasmDenseWork pp with
+    | .error d => return diagnostic d
+    | .ok bytes =>
+        return reply (Json.mkObj (common ++ [
+          ("zeroFloat", toJson true),
+          ("bytes", toJson bytes.size),
+          ("artifactHash", toJson (WrelaCore.stateHashBytes bytes).toNat),
+          ("scope", toJson "diagnostic-logical-dense-forward-visits"),
+          ("entries", toJson ["parad_probe_dense_q12_work"])])) bytes
   else
     match WrelaBackends.ParADCode.compileParADWasm pp with
     | .error d => return diagnostic d

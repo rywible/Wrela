@@ -21,6 +21,30 @@ import Std.Data.HashMap
 namespace WrelaBackends.ParADCode
 open WrelaIR WrelaLang WrelaCore WrelaBackends.WasmMulti
 
+namespace DenseWork
+
+/-- Limits of the opt-in dense forward work probe, not a charge or a model
+    dimension limit for ordinary ParAD. Keep a successful return positive. -/
+def axisMax : Nat := 1024
+
+def count (rows outputs width : Nat) : Nat := rows * outputs * width
+
+/-- Bounds the probe's signed receipt word, including all three products. -/
+theorem count_fits_i32 (rows outputs width : Nat)
+    (hr : rows ≤ axisMax) (ho : outputs ≤ axisMax) (hw : width ≤ axisMax) :
+    count rows outputs width < 2^31 := by
+  have hb := Nat.mul_le_mul (Nat.mul_le_mul hr ho) hw
+  exact Nat.lt_of_le_of_lt hb (by decide)
+
+/-- The visit count after complete four-tap blocks and a scalar tail. This
+    is a statement about logical visits, not hardware instructions. -/
+theorem unroll_visit_count (rows outputs width : Nat) :
+    count rows outputs (4 * (width / 4) + width % 4) = count rows outputs width := by
+  have decomp := Nat.mod_add_div width 4
+  rw [Nat.add_comm, decomp]
+
+end DenseWork
+
 namespace ClockFeedback
 /-- The previous completed coarse slot used by the existing forward broadcast. -/
 def route (slots stride t : Nat) : Option Nat :=
@@ -2957,10 +2981,11 @@ example (even odd a b c d : BitVec 64) :
 /-- Widening dense dot product over two strided, exposed host intervals.
 The two accumulators only reassociate modulo-2^64 addition; all product widths,
 visited taps, and the downstream shift/clamp order stay unchanged. -/
-private def wasmDenseDot (n j pA pB sum0 sum1 : Nat) (sA sB : Option Nat) : List Op :=
+private def wasmDenseDot (n j pA pB sum0 sum1 : Nat) (sA sB : Option Nat)
+    (afterTap : List Op := []) : List Op :=
   let tap (offset accum : Nat) :=
     wasmDotLoad pA sA offset ++ [.i64ExtendI32S] ++
-    wasmDotLoad pB sB offset ++ [.i64ExtendI32S, .i64Mul, .localGet accum, .i64Add, .localSet accum]
+    wasmDotLoad pB sB offset ++ [.i64ExtendI32S, .i64Mul, .localGet accum, .i64Add, .localSet accum] ++ afterTap
   let advance (count : Nat) :=
     wasmDotAdvance pA sA count ++ wasmDotAdvance pB sB count ++
     [.localGet j, .i32Const (Int.ofNat count), .i32Add, .localSet j]
@@ -2973,14 +2998,26 @@ private def wasmDenseDot (n j pA pB sum0 sum1 : Nat) (sA sB : Option Nat) : List
      [.localGet j, .localGet n, .i32GeU, .brIf 1] ++ tap 0 sum0 ++ advance 1 ++ [.br 0])],
    .localGet sum0, .localGet sum1, .i64Add, .localSet sum0]
 
-private def mkWasmEntryDenseFwd (idDense : Nat) : FuncDef :=
+/-- Diagnostic Wasm uses an extra private global to count the actual inner
+    taps. It rejects zero/out-of-profile dimensions before touching payload
+    buffers, and returns visits only after completing every output row.
+    Ordinary artifacts use the same body without any meter or cap. -/
+private def mkWasmEntryDenseFwd (idDense : Nat) (visits : Bool := false) : FuncDef :=
+  let check : Nat → List Op := fun dim =>
+    [.localGet dim, .i32Eqz,
+     .localGet dim, .i32Const (Int.ofNat DenseWork.axisMax), .i32GtU, .i32Or,
+     .ifElse .empty [.i32Const (-1), .ret] []]
+  let setup := if visits then check 0 ++ check 1 ++ check 2 ++
+    [.i32Const 0, .globalSet 1] else []
+  let tap : List Op := if visits then [.globalGet 1, .i32Const 1, .i32Add, .globalSet 1] else []
+  let result : Op := if visits then .globalGet 1 else .i32Const 0
   -- 0:m, 1:k, 2:n, 3:sh, 4:lim, 5:pre_lim, 6:use_bias, 7:p_in, 8:p_tgt, 9:p_w, 10:p_scr, 11:t, 12:r, 13:j, 14:b_val, 15:beta_q12, 16:shifted, 17:acc(i64), 18:tmp64(i64), 19:in_row, 20:w_row, 21:odd_acc(i64)
   { sig := { params := [], results := [.i32] }
     locals := List.replicate 17 .i32 ++ [.i64, .i64, .i32, .i32, .i64]
     body := [
       .i32Const 0, .i32Load 2 0, .localSet 0,
       .i32Const 4, .i32Load 2 0, .localSet 1,
-      .i32Const 8, .i32Load 2 0, .localSet 2,
+      .i32Const 8, .i32Load 2 0, .localSet 2] ++ setup ++ [
       .i32Const 12, .i32Load 2 0, .localTee 3, .i32Const 30, .i32GtU, .ifElse .empty [.i32Const 30, .localSet 3] [],
       .i32Const 40, .i32Load 2 0, .localTee 4, .i32Const 1, .i32LtS, .ifElse .empty [.i32Const 1, .localSet 4] [],
       .localGet 4, .i32Const 65536, .i32GtS, .ifElse (.val .i32) [.localGet 4] [.i32Const 65536], .localSet 5,
@@ -2998,7 +3035,7 @@ private def mkWasmEntryDenseFwd (idDense : Nat) : FuncDef :=
           .localGet 12, .localGet 0, .i32GeU, .brIf 1,
           .localGet 8, .localGet 11, .localGet 1, .i32Mul, .i32Const 2, .i32Shl, .i32Add, .localSet 19,
           .localGet 7, .localGet 12, .localGet 1, .i32Mul, .i32Const 2, .i32Shl, .i32Add, .localSet 20] ++
-          wasmDenseDot 1 13 20 19 17 21 none none ++ [
+          wasmDenseDot 1 13 20 19 17 21 none none tap ++ [
           .localGet 6, .ifElse (.val .i32) [.localGet 9, .localGet 12, .i32Const 2, .i32Shl, .i32Add, .i32Load 2 0] [.i32Const 0], .localSet 14,
           .localGet 17] ++ opI64ShrClampDyn 18 3 5 ++ [.localSet 16,
           .localGet 15, .i32Const 0, .i32GtS, .ifElse .empty ([
@@ -3013,7 +3050,7 @@ private def mkWasmEntryDenseFwd (idDense : Nat) : FuncDef :=
           .localGet 16, .localGet 14, .localGet 4, .call idDense, .i32Store 2 0,
           .localGet 12, .i32Const 1, .i32Add, .localSet 12, .br 0])],
         .localGet 11, .i32Const 1, .i32Add, .localSet 11, .br 0]],
-      .i32Const 0 ] }
+      result ] }
 
 private def mkWasmEntryDenseBwdIn (idDense : Nat) : FuncDef :=
   -- 0:m, 1:k, 2:n, 3:sh, 4:lim, 5:pre_lim, 6:p_in, 7:p_tgt, 8:p_scr, 9:t, 10:c, 11:r, 12:beta_q12, 13:shifted, 14:acc(i64), 15:tmp64(i64), 16:w_col, 17:dy_row, 18:w_stride, 19:odd_acc(i64)
@@ -3914,7 +3951,7 @@ private def mkWasmEntryBoltzmannDraw8 (idBoltz idDraw : Nat) : FuncDef :=
         [.localGet 2, .i32Const (-1), .i32Store 2 0],
       .i32Const 0 ] }
 
-def compileParADWasm (p : ParProg) : Except Diag ByteArray := do
+private def compileParADWasmCore (p : ParProg) (denseVisits : Bool) : Except Diag ByteArray := do
   let ts ← resolveTrainerSteps p
   let extOpt := resolveExtendedSteps p
   let m18Opt := resolveM18Steps p
@@ -4057,12 +4094,33 @@ def compileParADWasm (p : ParProg) : Except Diag ByteArray := do
         ([mkWasmEntryBoltzmannDraw8 idBoltz idDraw],
          [("parad_boltzmann_draw8", baseEntry + baseEntries.length + extEntries.length + m18Entries.length)])
     | none => ([], [])
+  let (visitEntries, visitExports) := match extIds with
+    | some (_, _, _, idDense, _, _, _, _, _) =>
+        if denseVisits then
+          let id := baseEntry + baseEntries.length + extEntries.length + m18Entries.length +
+            drawEntries.length
+          ([mkWasmEntryDenseFwd idDense true], [("parad_probe_dense_q12_work", id)])
+        else ([], [])
+    | none => ([], [])
+  if denseVisits && visitEntries.isEmpty then
+    throw { code := "E9143", span := p.prog.span,
+            message := "Dense work probe requires the resolved ParAD dense forward step" }
+  let visitGlobals : List GlobalDef := if denseVisits then [{ ty := .i32, mutable := true, init := 0 }] else []
   let mod : ModuleDef := {
     memPages := 64
-    globals := [{ ty := .i32, mutable := true, init := f8ArenaStart }]
-    funcs := wasmCoreFuncs ++ userFns ++ baseEntries ++ extEntries ++ m18Entries ++ drawEntries
-    exports := baseExports ++ extExports ++ m18Exports ++ drawExports
+    globals := [{ ty := .i32, mutable := true, init := f8ArenaStart }] ++ visitGlobals
+    funcs := wasmCoreFuncs ++ userFns ++ baseEntries ++ extEntries ++ m18Entries ++ drawEntries ++ visitEntries
+    exports := baseExports ++ extExports ++ m18Exports ++ drawExports ++ visitExports
   }
   return encodeModule mod
+
+def compileParADWasm (p : ParProg) : Except Diag ByteArray :=
+  compileParADWasmCore p false
+
+/-- Opt-in evidence variant of the checked artifact. The same dense emitter
+    adds one integer increment after each actual tap (not each padded lane,
+    post-dot beta multiply or requested token). Never accepted as a tariff. -/
+def compileParADWasmDenseWork (p : ParProg) : Except Diag ByteArray :=
+  compileParADWasmCore p true
 
 end WrelaBackends.ParADCode

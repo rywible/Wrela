@@ -2131,3 +2131,7 @@ import WrelaBackends.Scanout
 -- Checked local optical aperture arithmetic.
 #print axioms WrelaVerify.LocalAperture.contact_range_exact
 #print axioms WrelaVerify.LocalAperture.bounded_norm_word
+
+-- Logical visits of the opt-in dense-forward diagnostic, not an energy tariff.
+#print axioms WrelaBackends.ParADCode.DenseWork.count_fits_i32
+#print axioms WrelaBackends.ParADCode.DenseWork.unroll_visit_count
