@@ -2117,3 +2117,11 @@ import WrelaBackends.Scanout
 -- Exact arithmetic for the paid proof desk; summary-only circuit comparison is not a proof.
 #print axioms WrelaVerify.ProofDesk.sum_exact
 #print axioms WrelaVerify.ProofDesk.multiple_exact
+
+-- Proper-time phase and physical budget of an already-metered beam.
+#print axioms WrelaVerify.SolarAccounting.byte_step_width
+#print axioms WrelaVerify.SolarAccounting.converter_word_width
+#print axioms WrelaVerify.SolarAccounting.full_clock_exact
+#print axioms WrelaVerify.SolarAccounting.no_dark_charge
+#print axioms WrelaVerify.SolarAccounting.phase_bytes_exact
+#print axioms WrelaVerify.SolarAccounting.split_conserves

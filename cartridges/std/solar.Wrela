@@ -24,4 +24,45 @@ module Solar {
     let north=(b*224+2048)>>12;
     (east+256)|((up+256)<<10)|((north+256)<<20)
   }
+
+
+  // Reduce full-width proper time without overflowing signed Wrela i32.
+  // Process raw unsigned word bytes; masking after shifts also handles
+  // signed representations such as -1 (0xffffffff).
+  step day_tick_byte(partial_tick: i32, digit: i32) -> i32 {
+    (partial_tick * 256 + (digit & 255)) % 1728000
+  }
+
+  step day_tick_word(partial_tick: i32, word: i32) -> i32 {
+    let r3 = day_tick_byte(partial_tick, word >> 24);
+    let r2 = day_tick_byte(r3, word >> 16);
+    let r1 = day_tick_byte(r2, word >> 8);
+    day_tick_byte(r1, word)
+  }
+
+  // Phase for the same 64-tick sampling intervals as strength/vector.
+  step proper_day_interval(tick_hi: i32, tick_lo: i32) -> i32 {
+    day_tick_word(day_tick_word(0, tick_hi), tick_lo) >> 6
+  }
+
+  // Split an already-metered beam budget. No radiation is created here.
+  // Exposure combines projected area and occlusion; efficiency describes
+  // the pinned converter, not a request parameter. A caller may debit the
+  // physical source only after checking the status lane and custody.
+  // Lanes: valid, stored, missed/reflected, converter heat, curtailed work.
+  // No conversion entitlement carries from heat or curtailed work.
+  step split_beam_budget(incident_mj: i32, exposure_q8: i32,
+                         efficiency_q8: i32, headroom_mj: i32) -> fiber8<i32> {
+    if incident_mj < 0 || incident_mj > 1000000 || headroom_mj < 0 ||
+       exposure_q8 < 0 || exposure_q8 > 256 ||
+       efficiency_q8 < 0 || efficiency_q8 > 256 {
+      pack8_i32(0, 0, 0, 0, 0, 0, 0, 0)
+    } else {
+      let captured = (incident_mj * exposure_q8) / 256;
+      let convertible = (captured * efficiency_q8) / 256;
+      let stored = min(convertible, headroom_mj);
+      pack8_i32(1, stored, incident_mj - captured, captured - convertible,
+                convertible - stored, 0, 0, 0)
+    }
+  }
 }

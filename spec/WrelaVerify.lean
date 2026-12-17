@@ -55,6 +55,7 @@ import WrelaVerify.Apportion
 import WrelaVerify.ConductionFace
 import WrelaVerify.ConservationLedger
 import WrelaVerify.RegionExchange
+import WrelaVerify.SolarAccounting
 import WrelaVerify.SurfaceMotion
 import WrelaVerify.ProducerNoninterference
 import WrelaVerify.OrderedMemory

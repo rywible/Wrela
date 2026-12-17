@@ -1,0 +1,39 @@
+// Arithmetic-only qualification of the responsible budget split. This
+// synthetic table supplies already-metered numbers, not an energy source.
+import "std/solar.Wrela" as Sun;
+world SolarAccountingCases {
+  index Case = fin(8);
+  clock fast = @1x;
+  // Zero, low-word rollover, 100 years, largest two-word clock, one
+  // full day and day-end; and zero, saturated, curtailed and invalid energy.
+  step hi(i: i32) -> i32 { if i == 2 { 1 } else { if i == 3 { 14 } else { if i == 4 { -1 } else { if i == 7 { 1 } else { 0 } } } } }
+  step lo(i: i32) -> i32 { if i == 1 { -1 } else { if i == 3 { -1352509440 } else { if i == 4 { -1 } else { if i == 5 { 1728000 } else { if i == 6 { 1727999 } else { if i == 7 { -1 } else { 0 } } } } } } }
+  step incident(i: i32) -> i32 { if i == 0 { 1000 } else { if i == 1 { 1000000 } else { if i == 2 { 100 } else { if i == 3 { 251 } else { if i == 4 { 1000001 } else { if i == 5 { -1 } else { if i == 6 { 8 } else { 0 } } } } } } } }
+  step exposure(i: i32) -> i32 { if i == 1 { 256 } else { if i == 2 { 128 } else { if i == 3 { 141 } else { if i == 4 { 256 } else { if i == 5 { 256 } else { if i == 6 { 256 } else { if i == 7 { 256 } else { 0 } } } } } } } }
+  step efficiency(i: i32) -> i32 { if i == 0 { 256 } else { if i == 1 { 256 } else { if i == 2 { 128 } else { if i == 3 { 70 } else { if i == 4 { 256 } else { if i == 5 { 256 } else { if i == 6 { 257 } else { if i == 7 { 256 } else { 0 } } } } } } } } }
+  step room(i: i32) -> i32 { if i == 0 { 1000 } else { if i == 1 { 1000000 } else { if i == 2 { 10 } else { if i == 4 { 1000000 } else { if i == 5 { 1000 } else { if i == 6 { 4 } else { if i == 7 { 1000000 } else { 0 } } } } } } } }
+  step wanted_interval(i: i32) -> i32 { if i == 1 { 13863 } else { if i == 2 { 13864 } else { if i == 4 { 1743 } else { if i == 6 { 26999 } else { if i == 7 { 727 } else { 0 } } } } } }
+  step wanted_status(i: i32) -> i32 { if i == 0 { 1 } else { if i == 1 { 1 } else { if i == 2 { 1 } else { if i == 3 { 1 } else { if i == 7 { 1 } else { 0 } } } } } }
+  step wanted_charge(i: i32) -> i32 { if i == 1 { 1000000 } else { if i == 2 { 10 } else { 0 } } }
+  step wanted_missed(i: i32) -> i32 { if i == 0 { 1000 } else { if i == 2 { 50 } else { if i == 3 { 113 } else { 0 } } } }
+  step wanted_heat(i: i32) -> i32 { if i == 2 { 25 } else { if i == 3 { 101 } else { 0 } } }
+  step wanted_curtailed(i: i32) -> i32 { if i == 2 { 15 } else { if i == 3 { 37 } else { 0 } } }
+
+  field phase_error[Case] : i32 = 1 @world;
+  field budget_error[Case] : i32 = 1 @world;
+  dynamics cases @fast (locality: 0, rewind: none) {
+    for c: Case {
+      let i = to_i32(c);
+      let phase = Sun__proper_day_interval(hi(i), lo(i));
+      let r = Sun__split_beam_budget(incident(i), exposure(i), efficiency(i), room(i));
+      store phase_error[c] = if phase == wanted_interval(i) { 0 } else { 1 };
+      let matches = lane8_i32(r, 0) == wanted_status(i) && lane8_i32(r, 1) == wanted_charge(i) &&
+        lane8_i32(r, 2) == wanted_missed(i) && lane8_i32(r, 3) == wanted_heat(i) &&
+        lane8_i32(r, 4) == wanted_curtailed(i);
+      store budget_error[c] = if matches { 0 } else { 1 };
+    }
+  }
+  // Check after one exact tick: the initial sentinel is deliberately nonzero.
+  probe phase_mismatches @fast { reduce(+, 0, for c: Case => phase_error[c]); }
+  probe budget_mismatches @fast { reduce(+, 0, for c: Case => budget_error[c]); }
+}

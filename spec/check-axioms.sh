@@ -1076,6 +1076,12 @@ required = {
     "WrelaVerify.ReachSeam.empty_slot_refines_direct",
     "WrelaVerify.ProofDesk.sum_exact",
     "WrelaVerify.ProofDesk.multiple_exact",
+    "WrelaVerify.SolarAccounting.byte_step_width",
+    "WrelaVerify.SolarAccounting.converter_word_width",
+    "WrelaVerify.SolarAccounting.full_clock_exact",
+    "WrelaVerify.SolarAccounting.no_dark_charge",
+    "WrelaVerify.SolarAccounting.phase_bytes_exact",
+    "WrelaVerify.SolarAccounting.split_conserves",
     "WrelaVerify.ActuatorEgress.custody_history",
     "WrelaBackends.ParADCode.ClockFeedback.route_interval",
     "WrelaBackends.ParADCode.ClockFeedback.transpose_basis",
@@ -1083,8 +1089,8 @@ required = {
 missing = required.difference(seen_names)
 if missing:
     sys.exit(f"FAIL: missing critical contracts {sorted(missing)}")
-if seen != 1949 or unique_seen != 1949:
-    print(f"FAIL: expected exactly 1949 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
+if seen != 1955 or unique_seen != 1955:
+    print(f"FAIL: expected exactly 1955 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
     sys.exit(1)
 
 if bad:
