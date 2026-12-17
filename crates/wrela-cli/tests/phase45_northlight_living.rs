@@ -614,6 +614,57 @@ fn northlight_living_end_to_end_causal_chain_chop_charcoal_mine_smelt_steel_weir
     assert_eq!(vm.read_field::<i32>("obs_library_zone", 2).unwrap(), 0);
     assert_eq!(vm.read_field::<i32>("obs_library_glyph", 0).unwrap(), 0, "Study Agent 0 occluded from Alcove shelf");
 
+    // Inject only a test clock cursor into a fork of the moved board. Both
+    // backends must preserve the board and reject a second startup budget.
+    let mut wrap_vm = spawn_cpu();
+    wrap_vm.state_mut().copy_from_slice(vm.state());
+    wrap_vm.output_mut().copy_from_slice(vm.output());
+    let tick_col = abi.metadata["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "field.world_tick" && c["seg"] == "state")
+        .unwrap();
+    let tick_off = usize::try_from(tick_col["off"].as_u64().unwrap()).unwrap();
+    let wrap_edge = ((1u32 << 30) - 1).to_le_bytes();
+    wrap_vm.state_mut()[..4].copy_from_slice(&wrap_edge);
+    wrap_vm.state_mut()[tick_off..tick_off + 4].copy_from_slice(&wrap_edge);
+
+    let board = |v: &WrelaInstance| {
+        [
+            ("piece_square", 32),
+            ("piece_kind", 32),
+            ("piece_on_board", 32),
+            ("piece_in_tray", 32),
+            ("chess_sq_pid", 64),
+            ("chess_sq_piece", 64),
+            ("chess_board_digest", 1),
+            ("chess_moves_applied", 1),
+            ("chess_tray_count", 1),
+            ("human_energy_mj", 1),
+            ("human_reserve_mj", 1),
+        ]
+        .into_iter()
+        .flat_map(|(name, count)| (0..count).map(move |i| v.read_field::<i32>(name, i).unwrap()))
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(wrap_vm.read_field::<i32>("chess_sq_pid", 12).unwrap(), -1);
+    assert_eq!(wrap_vm.read_field::<i32>("chess_sq_pid", 28).unwrap(), 12);
+    let moved_board = board(&wrap_vm);
+    for local_tick in [0, 1] {
+        step_northlight(
+            &mut wrap_vm,
+            Some(&mut gpu_session),
+            pack_valley_cfg(true, false, Some(0)),
+            [0, 0, 0],
+            0,
+            0,
+            0,
+        );
+        assert_eq!(wrap_vm.read_field::<i32>("world_tick", 0).unwrap(), local_tick);
+        assert_eq!(board(&wrap_vm), moved_board, "Study reset at local tick {local_tick}");
+    }
+
     // Tick 2: Zone 15 sealed volume (vol_id=9600, eval_unlocked=false) MUST fail closed!
     //         AND Alcove Agent 2 (actor=3) attempting Study chess move MUST fail closed!
     let lib_zone15_sealed = pack_library_cmd(1, 9600, 0, true, false);

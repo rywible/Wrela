@@ -397,23 +397,14 @@ world NorthlightLiving {
     }
   }
 
-  // 1a-ii. Initialize the 32 carved Study chess pieces on tick 0.
-  dynamics init_chess_pieces @fast (locality: 0, rewind: none) {
-    for p: ChessPiece {
-      let b = piece_basin[p];
-      let pid = to_i32(p);
-      let is_init = world_tick[b] == 0;
-      store piece_square[p] = if is_init { Games3D__chess_initial_square(pid) } else { piece_square[p] };
-      store piece_kind[p] = if is_init { Games3D__chess_initial_kind(pid) } else { piece_kind[p] };
-    }
-  }
-
-  // 1a-iii. Initialize the 64 physical Study chessboard squares on tick 0.
+  // 1a-ii. Stage the Study's physical board while the anchor piece is still uncarved.
+  // Every committed piece kind is in [1, 12], even in the tray. Unlike the
+  // wrapping display clock, kind 0 is exclusive to the initial state.
   dynamics init_chess_squares @fast (locality: 0, rewind: none) {
     for sq: ChessSq {
       let b = sq_basin[sq];
       let sq_i = to_i32(sq);
-      let is_init = world_tick[b] == 0;
+      let is_init = piece_kind[piece_anchor[b]] == 0;
       let init_pid = if sq_i < 16 { sq_i } else { if sq_i >= 48 { sq_i - 32 } else { -1 } };
       let init_kind = if init_pid >= 0 { Games3D__chess_initial_kind(init_pid) } else { 0 };
       store chess_sq_pid[sq] = if is_init { init_pid } else { chess_sq_pid[sq] };
@@ -431,7 +422,7 @@ world NorthlightLiving {
   // 1c. Stage Study Library3D / Chess preconditions & Human Visitor paid energy tariffs.
   dynamics stage_study_ops @fast (locality: 0, rewind: none) {
     for b: Basin {
-      let start = world_tick[b] == 0;
+      let start = piece_kind[piece_anchor[b]] == 0;
       let cfg = cfg_latched[b];
       let wp = cfg & 1;
       let sp = (cfg >> 1) & 1;
@@ -465,7 +456,9 @@ world NorthlightLiving {
       let d_kind = chess_sq_piece[index_at(sq0, c_dst_sq)];
       let tray_pid = c_src_sq & 31;
       let tray_in = piece_in_tray[index_at(p0, tray_pid)];
-      let tray_kind = piece_kind[index_at(p0, tray_pid)];
+      let tray_kind = if start {
+        Games3D__chess_initial_kind(tray_pid)
+      } else { piece_kind[index_at(p0, tray_pid)] };
       let pre_ok = if c_op == 1 {
         Games3D__chess_can_grasp_place(if s_pid >= 0 { 1 } else { 0 }, c_src_sq, c_dst_sq, 2, 1)
       } else {
@@ -502,6 +495,16 @@ world NorthlightLiving {
       store pending_h_hold[b] = h_held;
       store pending_h_spent[b] = l_spent + h_c_spent;
       store pending_h_rad[b] = 0;
+    }
+  }
+
+  // Commit the immutable carved kinds after both startup consumers have run.
+  dynamics init_chess_pieces @fast (locality: 0, rewind: none) {
+    for p: ChessPiece {
+      let pid = to_i32(p);
+      let is_init = piece_kind[p] == 0;
+      store piece_square[p] = if is_init { Games3D__chess_initial_square(pid) } else { piece_square[p] };
+      store piece_kind[p] = if is_init { Games3D__chess_initial_kind(pid) } else { piece_kind[p] };
     }
   }
 
