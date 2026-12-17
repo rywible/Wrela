@@ -666,6 +666,14 @@ module MindTrainer {
     }
   }
 
+  // Four real, already routed inputs. Incomplete groups never call the
+  // projection. The active S4/RMS bands are within the checked word rail.
+  step clock_tape4_mean(a: i32, b: i32, c: i32, d: i32) -> i32 {
+    let ok = a >= -16384 && a <= 16384 && b >= -16384 && b <= 16384 &&
+      c >= -16384 && c <= 16384 && d >= -16384 && d <= 16384;
+    if ok { sym_div_trunc(a + b + c + d, 4) } else { 0 }
+  }
+
   // Exact symmetric-clamped Byte-CE adjoint target shift (replaces Rust `make_adjoint_targets`).
   step adjoint_target_step(y_hat: i32, dy: i32, alpha_shift: i32, lim: i32) -> i32 {
     let m = max(1, clamp(lim, 1, 16384));

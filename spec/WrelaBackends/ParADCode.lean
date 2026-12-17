@@ -15,6 +15,7 @@
 -/
 import WrelaIR
 import WrelaBackends.WasmMulti
+import WrelaBackends.ParADTape
 import WrelaBackends.WgslCodec
 import Std.Data.HashMap
 
@@ -1512,9 +1513,15 @@ private def wgslM18Entries (idExp2 idNegLog2 idBf idMupMom idLyapBias idCeSal id
   s!"  var h: i32 = 0i;\n" ++
   s!"  for (var t: u32 = 0u; t < t_len; t = t + 1u) \{\n" ++
   s!"    let pos = b * t_len + t;\n" ++
-  s!"    let rst = (bitcast<u32>(seq_targets[pos]) >> 8u) & 1u;\n" ++
-  s!"    h = bitcast<i32>(w_step_{idS4Fwd}(bitcast<u32>(h), bitcast<u32>(seq_inputs[pos * df + c]), bitcast<u32>(a_q15), rst));\n" ++
-  s!"    bptt_scratch[pos * df + c] = h;\n" ++
+  s!"    let control = bitcast<u32>(seq_targets[pos]);\n" ++
+  s!"    let rst = (control >> 8u) & 1u;\n" ++
+  s!"    if ((control & 512u) != 0u) \{\n" ++
+  s!"      if (rst != 0u) \{ h = 0i; }\n" ++
+  s!"      bptt_scratch[pos * df + c] = 0i;\n" ++
+  s!"    } else \{\n" ++
+  s!"      h = bitcast<i32>(w_step_{idS4Fwd}(bitcast<u32>(h), bitcast<u32>(seq_inputs[pos * df + c]), bitcast<u32>(a_q15), rst));\n" ++
+  s!"      bptt_scratch[pos * df + c] = h;\n" ++
+  s!"    }\n" ++
   s!"  }\n" ++
   s!"}\n\n" ++
   s!"@compute @workgroup_size(64, 1, 1)\n" ++
@@ -1536,11 +1543,18 @@ private def wgslM18Entries (idExp2 idNegLog2 idBf idMupMom idLyapBias idCeSal id
   s!"  for (var rev: u32 = 0u; rev < t_len; rev = rev + 1u) \{\n" ++
   s!"    let t = (t_len - 1u) - rev;\n" ++
   s!"    let pos = b * t_len + t;\n" ++
-  s!"    let rst = (bitcast<u32>(seq_targets[pos]) >> 8u) & 1u;\n" ++
-  s!"    let res = w_step_{idS4Bwd}(bitcast<u32>(dh), bitcast<u32>(seq_inputs[pos * df + c]), bitcast<u32>(a_q15), rst);\n" ++
-  s!"    bptt_scratch[pos * df + c] = bitcast<i32>(res.e1);\n" ++
-  s!"    bptt_scratch[bt_df + pos * df + c] = bitcast<i32>(res.e2);\n" ++
-  s!"    dh = bitcast<i32>(res.e0);\n" ++
+  s!"    let control = bitcast<u32>(seq_targets[pos]);\n" ++
+  s!"    let rst = (control >> 8u) & 1u;\n" ++
+  s!"    if ((control & 512u) != 0u) \{\n" ++
+  s!"      if (rst != 0u) \{ dh = 0i; }\n" ++
+  s!"      bptt_scratch[pos * df + c] = 0i;\n" ++
+  s!"      bptt_scratch[bt_df + pos * df + c] = 0i;\n" ++
+  s!"    } else \{\n" ++
+  s!"      let res = w_step_{idS4Bwd}(bitcast<u32>(dh), bitcast<u32>(seq_inputs[pos * df + c]), bitcast<u32>(a_q15), rst);\n" ++
+  s!"      bptt_scratch[pos * df + c] = bitcast<i32>(res.e1);\n" ++
+  s!"      bptt_scratch[bt_df + pos * df + c] = bitcast<i32>(res.e2);\n" ++
+  s!"      dh = bitcast<i32>(res.e0);\n" ++
+  s!"    }\n" ++
   s!"  }\n" ++
   s!"}\n\n" ++
   s!"@compute @workgroup_size(64, 1, 1)\n" ++
@@ -1728,12 +1742,17 @@ private def wgslDraw8Entry (idBoltz idDraw : Nat) : String :=
   s!"  bptt_scratch[0u] = bitcast<i32>(w_step_{idDraw}(w[0u], w[1u], w[2u], w[3u], w[4u], w[5u], w[6u], w[7u], bitcast<u32>(seq_targets[0u]), bitcast<u32>(seq_targets[1u])));\n" ++
   s!"}\n"
 
+private def clockTapeSteps (p : ParProg) : Option (TypedStepDecl × TypedStepDecl) := do
+  let step ← optionalStep p.prog "clock_tape4_step" 7 (.fiber8 .i32)
+  let mean ← optionalStep p.prog "clock_tape4_mean" 4 .i32
+  return (step, mean)
+
 def compileParADWgsl (p : ParProg) : Except Diag String := do
   let ts ← resolveTrainerSteps p
   let extOpt := resolveExtendedSteps p
   let m18Opt := resolveM18Steps p
   let drawOpt := optionalStep p.prog "boltzmann_draw8_q15" 10 .i32
-  let action : WgslM (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Option (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat) × Option (Nat × Nat × Nat × Nat × Nat × Nat × Nat) × Option (Nat × Nat)) := do
+  let action : WgslM (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Option (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat) × Option (Nat × Nat × Nat × Nat × Nat × Nat × Nat) × Option (Nat × Nat) × Option (Nat × Nat)) := do
     let idFwd ← ensureWgslStep p ts.bpttForward 128
     let idMask ← ensureWgslStep p ts.bpttActiveMask 128
     let idLoss ← ensureWgslStep p ts.huberLossVal 128
@@ -1777,8 +1796,14 @@ def compileParADWgsl (p : ParProg) : Except Diag String := do
           let idDraw ← ensureWgslStep p select8 128
           pure (some (idBoltz, idDraw))
       | _, _ => pure none
-    return (idFwd, idMask, idLoss, idLossGrad, idAdj, idMom, idNs, idUpd, idExp2, idNegLog2, idCeGrad, extIds, m18Ids, drawIds)
-  let ((idFwd, idMask, idLoss, idLossGrad, idAdj, idMom, idNs, idUpd, idExp2, idNegLog2, idCeGrad, extIds, m18Ids, drawIds), st) ← action.run {}
+    let tapeIds ← match clockTapeSteps p with
+      | some (step, mean) => do
+          let idStep ← ensureWgslStep p step 128
+          let idMean ← ensureWgslStep p mean 128
+          pure (some (idStep, idMean))
+      | none => pure none
+    return (idFwd, idMask, idLoss, idLossGrad, idAdj, idMom, idNs, idUpd, idExp2, idNegLog2, idCeGrad, extIds, m18Ids, drawIds, tapeIds)
+  let ((idFwd, idMask, idLoss, idLossGrad, idAdj, idMom, idNs, idUpd, idExp2, idNegLog2, idCeGrad, extIds, m18Ids, drawIds, tapeIds), st) ← action.run {}
   let stepsCode := String.join st.funcsRev.reverse
   let extCode := match extIds with
     | some (idBf, idLyap, idBias, idDense, idRmsScale, idRmsBwd, idSwiglu, idMoeGate, idBoltz) =>
@@ -1791,8 +1816,12 @@ def compileParADWgsl (p : ParProg) : Except Diag String := do
   let drawCode := match drawIds with
     | some (idBoltz, idDraw) => wgslDraw8Entry idBoltz idDraw
     | none => ""
+  let tapeCode := match tapeIds with
+    | some (idStep, idMean) => WrelaBackends.ParADTape.wgsl idStep idMean
+    | none => ""
   return wgslHeaderAndHelpers ++ "\n" ++ stepsCode ++ "\n" ++
-    wgslEntries idFwd idMask idLoss idLossGrad idAdj idMom idNs idUpd idExp2 idNegLog2 idCeGrad ++ extCode ++ m18Code ++ drawCode
+    wgslEntries idFwd idMask idLoss idLossGrad idAdj idMom idNs idUpd idExp2 idNegLog2 idCeGrad ++
+      extCode ++ m18Code ++ drawCode ++ tapeCode
 
 /-! ## 3. Zero-Float Modular Multi-Function WebAssembly Compiler -/
 
@@ -3563,9 +3592,9 @@ private def mkWasmEntryEmbedScatterUpdate (idLyapBias : Nat) : FuncDef :=
       .i32Const 0 ] }
 
 private def mkWasmEntryS4FastEpisodeFwd (idS4Fwd : Nat) : FuncDef :=
-  -- 0:df, 1:b_sz, 2:t_len, 3:p_in, 4:p_tgt, 5:p_w, 6:p_scr, 7:b, 8:c, 9:t, 10:pos, 11:a, 12:h
+  -- 0:df, 1:b_sz, 2:t_len, 3:p_in, 4:p_tgt, 5:p_w, 6:p_scr, 7:b, 8:c, 9:t, 10:pos, 11:a, 12:h, 13:meta
   { sig := { params := [], results := [.i32] }
-    locals := List.replicate 13 .i32
+    locals := List.replicate 14 .i32
     body := [
       .i32Const 0, .i32Load 2 0, .localTee 0, .i32Const 1, .i32LtU, .ifElse .empty [.i32Const 1, .localSet 0] [],
       .i32Const 8, .i32Load 2 0, .localSet 1,
@@ -3586,21 +3615,27 @@ private def mkWasmEntryS4FastEpisodeFwd (idS4Fwd : Nat) : FuncDef :=
           .block .empty [.loop .empty [
             .localGet 9, .localGet 2, .i32GeU, .brIf 1,
             .localGet 7, .localGet 2, .i32Mul, .localGet 9, .i32Add, .localSet 10,
-            .localGet 12,
-            .localGet 3, .localGet 10, .localGet 0, .i32Mul, .localGet 8, .i32Add, .i32Const 2, .i32Shl, .i32Add, .i32Load 2 0,
-            .localGet 11,
-            .localGet 4, .localGet 10, .i32Const 2, .i32Shl, .i32Add, .i32Load 2 0, .i32Const 8, .i32ShrU, .i32Const 1, .i32And,
-            .call idS4Fwd, .localSet 12,
-            .localGet 6, .localGet 10, .localGet 0, .i32Mul, .localGet 8, .i32Add, .i32Const 2, .i32Shl, .i32Add, .localGet 12, .i32Store 2 0,
+            .localGet 4, .localGet 10, .i32Const 2, .i32Shl, .i32Add, .i32Load 2 0, .localSet 13,
+            .localGet 6, .localGet 10, .localGet 0, .i32Mul, .localGet 8, .i32Add, .i32Const 2, .i32Shl, .i32Add,
+            .localGet 13, .i32Const 512, .i32And, .ifElse (.val .i32) [
+              .localGet 13, .i32Const 256, .i32And, .ifElse .empty [.i32Const 0, .localSet 12] [],
+              .i32Const 0
+            ] [
+              .localGet 12,
+              .localGet 3, .localGet 10, .localGet 0, .i32Mul, .localGet 8, .i32Add, .i32Const 2, .i32Shl,
+              .i32Add, .i32Load 2 0, .localGet 11,
+              .localGet 13, .i32Const 8, .i32ShrU, .i32Const 1, .i32And,
+              .call idS4Fwd, .localTee 12
+            ], .i32Store 2 0,
             .localGet 9, .i32Const 1, .i32Add, .localSet 9, .br 0]],
           .localGet 8, .i32Const 1, .i32Add, .localSet 8, .br 0]],
         .localGet 7, .i32Const 1, .i32Add, .localSet 7, .br 0]],
       .i32Const 0 ] }
 
 private def mkWasmEntryS4FastEpisodeBwd (idS4Bwd : Nat) : FuncDef :=
-  -- 0:df, 1:b_sz, 2:t_len, 3:bt_df, 4:p_in, 5:p_tgt, 6:p_w, 7:p_scr, 8:b, 9:c, 10:rev, 11:pos, 12:a, 13:dh, 14:ptr
+  -- 0:df, 1:b_sz, 2:t_len, 3:bt_df, 4:p_in, 5:p_tgt, 6:p_w, 7:p_scr, 8:b, 9:c, 10:rev, 11:pos, 12:a, 13:dh, 14:ptr 15:meta
   { sig := { params := [], results := [.i32] }
-    locals := List.replicate 15 .i32
+    locals := List.replicate 16 .i32
     body := [
       .i32Const 0, .i32Load 2 0, .localTee 0, .i32Const 1, .i32LtU, .ifElse .empty [.i32Const 1, .localSet 0] [],
       .i32Const 8, .i32Load 2 0, .localSet 1,
@@ -3622,17 +3657,26 @@ private def mkWasmEntryS4FastEpisodeBwd (idS4Bwd : Nat) : FuncDef :=
           .block .empty [.loop .empty [
             .localGet 10, .localGet 2, .i32GeU, .brIf 1,
             .localGet 8, .localGet 2, .i32Mul, .localGet 2, .i32Const 1, .i32Sub, .localGet 10, .i32Sub, .i32Add, .localSet 11,
+            .localGet 5, .localGet 11, .i32Const 2, .i32Shl, .i32Add, .i32Load 2 0, .localSet 15,
+            .localGet 15, .i32Const 512, .i32And, .ifElse .empty [
+              .localGet 15, .i32Const 256, .i32And, .ifElse .empty [.i32Const 0, .localSet 13] [],
+              .localGet 7, .localGet 11, .localGet 0, .i32Mul, .localGet 9, .i32Add,
+              .i32Const 2, .i32Shl, .i32Add, .i32Const 0, .i32Store 2 0,
+              .localGet 7, .localGet 3, .localGet 11, .localGet 0, .i32Mul, .localGet 9, .i32Add,
+              .i32Add, .i32Const 2, .i32Shl, .i32Add, .i32Const 0, .i32Store 2 0
+            ] [
             .i32Const f8ArenaStart, .globalSet 0,
             .localGet 13,
             .localGet 4, .localGet 11, .localGet 0, .i32Mul, .localGet 9, .i32Add, .i32Const 2, .i32Shl, .i32Add, .i32Load 2 0,
             .localGet 12,
-            .localGet 5, .localGet 11, .i32Const 2, .i32Shl, .i32Add, .i32Load 2 0, .i32Const 8, .i32ShrU, .i32Const 1, .i32And,
+            .localGet 15, .i32Const 8, .i32ShrU, .i32Const 1, .i32And,
             .call idS4Bwd, .localSet 14,
             .localGet 7, .localGet 11, .localGet 0, .i32Mul, .localGet 9, .i32Add, .i32Const 2, .i32Shl, .i32Add,
             .localGet 14, .i32Load 2 4, .i32Store 2 0,
             .localGet 7, .localGet 3, .localGet 11, .localGet 0, .i32Mul, .localGet 9, .i32Add, .i32Add, .i32Const 2, .i32Shl, .i32Add,
             .localGet 14, .i32Load 2 8, .i32Store 2 0,
-            .localGet 14, .i32Load 2 0, .localSet 13,
+            .localGet 14, .i32Load 2 0, .localSet 13
+            ],
             .localGet 10, .i32Const 1, .i32Add, .localSet 10, .br 0]],
           .localGet 9, .i32Const 1, .i32Add, .localSet 9, .br 0]],
         .localGet 8, .i32Const 1, .i32Add, .localSet 8, .br 0]],
@@ -3956,7 +4000,7 @@ private def compileParADWasmCore (p : ParProg) (denseVisits : Bool) : Except Dia
   let extOpt := resolveExtendedSteps p
   let m18Opt := resolveM18Steps p
   let drawOpt := optionalStep p.prog "boltzmann_draw8_q15" 10 .i32
-  let action : WasmM (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Option (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat) × Option (Nat × Nat × Nat × Nat × Nat × Nat × Nat) × Option (Nat × Nat)) := do
+  let action : WasmM (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Option (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat) × Option (Nat × Nat × Nat × Nat × Nat × Nat × Nat) × Option (Nat × Nat) × Option (Nat × Nat)) := do
     let idFwd ← ensureWasmStep p ts.bpttForward 128
     let idMask ← ensureWasmStep p ts.bpttActiveMask 128
     let idLoss ← ensureWasmStep p ts.huberLossVal 128
@@ -4000,8 +4044,14 @@ private def compileParADWasmCore (p : ParProg) (denseVisits : Bool) : Except Dia
           let idDraw ← ensureWasmStep p select8 128
           pure (some (idBoltz, idDraw))
       | _, _ => pure none
-    return (idFwd, idMask, idLoss, idLossGrad, idAdj, idMom, idNs, idUpd, idExp2, idNegLog2, idCeGrad, extIds, m18Ids, drawIds)
-  let (((idFwd, idMask, idLoss, idLossGrad, idAdj, idMom, idNs, idUpd, idExp2, idNegLog2, idCeGrad, extIds, m18Ids, drawIds), st), _) ←
+    let tapeIds ← match clockTapeSteps p with
+      | some (step, mean) => do
+          let idStep ← ensureWasmStep p step 128
+          let idMean ← ensureWasmStep p mean 128
+          pure (some (idStep, idMean))
+      | none => pure none
+    return (idFwd, idMask, idLoss, idLossGrad, idAdj, idMom, idNs, idUpd, idExp2, idNegLog2, idCeGrad, extIds, m18Ids, drawIds, tapeIds)
+  let (((idFwd, idMask, idLoss, idLossGrad, idAdj, idMom, idNs, idUpd, idExp2, idNegLog2, idCeGrad, extIds, m18Ids, drawIds, tapeIds), st), _) ←
     (action.run {}).run {}
   let userFns := st.funcs.toList
   let baseEntry := fnUserBase + userFns.length
@@ -4106,11 +4156,18 @@ private def compileParADWasmCore (p : ParProg) (denseVisits : Bool) : Except Dia
     throw { code := "E9143", span := p.prog.span,
             message := "Dense work probe requires the resolved ParAD dense forward step" }
   let visitGlobals : List GlobalDef := if denseVisits then [{ ty := .i32, mutable := true, init := 0 }] else []
+  let tape := match tapeIds with
+    | some (idStep, idMean) => WrelaBackends.ParADTape.wasmEntries idStep idMean f8ArenaStart
+    | none => []
+  let tapeBase := baseEntry + baseEntries.length + extEntries.length + m18Entries.length +
+    drawEntries.length + visitEntries.length
   let mod : ModuleDef := {
     memPages := 64
     globals := [{ ty := .i32, mutable := true, init := f8ArenaStart }] ++ visitGlobals
-    funcs := wasmCoreFuncs ++ userFns ++ baseEntries ++ extEntries ++ m18Entries ++ drawEntries ++ visitEntries
-    exports := baseExports ++ extExports ++ m18Exports ++ drawExports ++ visitExports
+    funcs := wasmCoreFuncs ++ userFns ++ baseEntries ++ extEntries ++ m18Entries ++ drawEntries ++
+      visitEntries ++ tape.map Prod.snd
+    exports := baseExports ++ extExports ++ m18Exports ++ drawExports ++ visitExports ++
+      tape.zipIdx.map (fun ((name, _), i) => (name, tapeBase + i))
   }
   return encodeModule mod
 

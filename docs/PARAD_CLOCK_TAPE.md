@@ -1,0 +1,81 @@
+# Fixed ParAD event tape
+
+The old pool and top-down broadcast inferred stride from full tensor length.
+Identical prefixes on physically trained checkpoints changed old logits when
+one future byte was appended. Changing only future contents at a fixed shape
+did not cause that effect. A reset inside an old ratio-sized pool could also
+mix old-epoch bytes into a new hold. Masking only the broadcast did not fix
+the mixed pool or the higher recurrence.
+
+## One chronological witness
+
+The existing checked MindTrainer clock-tape step defines phase, clear,
+completion and delayed visibility. Three levels of the same rate-four
+operator commit after 4, 16 and 64 real fast samples. A clear comes before
+the event: drop partials and old holds, mark the first complete parent event
+as reset, and expose none of the older epoch in the meantime. A newly
+completed slot is never visible on the tick that produced it. A capacity
+boundary never commits a tail. NUL is an ordinary byte. Token metadata bit
+8 is reset; bit 9 means no sample. Word 0x200 is inert storage and 0x300
+clears without observing. The S4 kernels carry state and cotangent across
+inert storage, cut at a clear, and write no value or input cotangent there.
+
+Each lower event records the previous visible slot or -1. Each complete
+upper slot records its four ordered real children and up to four hold
+consumers. The compiler writes each forward edge and corresponding inverse
+edge in the same transition through the same guard. A batch-local row
+never reads another batch's slots. The same descriptor feeds both targets
+and every primal/adjoint transfer; the pool calls the checked MindTrainer
+mean on exactly four named rail-bounded inputs. A bad word or bad transition
+neutrals the entire rejected row, including provisional earlier work (all
+indices -1, metadata 512 and count -1). Other rows remain independent.
+
+## Internal ParAD ABI
+
+Wasm parad_clock_tape4_{plan,pool,broadcast,pullback,pool_pullback}
+correspond to WGSL clock_tape4_..._main. Existing config word 0 is feature
+width D (ignored by plan), 1 is upper tensor capacity U (ignored by plan),
+2 is B, 3 is lower rectangular capacity T and 11 is output shift. The
+planner uses one invocation per batch and a bounded positive B×T ≤65,536.
+Batch records occupy 1+10T signed words:
+
+| Offset | Value |
+|---|---|
+| 0 | Actual complete count, or -1 for an invalid row |
+| 1 | T previous hold IDs, or -1 for no edge |
+| 1+T | T upper metadata marks, 512 past the count |
+| 1+2T | 4T child input indices in groups of four |
+| 1+6T | 4T inverse hold consumers in groups of four, -1 absent |
+
+The caller sizes upper arrays and learned normalizers from actual counts
+and transports the emitted metadata. The rectangle is storage, not time.
+Zero actual events do not authorize a dummy semantic slot, dense result or
+optimizer update. Inactive tensor rows have zero gradient. The host rejects
+malformed descriptor/shape/status before use; arbitrary config and raw pointer
+access are not an independent public entry-point contract.
+
+Transfers consume values in the input plane and the same descriptor in the
+auxiliary plane. Pool and broadcast pullback return upper B×U×D; broadcast
+and pool pullback return lower B×T×D. Pool averages four words using
+truncating signed division and then shifts. Its straight-through transpose
+uses quarter cotangent and the same division/shift convention on the
+recorded children. Broadcast reads the last eligible previous hold.
+Its transpose adds recorded consumers in original order, widens to i64,
+and shifts/clamps once. The unclipped, unrounded incidence has an exact
+transpose; these nonlinear integer conventions are not a proof of the
+full model's gradients, recurrence or optimizer.
+
+## Verification
+
+    cargo test -p wrela-cli --test parad_clock_tape
+    WRELA_CLOCK_TAPE_GPU=1 cargo test -p wrela-cli --test parad_clock_tape
+
+The first test runs actual linked oracle-emitted Wasm and checks the freshly
+emitted WGSL structurally; the second also requires a physical adapter and
+compares device results. An artifact passing Naga does not count as device
+execution. The tests cover variable and ragged horizons, opposing reset
+epochs, stale/provisional route denial, one-step signed outputs and inverse
+consumers. The tape does not recover tokens discarded by a sliding-window
+crop. Full fast Conv8/DeltaNet semantics across arbitrary interior masked
+samples, durable replay cursors, nonlinear model differentiation, and
+comparative paid held-out learning remain separate evidence obligations.
