@@ -1889,7 +1889,11 @@ fn phase44_m12_coupled_ac8_profile_valley_and_village_live_3m_mind_and_torn_rest
             (pct_sum - 100.0).abs() < 0.1,
             "percentage decomposition must sum to 100%, got {pct_sum}"
         );
-        assert!(rep.measured_ticks_per_sec > 0.0);
+        assert!(rep.measured_ticks_per_sec.is_finite() && rep.measured_ticks_per_sec > 0.0);
+        assert!(
+            rep.ac8_speedup_gap_factor > 1.0,
+            "CPU-only control must remain below the 1,051,200,000 ticks/s AC8 boundary"
+        );
         assert_eq!(
             rep.ac8_century_wall_seconds_at_measured_rate,
             63_072_000_000.0 / rep.measured_ticks_per_sec
