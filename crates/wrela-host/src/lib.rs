@@ -36,6 +36,7 @@ pub mod real_mind;
 pub mod spatial_os;
 pub mod time_bridge;
 pub mod time_schedule;
+pub mod wmind04_io;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod raw_clock;
 pub use landauer_godel::{
