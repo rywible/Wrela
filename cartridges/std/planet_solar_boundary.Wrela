@@ -1,0 +1,17 @@
+// Optional reference sphere at equinox. One checked direction at the
+// canonical 64-world-tick interval. This is a solar *exposure fraction*,
+// not a radiometric, gravity or weather engine and not a full ephemeris.
+import "std/planet.Wrela" as Planet;
+import "std/solar.Wrela" as Solar;
+module PlanetSolarBoundary {
+  step direction_q8(word: i32) -> i32 {
+    let magnitude=(abs(word)+8)>>4;
+    if word<0 { 0-magnitude } else { magnitude }
+  }
+  step beam_x(interval: i32) -> i32 { direction_q8(Solar__level(interval)) }
+  step beam_z(interval: i32) -> i32 { direction_q8(0-Solar__sine(Solar__angle(interval))) }
+  step insolation_at(face: i32,u: i32,v: i32,interval: i32) -> i32 {
+    if interval<0 { -1 }
+    else { Planet__face_incidence_q8(face,u,v,beam_x(interval),0,beam_z(interval)) }
+  }
+}
