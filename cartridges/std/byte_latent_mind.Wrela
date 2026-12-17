@@ -344,6 +344,259 @@ module ByteLatentMind {
     let clarity = clamp(joint + sym_shr(al, 2), -4096, 5120);
     pack8_i32(clarity, info, intel, 0, 0, 0, 0, 0)
   }
+
+  // ============================================================================
+  // Option B M17/M18 Full-Trunk Scale-Invariant & Zero-Rust-Trainer Steps (#639/#641)
+  // ============================================================================
+
+  // Scale-invariant Lyapunov radius across d_fast in {128, 256, 384, 512} (#641):
+  //   fan_in <= 128 (default) -> base_r
+  //   fan_in <= 256 (medium)  -> (base_r * 3) / 4
+  //   fan_in >  256 (large)   -> base_r / 2
+  step scale_lyapunov_radius(base_r: i32, fan_in: i32) -> i32 {
+    let b = clamp(base_r, 1, 16384);
+    if fan_in <= 128 {
+      b
+    } else {
+      if fan_in <= 256 { max(1, (b * 3) >> 2) } else { max(1, b >> 1) }
+    }
+  }
+
+  // Exact integer muP hidden forward scale `1/sqrt(fan_in / 128)` in Q12 (#642):
+  //   128 -> 4096 (1.000x), 256 -> 2896 (0.707x), 384 -> 2372 (0.579x),
+  //   512 -> 2048 (0.500x), 2048 -> 1024 (0.250x).
+  step mup_hidden_fwd_scale_q12(fan_in: i32) -> i32 {
+    let d = clamp(fan_in, 1, 8192);
+    let denom = max(1, isqrt32(d * 128));
+    clamp((4096 * 128) / denom, 256, 4096)
+  }
+
+  // Alias preserved for compatibility (`fan_in_inv_sqrt_q12 == mup_hidden_fwd_scale_q12`).
+  step fan_in_inv_sqrt_q12(fan_in: i32) -> i32 {
+    mup_hidden_fwd_scale_q12(fan_in)
+  }
+
+  // Exact integer muP hidden LR scale `1 / (fan_in / 128) = 128 / fan_in` (#642):
+  // strictly >= 1 whenever base_lr_q12 > 0 (paired with i32 momentum error-feedback -> zero underflow!).
+  step mup_hidden_lr_q12(base_lr_q12: i32, fan_in: i32) -> i32 {
+    let lr = clamp(base_lr_q12, 0, 16384);
+    if lr == 0 {
+      0
+    } else {
+      let d = clamp(fan_in, 128, 8192);
+      max(1, (lr * 128) / d)
+    }
+  }
+
+  // Exact integer muP readout forward scale `1 / (d_fast / 128) = 128 / d_fast` in Q12 (#642):
+  //   128 -> 4096 (1.000x), 256 -> 2048 (0.500x), 384 -> 1365 (0.333x),
+  //   512 -> 1024 (0.250x), 2048 -> 256 (0.0625x).
+  // Guarantees width-invariant O(1) output logits in [-65536, 65536] for ALL d_fast >= 128!
+  step mup_readout_fwd_scale_q12(d_fast: i32) -> i32 {
+    let d = clamp(d_fast, 128, 8192);
+    clamp((4096 * 128) / d, 64, 4096)
+  }
+
+  // Exact integer muP scale-invariant bounded byte-head logit readout (#639/#642):
+  // applies exact 1/(d_fast/128) readout scaling + bounded bias -> strictly inside [-65536, 65536]
+  // independent of width d_fast in {128, 256, 384, 512, 2048}!
+  step byte_head_logit_q12(raw_dot_q12: i32, bias: i32, fan_in: i32) -> i32 {
+    let sc = mup_readout_fwd_scale_q12(fan_in);
+    let dot_c = clamp(raw_dot_q12, -524288, 524287);
+    let scaled = sym_shr(dot_c * sc, 12);
+    let b_c = clamp(bias, -2048, 2048);
+    clamp(scaled + b_c, -65536, 65536)
+  }
+
+  // Exact integer muP hidden-layer Lyapunov momentum step with i32 error-feedback (#642):
+  // scales lr by 128/fan_in while accumulating full-precision i32 momentum so wide-d
+  // hidden layers NEVER underflow to 0 (preserving anti-vacuous Lower Wall Delta u != 0!).
+  // Returns fiber8<i32>: [new_mom, delta_raw, decay, step_c, eff_max, eff_lr, 0, 0].
+  step mup_hidden_momentum_step(
+    u0: i32,
+    mom_prev: i32,
+    grad: i32,
+    base_lr_q12: i32,
+    bt_tokens: i32,
+    fan_in: i32,
+    wd_shift: i32,
+    max_step: i32,
+    clamp_abs: i32
+  ) -> fiber8<i32> {
+    let eff_lr = mup_hidden_lr_q12(base_lr_q12, fan_in);
+    let ly = lyapunov_momentum_step(
+      u0, mom_prev, grad, eff_lr, bt_tokens, wd_shift, max_step, clamp_abs
+    );
+    pack8_i32(
+      lane8_i32(ly, 0),
+      lane8_i32(ly, 1),
+      lane8_i32(ly, 2),
+      lane8_i32(ly, 3),
+      lane8_i32(ly, 4),
+      eff_lr,
+      0,
+      0
+    )
+  }
+
+  // Exact scale-invariant Lyapunov update for 1D biases (b_byte_head, b_ffn_*) (#641):
+  // enforces |step| <= min(max_step, r_bound >> wd_shift) and exact truncating decay so
+  // |b_t| <= r_bound holds for ALL t >= 0 (eliminates bb: 182->516 runaway!).
+  step lyapunov_bias_step(
+    b_old: i32,
+    grad_sum: i32,
+    bt_tokens: i32,
+    lr_q12: i32,
+    wd_shift: i32,
+    max_step: i32,
+    r_bound: i32
+  ) -> i32 {
+    let r = clamp(r_bound, 1, 16384);
+    let d = clamp(wd_shift, 1, 15);
+    let eff_max = min(clamp(max_step, 0, 16384), r >> d);
+    let b_in = clamp(b_old, 0 - r, r);
+    let denom = max(16, clamp(bt_tokens, 1, 65536)) * 2048;
+    let g_c = clamp(grad_sum, -65536, 65535);
+    let lr = clamp(lr_q12, 0, 16384);
+    let raw_step = sym_div_trunc(g_c * lr, denom);
+    let step_c = clamp(raw_step, 0 - eff_max, eff_max);
+    let decay = sym_shr(b_in, d);
+    clamp(b_in - step_c - decay, 0 - r, r)
+  }
+
+  // Exact Q14 byte cross-entropy logit gradient with 2x post-US reply salience (#641).
+  step ce_salient_grad_q14(p_q15: i32, is_target: i32, is_salient: i32) -> i32 {
+    let p = clamp(p_q15, 1, 32768);
+    let d_q15 = if is_target != 0 { p - 32768 } else { p };
+    let d_q14 = sym_shr(d_q15, 1);
+    let scaled = if is_salient != 0 { d_q14 * 2 } else { d_q14 };
+    clamp(scaled, -32768, 32767)
+  }
+
+  // Exact episode-boundary-clean @fast convex S4 forward step (#641).
+  step s4_fast_fwd_step(h_prev: i32, u_in: i32, a_q15: i32, reset_flag: i32) -> i32 {
+    let a = clamp(a_q15, 0, 32700);
+    let one_m_a = 32768 - a;
+    let hp = if reset_flag != 0 { 0 } else { clamp(h_prev, -16384, 16384) };
+    let uc = clamp(u_in, -16384, 16384);
+    clamp((a * hp + one_m_a * uc) >> 15, -16384, 16384)
+  }
+
+  // Exact episode-boundary-clean @fast convex S4 reverse BPTT step (#641).
+  // Returns fiber8<i32>: [dh_prev, d_proj, d_med, dh_i, 0, 0, 0, 0].
+  step s4_fast_bwd_step(dh_next: i32, dx: i32, a_q15: i32, reset_flag: i32) -> fiber8<i32> {
+    let a = clamp(a_q15, 0, 32700);
+    let one_m_a = 32768 - a;
+    let dx_c = clamp(dx, -16384, 16384);
+    let dh_in = if reset_flag != 0 { 0 } else { clamp(dh_next, -16384, 16384) };
+    let dh_i = clamp(dh_in + dx_c, -32768, 32767);
+    let dh_prev = clamp((a * dh_i) >> 15, -16384, 16384);
+    let d_proj = clamp((one_m_a * dh_i) >> 15, -16384, 16384);
+    let d_med = clamp(dx_c + d_proj, -16384, 16384);
+    pack8_i32(dh_prev, d_proj, d_med, dh_i, 0, 0, 0, 0)
+  }
+
+  // Exact symmetric-clamped Byte-CE adjoint target (replaces Rust make_adjoint_targets, #641).
+  step adjoint_target_step(y_hat: i32, dy: i32, alpha_shift: i32, lim: i32) -> i32 {
+    let m = max(1, clamp(lim, 1, 32767));
+    let sh = clamp(alpha_shift, 0, 15);
+    let step_d = clamp(sym_shr(dy, sh), -512, 512);
+    clamp(clamp(y_hat, 0 - m, m) - step_d, 0 - m, m)
+  }
+
+  // Exact clamped residual sum (replaces Rust residual loops, #641).
+  step vec_add_clamp_step(a: i32, b: i32, lim: i32) -> i32 {
+    let m = max(1, clamp(lim, 1, 262144));
+    clamp(a + b, 0 - m, m)
+  }
+
+  // ============================================================================
+  // Static All-Tensor & All-Scale Lyapunov + Fan-In Specs Checked by `wrela-oracle`
+  // (`WrelaVerify.MindStability.checkModuleDeclMindStability` -> E9301/E9302!)
+  // ============================================================================
+
+  // byte_head @ default (d_fast=128): R=1024, M=2048, wd=7, max=4, L_inf <= 65536 < 131072
+  step bh_default_mind_lyapunov_radius() -> i32 { 1024 }
+  step bh_default_mind_clamp_abs() -> i32 { 2048 }
+  step bh_default_mind_wd_shift() -> i32 { 7 }
+  step bh_default_mind_max_step() -> i32 { 4 }
+  step bh_default_mind_fan_in() -> i32 { 128 }
+  step bh_default_mind_input_rms() -> i32 { 2048 }
+  step bh_default_mind_act_rail() -> i32 { 131072 }
+
+  // byte_head @ medium (d_fast=256): R=768, M=1536, wd=7, max=4, L_inf <= 98304 < 131072
+  step bh_medium_mind_lyapunov_radius() -> i32 { 768 }
+  step bh_medium_mind_clamp_abs() -> i32 { 1536 }
+  step bh_medium_mind_wd_shift() -> i32 { 7 }
+  step bh_medium_mind_max_step() -> i32 { 4 }
+  step bh_medium_mind_fan_in() -> i32 { 256 }
+  step bh_medium_mind_input_rms() -> i32 { 2048 }
+  step bh_medium_mind_act_rail() -> i32 { 131072 }
+
+  // byte_head @ large (d_fast=512): R=512, M=1024, wd=7, max=4, L_inf <= 131072 < 262144
+  step bh_large_mind_lyapunov_radius() -> i32 { 512 }
+  step bh_large_mind_clamp_abs() -> i32 { 1024 }
+  step bh_large_mind_wd_shift() -> i32 { 7 }
+  step bh_large_mind_max_step() -> i32 { 4 }
+  step bh_large_mind_fan_in() -> i32 { 512 }
+  step bh_large_mind_input_rms() -> i32 { 2048 }
+  step bh_large_mind_act_rail() -> i32 { 262144 }
+
+  // byte_bias (all scales): R=256, M=512, wd=6, max=2
+  step bb_mind_lyapunov_radius() -> i32 { 256 }
+  step bb_mind_clamp_abs() -> i32 { 512 }
+  step bb_mind_wd_shift() -> i32 { 6 }
+  step bb_mind_max_step() -> i32 { 2 }
+
+  // core trunk (ffn, conv_proj, fast_in, byte_embed, conv_embed) @ default/medium/large
+  step trunk_default_mind_lyapunov_radius() -> i32 { 1024 }
+  step trunk_default_mind_clamp_abs() -> i32 { 2048 }
+  step trunk_default_mind_wd_shift() -> i32 { 7 }
+  step trunk_default_mind_max_step() -> i32 { 4 }
+  step trunk_default_mind_fan_in() -> i32 { 128 }
+  step trunk_default_mind_input_rms() -> i32 { 2048 }
+  step trunk_default_mind_act_rail() -> i32 { 131072 }
+
+  step trunk_medium_mind_lyapunov_radius() -> i32 { 768 }
+  step trunk_medium_mind_clamp_abs() -> i32 { 1536 }
+  step trunk_medium_mind_wd_shift() -> i32 { 7 }
+  step trunk_medium_mind_max_step() -> i32 { 4 }
+  step trunk_medium_mind_fan_in() -> i32 { 256 }
+  step trunk_medium_mind_input_rms() -> i32 { 2048 }
+  step trunk_medium_mind_act_rail() -> i32 { 131072 }
+
+  step trunk_large_mind_lyapunov_radius() -> i32 { 512 }
+  step trunk_large_mind_clamp_abs() -> i32 { 1024 }
+  step trunk_large_mind_wd_shift() -> i32 { 7 }
+  step trunk_large_mind_max_step() -> i32 { 4 }
+  step trunk_large_mind_fan_in() -> i32 { 512 }
+  step trunk_large_mind_input_rms() -> i32 { 2048 }
+  step trunk_large_mind_act_rail() -> i32 { 262144 }
+
+  // top-down gates (slow_to_med, deep_to_slow) @ default/medium/large
+  step gate_default_mind_lyapunov_radius() -> i32 { 256 }
+  step gate_default_mind_clamp_abs() -> i32 { 512 }
+  step gate_default_mind_wd_shift() -> i32 { 6 }
+  step gate_default_mind_max_step() -> i32 { 2 }
+  step gate_default_mind_fan_in() -> i32 { 128 }
+  step gate_default_mind_input_rms() -> i32 { 2048 }
+  step gate_default_mind_act_rail() -> i32 { 32768 }
+
+  step gate_medium_mind_lyapunov_radius() -> i32 { 192 }
+  step gate_medium_mind_clamp_abs() -> i32 { 384 }
+  step gate_medium_mind_wd_shift() -> i32 { 6 }
+  step gate_medium_mind_max_step() -> i32 { 2 }
+  step gate_medium_mind_fan_in() -> i32 { 256 }
+  step gate_medium_mind_input_rms() -> i32 { 2048 }
+  step gate_medium_mind_act_rail() -> i32 { 32768 }
+
+  step gate_large_mind_lyapunov_radius() -> i32 { 128 }
+  step gate_large_mind_clamp_abs() -> i32 { 256 }
+  step gate_large_mind_wd_shift() -> i32 { 6 }
+  step gate_large_mind_max_step() -> i32 { 2 }
+  step gate_large_mind_fan_in() -> i32 { 512 }
+  step gate_large_mind_input_rms() -> i32 { 2048 }
+  step gate_large_mind_act_rail() -> i32 { 65536 }
 }
 
 // ============================================================================
@@ -470,6 +723,84 @@ world ByteLatentMindWorld {
   // sum(lyap_pos + lyap_neg) == 16 * 8192 == 131072 (PROVED --require-integer -> |w| <= 4096 forever!)
   field lyap_pos[Synapse] : i32 = 4096 @mind;
   field lyap_neg[Synapse] : i32 = 4096 @mind;
+
+  // --- Static All-Tensor & All-Scale Lyapunov + Fan-In Specs (`wrela check` -> E9301!) ---
+  step bh_default_mind_lyapunov_radius() -> i32 { 1024 }
+  step bh_default_mind_clamp_abs() -> i32 { 2048 }
+  step bh_default_mind_wd_shift() -> i32 { 7 }
+  step bh_default_mind_max_step() -> i32 { 4 }
+  step bh_default_mind_fan_in() -> i32 { 128 }
+  step bh_default_mind_input_rms() -> i32 { 2048 }
+  step bh_default_mind_act_rail() -> i32 { 131072 }
+
+  step bh_medium_mind_lyapunov_radius() -> i32 { 768 }
+  step bh_medium_mind_clamp_abs() -> i32 { 1536 }
+  step bh_medium_mind_wd_shift() -> i32 { 7 }
+  step bh_medium_mind_max_step() -> i32 { 4 }
+  step bh_medium_mind_fan_in() -> i32 { 256 }
+  step bh_medium_mind_input_rms() -> i32 { 2048 }
+  step bh_medium_mind_act_rail() -> i32 { 131072 }
+
+  step bh_large_mind_lyapunov_radius() -> i32 { 512 }
+  step bh_large_mind_clamp_abs() -> i32 { 1024 }
+  step bh_large_mind_wd_shift() -> i32 { 7 }
+  step bh_large_mind_max_step() -> i32 { 4 }
+  step bh_large_mind_fan_in() -> i32 { 512 }
+  step bh_large_mind_input_rms() -> i32 { 2048 }
+  step bh_large_mind_act_rail() -> i32 { 262144 }
+
+  step bb_mind_lyapunov_radius() -> i32 { 256 }
+  step bb_mind_clamp_abs() -> i32 { 512 }
+  step bb_mind_wd_shift() -> i32 { 6 }
+  step bb_mind_max_step() -> i32 { 2 }
+
+  step trunk_default_mind_lyapunov_radius() -> i32 { 1024 }
+  step trunk_default_mind_clamp_abs() -> i32 { 2048 }
+  step trunk_default_mind_wd_shift() -> i32 { 7 }
+  step trunk_default_mind_max_step() -> i32 { 4 }
+  step trunk_default_mind_fan_in() -> i32 { 128 }
+  step trunk_default_mind_input_rms() -> i32 { 2048 }
+  step trunk_default_mind_act_rail() -> i32 { 131072 }
+
+  step trunk_medium_mind_lyapunov_radius() -> i32 { 768 }
+  step trunk_medium_mind_clamp_abs() -> i32 { 1536 }
+  step trunk_medium_mind_wd_shift() -> i32 { 7 }
+  step trunk_medium_mind_max_step() -> i32 { 4 }
+  step trunk_medium_mind_fan_in() -> i32 { 256 }
+  step trunk_medium_mind_input_rms() -> i32 { 2048 }
+  step trunk_medium_mind_act_rail() -> i32 { 131072 }
+
+  step trunk_large_mind_lyapunov_radius() -> i32 { 512 }
+  step trunk_large_mind_clamp_abs() -> i32 { 1024 }
+  step trunk_large_mind_wd_shift() -> i32 { 7 }
+  step trunk_large_mind_max_step() -> i32 { 4 }
+  step trunk_large_mind_fan_in() -> i32 { 512 }
+  step trunk_large_mind_input_rms() -> i32 { 2048 }
+  step trunk_large_mind_act_rail() -> i32 { 262144 }
+
+  step gate_default_mind_lyapunov_radius() -> i32 { 256 }
+  step gate_default_mind_clamp_abs() -> i32 { 512 }
+  step gate_default_mind_wd_shift() -> i32 { 6 }
+  step gate_default_mind_max_step() -> i32 { 2 }
+  step gate_default_mind_fan_in() -> i32 { 128 }
+  step gate_default_mind_input_rms() -> i32 { 2048 }
+  step gate_default_mind_act_rail() -> i32 { 32768 }
+
+  step gate_medium_mind_lyapunov_radius() -> i32 { 192 }
+  step gate_medium_mind_clamp_abs() -> i32 { 384 }
+  step gate_medium_mind_wd_shift() -> i32 { 6 }
+  step gate_medium_mind_max_step() -> i32 { 2 }
+  step gate_medium_mind_fan_in() -> i32 { 256 }
+  step gate_medium_mind_input_rms() -> i32 { 2048 }
+  step gate_medium_mind_act_rail() -> i32 { 32768 }
+
+  step gate_large_mind_lyapunov_radius() -> i32 { 128 }
+  step gate_large_mind_clamp_abs() -> i32 { 256 }
+  step gate_large_mind_wd_shift() -> i32 { 6 }
+  step gate_large_mind_max_step() -> i32 { 2 }
+  step gate_large_mind_fan_in() -> i32 { 512 }
+  step gate_large_mind_input_rms() -> i32 { 2048 }
+  step gate_large_mind_act_rail() -> i32 { 65536 }
 
   // --- Pure-integer helper steps (exact match to module ByteLatentMind) ---
   step w_sym_shr(x: i32, shift: i32) -> i32 {
