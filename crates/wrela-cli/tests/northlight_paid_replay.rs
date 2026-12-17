@@ -224,6 +224,7 @@ fn paid_byte_controls(opposite_mapping: bool) {
             save_wmind04_slabs_atomic(&left[0], &out.join("natural.wmind")).unwrap();
             save_wmind04_slabs_atomic(&right[0], &out.join("shifted.wmind")).unwrap();
             std::fs::write(out.join("parad.wasm"), &bundle.parad_wasm).unwrap();
+            std::fs::write(out.join("parad.wgsl"), bundle.parad_wgsl.as_bytes()).unwrap();
         }
         return;
     }

@@ -3127,7 +3127,7 @@ mod causal_trajectory_tests {
     // WRELA_PAID_REPLAY_EXPORT_DIR output of northlight_paid_replay's
     // northlight_paid_opposite_mapping_control. That writes parad.wasm,
     // natural.wmind and shifted.wmind from actual paid /api/talk and /api/sleep.
-    fn fixtures() -> (Vec<u8>, [Wmind04Checkpoint; 2]) {
+    pub(super) fn fixtures() -> (Vec<u8>, [Wmind04Checkpoint; 2]) {
         let wasm = std::fs::read(std::env::var_os("WRELA_PARAD_TEST_WASM").unwrap()).unwrap();
         let minds = [
             physically_trained_checkpoint("WRELA_PARAD_TRAJECTORY_WMIND_A"),
@@ -3211,6 +3211,174 @@ mod causal_trajectory_tests {
                     != no_reset1.logits[a1.len() * BYTE_VOCAB..];
             }
             assert!(carried_prefix_changed_suffix, "removed-reset arm must expose some carry from its past");
+        }
+    }
+}
+
+#[cfg(test)]
+mod guarded_mature_tape_tests {
+    use super::*;
+    use super::causal_trajectory_tests::fixtures;
+    // Opt in after producing synthetic checkpoints with the test-only
+    // WRELA_PAID_REPLAY_EXPORT_DIR on northlight_paid_opposite_mapping_control.
+    // WRELA_PARAD_TEST_WASM and WRELA_PARAD_TRAJECTORY_WMIND_A/B name its
+    // parad.wasm, natural.wmind and shifted.wmind artifacts.
+    fn mature_frame(seed: usize, n: usize) -> Vec<i32> {
+        std::iter::once(0x102).chain((0..n - 1).map(|i| {
+            i32::from(b"abcdmnop"[(seed + i * i + 5 * i + 13) % 8])
+        })).collect()
+    }
+
+    fn native_forward(
+        backend: &mut WrelaComputeBackend,
+        ck: &Wmind04Checkpoint,
+        tokens: &[i32],
+        batch: usize,
+        width: usize,
+        rows: Option<&[usize]>,
+    ) -> Forward4 {
+        run_compiled_forward_4clock(backend, ck, tokens, batch, width, false, rows).unwrap()
+    }
+
+    fn momentum_planes(m: &WrelaTrunkMomenta) -> [&[i32]; 12] {
+        [
+            &m.conv_proj, &m.fast_in, &m.ffn_gate, &m.ffn_up, &m.ffn_down, &m.byte_head,
+            &m.fast_to_med, &m.med_to_fast, &m.med_to_slow, &m.slow_to_med,
+            &m.slow_to_deep, &m.deep_to_slow,
+        ]
+    }
+
+    fn coarse_slabs(ck: &Wmind04Checkpoint) -> [&Cascade4Slab; 6] {
+        [
+            &ck.cas_fast_to_med, &ck.cas_med_to_fast, &ck.cas_med_to_slow,
+            &ck.cas_slow_to_med, &ck.cas_slow_to_deep, &ck.cas_deep_to_slow,
+        ]
+    }
+
+    #[test]
+    #[ignore = "requires generated physical replay fixtures; CPU only"]
+    fn guarded_mature_clock_feedback_and_storage_are_causal() {
+        let (wasm, minds) = fixtures();
+        for ck in &minds {
+            let mut cpu = WrelaComputeBackend::Wasm(ParADWasmRunner::new(&wasm).unwrap());
+            let tokens = mature_frame(0, 100);
+            let normal = native_forward(&mut cpu, ck, &tokens, 1, 100, None);
+            let selected = [4, 20, 84, 99];
+            let projected = native_forward(&mut cpu, ck, &tokens, 1, 100, Some(&selected));
+            assert!(projected.drive == normal.drive && projected.x_mix == normal.x_mix);
+            for (i, row) in selected.into_iter().enumerate() {
+                assert!(projected.logits[i * BYTE_VOCAB..(i + 1) * BYTE_VOCAB]
+                    == normal.logits[row * BYTE_VOCAB..(row + 1) * BYTE_VOCAB]);
+            }
+
+            // Remove exactly one downward edge on a diagnostic clone. A
+            // completion can be visible only at the next lower sample.
+            // The first fast observations of med/slow/deep are 4/20/84.
+            let disable: [fn(&mut Wmind04Checkpoint); 3] = [
+                |m| m.cas_med_to_fast.u0.fill(0),
+                |m| m.cas_slow_to_med.u0.fill(0),
+                |m| m.cas_deep_to_slow.u0.fill(0),
+            ];
+            for (ablate, earliest) in disable.into_iter().zip([4, 20, 84]) {
+                let mut changed = ck.clone();
+                ablate(&mut changed);
+                let trial = native_forward(&mut cpu, &changed, &tokens, 1, 100, None);
+                for (reference, candidate, dim) in [
+                    (&normal.drive, &trial.drive, ck.cfg.d_fast),
+                    (&normal.logits, &trial.logits, BYTE_VOCAB),
+                ] {
+                    let changed = reference.chunks_exact(dim).zip(candidate.chunks_exact(dim))
+                        .position(|(a, b)| a != b);
+                    assert_eq!(changed, Some(earliest), "first affected fast row, zero-based");
+                }
+            }
+
+            let genuine = &tokens[..11];
+            let mut trailing = genuine.to_vec();
+            trailing.extend([0x300; 6]);
+            let a = native_forward(&mut cpu, ck, genuine, 1, genuine.len(), None);
+            let b = native_forward(&mut cpu, ck, &trailing, 1, trailing.len(), None);
+            assert!(a.logits[..] == b.logits[..genuine.len() * BYTE_VOCAB]);
+            assert!(a.x_mix[..] == b.x_mix[..genuine.len() * ck.cfg.d_fast]);
+            for flag in [0x200, 0x300] {
+                let mut interior = genuine.to_vec();
+                interior.insert(4, flag);
+                assert!(run_compiled_forward_4clock(
+                    &mut cpu, ck, &interior, 1, interior.len(), false, None,
+                ).is_err());
+            }
+            let mut trained = ck.clone();
+            let mut momentum = WrelaTrunkMomenta::zeros_for(ck);
+            // A nonexistent coarse optimizer step may neither decay real
+            // weights nor consume nonzero momentum on a diagnostic clone.
+            momentum.fast_to_med[0] = 721;
+            momentum.med_to_fast[0] = -913;
+            momentum.med_to_slow[0] = 567;
+            momentum.slow_to_med[0] = -39;
+            momentum.slow_to_deep[0] = 129;
+            momentum.deep_to_slow[0] = -801;
+            let before = momentum.clone();
+            let fake = vec![0; trailing.len()];
+            assert!(run_compiled_mup_sleep_step(
+                &mut cpu, &mut trained, &mut momentum, &trailing, &fake, 1, trailing.len(), 1024,
+            ).is_err());
+            assert!(trained == *ck && momentum_planes(&before) == momentum_planes(&momentum));
+
+            let early = native_forward(&mut cpu, ck, &tokens[..3], 1, 3, None);
+            assert_eq!([early.med.tape.active, early.slow.tape.active, early.deep.tape.active], [0; 3]);
+            let receipt = run_compiled_mup_sleep_step(
+                &mut cpu, &mut trained, &mut momentum, &tokens[..3], &[b'n' as i32, b'o' as i32, 3], 1, 3, 1024,
+            ).unwrap();
+            assert_eq!(receipt.bytes_trained, 3);
+            assert!(coarse_slabs(&trained) == coarse_slabs(ck));
+            assert!(momentum_planes(&before)[6..] == momentum_planes(&momentum)[6..]);
+            let completion = native_forward(&mut cpu, ck, &tokens[..4], 1, 4, None);
+            assert_eq!(completion.med.tape.active, 1);
+            assert!(completion.med.tape.words[1..=4].iter().all(|&held| held == -1),
+                "the last-token commitment has no same-tick consumer");
+        }
+    }
+
+    // Explicitly opt in via this separate test. A missing WGSL artifact or
+    // real adapter is an error when requested, never a CPU fallback or skip.
+    #[test]
+    #[ignore = "requires generated fixtures including emitted WGSL and an actual WebGPU adapter"]
+    fn guarded_mature_ragged_projection_matches_webgpu() {
+        let (wasm, minds) = fixtures();
+        let shader = std::fs::read_to_string(std::env::var_os("WRELA_PARAD_TEST_WGSL")
+            .expect("set WRELA_PARAD_TEST_WGSL to the same fixture export's parad.wgsl")).unwrap();
+        let ctx = GpuContext::acquire().expect("actual WebGPU adapter required; never substitute Wasmtime");
+        eprintln!("WebGPU adapter: {} / {} / {}", ctx.info.name, ctx.info.backend, ctx.info.device_type);
+        let mut gpu = WrelaComputeBackend::Gpu(ParADGpuTrainer::new(ctx, &shader).unwrap());
+        let mut cpu = WrelaComputeBackend::Wasm(ParADWasmRunner::new(&wasm).unwrap());
+        let width = 100;
+        let mut a = mature_frame(2, 19);
+        a[7] |= 256;
+        let b = mature_frame(6, width);
+        let mut packed = a.clone();
+        packed.resize(width, 0x300);
+        packed.extend_from_slice(&b);
+        packed.resize(3 * width, 0x300);
+        let rows = [0, 18, width + 4, width + 20, width + 84, 2 * width - 1];
+        for ck in &minds {
+            let solo_a = native_forward(&mut cpu, ck, &a, 1, a.len(), None);
+            let solo_b = native_forward(&mut cpu, ck, &b, 1, b.len(), None);
+            let full = native_forward(&mut cpu, ck, &packed, 3, width, None);
+            let shader_full = native_forward(&mut gpu, ck, &packed, 3, width, None);
+            assert_eq!([full.med.tape.active, full.slow.tape.active, full.deep.tape.active], [29, 6, 1]);
+            assert_eq!([full.med.tape.rows(), full.slow.tape.rows(), full.deep.tape.rows()], [75, 18, 3]);
+            assert!(full.med == shader_full.med && full.slow == shader_full.slow && full.deep == shader_full.deep);
+            assert!(full.drive == shader_full.drive && full.x_mix == shader_full.x_mix && full.logits == shader_full.logits);
+            assert!(solo_a.logits[..] == full.logits[..a.len() * BYTE_VOCAB]);
+            assert!(solo_b.logits[..] == full.logits[width * BYTE_VOCAB..2 * width * BYTE_VOCAB]);
+            let expected: Vec<_> = rows.iter().flat_map(|&row| {
+                full.logits[row * BYTE_VOCAB..(row + 1) * BYTE_VOCAB].iter().copied()
+            }).collect();
+            let p = native_forward(&mut cpu, ck, &packed, 3, width, Some(&rows));
+            let g = native_forward(&mut gpu, ck, &packed, 3, width, Some(&rows));
+            assert!(p.logits == expected && g.logits == expected);
+            assert!(p.x_mix == full.x_mix && g.x_mix == full.x_mix,
+                "projection must not alter recurrent history");
         }
     }
 }

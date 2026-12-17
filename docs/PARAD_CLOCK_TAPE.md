@@ -109,8 +109,36 @@ module from the same checkout. Choose a **new** fixture directory:
 ```sh
 WRELA_PAID_REPLAY_EXPORT_DIR="$PWD/paid-clock-fixture" cargo test -p wrela-cli \
   --test northlight_paid_replay northlight_paid_opposite_mapping_control -- --ignored
-WRELA_PARAD_TEST_WASM="$PWD/paid-clock-fixture/parad.wasm" \
-WRELA_PARAD_TRAJECTORY_WMIND_A="$PWD/paid-clock-fixture/natural.wmind" \
-WRELA_PARAD_TRAJECTORY_WMIND_B="$PWD/paid-clock-fixture/shifted.wmind" \
-  cargo test -p wrela-gpu --lib causal_trajectory_tests -- --ignored
+export WRELA_PARAD_TEST_WASM="$PWD/paid-clock-fixture/parad.wasm"
+export WRELA_PARAD_TRAJECTORY_WMIND_A="$PWD/paid-clock-fixture/natural.wmind"
+export WRELA_PARAD_TRAJECTORY_WMIND_B="$PWD/paid-clock-fixture/shifted.wmind"
+cargo test -p wrela-gpu --lib causal_trajectory_tests -- --ignored
 ```
+
+Two further opt-in controls use the same test-only fixture. First, re-use the
+three fixture variables above and run:
+
+```sh
+cargo test -p wrela-gpu --lib guarded_mature_clock_feedback_and_storage_are_causal -- --ignored
+```
+
+This isolates each downward edge on a diagnostic clone, requires genuine
+influence at fast rows 4, 20 and 84 (not just a completed deepest slot),
+checks exact selected readout, and confirms a nonexistent coarse band
+does not update its weights or momentum. It does not pin a learned score.
+
+For explicit device execution, keep those same three variables set and add
+the exact WGSL emitted alongside the Wasm:
+
+```sh
+WRELA_PARAD_TEST_WGSL="$PWD/paid-clock-fixture/parad.wgsl" \
+  cargo test -p wrela-gpu --lib guarded_mature_ragged_projection_matches_webgpu \
+    -- --ignored --nocapture
+```
+
+The device test prints adapter name, backend and type. Missing WGSL or an
+unavailable adapter fails this opt-in; there is no Wasmtime fallback or
+silent skip. llvmpipe can count as actual software WGSL
+execution and exact parity, not as hardware throughput or M4 qualification.
+Both tests use only generated synthetic paid episodes; no user save,
+private transcript or official evaluation corpus is required.
