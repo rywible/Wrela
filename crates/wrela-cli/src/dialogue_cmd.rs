@@ -52,7 +52,7 @@ use wrela_web::dialogue_server::{
     ChessRequest, ChessResidentViewDto, ChessStateDto, ChunkPagerSummaryDto,
     DialogueSessionBackend, DialogueSessionServer, EnergyLedgerDto, LibraryCatalogDto,
     LibraryE4ReceiptDto, LibraryReadRequest, LibraryReadResponse, LibraryResidentReadDto,
-    LibraryVolumeDto, ListenerPointingLosDto, LookRequest, LookResponse, MoveRequest,
+    LibraryVolumeDto, LookRequest, LookResponse, MoveRequest,
     MoveResponse, NorthlightLiveSnapshotDto, PointRequest, PointResponse, PointingHitDto,
     ReceivedTokenDto, ResidentCheckpointSummaryDto, ResidentExchangeDto, ResidentPublicStateDto,
     ResidentTalkOutcomeDto, ScrollRequest, ScrollResponse, ScrollShelfSummaryDto, SessionStateDto,
@@ -273,7 +273,6 @@ pub struct NorthlightWrelaBackend {
     soundproof_wall: bool,
     human_pos_mm: [i32; 3],
     human_look_q14: [i32; 3],
-    last_point_mm: Option<[i32; 3]>,
     last_chess_move_notation: Option<String>,
     checkpoint_dir: Option<PathBuf>,
     chunk_pager: ChunkPager,
@@ -445,7 +444,6 @@ impl NorthlightWrelaBackend {
             soundproof_wall: false,
             human_pos_mm: [0, 8_000, 0],
             human_look_q14: [0, 0, DIR_Q14_ONE],
-            last_point_mm: None,
             last_chess_move_notation: None,
             checkpoint_dir,
             chunk_pager,
@@ -1091,25 +1089,12 @@ impl DialogueSessionBackend for NorthlightWrelaBackend {
         })
     }
 
-    fn point_human(&mut self, req: PointRequest) -> Result<PointResponse, ApiError> {
-        self.last_point_mm = req.target_mm;
-        let dir = req.dir_q14.unwrap_or(self.human_look_q14);
-        let resident_los = (0..3)
-            .map(|idx| ListenerPointingLosDto {
-                resident_id: idx as u32,
-                sees_speaker_gesture: !(self.wall_present && idx == 2),
-                sees_referent: !(self.wall_present && idx == 2),
-                dual_los_clear: !(self.wall_present && idx == 2),
-            })
-            .collect();
-        Ok(PointResponse {
-            ok: true,
-            tick: self.current_tick(),
-            origin_mm: req.origin_mm.unwrap_or(self.human_pos_mm),
-            dir_q14: dir,
-            hit: PointingHitDto::none(),
-            resident_los,
-        })
+    fn point_human(&mut self, _req: PointRequest) -> Result<PointResponse, ApiError> {
+        // A resident index and a partition flag are not optical evidence.
+        // Do not emit a point event until the live world attests both paths.
+        Err(ApiError::BadRequest(
+            "Northlight has no checked visitor pointing receipt".into(),
+        ))
     }
 
     fn talk(&mut self, req: TalkRequest) -> Result<TalkResponse, ApiError> {
@@ -2140,6 +2125,33 @@ pub fn verify_mind_conservation(vm: &WrelaInstance) -> Result<(), String> {
         return Err(format!("mind_energy_closed drift: {energy} != 40000"));
     }
     Ok(())
+}
+
+#[test]
+fn unobserved_point_is_not_a_visibility_receipt_or_event() {
+    let bundle = CompiledNorthlightBundle::compile(None).unwrap();
+    let backend = NorthlightWrelaBackend::new(&bundle, false, None).unwrap();
+    let server = DialogueSessionServer::start("127.0.0.1:0", Box::new(backend)).unwrap();
+    let addr = server.local_addr();
+    let get = |path| http_json_request(addr, "GET", path, None).unwrap();
+    let before = get("/api/state");
+    let events = get("/api/events?since=0");
+    assert_eq!((before.0, events.0), (200, 200));
+    for body in [
+        "{}",
+        r#"{"dir_q14":[0,0,16384]}"#,
+        r#"{"origin_mm":[0,0,0],"target_mm":[12000,0,0]}"#,
+    ] {
+        let (status, body) = http_json_request(addr, "POST", "/api/point", Some(body)).unwrap();
+        assert_eq!(status, 400);
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["ok"], false);
+        assert!(value["detail"].as_str().unwrap().contains("no checked visitor pointing receipt"));
+        assert!(value.get("resident_los").is_none());
+    }
+    assert!(before == get("/api/state"));
+    assert!(events == get("/api/events?since=0"));
+    server.shutdown();
 }
 
 #[test]
