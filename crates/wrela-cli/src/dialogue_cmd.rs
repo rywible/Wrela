@@ -289,6 +289,66 @@ pub struct NorthlightWrelaBackend {
     local_reply_check: Option<Arc<Mutex<Option<LocalReplyCheck>>>>,
 }
 
+#[derive(Clone, Copy)]
+struct ResidentLocation {
+    cell: [i32; 2],
+    site: Option<u8>,
+}
+
+impl ResidentLocation {
+    fn read(vm: &WrelaInstance, owner: usize) -> Result<Self, String> {
+        let site: i32 = vm.read_field("agent_site_id", owner)?;
+        let site = match site {
+            -1 => None,
+            0..=15 => Some(site as u8),
+            _ => return Err(format!("invalid checked resident site {site}")),
+        };
+        Ok(Self {
+            cell: [
+                vm.read_field("obs_cell_x", owner)?,
+                vm.read_field("obs_cell_z", owner)?,
+            ],
+            site,
+        })
+    }
+}
+
+/// A read-only loan of the frame accepted by one transport dispatch.
+/// It cannot survive a second mutable step, and is not actuation authority.
+struct CommittedResidentStep<'frame> {
+    vm: &'frame WrelaInstance,
+    owner: usize,
+    requested: i32,
+}
+
+impl CommittedResidentStep<'_> {
+    fn location(&self) -> Result<ResidentLocation, String> {
+        ResidentLocation::read(self.vm, self.owner)
+    }
+
+    fn paid(&self) -> Result<bool, String> {
+        Ok(self.vm.read_field::<i32>("Teleop__paid", self.owner)? == self.requested)
+    }
+
+    fn site_word(&self, field: &str, site: u8) -> Result<i32, String> {
+        self.vm.read_field(field, usize::from(site))
+    }
+
+    fn placed_weir(&self, site: u8) -> Result<bool, String> {
+        Ok(self.paid()?
+            && self.location()?.site == Some(site)
+            && self.site_word("weir_applied_actor_v1", site)? == (self.owner + 1) as i32
+            && self.site_word("weir_applied_rock_v1", site)? == 1)
+    }
+
+    fn stoked(&self, site: u8, previous_damper: i32) -> Result<bool, String> {
+        Ok(self.paid()?
+            && self.location()?.site == Some(site)
+            && (self.site_word("pending_stoke_mj", site)? > 0
+                || self.site_word("air_damper", site)? != previous_damper))
+    }
+}
+
 // Local sensor transport only. Overhearing a byte allows replay, not
 // using its episode as the prompt for visitor-initiated chatter.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -760,31 +820,50 @@ impl NorthlightWrelaBackend {
         }
     }
 
-    fn walk_resident_to_cell(&mut self, idx: usize, tx: i32, tz: i32) -> Result<u32, String> {
-        let tx = tx.clamp(0, 7);
-        let tz = tz.clamp(0, 7);
-        let mut steps = 0u32;
+    fn step_resident_command(
+        &mut self,
+        owner: usize,
+        requested: i32,
+        payload: i32,
+    ) -> Result<CommittedResidentStep<'_>, String> {
+        let mut commands = [0; 3];
+        *commands.get_mut(owner).ok_or("unknown resident for checked step")? = requested;
+        self.step_world(commands, payload, 0, 0, 0)?;
+        Ok(CommittedResidentStep { vm: &self.world_vm, owner, requested })
+    }
+
+    fn walk_resident_to_cell(
+        &mut self,
+        idx: usize,
+        tx: i32,
+        tz: i32,
+    ) -> Result<(u32, ResidentLocation, bool), String> {
+        let target = [tx.clamp(0, 7), tz.clamp(0, 7)];
+        let mut location = ResidentLocation::read(&self.world_vm, idx)?;
+        let mut steps = 0;
         for _ in 0..16 {
-            let cx = self.world_vm.read_field::<i32>("obs_cell_x", idx).unwrap_or(0);
-            let cz = self.world_vm.read_field::<i32>("obs_cell_z", idx).unwrap_or(0);
-            if cx == tx && cz == tz {
-                break;
+            let [cx, cz] = location.cell;
+            if location.cell == target {
+                return Ok((steps, location, true));
             }
-            let cmd = if cx < tx {
+            let cmd = if cx < target[0] {
                 2 // east (+x)
-            } else if cx > tx {
+            } else if cx > target[0] {
                 4 // west (-x)
-            } else if cz < tz {
+            } else if cz < target[1] {
                 3 // south (+z)
             } else {
                 1 // north (-z)
             };
-            let mut cmds = [0i32; 3];
-            cmds[idx] = cmd;
-            self.step_world(cmds, 0, 0, 0, 0)?;
+            let frame = self.step_resident_command(idx, cmd, 0)?;
+            let resolved = frame.location()?;
+            if !frame.paid()? || resolved.cell == location.cell {
+                return Ok((steps, resolved, false));
+            }
             steps += 1;
+            location = resolved;
         }
-        Ok(steps)
+        Ok((steps, location, location.cell == target))
     }
 
     fn sync_chunk_pager_mine(&mut self, site_id: u8, _depth: i32) -> Result<Option<String>, String> {
@@ -1797,9 +1876,10 @@ impl DialogueSessionBackend for NorthlightWrelaBackend {
 
     fn valley_action(&mut self, req: ValleyActionRequest) -> Result<ValleyActionResponse, ApiError> {
         let action = req.action.trim().to_ascii_lowercase();
-        let res_id = req.resident_id.unwrap_or(0).min(2);
+        let res_id = req.resident_id.unwrap_or(0);
         let idx = res_id as usize;
-        let resident_name = RESIDENT_NAMES[idx].to_string();
+        let resident_name = RESIDENT_NAMES.get(idx)
+            .ok_or_else(|| ApiError::BadRequest("unknown resident".into()))?.to_string();
 
         if action.is_empty() || action == "state" || action == "show" {
             return Ok(ValleyActionResponse {
@@ -1828,47 +1908,50 @@ impl DialogueSessionBackend for NorthlightWrelaBackend {
                     req.target_z.ok_or_else(|| ApiError::BadRequest("walk requires target_z".into()))?,
                 )
             };
-            let steps = self
+            let (steps, location, reached) = self
                 .walk_resident_to_cell(idx, tx, tz)
                 .map_err(ApiError::BadRequest)?;
-            let cx = self.world_vm.read_field::<i32>("obs_cell_x", idx).unwrap_or(0);
-            let cz = self.world_vm.read_field::<i32>("obs_cell_z", idx).unwrap_or(0);
-            let site = if (2..=5).contains(&cx) && (3..=6).contains(&cz) {
-                Some(((cz - 3) * 4 + (cx - 2)) as u8)
-            } else {
-                None
-            };
             return Ok(ValleyActionResponse {
                 ok: true,
-                executed: cx == tx.clamp(0, 7) && cz == tz.clamp(0, 7),
+                executed: reached,
                 action,
                 resident_id: res_id,
                 resident_name,
-                site_id: site,
+                site_id: location.site,
                 steps_taken: steps,
-                reason: None,
+                reason: (!reached).then(|| "resident_did_not_reach_target".to_string()),
                 mined_mineral: None,
                 snapshot: self.build_valley_snapshot(),
             });
         }
 
-        let mut total_steps = 0u32;
-        if let Some(s) = req.site_id {
+        let (mut total_steps, location) = if let Some(s) = req.site_id {
             if s >= 16 {
                 return Err(ApiError::BadRequest(format!("site_id {s} out of range 0..15")));
             }
-            total_steps += self
+            let (steps, location, reached) = self
                 .walk_resident_to_cell(idx, 2 + i32::from(s % 4), 3 + i32::from(s / 4))
                 .map_err(ApiError::BadRequest)?;
-        }
-
-        let cx = self.world_vm.read_field::<i32>("obs_cell_x", idx).unwrap_or(0);
-        let cz = self.world_vm.read_field::<i32>("obs_cell_z", idx).unwrap_or(0);
-        let cur_site = if (2..=5).contains(&cx) && (3..=6).contains(&cz) {
-            Some(((cz - 3) * 4 + (cx - 2)) as u8)
+            if !reached || location.site != Some(s) {
+                return Ok(ValleyActionResponse {
+                    ok: true,
+                    executed: false,
+                    action,
+                    resident_id: res_id,
+                    resident_name,
+                    site_id: location.site,
+                    steps_taken: steps,
+                    reason: Some("requested_site_not_reached".to_string()),
+                    mined_mineral: None,
+                    snapshot: self.build_valley_snapshot(),
+                });
+            }
+            (steps, location)
         } else {
-            None
+            (0, ResidentLocation::read(&self.world_vm, idx).map_err(ApiError::BadRequest)?)
         };
+
+        let cur_site = location.site;
         let count = req.count.unwrap_or(1).clamp(1, 16);
         let auto_stoke = req.auto_stoke.unwrap_or(false);
         let mut executed = false;
@@ -1922,10 +2005,12 @@ impl DialogueSessionBackend for NorthlightWrelaBackend {
                 }
                 "stoke" => {
                     let damper = i32::from(req.damper_open.unwrap_or(false));
-                    cmds[idx] = 7;
-                    self.step_world(cmds, damper, 0, 0, 0).map_err(ApiError::BadRequest)?;
+                    let before = self.world_vm.read_field::<i32>("air_damper", su)
+                        .map_err(ApiError::BadRequest)?;
+                    let frame = self.step_resident_command(idx, 7, damper)
+                        .map_err(ApiError::BadRequest)?;
                     total_steps += 1;
-                    executed = true;
+                    executed |= frame.stoked(s, before).map_err(ApiError::BadRequest)?;
                 }
                 "kindle" => {
                     if auto_stoke {
@@ -2030,13 +2115,10 @@ impl DialogueSessionBackend for NorthlightWrelaBackend {
                     }
                 }
                 "build_weir" => {
-                    let before = self.world_vm.read_field::<i32>("weir_stone", su).unwrap_or(0);
-                    cmds[idx] = 13;
-                    self.step_world(cmds, 0, 0, 0, 0).map_err(ApiError::BadRequest)?;
+                    let frame = self.step_resident_command(idx, 13, 0)
+                        .map_err(ApiError::BadRequest)?;
                     total_steps += 1;
-                    if self.world_vm.read_field::<i32>("weir_stone", su).unwrap_or(0) > before {
-                        executed = true;
-                    }
+                    executed |= frame.placed_weir(s).map_err(ApiError::BadRequest)?;
                 }
                 other => {
                     return Err(ApiError::BadRequest(format!("unknown valley action '{other}'")));
@@ -2357,6 +2439,73 @@ fn local_reply_check_distinguishes_no_draft_from_paid_but_unheard() {
     };
     assert_eq!(LocalReplyCheck::observe(2, 2, &warm, &decoded).status, "reply_received");
     assert_eq!(VisitorReplyDisposition::from_decoded_pulses(decoded.visitor_tokens.len()), VisitorReplyDisposition::ReplyReceived);
+}
+
+#[test]
+fn northlight_external_work_requires_a_paid_body_at_the_requested_site() {
+    let bundle = CompiledNorthlightBundle::compile(None).expect("Northlight checked bundle");
+    let mut world = NorthlightWrelaBackend::new(&bundle, false, None).expect("Northlight");
+    let prepare = |world: &mut NorthlightWrelaBackend, available_mj| {
+        // Exercise the cartridge's existing first-tick reserve control.
+        // Terrace starts at (4,2); one paid south step brings it to site 2.
+        world.world_vm = bundle.world.spawn_vm().unwrap();
+        world.step_world([0, 3, 0], 0, 0, 0, (available_mj + 1) << 2).unwrap();
+        let location = ResidentLocation::read(&world.world_vm, 1).unwrap();
+        assert_eq!(location.cell, [4, 3]);
+        assert_eq!(location.site, Some(2));
+        assert_eq!(world.world_receipt("res_energy_mj", 1).unwrap(), available_mj - 2);
+    };
+    let act = |name: &str, site_id| ValleyActionRequest {
+        action: name.to_string(), resident_id: Some(1), site_id: Some(site_id),
+        target_x: None, target_z: None, damper_open: Some(true), auto_stoke: None, count: Some(1),
+    };
+
+    prepare(&mut world, 7);
+    let old_tick = world.current_tick();
+    let denied = world.valley_action(act("stoke", 3)).unwrap();
+    assert!(!denied.executed);
+    assert_eq!(denied.site_id, Some(2));
+    assert_eq!(denied.reason.as_deref(), Some("requested_site_not_reached"));
+    assert_eq!(denied.steps_taken, 0, "denied movement is not locomotion");
+    assert_eq!(world.current_tick(), old_tick + 1, "send only the denied move, not stale-site work");
+    assert_eq!(world.world_receipt("Teleop__paid", 1).unwrap(), 0);
+
+    let at_site_but_unfunded = world.valley_action(act("stoke", 2)).unwrap();
+    assert!(!at_site_but_unfunded.executed, "a local unpaid stoke is not work");
+    assert_eq!(world.world_receipt("air_damper", 2).unwrap(), 0);
+
+    prepare(&mut world, 50);
+    let placed = world.valley_action(act("build_weir", 3)).unwrap();
+    assert!(placed.executed);
+    assert_eq!(placed.site_id, Some(3));
+    assert_eq!(placed.steps_taken, 2);
+    assert_eq!(world.world_receipt("weir_applied_actor_v1", 3).unwrap(), 2);
+    assert_eq!(world.world_receipt("weir_applied_rock_v1", 3).unwrap(), 1);
+    assert_eq!(world.world_receipt("weir_stone", 2).unwrap(), 0);
+    assert_eq!(world.world_receipt("weir_stone", 3).unwrap(), 1);
+    assert_eq!(world.world_receipt("res_energy_mj", 1).unwrap(), 41);
+    let stoked = world.valley_action(act("stoke", 3)).unwrap();
+    assert!(stoked.executed);
+    assert_eq!(world.world_receipt("air_damper", 3).unwrap(), 1);
+
+    let mut unknown = act("build_weir", 3);
+    unknown.resident_id = Some(3);
+    let before = world.current_tick();
+    assert!(matches!(world.valley_action(unknown), Err(ApiError::BadRequest(_))));
+    assert_eq!(world.current_tick(), before);
+
+    for _ in 0..8 {
+        assert!(world.world_vm.push_channel("agent_cmd0", &0_i32.to_le_bytes()).unwrap());
+    }
+    let before = (world.world_vm.state().to_vec(), world.world_vm.input().to_vec(),
+        world.world_vm.output().to_vec());
+    match world.step_resident_command(1, 13, 0) {
+        Err(error) => assert!(error.contains("agent_cmd0 full"), "{error}"),
+        Ok(_) => panic!("a failed transaction issued an accepted-frame borrow"),
+    }
+    assert_eq!(world.world_vm.state(), before.0);
+    assert_eq!(world.world_vm.input(), before.1);
+    assert_eq!(world.world_vm.output(), before.2);
 }
 
 #[test]
