@@ -31,14 +31,77 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use wrela_host::CartridgeManifest;
 use wrela_gpu::{validate_wgsl_zero_float, GpuContext, WrelaGpuSession};
-use wrela_host::real_mind::{surprise_homeostatic_gain_q12, BennaFusiCascade4};
+use wrela_host::CartridgeManifest;
 use wrela_host::{WrelaHost, WrelaInstance};
 use wrela_tune::{
     oracle::{Operation, OracleClient, OracleWorker},
     world::World,
 };
+
+/// Self-contained pure-integer Benna-Fusi Cascade4 reference spec (ZERO dependency on
+/// `wrela_host::real_mind`, enabling permanent TCB-only Rust lock `#647`!).
+struct RefBennaFusiCascade4 {
+    u0: i32,
+    u1: i32,
+    u2: i32,
+    u3: i32,
+    rem0: i32,
+    rem1: i32,
+    rem2: i32,
+    clamp_abs: i32,
+}
+
+fn ref_sym_shr(x: i32, shift: u32) -> i32 {
+    let mag = x.abs() >> shift;
+    if x < 0 { -mag } else { mag }
+}
+
+fn ref_sym_rem_pow2(x: i32, shift: u32) -> i32 {
+    x - (ref_sym_shr(x, shift) << shift)
+}
+
+fn ref_surprise_homeostatic_gain_q12(surprise_q12: i32) -> i32 {
+    surprise_q12.clamp(512, 8192)
+}
+
+impl RefBennaFusiCascade4 {
+    fn new(clamp_abs: i32) -> Self {
+        Self {
+            u0: 0,
+            u1: 0,
+            u2: 0,
+            u3: 0,
+            rem0: 0,
+            rem1: 0,
+            rem2: 0,
+            clamp_abs,
+        }
+    }
+
+    fn step_one(&mut self, delta_raw: i32, surprise_q12: i32) {
+        let lim = self.clamp_abs.clamp(1, 16_384);
+        let gain = ref_surprise_homeostatic_gain_q12(surprise_q12);
+        let eff_delta = ref_sym_shr(delta_raw.clamp(-32_768, 32_767) * gain, 12);
+        let s0 = (self.u0.clamp(-lim, lim) + eff_delta).clamp(-lim, lim);
+        let s1 = self.u1.clamp(-lim, lim);
+        let s2 = self.u2.clamp(-lim, lim);
+        let s3 = self.u3.clamp(-lim, lim);
+        let n01 = (s0 - s1) + self.rem0.clamp(-1, 1);
+        let flux01 = ref_sym_shr(n01, 1);
+        self.rem0 = ref_sym_rem_pow2(n01, 1);
+        let n12 = (s1 - s2) + self.rem1.clamp(-7, 7);
+        let flux12 = ref_sym_shr(n12, 3);
+        self.rem1 = ref_sym_rem_pow2(n12, 3);
+        let n23 = (s2 - s3) + self.rem2.clamp(-31, 31);
+        let flux23 = ref_sym_shr(n23, 5);
+        self.rem2 = ref_sym_rem_pow2(n23, 5);
+        self.u0 = (s0 - flux01).clamp(-lim, lim);
+        self.u1 = (s1 + flux01 - flux12).clamp(-lim, lim);
+        self.u2 = (s2 + flux12 - flux23).clamp(-lim, lim);
+        self.u3 = (s3 + flux23).clamp(-lim, lim);
+    }
+}
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -757,8 +820,8 @@ world ModuleAbiHarness {
     };
 
     // 4b-i. EXACT 0-LSB match between checked `.Wrela` `benna_fusi_cascade4_step` (Wasmtime + Vulkan)
-    //       and Rust `BennaFusiCascade4::step_one` over 80 mixed positive/negative/zero/surprise ticks!
-    let mut rust_cas = BennaFusiCascade4::from_weights(&[0i16], 10_000);
+    //       and the exact Benna-Fusi integer spec over 80 mixed positive/negative/zero/surprise ticks!
+    let mut ref_cas = RefBennaFusiCascade4::new(10_000);
     let deltas = [
         64, 64, 64, -37, 125, -81, 0, 0, 0, 93, -112, 48, 64, 64, 64, 64, 0, -55, 77, 19,
     ];
@@ -769,19 +832,19 @@ world ModuleAbiHarness {
     for step in 0..80usize {
         let d_raw = deltas[step % deltas.len()];
         let surp = surprises[step % surprises.len()];
-        rust_cas.step_one(0, d_raw, surp);
+        ref_cas.step_one(d_raw, surp);
         run_h(&mut h_vm, &mut h_gpu, 1, d_raw, surp, 10_000, 1);
 
-        assert_eq!(h_vm.read_field::<i32>("bf_u0", 0).unwrap(), rust_cas.u0[0] as i32);
-        assert_eq!(h_vm.read_field::<i32>("bf_u1", 0).unwrap(), rust_cas.u1[0] as i32);
-        assert_eq!(h_vm.read_field::<i32>("bf_u2", 0).unwrap(), rust_cas.u2[0] as i32);
-        assert_eq!(h_vm.read_field::<i32>("bf_u3", 0).unwrap(), rust_cas.u3[0] as i32);
-        assert_eq!(h_vm.read_field::<i32>("bf_r0", 0).unwrap(), rust_cas.rem0[0] as i32);
-        assert_eq!(h_vm.read_field::<i32>("bf_r1", 0).unwrap(), rust_cas.rem1[0] as i32);
-        assert_eq!(h_vm.read_field::<i32>("bf_r2", 0).unwrap(), rust_cas.rem2[0] as i32);
+        assert_eq!(h_vm.read_field::<i32>("bf_u0", 0).unwrap(), ref_cas.u0);
+        assert_eq!(h_vm.read_field::<i32>("bf_u1", 0).unwrap(), ref_cas.u1);
+        assert_eq!(h_vm.read_field::<i32>("bf_u2", 0).unwrap(), ref_cas.u2);
+        assert_eq!(h_vm.read_field::<i32>("bf_u3", 0).unwrap(), ref_cas.u3);
+        assert_eq!(h_vm.read_field::<i32>("bf_r0", 0).unwrap(), ref_cas.rem0);
+        assert_eq!(h_vm.read_field::<i32>("bf_r1", 0).unwrap(), ref_cas.rem1);
+        assert_eq!(h_vm.read_field::<i32>("bf_r2", 0).unwrap(), ref_cas.rem2);
         assert_eq!(
             h_vm.read_field::<i32>("out_gain", 0).unwrap(),
-            surprise_homeostatic_gain_q12(surp)
+            ref_surprise_homeostatic_gain_q12(surp)
         );
     }
     // Zero-delta exact mass conservation check on checked `.Wrela` BennaFusiCascade4!
@@ -918,6 +981,16 @@ world M17MupAbiHarness {
   field out_adj_tgt[Lane] : i32 = 0 @mind;
   field out_vec_add[Lane] : i32 = 0 @mind;
 
+  // Stateful KBank retrieval, PUCT & Memoize/Refactor/Forget outputs (#647)
+  field kb_val[Lane] : i32 = 1024 @mind;
+  field kb_conf[Lane] : i32 = 1536 @mind;
+  field kb_forget[Lane] : i32 = 0 @mind;
+  field kb_score_clean[Lane] : i32 = 0 @mind;
+  field kb_score_conflict[Lane] : i32 = 0 @mind;
+  field kb_puct_lo_vis[Lane] : i32 = 0 @mind;
+  field kb_puct_hi_vis[Lane] : i32 = 0 @mind;
+  field kb_wake_blend[Lane] : i32 = 0 @mind;
+
   dynamics latch @fast (locality: 0, rewind: none) {
     pop op = in_op;
     pop a = in_a;
@@ -988,6 +1061,25 @@ world M17MupAbiHarness {
       store out_s4_bwd_rst[l] = lane8_i32(bwd_rst, 0);
       store out_adj_tgt[l] = if op == 4 { ByteLatentMind__adjoint_target_step(1200, -1024, 2, 4096) } else { out_adj_tgt[l] };
       store out_vec_add[l] = if op == 4 { ByteLatentMind__vec_add_clamp_step(3000, 2500, 4096) } else { out_vec_add[l] };
+
+      // op == 5: KBank retrieval, PUCT deliberation, Memoize/Refactor/Forget & wake blend (#647)
+      //          (a = obs_val, b = conflict_flag, c = ema_shift, d = base_logit)
+      let kbc = if op == 5 {
+        ByteLatentMind__kbank_consolidate_step(kb_val[l], a, kb_conf[l], b, c)
+      } else { pack8_i32(kb_val[l], kb_conf[l], kb_forget[l], 0, 0, 0, 0, 0) };
+      let kv_n = lane8_i32(kbc, 0);
+      let kc_n = lane8_i32(kbc, 1);
+      let kf_n = lane8_i32(kbc, 2);
+      store kb_val[l] = kv_n;
+      store kb_conf[l] = kc_n;
+      store kb_forget[l] = kf_n;
+      let sc_ok = ByteLatentMind__kbank_retrieval_score_q12(4096, 3072, kc_n, 0);
+      let sc_bad = ByteLatentMind__kbank_retrieval_score_q12(4096, 3072, kc_n, 4);
+      store kb_score_clean[l] = if op == 5 { sc_ok } else { kb_score_clean[l] };
+      store kb_score_conflict[l] = if op == 5 { sc_bad } else { kb_score_conflict[l] };
+      store kb_puct_lo_vis[l] = if op == 5 { ByteLatentMind__kbank_puct_score_q12(1024, 2048, 64, 0) } else { kb_puct_lo_vis[l] };
+      store kb_puct_hi_vis[l] = if op == 5 { ByteLatentMind__kbank_puct_score_q12(1024, 2048, 64, 15) } else { kb_puct_hi_vis[l] };
+      store kb_wake_blend[l] = if op == 5 { ByteLatentMind__kbank_wake_blend_q12(d, kv_n, sc_ok, 2048) } else { kb_wake_blend[l] };
     }
   }
 }
@@ -1099,6 +1191,26 @@ world M17MupAbiHarness {
     assert_eq!(vm.read_field::<i32>("out_adj_tgt", 0).unwrap(), 1_456);
     assert_eq!(vm.read_field::<i32>("out_vec_add", 0).unwrap(), 4_096);
 
+    // 5a-v. KBank retrieval, PUCT exploration vs exploitation, Memoize/Refactor/Forget & wake blend (#647)
+    // Consistent observation reinforces kb_val (1024 -> 1536) and kb_conf (1536 -> 1792), forget=0:
+    run_op(&mut vm, &mut gpu, 5, 3072, 0, 2, 2000);
+    assert_eq!(vm.read_field::<i32>("kb_val", 0).unwrap(), 1_536);
+    assert_eq!(vm.read_field::<i32>("kb_conf", 0).unwrap(), 1_792);
+    assert_eq!(vm.read_field::<i32>("kb_forget", 0).unwrap(), 0);
+    let sc_clean = vm.read_field::<i32>("kb_score_clean", 0).unwrap();
+    let sc_conf = vm.read_field::<i32>("kb_score_conflict", 0).unwrap();
+    assert!(sc_clean > 1000 && sc_clean > sc_conf + 1500);
+    let puct_lo = vm.read_field::<i32>("kb_puct_lo_vis", 0).unwrap();
+    let puct_hi = vm.read_field::<i32>("kb_puct_hi_vis", 0).unwrap();
+    assert!(puct_lo > puct_hi, "PUCT must favor unvisited branch: {puct_lo} vs {puct_hi}");
+    let kb_blend = vm.read_field::<i32>("kb_wake_blend", 0).unwrap();
+    assert!(kb_blend > 2000, "KBank positive evidence must boost wake logit: {kb_blend}");
+    // Contradiction (conflict_flag=1) decays conf 1792 -> 768 < 1024 -> triggers active forgetting!
+    run_op(&mut vm, &mut gpu, 5, 3072, 1, 2, 2000);
+    assert_eq!(vm.read_field::<i32>("kb_conf", 0).unwrap(), 768);
+    assert_eq!(vm.read_field::<i32>("kb_forget", 0).unwrap(), 1);
+    assert_eq!(vm.read_field::<i32>("kb_val", 0).unwrap(), 0);
+
     // --- 5b. Live `wrela-oracle check-module` All-Tensor Lyapunov + Fan-In Gate & Mutant 6 ---
     let mind_path = repo_root().join("cartridges/std/byte_latent_mind.Wrela");
     let dep_mt = format!(
@@ -1162,7 +1274,7 @@ world M17MupAbiHarness {
         "Mutant 6a (bh_medium_mind_max_step=16) MUST be rejected with E9301! got: {mut6a_combined}"
     );
 
-    // Mutant 6b: violate medium byte_head fan-in activation rail (`fan_in = 2048` -> L_inf = 786432 > 131072) -> MUST reject E9301!
+    // Mutant 6b: violate medium byte_head fan-in activation rail (`fan_in = 2048` -> L_inf = 786432 > 131072) -> MUST reject E9302!
     let mut6b_src = base_src.replace(
         "step bh_medium_mind_fan_in() -> i32 { 256 }",
         "step bh_medium_mind_fan_in() -> i32 { 2048 }",
@@ -1189,12 +1301,12 @@ world M17MupAbiHarness {
         String::from_utf8_lossy(&mut6b_out.stderr)
     );
     assert!(
-        !mut6b_out.status.success() && mut6b_combined.contains("E9301"),
-        "Mutant 6b (bh_medium_mind_fan_in=2048) MUST be rejected with E9301! got: {mut6b_combined}"
+        !mut6b_out.status.success() && mut6b_combined.contains("E9302"),
+        "Mutant 6b (bh_medium_mind_fan_in=2048) MUST be rejected with E9302! got: {mut6b_combined}"
     );
 
     eprintln!(
-        "[M17 CHECKED WRELA TEST 5 PASS] GPU={} | ALL 12 new M17 #641/#642 steps 0-LSB Wasmtime==WGSL | muP width-invariant logits across d=128..2048: {logits_by_width:?} (spread={} <= 16) | 500-tick lyapunov_bias_step strictly interior (|b|<=256, final={bias_final}) | d=2048 muP error-feedback active ({mup_nz}/200 non-zero steps, eff_lr={mup_eff_lr}, |u0|<=512) | live wrela-oracle check-module PASS + Mutant 6a/6b REJECTED with E9301!",
+        "[M17 CHECKED WRELA TEST 5 PASS] GPU={} | ALL 16 new M17 #641/#642/#647 (full-trunk + muP + KBank) steps 0-LSB Wasmtime==WGSL | muP width-invariant logits across d=128..2048: {logits_by_width:?} (spread={} <= 16) | 500-tick lyapunov_bias_step strictly interior (|b|<=256, final={bias_final}) | d=2048 muP error-feedback active ({mup_nz}/200 non-zero steps, eff_lr={mup_eff_lr}, |u0|<=512) | KBank reinforce+PUCT+active-forget verified | live wrela-oracle check-module PASS + Mutant 6a (E9301) & Mutant 6b (E9302) REJECTED!",
         ctx.info.name,
         max_l - min_l
     );

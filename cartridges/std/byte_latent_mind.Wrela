@@ -511,6 +511,84 @@ module ByteLatentMind {
   }
 
   // ============================================================================
+  // Pure-Integer KBank Retrieval, PUCT Scoring & Memoize/Refactor/Forget (#647)
+  // ============================================================================
+
+  // Content-addressed pure-integer KBank retrieval score in Q12 [-4096, 4096]:
+  // combines query-key alignment with stored confidence and falsifying counterexample penalty.
+  step kbank_retrieval_score_q12(
+    q_q12: i32,
+    k_q12: i32,
+    prior_conf_q12: i32,
+    conflict_cnt: i32
+  ) -> i32 {
+    let q_c = clamp(q_q12, -4096, 4096);
+    let k_c = clamp(k_q12, -4096, 4096);
+    let align = clamp(sym_shr(q_c * k_c, 12), -4096, 4096);
+    let conf = clamp(prior_conf_q12, 0, 4096);
+    let weighted = sym_shr(align * conf, 12);
+    let pen = clamp(conflict_cnt, 0, 16) * 512;
+    clamp(weighted - pen, -4096, 4096)
+  }
+
+  // Pure-integer PUCT deliberation score in Q12 (C_PUCT_Q12 = 6144 = 1.50 * 4096):
+  //   score = q_val_q12 + ((6144 * prior_q12) >> 12) * isqrt(max(1, parent_visits)) / (1 + child_visits)
+  step kbank_puct_score_q12(
+    q_val_q12: i32,
+    prior_q12: i32,
+    parent_visits: i32,
+    child_visits: i32
+  ) -> i32 {
+    let qv = clamp(q_val_q12, -16384, 16384);
+    let pr = clamp(prior_q12, 0, 4096);
+    let pv = max(1, clamp(parent_visits, 1, 65536));
+    let cv = max(0, clamp(child_visits, 0, 65536));
+    let c_prior = sym_shr(6144 * pr, 12);
+    let explore = sym_div_trunc(c_prior * isqrt32(pv), 1 + cv);
+    clamp(qv + explore, -32768, 32767)
+  }
+
+  // Pure-integer KBank Memoize / Refactor / Forget consolidation step:
+  //   - Consistent observation (conflict_flag == 0): EMA-updates stored value and increases confidence.
+  //   - Falsifying counterexample (conflict_flag != 0): decays confidence (-1024) and raises
+  //     active forgetting (`forget_flag = 1`) once confidence drops below 1024 (zeroing stale slot!).
+  // Returns fiber8<i32>: [val_new, conf_new, forget_flag, delta_val, 0, 0, 0, 0].
+  step kbank_consolidate_step(
+    val_old: i32,
+    obs_val: i32,
+    conf_old: i32,
+    conflict_flag: i32,
+    ema_shift: i32
+  ) -> fiber8<i32> {
+    let v0 = clamp(val_old, -16384, 16384);
+    let vo = clamp(obs_val, -16384, 16384);
+    let c0 = clamp(conf_old, 0, 4096);
+    let sh = clamp(ema_shift, 1, 6);
+    let dv = if conflict_flag != 0 { 0 } else { sym_shr(vo - v0, sh) };
+    let c_next = if conflict_flag != 0 { max(0, c0 - 1024) } else { min(4096, c0 + 256) };
+    let forget = if conflict_flag != 0 && c_next < 1024 { 1 } else { 0 };
+    let v_next = if forget != 0 { 0 } else { clamp(v0 + dv, -16384, 16384) };
+    pack8_i32(v_next, c_next, forget, dv, 0, 0, 0, 0)
+  }
+
+  // Pure-integer wake inference KBank evidence blend into bounded Q12 logits [-65536, 65536]:
+  // applies positive retrieval score * gate_q12 to retrieved KBank value (zero drift on negative score!).
+  step kbank_wake_blend_q12(
+    base_logit_q12: i32,
+    kbank_val_q12: i32,
+    score_q12: i32,
+    gate_q12: i32
+  ) -> i32 {
+    let base_c = clamp(base_logit_q12, -65536, 65536);
+    let kval = clamp(kbank_val_q12, -16384, 16384);
+    let sc = clamp(score_q12, 0, 4096);
+    let g = clamp(gate_q12, 0, 4096);
+    let eff_w = sym_shr(sc * g, 12);
+    let boost = sym_shr(kval * eff_w, 12);
+    clamp(base_c + boost, -65536, 65536)
+  }
+
+  // ============================================================================
   // Static All-Tensor & All-Scale Lyapunov + Fan-In Specs Checked by `wrela-oracle`
   // (`WrelaVerify.MindStability.checkModuleDeclMindStability` -> E9301/E9302!)
   // ============================================================================
