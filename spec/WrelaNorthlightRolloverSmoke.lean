@@ -475,6 +475,109 @@ private def checkQuartzInterface (p : TypedDeclProg) (l : SoaLayout) (source : S
     "quartz secondary ray ignored an actual nearer stone partition"
   IO.println "Northlight quartz: exact closed-world plate/basalt/gap classes, only quartz changes, secondary real wall occludes"
 
+private def checkedSlateMaterial (p : TypedDeclProg) (l : SoaLayout)
+    (closed occupied : Bool) (ray : List Int) : IO (Int × List Int) := do
+  let m := initDeclMem p l
+  let types := p.raw.items.filterMap fun | .typeDecl d => some d | _ => none
+  let args := .boolV closed :: ray.map DeclVal.intV
+  let run : String → List DeclVal → IO DeclVal := fun name values => do
+    let some st := p.steps.find? (·.name == name) | throw (IO.userError name)
+    demand (st.params.length == values.length) s!"wrong chart fixture signature: {name}"
+    let locals := (st.params.map Prod.fst).zip values
+    let ctx : EvalCtx := {prog := p, types, lay := l, mPrev := m, locals}
+    let (word, after) := evalTypedExpr 512 ctx m st.body
+    demand (sameFrame m after) s!"material observation wrote state: {name}"
+    pure word
+  let hit ← run "alcove_scene_hit" args
+  let .fiber8V material ← run "alcove_hit_material"
+      (args ++ [hit,.boolV occupied,.intV 5050,.intV 0,.intV 80])
+    | throw (IO.userError "slate lost actual first-hit material")
+  return (hit.asInt, material)
+
+private def checkAlcoveSlateChart (p : TypedDeclProg) (l : SoaLayout)
+    (source : String) : IO Unit := do
+  let rounded ← replaceOnce source
+    "let u = if floor { alcove_floor_matter_axis(ox, oy, dx, dy) } else { (x_q8dm + z_q8dm) / 10 };"
+    "let u = if floor { alcove_floor_matter_axis(ox, oy, dx, dy) } else { ((hx + hz) * 256) / 10 };"
+  let rounded ← replaceOnce rounded "let v = if floor { alcove_floor_matter_axis(oz, oy, dz, dy) } else { y_q8dm / 10 };"
+    "let v = if floor { alcove_floor_matter_axis(oz, oy, dz, dy) } else { (hy * 256) / 10 };"
+  let (old, k) ← (sourceGraph rounded >>= compileWorld)
+  let shape := "let alcove_stone = box(6, 160, 65) @ move(60, 80, 25);"
+  let movedShape := "let alcove_stone = box(6, 160, 65) @ move(70, 80, 25);"
+  let moved ← replaceOnce source shape movedShape
+  let movedOld ← replaceOnce rounded shape movedShape
+  let (pMoved,lMoved) ← (sourceGraph moved >>= compileWorld)
+  let (kMoved,oMoved) ← (sourceGraph movedOld >>= compileWorld)
+  -- Two accepted rays resolve distinct tangent samples within exactly the
+  -- same quantized collision. Move the authored wall (not the hit result)
+  -- and the probe origin by one metre in an independent source arm.
+  for (c, lc, coarse, lk, offset) in [(p,l,old,k,0),(pMoved,lMoved,kMoved,oMoved,10)] do
+    let first : List Int := [80+offset,24,26,-255,0,0]
+    let second : List Int := [80+offset,24,26,-255,0,16]
+    let (d0,m0) ← checkedSlateMaterial c lc true false first
+    let (d1,m1) ← checkedSlateMaterial c lc true false second
+    let (e0,o0) ← checkedSlateMaterial coarse lk true false first
+    let (e1,o1) ← checkedSlateMaterial coarse lk true false second
+    let witness : List Int := [66+offset,24,26,0,1,0,0]
+    demand (d0 == 14 && d0 == d1 && d0 == e0 && e0 == e1 &&
+      m0.drop 1 == witness && m1.drop 1 == witness && o0.drop 1 == witness && o0 == o1 &&
+      m0[0]! != m1[0]!) "whole-dm slate alias persisted, or material changed the actual wall hit"
+    for (closed,occupied,ray,tag) in [(false,false,second,[0,0,0]),
+        (true,false,[80,24,120,0,-256,0],[1,0,0]),
+        (true,true,[0,80,40,0,0,256],[0,1,1])] do
+      let (dn,mat) ← checkedSlateMaterial c lc closed occupied ray
+      let (dp,before) ← checkedSlateMaterial coarse lk closed occupied ray
+      demand (dn == dp && mat == before && (mat.drop 4).take 3 == tag)
+        "slate precision leaked to the open shell, floor or actual mounted pigment"
+  IO.println "Northlight slate chart: actual same-dm rays resolve sub-dm mortar at two authored walls; exact open/floor/mount controls."
+
+/-- Keep the original world metres' integer sample. Only the intermediate
+    whole-dm ray depth is gone. This is the signed floor of the actual
+    rational projection, including negative tangent coordinates. -/
+private theorem floorPlaneTangent (origin dir height drop : Int) (pos : 0 < drop) :
+    (origin * 256 + (dir * height * 256) / drop) / 10 =
+      (origin * 256 * drop + dir * height * 256) / (drop * 10) := by
+  have divides : drop ∣ origin * 256 * drop :=
+    ⟨origin * 256, Int.mul_comm _ _⟩
+  calc
+    _ = ((origin * 256 * drop + dir * height * 256) / drop) / 10 := by
+      rw [Int.add_ediv_of_dvd_left divides, Int.mul_ediv_cancel _ (by omega)]
+    _ = _ := by
+      rw [Int.ediv_ediv]
+      simp [show ¬drop < 0 by omega]
+
+private theorem floorPlaneNoWrap (o d h : Nat) (ho : o ≤ 1048576) (hd : d ≤ 256)
+    (hh : h ≤ 16384) :
+    d * h * 256 ≤ 1073741824 ∧
+      o * 256 + d * h * 256 ≤ 1342177280 := by
+  have h1 := Nat.mul_le_mul (Nat.mul_le_mul hd hh) (Nat.le_refl 256)
+  have h2 := Nat.mul_le_mul ho (Nat.le_refl 256)
+  omega
+
+private def checkAlcoveFloorChart (p : TypedDeclProg) (l : SoaLayout) (source : String) : IO Unit := do
+  let oldSource ← replaceOnce source
+    "let shift = (d * clamp(oy, 0, 16384) * 256) / max(1, 0 - dy);"
+    "let down = max(1, 0 - dy); let shift = d * ((clamp(oy, 0, 16384) * 256 + down - 1) / down);"
+  let (old, k) ← (sourceGraph oldSource >>= compileWorld)
+  -- Two rays land at exactly the same point on the fixed y=0 surface:
+  -- 120 * 24 = 40 * 72. Their accepted integer ray depths differ.
+  let near : List Int := [77,24,120,120,-169,0]
+  let far : List Int := [77,72,120,40,-169,0]
+  let (n0,m0) ← checkedSlateMaterial p l true false near
+  let (n1,m1) ← checkedSlateMaterial p l true false far
+  let (b0,o0) ← checkedSlateMaterial old k true false near
+  let (b1,o1) ← checkedSlateMaterial old k true false far
+  let sameFloor : List Int := [94,0,120,1,0,0,0]
+  demand (n0 == 32768 + 37 && n1 == 32768 + 110 && n0 == b0 && n1 == b1 &&
+    m0.drop 1 == sameFloor && m1 == m0 && o0.drop 1 == sameFloor && o1.drop 1 == sameFloor &&
+    o0[0]! != o1[0]!) "floor reintroduced depth-dependent slate, or altered the geometric hit"
+  let wall : List Int := [80,24,26,-255,0,16]
+  let wallBefore ← checkedSlateMaterial old k true false wall
+  let wallNow ← checkedSlateMaterial p l true false wall
+  demand (wallBefore == wallNow && wallNow.1 == 14 && wallNow.2[5]! == 1)
+    "floor tangent leaked to real partition optics"
+  IO.println "Northlight floor: exact tangent texel shared across depths; geometry and opaque wall controls unchanged."
+
 private def checkOutdoorSubstrate (p : TypedDeclProg) (l : SoaLayout) : IO Unit := do
   let boot := initDeclMem p l
   let sampleChange := fun (id : Nat) =>
@@ -849,11 +952,18 @@ private def checkResidentLedger (p : TypedDeclProg) (l : SoaLayout) (rs : List W
   IO.println "Northlight resident ledger: exact reserve, work and acoustic posting; foreign quote, order and credit rejected"
 
 def main (args : List String) : IO Unit := do
-  demand (args.isEmpty || args == ["--rig-cast"]) "usage: WrelaNorthlightRolloverSmoke.lean [--rig-cast]"
+  demand (args.isEmpty || args == ["--rig-cast"] || args == ["--slate-chart"] || args == ["--floor-chart"])
+    "usage: WrelaNorthlightRolloverSmoke.lean [--rig-cast | --slate-chart | --floor-chart]"
   if args.isEmpty then checkNestedIndex
   let source ← IO.FS.readFile (cartridgeRoot / entry)
   let graph ← sourceGraph source
   let (good, l) ← compileWorld graph
+  if args == ["--slate-chart"] then
+    checkAlcoveSlateChart good l source
+    return
+  if args == ["--floor-chart"] then
+    checkAlcoveFloorChart good l source
+    return
   let regions ← checked "Northlight WordRegion lowering" (WordRegion.lowerProgram (lowerToParIR good l))
   if args == ["--rig-cast"] then
     checkNativeRigCast good l regions
@@ -864,6 +974,8 @@ def main (args : List String) : IO Unit := do
   checkAlcoveReflections good l
   checkNativeRigCast good l regions
   checkQuartzInterface good l source
+  checkAlcoveSlateChart good l source
+  checkAlcoveFloorChart good l source
   checkOutdoorSubstrate good l
   checkGroundJoin good l regions
   checkSiteArbitration good l regions

@@ -673,6 +673,15 @@ world NorthlightLiving {
     pack8_i32(dx, dy, dz, u, v, rotor_sq, 0, 0)
   }
 
+  // Material position (Q8 metres) on the already selected y=0 floor.
+  // In an accepted floor hit oy <= 16384 and the direction is bounded Q8.
+  // Form the tangent numerator before division, not from ceil(depth).
+  // No change to which surface wins or which Cell owns the hit.
+  step alcove_floor_matter_axis(o: i32, oy: i32, d: i32, dy: i32) -> i32 {
+    let shift = (d * clamp(oy, 0, 16384) * 256) / max(1, 0 - dy);
+    ((o << 8) + shift) / 10
+  }
+
   // Primary and specular hits sample the same material and mount at
   // the actual collision intersection. No material is selected by pose.
   step alcove_hit_material(closed: bool, ox: i32, oy: i32, oz: i32,
@@ -689,10 +698,14 @@ world NorthlightLiving {
     let albedo = if stock_face {
       mounted_ink_albedo(ink, hx, hy, mount_u, mount_v)
     } else { if floor || partition {
-      // Retain the sub-decimetre ray components on the unchanged floor.
-      // The partition keeps the existing exact material chart.
-      let u = if floor { ((ox << 8) + dx * hit) / 10 } else { ((hx + hz) * 256) / 10 };
-      let v = if floor { ((oz << 8) + dz * hit) / 10 } else { (hy * 256) / 10 };
+      // Project the same accepted hit into the existing material chart
+      // before rounding its coordinates to dm for geometry. Keep the
+      // partition's (x+z,y) projection and the floor's (x,z).
+      let x_q8dm = (ox << 8) + dx * hit;
+      let y_q8dm = (oy << 8) + dy * hit;
+      let z_q8dm = (oz << 8) + dz * hit;
+      let u = if floor { alcove_floor_matter_axis(ox, oy, dx, dy) } else { (x_q8dm + z_q8dm) / 10 };
+      let v = if floor { alcove_floor_matter_axis(oz, oy, dz, dy) } else { y_q8dm / 10 };
       Cinema__study_slate_mortar_v10(110, 110, 110, 136, 224, u, v) & 16777215
     } else { Cinema__pack_rgb(196, 188, 174) } };
     pack8_i32(albedo, hx, hy, hz, if floor { 1 } else { 0 },
@@ -1035,7 +1048,7 @@ world NorthlightLiving {
       let site = floor && id >= 0 && cell_to_site_id(id & 7, id >> 3) >= 0;
       let substrate = if site {
         alcove_site_substrate_hdr(soil[at_cell], wrack_load[at_cell], conifer_duff[at_cell],
-          ((ox << 8) + dx * hit) / 10, ((oz << 8) + dz * hit) / 10, span)
+          alcove_floor_matter_axis(ox, oy, dx, dy), alcove_floor_matter_axis(oz, oy, dz, dy), span)
       } else { -1 };
       let lit = alcove_hit_radiance(closed, ox, oy, oz, dx, dy, dz, scene_hit, coating, span, substrate,
         occupied, ink, mount_u, mount_v, basin, owner_anchor);
