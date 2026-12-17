@@ -178,6 +178,7 @@ pub enum ChunkPagerError {
     FragmentCapacityExhausted { reserved: usize, max: usize },
     CapacityExceeded { current: u16, add: u32, max: u16 },
     TickOverflow,
+    TicketOverflow,
     EnergyOverflow,
     NotQuiescent(&'static str),
     InvalidSleepCert(&'static str),
@@ -1292,22 +1293,42 @@ impl ChunkPager {
         }
     }
 
+    // Decode before changing ownership. In addition to the slab's own
+    // checksum and digest, bind its certificate and coordinate to the record.
+    fn decode_cold(coord: ChunkCoord, entry: &ColdChunkEntry) -> Result<CrustChunk, ChunkPagerError> {
+        let (chunk, cert) = CrustChunk::decode_cold_slab(&entry.slab)?;
+        if cert != entry.cert {
+            return Err(ChunkPagerError::InvalidSleepCert("header cert mismatch"));
+        }
+        if chunk.coord != coord {
+            return Err(ChunkPagerError::InvalidSleepCert("cold coordinate mismatch"));
+        }
+        Ok(chunk)
+    }
+
+    fn prepare_nonresident(&self, coord: ChunkCoord, now: u64) -> Result<CrustChunk, ChunkPagerError> {
+        if let Some(entry) = self.cold_bank.get(&coord) {
+            Self::decode_cold(coord, entry)
+        } else {
+            let mut chunk = CrustChunk::generate(coord, self.seed, self.max_fragments_per_chunk);
+            chunk.last_tick = now;
+            Ok(chunk)
+        }
+    }
+
+    fn commit_resident(&mut self, coord: ChunkCoord, chunk: CrustChunk) {
+        if self.cold_bank.remove(&coord).is_some() {
+            self.stats.certified_wakes += 1;
+        }
+        self.resident.insert(coord, chunk);
+    }
+
     /// Ensure a chunk is resident in RAM (generating from seed if unseen, or
     /// waking losslessly from `cold_bank` if sleeping).
     pub fn ensure_resident(&mut self, coord: ChunkCoord) -> Result<&mut CrustChunk, ChunkPagerError> {
         if !self.resident.contains_key(&coord) {
-            if let Some(entry) = self.cold_bank.remove(&coord) {
-                let (chunk, cert) = CrustChunk::decode_cold_slab(&entry.slab)?;
-                if cert != entry.cert {
-                    return Err(ChunkPagerError::InvalidSleepCert("header cert mismatch"));
-                }
-                self.stats.certified_wakes += 1;
-                self.resident.insert(coord, chunk);
-            } else {
-                let mut chunk = CrustChunk::generate(coord, self.seed, self.max_fragments_per_chunk);
-                chunk.last_tick = self.current_tick;
-                self.resident.insert(coord, chunk);
-            }
+            let chunk = self.prepare_nonresident(coord, self.current_tick)?;
+            self.commit_resident(coord, chunk);
         }
         Ok(self.resident.get_mut(&coord).unwrap())
     }
@@ -1396,16 +1417,35 @@ impl ChunkPager {
         if (src_morton as usize) >= CHUNK_VOXELS || (dst_morton as usize) >= CHUNK_VOXELS {
             return Err(ChunkPagerError::InvalidTransfer("morton out of bounds"));
         }
-        let target = source.neighbor(face);
-        {
-            let src_chunk = self.ensure_resident(source)?;
-            if src_chunk.voxels[src_morton as usize].water < amount {
-                return Err(ChunkPagerError::InvalidTransfer("insufficient source water"));
-            }
-            src_chunk.voxels[src_morton as usize].water -= amount;
-        }
         let ticket = self.next_ticket;
-        self.next_ticket += 1;
+        let next_ticket = ticket.checked_add(1).ok_or(ChunkPagerError::TicketOverflow)?;
+        let target = source.neighbor(face);
+        let staged_source = if self.resident.contains_key(&source) {
+            None
+        } else {
+            Some(self.prepare_nonresident(source, self.current_tick)?)
+        };
+        let src_chunk = staged_source.as_ref().unwrap_or_else(|| &self.resident[&source]);
+        if src_chunk.voxels[src_morton as usize].water < amount {
+            return Err(ChunkPagerError::InvalidTransfer("insufficient source water"));
+        }
+
+        // A failed destination certificate check must not debit the source
+        // or enqueue a ticket. Only visit cold storage if the deadline moves.
+        let tightened = self.cold_bank.get(&target)
+            .filter(|entry| due_tick < entry.cert.certified_until_tick)
+            .map(|entry| {
+                let chunk = Self::decode_cold(target, entry)?;
+                let cert = SleepCert { certified_until_tick: due_tick, ..entry.cert };
+                Ok::<_, ChunkPagerError>((cert, chunk.encode_cold_slab(cert)))
+            })
+            .transpose()?;
+
+        if let Some(chunk) = staged_source {
+            self.commit_resident(source, chunk);
+        }
+        self.resident.get_mut(&source).unwrap().voxels[src_morton as usize].water -= amount;
+        self.next_ticket = next_ticket;
         self.in_flight.push(PendingTransfer {
             ticket,
             source,
@@ -1417,83 +1457,66 @@ impl ChunkPager {
             energy_mj: 0,
             due_tick,
         });
-        // S6 safety: if target is currently sleeping past `due_tick`, tighten both
-        // its SleepCert wake deadline and its CoarseSummary earliest_event_tick!
         if let Some(entry) = self.cold_bank.get_mut(&target) {
             entry.summary.earliest_event_tick = entry.summary.earliest_event_tick.min(due_tick);
-            if due_tick < entry.cert.certified_until_tick {
-                entry.cert.certified_until_tick = due_tick;
-                let (chunk, _) = CrustChunk::decode_cold_slab(&entry.slab)?;
-                entry.slab = chunk.encode_cold_slab(entry.cert);
+            if let Some((cert, slab)) = tightened {
+                entry.cert = cert;
+                entry.slab = slab;
             }
         }
         Ok(ticket)
     }
 
-    /// Advance the entire pager by one canonical tick:
-    /// 1. Wake any sleeping chunk whose `certified_until_tick <= next_tick` or has a due transfer.
-    /// 2. Count certified skips (ZERO work on still-valid sleeping chunks).
-    /// 3. Deliver all due `in_flight` transfers once-only (retaining any overfull transfer
-    ///    in `in_flight` on error so zero mass is ever dropped).
-    /// 4. Step resident chunks (continue deferred support passes + scheduled `@deep` wet/growth).
+    /// Advance one canonical tick. All wakes and receipts must prepare
+    /// successfully before the tick, queue, inventories or stored pages change.
     pub fn step_tick(&mut self) -> Result<(), ChunkPagerError> {
-        let next_tick = self
-            .current_tick
-            .checked_add(1)
-            .ok_or(ChunkPagerError::TickOverflow)?;
-        self.current_tick = next_tick;
-
-        // 1. Identify sleeping chunks that must wake at `next_tick`.
+        let next_tick = self.current_tick.checked_add(1).ok_or(ChunkPagerError::TickOverflow)?;
         let mut to_wake = BTreeSet::new();
         for (&coord, entry) in &self.cold_bank {
             if next_tick >= entry.cert.certified_until_tick {
                 to_wake.insert(coord);
             }
         }
-        for tx in &self.in_flight {
-            if tx.due_tick <= next_tick && self.cold_bank.contains_key(&tx.target) {
+        let mut due: Vec<_> = self.in_flight.iter()
+            .filter(|tx| tx.due_tick <= next_tick)
+            .collect();
+        due.sort_by_key(|tx| tx.ticket);
+        for tx in &due {
+            if self.cold_bank.contains_key(&tx.target) {
                 to_wake.insert(tx.target);
             }
         }
-        let skipped = self.cold_bank.len().saturating_sub(to_wake.len()) as u64;
-        self.stats.certified_sleep_skips += skipped;
-        for coord in to_wake {
-            self.ensure_resident(coord)?;
-        }
 
-        // 2. Deliver due transfers in canonical ticket order.
-        let mut due = Vec::new();
-        let mut remaining = Vec::with_capacity(self.in_flight.len());
-        for tx in self.in_flight.drain(..) {
-            if tx.due_tick <= next_tick {
-                due.push(tx);
-            } else {
-                remaining.push(tx);
-            }
+        // Clone only hot pages receiving a due receipt; decode waking pages
+        // once. Discarding the prepared pages on failure leaves even an
+        // earlier valid receipt in flight. The success path still uses the
+        // original carrier's ticket order and physical update methods.
+        let mut staged = BTreeMap::new();
+        for &coord in &to_wake {
+            let chunk = Self::decode_cold(coord, &self.cold_bank[&coord])?;
+            staged.insert(coord, chunk);
         }
-        self.in_flight = remaining;
-        due.sort_by_key(|tx| tx.ticket);
-        let mut due_iter = due.into_iter();
-        while let Some(tx) = due_iter.next() {
-            let res = {
-                let target = self.ensure_resident(tx.target)?;
-                target.apply_transfer(&tx, next_tick)
+        for tx in &due {
+            use std::collections::btree_map::Entry;
+            let page = match staged.entry(tx.target) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(match self.resident.get(&tx.target) {
+                    Some(chunk) => chunk.clone(),
+                    None => self.prepare_nonresident(tx.target, next_tick)?,
+                }),
             };
-            if let Err(err) = res {
-                // Fail closed: keep failed and remaining transfers in `in_flight`
-                // so global_ledger never loses mass/energy.
-                self.in_flight.push(tx);
-                self.in_flight.extend(due_iter);
-                self.current_tick -= 1;
-                return Err(err);
-            }
-            self.stats.transfers_delivered += 1;
+            page.apply_transfer(tx, next_tick)?;
         }
 
-        // 3. Step only resident chunks (sleeping chunks performed ZERO work).
-        let coords: Vec<ChunkCoord> = self.resident.keys().copied().collect();
-        for coord in coords {
-            let chunk = self.resident.get_mut(&coord).unwrap();
+        // Commit starts here. Nothing below can return a recoverable error.
+        self.current_tick = next_tick;
+        self.stats.certified_sleep_skips += (self.cold_bank.len() - to_wake.len()) as u64;
+        self.stats.transfers_delivered += due.len() as u64;
+        self.in_flight.retain(|tx| tx.due_tick > next_tick);
+        for (coord, chunk) in staged {
+            self.commit_resident(coord, chunk);
+        }
+        for chunk in self.resident.values_mut() {
             self.stats.resident_chunk_steps += 1;
             chunk.last_tick = next_tick;
             if !chunk.pending_support.is_empty() {
@@ -2030,4 +2053,109 @@ mod tests {
         // Extreme coordinates must not panic.
         let _ = generate_mineral(base_seed, i32::MAX, 5, i32::MIN);
     }
+    fn assert_pager_storage_eq(a: &ChunkPager, b: &ChunkPager) {
+        assert_eq!(a.current_tick, b.current_tick);
+        assert_eq!(a.next_ticket, b.next_ticket);
+        assert_eq!(a.resident, b.resident);
+        assert_eq!(a.cold_bank, b.cold_bank);
+        assert_eq!(a.in_flight, b.in_flight);
+        assert_eq!(a.stats, b.stats);
+        assert_eq!(a.global_ledger(), b.global_ledger());
+    }
+
+    #[test]
+    fn rejected_cold_wake_and_transfer_tightening_preserve_storage() {
+        let src = ChunkCoord::new(0, 0, 0, 0);
+        let dst = src.neighbor(Face::PosX);
+        let m_src = morton3d_encode(15, 14, 0);
+        let m_dst = morton3d_encode(0, 14, 0);
+        let mut pager = ChunkPager::new(7, 16);
+        pager.ensure_resident(src).unwrap().add_water(15, 14, 0, 20, 0).unwrap();
+        pager.ensure_resident(dst).unwrap();
+        pager.sleep_chunk(dst).unwrap();
+        let mut damaged = pager.clone();
+        damaged.cold_bank.get_mut(&dst).unwrap().slab.pop();
+        let before = damaged.clone();
+
+        assert!(damaged.ensure_resident(dst).is_err());
+        assert_pager_storage_eq(&damaged, &before);
+        assert!(damaged.send_water_transfer(src, m_src, Face::PosX, m_dst, 5, 2).is_err());
+        assert_pager_storage_eq(&damaged, &before);
+
+        // Damage after a valid send. There is a real ticket in flight and the
+        // target is due to wake at tick 2; neither can disappear on failure.
+        pager.send_water_transfer(src, m_src, Face::PosX, m_dst, 5, 2).unwrap();
+        pager.step_tick().unwrap();
+        pager.cold_bank.get_mut(&dst).unwrap().slab.pop();
+        let before = pager.clone();
+        assert!(pager.step_tick().is_err());
+        assert_pager_storage_eq(&pager, &before);
+    }
+
+    #[test]
+    fn failed_later_ticket_does_not_commit_earlier_ticket_and_retry_is_exact() {
+        let src = ChunkCoord::new(0, 0, 0, 0);
+        let dst = src.neighbor(Face::PosX);
+        let m_src = morton3d_encode(15, 14, 0);
+        let m_dst = morton3d_encode(0, 14, 0);
+        let mut paged = ChunkPager::new(7, 16);
+        paged.ensure_resident(src).unwrap().add_water(15, 14, 0, 20, 0).unwrap();
+        paged.ensure_resident(dst).unwrap()
+            .add_water(0, 14, 0, MAX_VOXEL_STOCK - 10, 0).unwrap();
+        let mut eager = paged.clone();
+        paged.sleep_chunk(dst).unwrap();
+
+        for p in [&mut paged, &mut eager] {
+            let a = p.send_water_transfer(src, m_src, Face::PosX, m_dst, 4, 2).unwrap();
+            let b = p.send_water_transfer(src, m_src, Face::PosX, m_dst, 7, 2).unwrap();
+            assert!(a < b);
+            p.send_water_transfer(src, m_src, Face::PosX, m_dst, 1, 8).unwrap();
+            // Receipt order follows tickets, not backing storage order.
+            p.in_flight.reverse();
+            p.step_tick().unwrap();
+
+            let before = p.clone();
+            assert_eq!(
+                p.step_tick(),
+                Err(ChunkPagerError::CapacityExceeded {
+                    current: MAX_VOXEL_STOCK - 6,
+                    add: 7,
+                    max: MAX_VOXEL_STOCK,
+                })
+            );
+            assert_pager_storage_eq(p, &before);
+
+            // Free one unit of receiver capacity with an explicit paired test
+            // setup, transferring it back to the source (no mass removed).
+            p.ensure_resident(dst).unwrap().voxels[m_dst as usize].water -= 1;
+            p.ensure_resident(src).unwrap().voxels[m_src as usize].water += 1;
+            let ledger = p.global_ledger();
+            p.step_tick().unwrap();
+            assert_eq!(p.current_tick, 2);
+            assert_eq!(p.in_flight.len(), 1);
+            assert_eq!(p.in_flight[0].due_tick, 8);
+            assert_eq!(p.resident[&dst].consumed_tickets, BTreeSet::from([a, b]));
+            assert_eq!(p.resident[&dst].voxels[m_dst as usize].water, MAX_VOXEL_STOCK);
+            assert_eq!(p.global_ledger().total_water_equivalent(), ledger.total_water_equivalent());
+            assert_eq!(p.global_ledger().energy_mj, ledger.energy_mj);
+            assert_eq!(p.stats.transfers_delivered, 2);
+        }
+        assert_eq!(paged.resident, eager.resident);
+        assert_eq!(paged.in_flight, eager.in_flight);
+    }
+
+    #[test]
+    fn ticket_exhaustion_rejects_before_changing_inventories() {
+        let src = ChunkCoord::new(0, 0, 0, 0);
+        let mut pager = ChunkPager::new(7, 16);
+        pager.ensure_resident(src).unwrap().add_water(15, 14, 0, 20, 0).unwrap();
+        pager.next_ticket = u64::MAX;
+        let before = pager.clone();
+        assert_eq!(
+            pager.send_water_transfer(src, morton3d_encode(15, 14, 0), Face::PosX, 0, 5, 2),
+            Err(ChunkPagerError::TicketOverflow)
+        );
+        assert_pager_storage_eq(&pager, &before);
+    }
+
 }
