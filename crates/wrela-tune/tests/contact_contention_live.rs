@@ -156,3 +156,33 @@ fn last_unit_remote_and_unpaid_requests_cannot_duplicate_a_part() {
     assert_eq!(live.tick(), 0);
     assert_eq!(live.world().state(), entering);
 }
+
+#[test]
+fn higher_priority_remote_bid_cannot_shadow_a_paid_local_hand() {
+    let mut oracle = OracleClient::discover(None).unwrap().spawn_worker().unwrap();
+    let tape: Tape = serde_json::from_str(r#"{"version":1,"ticks":1,"events":[]}"#).unwrap();
+    // Reverse the remote control: the default tie-break favors body 0.
+    // Reject a remote first bidder before arbitration, not after selection.
+    let initial = "field pose[Agent] : i32 = at(1, 0) @world;";
+    for (pose, expected_pose, won, lead) in [
+        ("at(0, 3)", [3, 0], [0, 1], 2),
+        ("3", [3, 3], [0, 0], 0),
+    ] {
+        let source = SOURCE.replace(initial, &format!("field pose[Agent] : i32 = {pose} @world;"));
+        assert_ne!(SOURCE, source);
+        let linked = oracle.link_file(Path::new(PATH), source.as_bytes()).unwrap();
+        assert!(linked.accepted, "{}", linked.metadata);
+        let plan = Plan { linked: &linked.artifact, dependencies: source.as_bytes(), tape: &tape, detectors: &[] };
+        let mut live = Live::start(&mut oracle, plan).unwrap();
+        let receipt = live.advance_receipted(|_, _| Ok(())).unwrap().unwrap();
+        assert_eq!(receipt.boundary(), 1);
+        let world = live.world();
+        for (a, x) in expected_pose.into_iter().enumerate() {
+            assert_eq!(world.read_field::<i32>("pose", a).unwrap(), x);
+            assert_eq!(world.read_field::<i32>("paid", a).unwrap(), 2);
+        }
+        assert_eq!(world.read_field::<i32>("lead", 0).unwrap(), lead);
+        assert_eq!(hands(world), won);
+        assert_eq!(world.read_field::<i32>("stock", 0).unwrap(), 2 - won[1]);
+    }
+}
