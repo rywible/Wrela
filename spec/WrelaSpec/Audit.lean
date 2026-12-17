@@ -2036,6 +2036,7 @@ import WrelaBackends.Scanout
 #print axioms WrelaVerify.MindStability.bounded_logit_implies_bounded_ce
 -- Fixed-rate clock cursor: phase, partition, reset and previous-hold contract.
 #print axioms WrelaVerify.ClockTape.causal_cursor_contract
+#print axioms WrelaVerify.ClockTape.delayed_broadcast_contract
 #print axioms WrelaVerify.ByteDraw.draw_residue_contract
 #print axioms WrelaVerify.FastResidual.conditioned_pullback
 #print axioms WrelaVerify.MindStability.byte_q15_normalization_bounds
