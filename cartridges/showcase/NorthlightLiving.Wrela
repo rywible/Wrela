@@ -497,9 +497,49 @@ world NorthlightLiving {
     if visible { cosine } else { 0 }
   }
 
-  // Human optical slice of the Living collision geometry. This uses the
-  // existing movement datum as the floor and a fixed exterior illuminant
-  // with actual wall occlusion. It omits distant terrain and secondary light.
+  // A local three-band optical approximation, not a cloud/skybox, weather
+  // solver, substitute geometry or physical calibration of the water quanta.
+  // The only illuminant is the same bounded exterior source used below.
+  step alcove_air_extinction_q8(vapour: i32, rain: i32) -> i32 {
+    10 + (clamp(vapour, 0, 320) >> 2) + (clamp(rain, 0, 24) >> 1)
+  }
+
+  step alcove_air_hdr(dx: i32, dy: i32, dz: i32, extinction: i32) -> i32 {
+    let elevation = clamp(dy, 0, 256);
+    let view_mass = min(1200, 56000 / (elevation + 48));
+    let sun_mass = 204;
+    let cosine = clamp((dx * -98 + dy * 236 + dz * 0) >> 8, -256, 256);
+    let ray_phase = 192 + ((cosine * cosine * 192) >> 16);
+    let mie_phase = 44 + ((65536 / (40 + (256 - cosine) * 3)) >> 2);
+    let horizon = max(0, 104 - elevation * 2);
+    let r = Cinema__sky_band(72, 24, view_mass, sun_mass, ray_phase, mie_phase,
+      extinction, 0, 0, 0, horizon >> 2);
+    let g = Cinema__sky_band(124, 16, view_mass, sun_mass, ray_phase, mie_phase,
+      extinction, 0, 0, 0, horizon >> 3);
+    let b = Cinema__sky_band(218, 4, view_mass, sun_mass, ray_phase, mie_phase,
+      extinction, 0, 0, 0, horizon >> 4);
+    Cinema__hdr_pack(r, g, b)
+  }
+
+  step alcove_path_air_q8(distance_dm: i32, eye_y: i32, hit_y: i32, extinction: i32) -> i32 {
+    let mean_height = (clamp(eye_y, 0, 8192) + clamp(hit_y, 0, 8192)) >> 1;
+    let low_layer = 128 + 8192 / (64 + mean_height);
+    let tau = (clamp(distance_dm, 0, 16384) * extinction * low_layer) >> 15;
+    256 - Cinema__exp_neg_q8(tau)
+  }
+
+  // Only the existing enclosure's matte aggregate is varied. The hit remains
+  // on its collision surface; no optical cards, holes or procedural scenery.
+  step alcove_rim_reflectance_q8(hx: i32, hy: i32, hz: i32) -> i32 {
+    let broad = Cinema__vnoise2_q8(hx * 11 + hz * 7, hy * 9) - 128;
+    let fine = Cinema__vnoise2_q8(hx * 31 + hz * 23, hy * 19) - 128;
+    256 + (broad >> 2) + (fine >> 4)
+  }
+
+  // Human optical slice of the Living collision geometry. The movement
+  // datum is the floor. An actual first hit and shadow rays precede
+  // view-path extinction; only a missed ray sees the open optical medium.
+  // There is still no distant terrain or weather-based light source.
   step @snapshot northlight_walled_pixel(ox: i32, oy: i32, oz: i32,
       a: i32, b: i32, c: i32, qw: i32, x: i32, y: i32, w: i32, h: i32,
       basin: idx<Basin>) -> i32 {
@@ -529,7 +569,11 @@ world NorthlightLiving {
     let occupied = mounted_scroll_occupied(scroll_word[basin], scroll_intact[basin], mounted_scroll_writer_v1[basin]);
     let stock_face = occupied && alcove_mount_first_hit(closed, scene_hit, ox, oy, oz, dx, dy, dz,
       mounted_scroll_u_dm[basin], mounted_scroll_v_dm[basin]);
-    if rotor_sq == 0 || scene_hit < 0 { 0 } else {
+    let extinction = alcove_air_extinction_q8(basin_vapour[basin], pending_rain[basin]);
+    let air = alcove_air_hdr(dx, dy, dz, extinction);
+    if rotor_sq == 0 { 0 } else { if scene_hit < 0 {
+      Cinema__cinema_finish_rgb(air, (u * 2) / 3, (v * 2) / 3, 0)
+    } else {
       let hx = ox + ((dx * hit) >> 8);
       let hy = if floor { 0 } else { oy + ((dy * hit) >> 8) };
       let hz = oz + ((dz * hit) >> 8);
@@ -559,9 +603,14 @@ world NorthlightLiving {
       let r = 72 + ((key * 152 + top * 96) >> 8);
       let g = 76 + ((key * 132 + top * 108) >> 8);
       let bl = 84 + ((key * 101 + top * 136) >> 8);
-      let lit = Cinema__hdr_scale(Cinema__rgb_to_hdr(albedo), r, g, bl);
-      Cinema__cinema_finish_rgb(lit, (u * 2) / 3, (v * 2) / 3, 0)
-    }
+      // The mounted stock/body still share the same incident lighting.
+      // The separate visitor optical path mixes radiance only after that.
+      let reflectance = if floor || partition || stock_face { 256 } else { alcove_rim_reflectance_q8(hx, hy, hz) };
+      let lit = Cinema__hdr_scale(Cinema__rgb_to_hdr(albedo),
+        (r * reflectance) >> 8, (g * reflectance) >> 8, (bl * reflectance) >> 8);
+      let path_air = alcove_path_air_q8(hit, oy, hy, extinction);
+      Cinema__cinema_finish_rgb(Cinema__hdr_mix(lit, air, path_air), (u * 2) / 3, (v * 2) / 3, 0)
+    } }
   }
 
   // Northlight Q8 world-coordinate anchors (256 Q8 = 1.0 m, 1 cell = 4.0 m = 1024 Q8):

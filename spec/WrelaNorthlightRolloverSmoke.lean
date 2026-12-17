@@ -309,6 +309,35 @@ private def checkMountedStock (p : TypedDeclProg) (l : SoaLayout) (rs : List Wor
   demand (lowering.isSome) "stock observer could not lower to the existing modular path"
   IO.println "Northlight mounted stock: paid custody and two actual contrast rays; held-out pigment, occlusion and preview controls; all-segment parity and checked view"
 
+private def checkAlcoveAir (p : TypedDeclProg) (l : SoaLayout) : IO Unit := do
+  let dry := initDeclMem p l
+  -- Synthetic held-out control: move existing water from pore to vapour
+  -- without adding mass or moving the observed material/camera.
+  let pore := readField l dry "basin_pore"
+  let vapour := readField l dry "basin_vapour"
+  demand (pore > 0) "the optical moisture control lost its source"
+  let wet := writeColU32 l dry "field.basin_pore" 0 0
+  let wet := writeColU32 l wet "field.basin_vapour" 0 (vapour + pore)
+  demand ((evalLaws p l dry).all (·.2) && (evalLaws p l wet).all (·.2))
+    "optical moisture ablation violated a world conservation law"
+  let some film := filmStep p "northlight_walled" | throw (IO.userError "authored snapshot lost")
+  let near := WrelaBackends.eyePose 120 80 305 0 0 0 64
+  let far := WrelaBackends.eyePose 120 80 65 0 0 0 64
+  let away := WrelaBackends.eyePose 120 80 65 (-64) 0 0 64
+  let sample := fun frame pose => filmWord p l frame film pose 9 9 4 4
+  let rgbDiff := fun (a b : Nat) => ([0, 8, 16] : List Nat).foldl
+    (fun d shift =>
+      let x := (a >>> shift) &&& 255
+      let y := (b >>> shift) &&& 255
+      d + (x - y) + (y - x)) 0
+  let nearDelta := rgbDiff (sample dry near) (sample wet near)
+  let farDelta := rgbDiff (sample dry far) (sample wet far)
+  demand (farDelta > nearDelta && farDelta > 0)
+    s!"committed vapour did not preferentially affect the long path: {nearDelta}, {farDelta}"
+  demand (sample dry away != 0 && sample wet away != 0)
+    "an upward ray escaped to an unlit placeholder"
+  IO.println s!"Northlight optical air: conserved moisture transfer gives nearer/farther RGB deltas {nearDelta}/{farDelta}; upward ray lit."
+
 private def checkPreviewIsolation (graph : ModuleGraph) (source : String) : IO Unit := do
   let source ← replaceOnce source "let ink_mix = (lane24(pkt, 21) * 31) ^ lane24(pkt, 22);"
     "let ink_mix = obs_library_glyph[a];"
@@ -326,6 +355,7 @@ def main : IO Unit := do
   let (good, l) ← compileWorld graph
   let regions ← checked "Northlight WordRegion lowering" (WordRegion.lowerProgram (lowerToParIR good l))
   checkMountedStock good l regions
+  checkAlcoveAir good l
   checkPreviewIsolation graph source
   let old ← restoreClockGuards source
   let (root, _) ← checked "clock guard mutant" (declSpanParseUnit entry old.toUTF8)
