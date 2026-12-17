@@ -1233,7 +1233,10 @@ impl DialogueSessionBackend for NorthlightWrelaBackend {
             return Err(ApiError::BadRequest("invalid sleep resident".into()));
         }
         let mut reports = Vec::with_capacity(3);
-
+        // A request holds the session lock. Even the last optimizer plane
+        // can fail after earlier owners have trained. Keep one private copy
+        // per nonempty target and publish only after all dispatches succeed.
+        let mut staged = Vec::with_capacity(3);
         for idx in 0..3 {
             if let Some(only) = target_res {
                 if only != idx {
@@ -1252,19 +1255,24 @@ impl DialogueSessionBackend for NorthlightWrelaBackend {
                 });
                 continue;
             }
+            let cycles = self.wmind_sleep_cycles[idx].checked_add(1)
+                .ok_or_else(|| ApiError::BadRequest("sleep cycle count exhausted".into()))?;
+            let mut weights = self.wmind_residents[idx].clone();
+            let mut momentum = self.wmind_momenta[idx].clone();
+            let mut next = self.lived_next[idx];
             let mut steps_done = 0usize;
             let mut episodes_used = vec![false; eps.len()];
             for _ in 0..ticks {
                 // Do not mix unrelated episodes in a row: the coarser clock
                 // pools are not episode-aware. No padding, repetition to fill,
                 // hard cut at 32 bytes, or host-generated reply labels.
-                let episode = self.lived_next[idx] % eps.len();
+                let episode = next % eps.len();
                 let (token_meta, tgt_sal_meta) = frame_heard_episode(&eps[episode]);
                 let seq_len = token_meta.len();
                 let _rec = run_compiled_mup_sleep_step(
                     &mut self.compute_backend,
-                    &mut self.wmind_residents[idx],
-                    &mut self.wmind_momenta[idx],
+                    &mut weights,
+                    &mut momentum,
                     &token_meta,
                     &tgt_sal_meta,
                     1,
@@ -1273,11 +1281,11 @@ impl DialogueSessionBackend for NorthlightWrelaBackend {
                 )
                 .map_err(|e| ApiError::BadRequest(format!("compiled sleep step: {e}")))?;
                 // Advance only after the full compiled batch succeeded.
-                self.lived_next[idx] = episode + 1;
+                next = episode + 1;
                 episodes_used[episode] = true;
                 steps_done += 1;
             }
-            self.wmind_sleep_cycles[idx] += 1;
+            staged.push((idx, weights, momentum, next, cycles));
             reports.push(SleepReportDto {
                 resident_id: idx as u32,
                 sleep_ticks: ticks,
@@ -1286,6 +1294,13 @@ impl DialogueSessionBackend for NorthlightWrelaBackend {
                 trainer_batches_completed: steps_done,
                 prototype_clusters: 0,
             });
+        }
+        // No further fallible I/O or dispatch between owner publications.
+        for (idx, weights, momentum, next, cycles) in staged {
+            self.wmind_residents[idx] = weights;
+            self.wmind_momenta[idx] = momentum;
+            self.lived_next[idx] = next;
+            self.wmind_sleep_cycles[idx] = cycles;
         }
         Ok(SleepResponse {
             ok: true,
@@ -2384,6 +2399,51 @@ fn heard_episode_framing_keeps_every_byte_and_eos_once() {
             assert_eq!(tokens[i + 1], i32::from(*b));
             assert_eq!(targets[i], i32::from(*b));
         }
+    }
+}
+
+#[test]
+fn failed_final_optimizer_plane_publishes_no_owner_or_replay_cursor() {
+    let bundle = CompiledNorthlightBundle::compile(None).unwrap();
+    let mut session = NorthlightWrelaBackend::new(&bundle, false, None).unwrap();
+    session.talk(TalkRequest { text: Some("Rain?".into()), ..Default::default() }).unwrap();
+    let listeners: Vec<_> = session.lived_ring.iter().enumerate()
+        .filter_map(|(i, ring)| (!ring.is_empty()).then_some(i)).collect();
+    assert!(listeners.len() > 1, "need distinct owners of real acoustic receipts");
+    let last = *listeners.last().unwrap();
+    // The twelfth cascade is reached after earlier owners and eleven
+    // other transfers on this one. A torn transport plane must return Err.
+    let tail = session.wmind_momenta[last].deep_to_slow.pop().unwrap();
+    let weights = session.wmind_residents.clone();
+    let moments = session.wmind_momenta.clone();
+    let before_world = session.world_vm.state().to_vec();
+    let cursors = session.lived_next;
+    let cycles = session.wmind_sleep_cycles.clone();
+    let request = || SleepRequest { resident_id: None, ticks: Some(1) };
+    let error = session.sleep(request()).unwrap_err();
+    assert!(matches!(error, ApiError::BadRequest(msg) if msg.contains("cascade plane lengths")));
+    assert!(session.wmind_residents == weights && session.wmind_momenta == moments);
+    assert!(session.world_vm.state() == before_world.as_slice());
+    assert_eq!(session.lived_next, cursors);
+    assert_eq!(session.wmind_sleep_cycles, cycles);
+
+    session.wmind_momenta[last].deep_to_slow.push(tail);
+    let retry = session.sleep(request()).unwrap();
+    // A retry cannot inherit scratch left by the interrupted trainer.
+    let mut clean = NorthlightWrelaBackend::new(&bundle, false, None).unwrap();
+    clean.talk(TalkRequest { text: Some("Rain?".into()), ..Default::default() }).unwrap();
+    let control = clean.sleep(request()).unwrap();
+    assert!(session.wmind_residents == clean.wmind_residents);
+    assert!(session.wmind_momenta == clean.wmind_momenta);
+    assert_eq!(session.lived_next, clean.lived_next);
+    assert_eq!(session.wmind_sleep_cycles, clean.wmind_sleep_cycles);
+    assert_eq!(serde_json::to_value(&retry).unwrap(), serde_json::to_value(control).unwrap());
+    for i in 0..3 {
+        let expected = usize::from(listeners.contains(&i));
+        assert_eq!(retry.reports[i].trainer_batches_completed, expected);
+        assert_eq!(session.lived_next[i], expected);
+        assert_eq!(session.wmind_sleep_cycles[i], expected as u64);
+        assert_eq!(session.wmind_residents[i] != weights[i], expected != 0);
     }
 }
 

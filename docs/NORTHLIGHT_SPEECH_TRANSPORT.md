@@ -34,6 +34,8 @@ Use matched cold-start worlds. Train only from byte sequences that crossed paid 
 
 ### Journal framing and scope
 
+Sleep is an in-memory transaction across the requested residents. The server stages one checkpoint and all twelve optimizer planes per nonempty target, plus replay cursors and successful request counts. A failed dispatch publishes none of these changes. Retrying runs against the prior committed state. Staging costs an extra copy of each active target, not each batch. This is not a durable save, a physical debit for training, or a refund of actual compute.
+
 Each requested sleep batch serializes **one complete received episode**, in arrival order, into the existing compiled trainer ABI. A 128-byte utterance yields 129 positions including framing. There is no 32-byte cut, repetition to fill a row, padding, or concatenation across episode boundaries. Only the opening token has the reset bit; there are no reply salience labels. A per-resident cursor advances after successful batches, wraps when no newer receipt is present, and tracks oldest-entry eviction. It is a transport position, not a learned priority. Invalid sleep resident IDs are rejected, not redirected to the last resident.
 
 The receipt journal and read cursor are live session state, not part of WMIND04. One changed late byte can change a trained slab in the receiving resident; this is a causal sensitivity check, not a language assessment. No claim is made that every intermediate clock preserves ragged suffixes or that its gradients are exact.

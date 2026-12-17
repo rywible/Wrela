@@ -1194,6 +1194,12 @@ impl WrelaComputeBackend {
         apply_gain: bool,
     ) -> Result<u64, GpuError> {
         let n = cas.len();
+        // Reject torn transport planes before packing or indexing a slab.
+        if n == 0 || [mom.len(), grad.len(), cas.u1.len(), cas.u2.len(), cas.u3.len(),
+            cas.rem0.len(), cas.rem1.len(), cas.rem2.len()].iter().any(|&len| len != n)
+        {
+            return Err(GpuError::InvalidLayout("inconsistent cascade plane lengths".into()));
+        }
         let prev_u0 = cas.u0.clone();
         let mut w_opt = vec![0i32; 3 * n];
         for i in 0..n {
@@ -1818,7 +1824,7 @@ impl WrelaComputeBackend {
 }
 
 /// Persistent `i32` momentum error-feedback accumulators for all 12 plastic matrices.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WrelaTrunkMomenta {
     pub conv_proj: Vec<i32>,
     pub fast_in: Vec<i32>,
