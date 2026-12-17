@@ -1,6 +1,24 @@
 // W1 / S3. Arguments to these functions are sampled before any
 // acceptance. Direction codes are north, east, south, west = 0..3.
 module WorldRegions {
+  // A nonperiodic chart axis of at least two sample centres, in 4 m
+  // (1024 Q8 position unit) intervals. Callers use side <= 32768.
+  // Edge extension repeats the last sample, not the last interval.
+  step chart_origin(coord: i32, side: i32) -> i32 {
+    clamp(coord >> 10, 0, side - 2)
+  }
+
+  step chart_phase(coord: i32, side: i32) -> i32 {
+    let clamped = clamp(coord, 0, (side - 1) << 10);
+    clamped - (chart_origin(clamped, side) << 10)
+  }
+
+  // Clamp before rounding and before flattening the coordinates. In
+  // particular, column -1 must not name column side-1 on another row.
+  step chart_nearest(coord: i32, side: i32) -> i32 {
+    (clamp(coord, 0, (side - 1) << 10) + 512) >> 10
+  }
+
   // W4, one directed face through a carrier with a fixed Courant
   // denominator d. For 0 <= n <= d and 0 <= credit < d the quotient
   // never exceeds the available amount. Credit is fractional entitlement,

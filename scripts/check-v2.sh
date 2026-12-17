@@ -21,6 +21,7 @@ target/debug/wrela prove cartridges/showcase/SimWorld.Wrela --v2 --require-all \
 target/debug/wrela prove cartridges/showcase/EmbodiedWorld.Wrela --v2 --require-all --require-settlement --require-payment \
   --require-integer heat_closed --require-integer light_closed --require-integer sound_closed \
   --require-integer scent_closed --require-integer body_energy_closed
+(cd spec && lake env lean -j1 --run WrelaChartSmoke.lean)
 python3 -B scripts/v2_architecture_test.py
 python3 -B scripts/v2_architecture.py
 python3 -B scripts/v2_discriminate_test.py

@@ -308,7 +308,7 @@ world BrowserWalk {
       let x=(Flux__axis(i)<<10)-1536;
       let y=Flux__axis(i>>1)<<10;
       let z=(Flux__axis(i>>2)<<10)-1024;
-      let j=index_at(grove_origin[c],((x+28621)>>10)+(((62464-z)>>10)<<6));
+      let j=index_at(grove_origin[c],chart_site(x+28109,61952-z));
       let bed=surface_height[j];
       let below=y<bed;
       let canopy=y<bed+((Valley__tree_cm[j]*655)>>8);
@@ -470,7 +470,7 @@ world BrowserWalk {
         vec3(clamp(xs,-256,256),0,0),96);
       let moving_x = clamp(View__x[a] + View__slide(View__dx[a],tx),-26957,30100);
       let raw_x=if seated { View__x[a]-clamp(View__x[a],-9,9) } else { moving_x };
-      let xcell = index_at(survey[a],((raw_x+28621)>>10)+(((62464-feet)>>10)<<6));
+      let xcell = index_at(survey[a],chart_site(raw_x+28109,61952-feet));
       let xwood = held_at(for stake: Valley__Cell => hold(Valley__tree_cm[stake]),xcell);
       let xstem = clamp(xwood>>4,6,68) + 48;
       let xtrunk = xwood>0 && abs(((raw_x+28621)&1023)-512)<xstem &&
@@ -481,7 +481,7 @@ world BrowserWalk {
         vec3(0,0,clamp(zs,-256,256)),96);
       let moving_z = clamp(feet + View__slide(View__dz[a],tz),-2310,30304);
       let raw_z=if seated { feet-clamp(feet,-9,9) } else { moving_z };
-      let zcell = index_at(survey[a],((x+28621)>>10)+(((62464-raw_z)>>10)<<6));
+      let zcell = index_at(survey[a],chart_site(x+28109,61952-raw_z));
       let zwood = held_at(for stake: Valley__Cell => hold(Valley__tree_cm[stake]),zcell);
       let zstem = clamp(zwood>>4,6,68) + 48;
       let ztrunk = zwood>0 && abs(((x+28621)&1023)-512)<zstem &&
@@ -493,7 +493,7 @@ world BrowserWalk {
       store lift[a]=rise;
       let gx=x+28109;
       let gz=61952-z;
-      let coord=(gx>>10)+((gz>>10)<<6);
+      let coord=chart_patch(gx,gz);
       let p=index_at(survey[a],coord);
       let q=index_at(survey[a],coord+1);
       let r=index_at(survey[a],coord+64);
@@ -502,7 +502,7 @@ world BrowserWalk {
       let bed_q = held_at(for stake: Valley__Cell => hold(surface_height[stake]),q);
       let bed_r = held_at(for stake: Valley__Cell => hold(surface_height[stake]),r);
       let bed_k = held_at(for stake: Valley__Cell => hold(surface_height[stake]),k);
-      let bed=bilerp(bed_p,bed_q,bed_r,bed_k,gx&1023,gz&1023);
+      let bed=bilerp(bed_p,bed_q,bed_r,bed_k,chart_phase(gx),chart_phase(gz));
       store survey[a]=zcell;
       store View__y[a]=View__eye_height(1,grade(x,z,bed))+rise-(eye>>2);
     }
@@ -885,6 +885,17 @@ world BrowserWalk {
     if table { furniture(x,y,z,dx,dy,dz,dir) } else { envelope }
   }
 
+  // This bounded chart has no periodic edge and no loaded neighbour page.
+  step chart_patch(gx: i32, gz: i32) -> i32 {
+    Hydro__chart_origin(gx, 64) + Hydro__chart_origin(gz, 64) * 64
+  }
+  step chart_phase(coord: i32) -> i32 {
+    Hydro__chart_phase(coord, 64)
+  }
+  step chart_site(gx: i32, gz: i32) -> i32 {
+    Hydro__chart_nearest(gx, 64) + Hydro__chart_nearest(gz, 64) * 64
+  }
+
   // Fold Valley development chart. Coordinates at survey stakes are
   // cell centres, Q8 metres, north towards smaller row indices.
   step @snapshot elevation(anchor:idx<Valley__Cell>, coord:i32) -> i32 {
@@ -920,9 +931,9 @@ world BrowserWalk {
   step @snapshot relief(anchor:idx<Valley__Cell>, gx:i32, gz:i32) -> i32 {
     let wx = shore_wx(gx, gz);
     let wz = shore_wz(gx, gz);
-    let cell = clamp(wx>>10,0,62) + clamp(wz>>10,0,62)*64;
+    let cell = chart_patch(wx,wz);
     bilerp(elevation(anchor,cell),elevation(anchor,cell+1),
-      elevation(anchor,cell+64),elevation(anchor,cell+65),wx&1023,wz&1023)
+      elevation(anchor,cell+64),elevation(anchor,cell+65),chart_phase(wx),chart_phase(wz))
   }
   step norm2(x:i32,z:i32) -> i32 {
     let a = abs(x);
@@ -993,13 +1004,13 @@ world BrowserWalk {
   step @snapshot depth(anchor:idx<Valley__Cell>, gx:i32, gz:i32) -> i32 {
     let wx = shore_wx(gx, gz);
     let wz = shore_wz(gx, gz);
-    let a=clamp(wx>>10,0,62)+clamp(wz>>10,0,62)*64;
+    let a=chart_patch(wx,wz);
     let g0=surface_height[index_at(anchor,a)];
     let g1=surface_height[index_at(anchor,a+1)];
     let g2=surface_height[index_at(anchor,a+64)];
     let g3=surface_height[index_at(anchor,a+65)];
-    let ground=bilerp(g0,g1,g2,g3,wx&1023,wz&1023);
-    water_above(anchor,a,wx&1023,wz&1023,g0,g1,g2,g3,ground)
+    let ground=bilerp(g0,g1,g2,g3,chart_phase(wx),chart_phase(wz));
+    water_above(anchor,a,chart_phase(wx),chart_phase(wz),g0,g1,g2,g3,ground)
   }
   // Graceful arching riparian reeds, woodland ferns & heather tufts clustered organically
   // with open sunlit mossy bank & shingle gaps (ZERO picket-fence walls!).
@@ -1058,13 +1069,13 @@ world BrowserWalk {
   step @snapshot herbs(anchor:idx<Valley__Cell>, j:idx<Valley__Cell>, x:i32,h:i32,z:i32,gx:i32,gz:i32,water_q8:i32) -> i32 {
     // Bilinearly interpolate ALL understory flora densities across 4 cell corners
     // so shrubs, ferns, sedges & grass blend organically across the meadow (ZERO 4m square hedge blocks!).
-    let hc = clamp(gx >> 10, 0, 62) + clamp(gz >> 10, 0, 62) * 64;
+    let hc = chart_patch(gx,gz);
     let h0 = index_at(anchor, hc);
     let h1 = index_at(anchor, hc + 1);
     let h2 = index_at(anchor, hc + 64);
     let h3 = index_at(anchor, hc + 65);
-    let htx = gx & 1023;
-    let htz = gz & 1023;
+    let htx = chart_phase(gx);
+    let htz = chart_phase(gz);
     let duff_b = bilerp(Valley__conifer_duff[h0], Valley__conifer_duff[h1], Valley__conifer_duff[h2], Valley__conifer_duff[h3], htx, htz);
     let duff_supp = Plants__grass_suppressed_by_duff(duff_b, Valley__underlight[j]);
     let w_here = bilerp(Valley__water[h0], Valley__water[h1], Valley__water[h2], Valley__water[h3], htx, htz);
@@ -1380,28 +1391,19 @@ world BrowserWalk {
   step @snapshot reach(anchor:idx<Valley__Cell>, x:i32, y:i32, z:i32, t:i32, sx:i32, sz:i32) -> i32 {
     let gx = x+28109;
     let gz = 61952-z;
-    let u = (gx+512)>>10;
-    let v = (gz+512)>>10;
+    let u = Hydro__chart_nearest(gx, 64);
+    let v = Hydro__chart_nearest(gz, 64);
     let j = index_at(anchor,u+v*64);
     let ax = gx-(u<<10);
     let az = gz-(v<<10);
-    let m_fade = clamp((59500 - gz) >> 2, 0, 256);
-    let a_wx = if m_fade <= 0 { gx } else {
-      let tx1 = abs((((gz >> 1) + (gx >> 2)) & 1023) - 512) - 256;
-      let tx2 = abs(((gz - (gx >> 1)) & 1023) - 512) - 256;
-      clamp(gx + ((((tx1 * 3 + tx2) >> 3) * m_fade) >> 8), 512, 64511)
-    };
-    let a_wz = if m_fade <= 0 { gz } else {
-      let tz1 = abs((((gx >> 1) - (gz >> 2)) & 1023) - 512) - 256;
-      let tz2 = abs(((gx + (gz >> 1)) & 1023) - 512) - 256;
-      clamp(gz + ((((tz1 * 3 + tz2) >> 3) * m_fade) >> 8), 512, 64511)
-    };
-    let a=clamp(a_wx>>10,0,62)+clamp(a_wz>>10,0,62)*64;
+    let a_wx = shore_wx(gx, gz);
+    let a_wz = shore_wz(gx, gz);
+    let a=chart_patch(a_wx,a_wz);
     let g0=surface_height[index_at(anchor,a)];
     let g1=surface_height[index_at(anchor,a+1)];
     let g2=surface_height[index_at(anchor,a+64)];
     let g3=surface_height[index_at(anchor,a+65)];
-    let ground=bilerp(g0,g1,g2,g3,a_wx&1023,a_wz&1023);
+    let ground=bilerp(g0,g1,g2,g3,chart_phase(a_wx),chart_phase(a_wz));
     let base_gap = y - ground;
     // Conservative free-surface bound from 4 cell corners (never clips deep lakes > 96, skips dry cells at 0 cost!)
     let w0 = Valley__water[index_at(anchor, a)];
@@ -1410,7 +1412,7 @@ world BrowserWalk {
     let w3 = Valley__water[index_at(anchor, a + 65)];
     let w_max = max(max(w0, w1), max(w2, w3));
     let water_raw = repeat(max: 1, gate = if w_max > 0 && base_gap < w_max + 24 { 0 } else { -1 }) {
-      if gate >= 0 { water_above_exact(g0, g1, g2, g3, w0, w1, w2, w3, a_wx & 1023, a_wz & 1023, ground) } else { gate }
+      if gate >= 0 { water_above_exact(g0, g1, g2, g3, w0, w1, w2, w3, chart_phase(a_wx), chart_phase(a_wz), ground) } else { gate }
     };
     let water_q8 = if w_max > 0 && base_gap < w_max + 24 { water_raw } else { 0 };
     let bed = Valley__rock[j]+Valley__soil[j]-Valley__datum();
@@ -1601,10 +1603,10 @@ world BrowserWalk {
     let with_lichen=mix_rgb(with_moss,lich_col,lich_w);
     // Grounded natural slate crevices + bilinearly smooth mossy wet-collar transition synced to committed flood history!
     let base_ao=clamp(34-(above_g*2),0,34);
-    let rc=clamp(gx>>10,0,62)+clamp(gz>>10,0,62)*64;
+    let rc=chart_patch(gx,gz);
     let r0=index_at(anchor,rc); let r1=index_at(anchor,rc+1);
     let r2=index_at(anchor,rc+64); let r3=index_at(anchor,rc+65);
-    let rtx=gx&1023; let rtz=gz&1023;
+    let rtx=chart_phase(gx); let rtz=chart_phase(gz);
     let hw_r=bilerp(high_water[r0],high_water[r1],high_water[r2],high_water[r3],rtx,rtz);
     let damp_r=bilerp(bank_damp[r0],bank_damp[r1],bank_damp[r2],bank_damp[r3],rtx,rtz);
     let wet_meniscus=if wet_h>0 || above_w<34 { clamp(44-((max(0,above_w)*5)>>2),0,44) } else { 0 };
@@ -1641,13 +1643,13 @@ world BrowserWalk {
     let dry_w=256 - clamp(sub_w, 0, 256);
     let b_wx=shore_wx(gx, gz);
     let b_wz=shore_wz(gx, gz);
-    let cell=clamp(b_wx>>10,0,62)+clamp(b_wz>>10,0,62)*64;
+    let cell=chart_patch(b_wx,b_wz);
     let i0=index_at(j,cell);
     let i1=index_at(j,cell+1);
     let i2=index_at(j,cell+64);
     let i3=index_at(j,cell+65);
-    let tx=b_wx&1023;
-    let tz=b_wz&1023;
+    let tx=chart_phase(b_wx);
+    let tz=chart_phase(b_wz);
     let cover=(bilerp(turf_area(i0),turf_area(i1),turf_area(i2),turf_area(i3),tx,tz) * dry_w) >> 8;
     let deposit=bilerp(layer(i0),layer(i1),layer(i2),layer(i3),tx,tz);
     let porous=bilerp(clay(i0),clay(i1),clay(i2),clay(i3),tx,tz);
@@ -1771,8 +1773,8 @@ world BrowserWalk {
   step @snapshot irradiance(anchor:idx<Valley__Cell>,rind:idx<Bark__Texel>, earth:idx<Soil__Texel>, stone:idx<Rock__Texel>,
                     gx:i32, y:i32, gz:i32,
                             dx:i32, dy:i32, dz:i32, part:i32, t:i32) -> i32 {
-    let u = (gx+512)>>10;
-    let v = (gz+512)>>10;
+    let u = Hydro__chart_nearest(gx, 64);
+    let v = Hydro__chart_nearest(gz, 64);
     let ax = gx-(u<<10);
     let az = gz-(v<<10);
     let j = index_at(anchor,u+v*64);
@@ -1827,18 +1829,18 @@ world BrowserWalk {
   step @snapshot refl_reach(anchor:idx<Valley__Cell>, x:i32, y:i32, z:i32, t:i32, sx:i32, sz:i32) -> i32 {
     let gx = x + 28109;
     let gz = 61952 - z;
-    let u = (gx + 512) >> 10;
-    let v = (gz + 512) >> 10;
+    let u = Hydro__chart_nearest(gx, 64);
+    let v = Hydro__chart_nearest(gz, 64);
     let j = index_at(anchor, u + v * 64);
     let ax = gx - (u << 10);
     let az = gz - (v << 10);
-    let a = clamp(gx >> 10, 0, 62) + clamp(gz >> 10, 0, 62) * 64;
+    let a = chart_patch(gx,gz);
     let ground = bilerp(
       surface_height[index_at(anchor, a)],
       surface_height[index_at(anchor, a + 1)],
       surface_height[index_at(anchor, a + 64)],
       surface_height[index_at(anchor, a + 65)],
-      gx & 1023, gz & 1023);
+      chart_phase(gx), chart_phase(gz));
     let base_gap = y - ground;
     let live_canopy = (Valley__tree_cm[j] * 655) >> 8;
     let is_snag = ((Valley__bud_export_meta[j] >> 24) & 15) == 3 || Valley__water[j] >= 10 || (Valley__tree_cm[j] == 0 && Valley__drowned_snag[j] > 0);
@@ -1924,13 +1926,13 @@ world BrowserWalk {
   step @snapshot free_surface(anchor:idx<Valley__Cell>,gx:i32,gz:i32)->i32 {
     let wx=shore_wx(gx, gz);
     let wz=shore_wz(gx, gz);
-    let a=clamp(wx>>10,0,62)+clamp(wz>>10,0,62)*64;
+    let a=chart_patch(wx,wz);
     let b0=surface_height[index_at(anchor,a)];
     let b1=surface_height[index_at(anchor,a+1)];
     let b2=surface_height[index_at(anchor,a+64)];
     let b3=surface_height[index_at(anchor,a+65)];
-    let bed=bilerp(b0,b1,b2,b3,wx&1023,wz&1023);
-    bed+water_above(anchor,a,wx&1023,wz&1023,b0,b1,b2,b3,bed)
+    let bed=bilerp(b0,b1,b2,b3,chart_phase(wx),chart_phase(wz));
+    bed+water_above(anchor,a,chart_phase(wx),chart_phase(wz),b0,b1,b2,b3,bed)
   }
 
   // Anti-aliased flow-advected anisotropic capillary + gravity wave interference.
@@ -1990,7 +1992,7 @@ world BrowserWalk {
     let length=clamp(min(max(wet*3, geo_len), wet*5 + 2), 0, max(4, trial*2 + 12));
     let a=clamp(gx+((tx*length)>>12),0,64511);
     let b=clamp(gz-((tz*length)>>12),0,64511);
-    let floor=index_at(anchor,((a+512)>>10)+(((b+512)>>10)<<6));
+    let floor=index_at(anchor,chart_site(a,b));
     let sub_w=clamp(wet * 28, 0, 256);
     let returning=bank(anchor,floor,earth,stone,a,b,sub_w,dir);
     let sun_vis=clamp(altitude(dir)*3,64,256);
@@ -2027,17 +2029,17 @@ world BrowserWalk {
                       x:i32,y:i32,z:i32,dx:i32,dy:i32,dz:i32,dist:i32,stamp:i32)->i32 {
     let gx=x+28109;
     let gz=61952-z;
-    let j=index_at(anchor,((gx+512)>>10)+(((gz+512)>>10)<<6));
+    let j=index_at(anchor,chart_site(gx,gz));
     // Bilinear cell corners at shared bed+water-consistent (wx, wz) (ZERO 4m rectangular seams!)
     let w_wx=shore_wx(gx, gz);
     let w_wz=shore_wz(gx, gz);
-    let wc=clamp(w_wx>>10,0,62)+clamp(w_wz>>10,0,62)*64;
+    let wc=chart_patch(w_wx,w_wz);
     let w0=index_at(anchor,wc);
     let w1=index_at(anchor,wc+1);
     let w2=index_at(anchor,wc+64);
     let w3=index_at(anchor,wc+65);
-    let wtx=w_wx&1023;
-    let wtz=w_wz&1023;
+    let wtx=chart_phase(w_wx);
+    let wtz=chart_phase(w_wz);
     let film=bilerp(Valley__surface_film[w0],Valley__surface_film[w1],Valley__surface_film[w2],Valley__surface_film[w3],wtx,wtz);
     let f_speed=bilerp(Valley__flow_speed[w0],Valley__flow_speed[w1],Valley__flow_speed[w2],Valley__flow_speed[w3],wtx,wtz);
     let tannin_b=bilerp(Valley__dissolved_tannin[w0],Valley__dissolved_tannin[w1],Valley__dissolved_tannin[w2],Valley__dissolved_tannin[w3],wtx,wtz);
@@ -2174,8 +2176,8 @@ world BrowserWalk {
       let s2=(dist*3)>>2;
       let p1x=28109+ox+((hx*s1)>>12); let p1y=oy+((hy*s1)>>12); let p1z=61952-oz-((hz*s1)>>12);
       let p2x=28109+ox+((hx*s2)>>12); let p2y=oy+((hy*s2)>>12); let p2z=61952-oz-((hz*s2)>>12);
-      let j1=index_at(anchor,clamp((p1x+512)>>10,0,63)+clamp((p1z+512)>>10,0,63)*64);
-      let j2=index_at(anchor,clamp((p2x+512)>>10,0,63)+clamp((p2z+512)>>10,0,63)*64);
+      let j1=index_at(anchor,chart_site(p1x,p1z));
+      let j2=index_at(anchor,chart_site(p2x,p2z));
       // River evaporation + committed vapour hug low altitudes above terrain relief
       let h1=max(0,p1y-surface_height[j1]);
       let h2=max(0,p2y-surface_height[j2]);
@@ -2792,7 +2794,7 @@ world BrowserWalk {
     if shade < 0 { -1 } else {
       let gx=x+28109;
       let gz=61952-z;
-      let j=index_at(anchor,clamp((gx+512)>>10,0,63)+clamp((gz+512)>>10,0,63)*64);
+      let j=index_at(anchor,chart_site(gx,gz));
       let alt=altitude(dir);
       let lx=east_component(dir);
       let ly=alt;
@@ -2972,10 +2974,10 @@ world BrowserWalk {
         let hl_s=max(1,Cinema__isqrt16(hx_s*hx_s+hy_s*hy_s+hz_s*hz_s));
         let ndoth=clamp((nx*hx_s+ny*hy_s+nz*hz_s)/hl_s,0,256);
         let wet_film=if valley && part==0 {
-          let dc=clamp(gx>>10,0,62)+clamp(gz>>10,0,62)*64;
+          let dc=chart_patch(gx,gz);
           let d0=index_at(anchor,dc); let d1=index_at(anchor,dc+1);
           let d2=index_at(anchor,dc+64); let d3=index_at(anchor,dc+65);
-          let dtx=gx&1023; let dtz=gz&1023;
+          let dtx=chart_phase(gx); let dtz=chart_phase(gz);
           let damp_b=bilerp(bank_damp[d0],bank_damp[d1],bank_damp[d2],bank_damp[d3],dtx,dtz);
           let w_thin=bilerp(Valley__water[d0],Valley__water[d1],Valley__water[d2],Valley__water[d3],dtx,dtz);
           max(damp_b, clamp(w_thin * 24, 0, 192))
@@ -3004,7 +3006,7 @@ world BrowserWalk {
   }
 
   step @snapshot sky_sample(origin:idx<Valley__Cell>,ox:i32,oz:i32,dy:i32,dx:i32,dz:i32,dir:i32)->i32 {
-    let j0 = index_at(origin, clamp((28109+ox+512)>>10,0,63) + clamp((61952-oz+512)>>10,0,63)*64);
+    let j0 = index_at(origin, chart_site(28109+ox,61952-oz));
     sky_hdr(dy, dx, dz, dir, Valley__vapour[j0], Valley__rain[j0])
   }
 
