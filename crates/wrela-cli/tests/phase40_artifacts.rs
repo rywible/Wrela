@@ -598,7 +598,7 @@ const PROOF_DESK_WORLD: &str = r#"
 import "std/knowledge.Wrela" as Know;
 
 world ProofDeskFixture {
-  index Case = fin(6);
+  index Case = fin(14);
   clock fast = @1x;
 
   field work_pool[Case] : i32 = 24 @world;
@@ -613,15 +613,37 @@ world ProofDeskFixture {
       // Case 0: UNPAID (paid=4 < 12) -> 0
       // Case 1: VALID arithmetic (7 + 5 == 12) -> 1 (chime)
       // Case 2: MISMATCH arithmetic (7 + 5 == 13) -> 2 (thud)
-      // Case 3: VALID Open Problems circuit optimization (truth 150 == 150, gates 3 < 5) -> 1 (chime)
+      // Case 3: VALID 8-bit circuit summary (truth 150 == 150, gates 3 < 5) -> 1 (chime)
       // Case 4: MISMATCH circuit (truth 150 != 151, gates 3 < 5) -> 2 (thud)
       // Case 5: UNSUPPORTED claim kind 99 -> 3 (neutral click)
+      // 6/7: signed sum wrap can match bits but not the claimed integer.
+      // 8: exact multiple despite a difference wider than i32.
+      // 9: a product wrapping to zero is not a proof.
+      // 10/11: matching negative Euclidean quotient with matching/different remainders.
+      // 12: out-of-domain "equal" truth tables are not valid 8-bit summaries.
+      // 13: zero modulus is invalid.
       let avail_mj = if i == 0 { 4 } else { min(work_pool[c], Know__proof_desk_cost_mj()) };
-      let kind = if i == 1 || i == 2 { 1 } else { if i == 3 || i == 4 { 3 } else { if i == 5 { 99 } else { 1 } } };
-      let la = if i == 3 || i == 4 { 150 } else { 7 };
-      let lb = if i == 3 || i == 4 { 5 } else { 5 };
-      let rv = if i == 2 { 13 } else { if i == 3 { 150 } else { if i == 4 { 151 } else { 12 } } };
-      let wit = if i == 3 || i == 4 { 3 } else { 0 };
+      let kind = if i == 3 || i == 4 || i == 12 { 3 } else {
+        if i == 5 { 99 } else { if i >= 8 { 2 } else { 1 } }
+      };
+      let la = match i {
+        3 => 150; 4 => 150; 6 => 2147483647; 7 => -2147483647 - 1;
+        8 => 2147483647; 9 => 0; 10 => -7; 11 => -7; 12 => 256; 13 => 0;
+        _ => 7;
+      };
+      let lb = match i {
+        6 => 1; 7 => -1; 8 => 2; 9 => 4; 10 => 3; 11 => 3; 13 => 0;
+        _ => 5;
+      };
+      let rv = match i {
+        2 => 13; 3 => 150; 4 => 151; 6 => -2147483647 - 1; 7 => 2147483647;
+        8 => -2147483647; 9 => 0; 10 => 2; 11 => 1; 12 => 256; 13 => 0;
+        _ => 12;
+      };
+      let wit = match i {
+        3 => 3; 4 => 3; 8 => 2147483647; 9 => 1073741824;
+        10 => -3; 11 => -3; 12 => 3; _ => 0;
+      };
 
       let v = Know__proof_desk_verify(avail_mj, kind, la, lb, rv, wit);
       let spent = if v != 0 { Know__proof_desk_cost_mj() } else { 0 };
@@ -657,9 +679,15 @@ fn proof_desk_paid_energy_conservation_valid_mismatch_unsupported_and_negative_c
 
             assert_eq!(r("verdict", 1), 1, "valid arithmetic -> VALID chime");
             assert_eq!(r("verdict", 2), 2, "wrong arithmetic -> MISMATCH thud");
-            assert_eq!(r("verdict", 3), 1, "valid circuit optimization -> VALID chime");
+            assert_eq!(r("verdict", 3), 1, "matching 8-bit circuit summaries -> VALID chime");
             assert_eq!(r("verdict", 4), 2, "wrong circuit truth table -> MISMATCH thud");
             assert_eq!(r("verdict", 5), 3, "unknown fragment -> UNSUPPORTED click");
+
+            let extra = [2, 2, 1, 2, 1, 2, 2, 2];
+            for (case, expected) in (6..14).zip(extra) {
+                assert_eq!(r("verdict", case), expected, "proof-desk case {case}");
+                assert_eq!(r("work_pool", case), 12, "case {case} must still pay");
+            }
 
             // Distinct physical 8D acoustic signatures for chime vs thud vs click (zero answer hints!)
             let chime = r("wave_8d", 1);

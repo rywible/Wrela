@@ -18,6 +18,7 @@ import WrelaVerify.ColumnWasm
 import WrelaVerify.ExecutionPlan
 import WrelaVerify.WordRegion
 import WrelaVerify.WordQuotient
+import WrelaVerify.ProofDesk
 
 import WrelaVerify.RayBounds
 import WrelaVerify.ObserveGuard

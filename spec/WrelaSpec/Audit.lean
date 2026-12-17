@@ -2110,3 +2110,7 @@ import WrelaBackends.Scanout
 -- The causal feedback route and its pre-quantization basis transpose.
 #print axioms WrelaBackends.ParADCode.ClockFeedback.route_interval
 #print axioms WrelaBackends.ParADCode.ClockFeedback.transpose_basis
+
+-- Exact arithmetic for the paid proof desk; summary-only circuit comparison is not a proof.
+#print axioms WrelaVerify.ProofDesk.sum_exact
+#print axioms WrelaVerify.ProofDesk.multiple_exact
