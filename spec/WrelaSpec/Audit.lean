@@ -2208,3 +2208,4 @@ import WrelaBackends.Scanout
 #print axioms WrelaVerify.SiteOpticsBearing.cardinal_handedness
 #print axioms WrelaVerify.SiteOpticsBearing.absent_beam_zero_incidence
 #print axioms WrelaVerify.SiteOpticsBearing.dusk_precision_witness
+#print axioms WrelaVerify.ScanoutPlan.remember_exact

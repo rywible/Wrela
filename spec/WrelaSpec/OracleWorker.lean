@@ -1,4 +1,5 @@
 import WrelaIR.ObserveRows
+import WrelaVerify.ScanoutPlan
 import WrelaIR.PacketLens
 import WrelaIR.WordAD
 import WrelaIR.WordEval
@@ -64,6 +65,7 @@ private structure CheckedV2 where
   decoded : Thunk (Option WrelaBackends.WasmModV2)
   adjoint : Thunk (WrelaCore.CheckM WrelaVerify.AdjointPlan.Bundle)
   endpoint : Option (WrelaVerify.ReductionRows.Memo tp layout.get)
+  scanout : Option (WrelaVerify.ScanoutPlan.Memo tp layout.get)
 
 private def CheckedV2.ofTyped (src : ByteArray) (tp : WrelaLang.TypedDeclProg) : CheckedV2 :=
   let layout := Thunk.mk fun _ => WrelaLang.buildSoaLayout tp
@@ -83,7 +85,7 @@ private def CheckedV2.ofTyped (src : ByteArray) (tp : WrelaLang.TypedDeclProg) :
   let initHash := Thunk.mk fun _ =>
     (init.get.map (fun m => (WrelaCore.stateHash m).toNat)).getD 0
   ⟨src, tp, layout, Thunk.mk (fun _ => WrelaVerify.ExecutionPlan.rawProgram src), zero, init, initHash, plan, decoded,
-    (Thunk.mk fun _ => plan.get.bind WrelaVerify.AdjointPlan.build), none⟩
+    (Thunk.mk fun _ => plan.get.bind WrelaVerify.AdjointPlan.build), none, none⟩
 
 private def prepareV2 (src : ByteArray) : WrelaCore.CheckM CheckedV2 := do
   let tp ← WrelaVerify.ExecutionPlan.checkSource src
@@ -670,7 +672,7 @@ private def inspectAdjoint (w : CheckedV2) (opts : ByteArray) : OracleFrame := I
   let pp := b.auxiliary
   return inspectSource {w with
     tp := pp.prog,layout := Thunk.mk fun _ => some pp.layout,
-    plan, decoded := Thunk.mk fun _ => none, endpoint := none} kind
+    plan, decoded := Thunk.mk fun _ => none, endpoint := none, scanout := none} kind
 
 private def rescopeProbeExpr (dom : String) : Nat → WrelaLang.TypedExpr → WrelaLang.TypedExpr
   | 0, e => e
@@ -1452,7 +1454,7 @@ private def scanoutFrame (src : ByteArray) (opts : String)
     | .ok cw => pure cw
   let tp := wv.tp
   let nextCache := some wv
-  let some lay := wv.layout.get | return (failure "layout", nextCache)
+  let some ⟨lay,hl⟩ := wv.layout.get.attach | return (failure "layout", nextCache)
   if liveAlcove then
     unless tp.name == "NorthlightLiving" && (lay.findCol "field.wall_present").isSome &&
         (filmStep tp shape).any (·.snapshot) do
@@ -1479,42 +1481,18 @@ private def scanoutFrame (src : ByteArray) (opts : String)
   let target := if sensor then ObserveTarget.agentSensorium 0 shape pose w h 8
                 else ObserveTarget.humanScanout shape pose w h 8 0
   let cert : ScanoutCert := ⟨w,h,8,observeTileSramBytes 8,0,0,32,1⟩
-  let pipe := buildObservePipe (lowerToParIR tp lay) target cert
-  let some horizontal := (if view && !liveAlcove then WrelaBackends.authoredViewEyeLimit pipe target
-      else some WrelaBackends.eyeLimit) |
-    return (diagnostic {
-      code := "E9104", span := tp.span,
-      message := "Invalid authored horizontal view limit; require a bounded static integer for the film"}, nextCache)
   let needWgsl := mode == "wgsl" || mode == "wgsl-wht" || mode == "wgsl-view"
-  let mut filmRegisters := 0
-  let mut filmFunctions := 0
-  let mut loweredFilm : Option ((Nat × Nat × Nat) × WordRegion.Graph) := none
-  let mut modularFilm : Option String := none
-  if let some st := filmStep tp shape then
-    unless filmSignature st do
-      return (diagnostic {
-        code := "E9104", span := st.span,
-        message := "Expected eleven i32 inputs (origin, rotor, film position, extent), trailing idx witnesses only on @snapshot, and packed i32 RGB"}, nextCache)
-    match WrelaBackends.FilmModular.compile pipe st target (if view then some rows else none) with
+  let key : WrelaVerify.ScanoutPlan.Key :=
+    ⟨target, cert, rows, view, liveAlcove, nativeCamera, still, needWgsl⟩
+  -- This point is deliberately below all source, pose, snapshot, wall
+  -- and collision checks. Only a native uniform request can install a
+  -- program. Never cache the supplied state, state hash or frame.
+  let entry := WrelaVerify.ScanoutPlan.remember tp lay hl key
+    (if nativeCamera then wv.scanout else none)
+  let ⟨pipe, horizontal, filmRegisters, filmFunctions, modular, shader, binary⟩ ←
+    match entry.result with
     | .error d => return (diagnostic d, nextCache)
-    | .ok (some (modCode, fnCount)) =>
-      modularFilm := some modCode
-      filmFunctions := fnCount
-    | .ok none =>
-      match WrelaBackends.FilmCode.lowerFilm pipe st with
-      | .error d => return (diagnostic d, nextCache)
-      | .ok pair =>
-        filmRegisters := pair.2.ops.length
-        if filmRegisters ≥ 65534 then
-          return (diagnostic {
-            code := "E9101", span := st.span,
-            message := s!"Film requires {filmRegisters} registers, exceeding the 65533-register limit"}, nextCache)
-        loweredFilm := some pair
-  let some shader := WrelaBackends.emitScanoutWithFilm pipe target cert (if view then some rows else none)
-      loweredFilm modularFilm needWgsl horizontal |
-    return (diagnostic {
-      code := "E9101", span := tp.span,
-      message := "No exact shader for this shape, camera, arithmetic range or frame size"}, nextCache)
+    | .ok program => pure program
   let authored := (filmStep tp shape).isSome
   let stateSize := AuthoredFilm.stateBytes pipe target
   if !supplied.isEmpty && supplied.size != stateSize then return (failure "snapshot length mismatch", nextCache)
@@ -1525,7 +1503,7 @@ private def scanoutFrame (src : ByteArray) (opts : String)
     else if supplied.isEmpty then wv.initHash.get
     else (WrelaCore.stateHash memory).toNat
   let info := [("shape", toJson shape), ("camera", toJson cameraWords),
-    ("filmRegisters", toJson filmRegisters), ("filmFunctions", toJson filmFunctions), ("filmModular", toJson modularFilm.isSome), ("filmStateBytes", toJson stateSize), ("filmStateOffset",toJson (AuthoredFilm.stateOffset pipe target)),
+    ("filmRegisters", toJson filmRegisters), ("filmFunctions", toJson filmFunctions), ("filmModular", toJson modular), ("filmStateBytes", toJson stateSize), ("filmStateOffset",toJson (AuthoredFilm.stateOffset pipe target)),
     ("filmStateHash", toJson stateDigest),
     ("authoredFilm", toJson authored), ("filmEntry",toJson (if authored then shape ++ "_pixel" else "")),
     ("filmPlanChecked",toJson (if authored then true else false)),
@@ -1549,18 +1527,19 @@ private def scanoutFrame (src : ByteArray) (opts : String)
       ("parIRExecuted",toJson false), ("rowRefinement",toJson true),
       ("artifactHash", toJson (WrelaCore.stateHashBytes payload).toNat)] ++ info)) payload, nextCache)
   if mode == "wasm" || mode == "wasm-wht" || mode == "wasm-view" || liveAlcove then
-    let some m := (if nativeCamera && still then WrelaBackends.ObserveWasm.checkedNativeStillCamera
-      else if nativeCamera then WrelaBackends.ObserveWasm.checkedNativeCamera
-      else WrelaBackends.ObserveWasm.checked) pipe target cert rows |
+    let some image := binary.get |
       return (diagnostic {
         code := "E9103", span := tp.span,
         message := "No exact Wasm observation for this plan or arithmetic range"}, nextCache)
-    let bytes := WrelaBackends.encodeWasmV2 m
+    -- A late refusal (e.g. state size, binary checks) must not evict a
+    -- working program or authorize a new one. Commit only on success.
+    let nextCache := if nativeCamera then some {wv with scanout := some entry} else nextCache
+    let bytes := image.bytes
     return (reply (Json.mkObj ([
-      ("artifactHash", toJson (WrelaCore.stateHashBytes bytes).toNat),
-      ("memoryPages", toJson m.memPages), ("rowBytes",toJson (4*w)),
-      ("wasmLocals", toJson m.locals.length),
-      ("entry",toJson m.funcName), ("binaryRoundtrip",toJson true),
+      ("artifactHash", toJson image.artifactHash),
+      ("memoryPages", toJson image.pages), ("rowBytes",toJson (4*w)),
+      ("wasmLocals", toJson image.locals),
+      ("entry",toJson image.entry), ("binaryRoundtrip",toJson true),
       ("wasmExecutionProof",toJson false)] ++ (if nativeCamera then [
         ("nativeCameraOffset",toJson (if still then WrelaBackends.ObserveWasm.nativeStillCameraOffset
           else WrelaBackends.ObserveWasm.nativeCameraOffset)),

@@ -964,6 +964,7 @@ required = {
     "WrelaLang.compactStateDeps_contains",
     "WrelaLang.compactStateDeps_shear",
     "WrelaLang.closeEntry_closed",
+    "WrelaVerify.ScanoutPlan.remember_exact",
     "WrelaVerify.SiteOpticsBearing.xz_preserve_dot",
     "WrelaVerify.SiteOpticsBearing.xz_preserve_normSquared",
     "WrelaVerify.SiteOpticsBearing.cardinal_handedness",
@@ -1167,8 +1168,8 @@ required = {
 missing = required.difference(seen_names)
 if missing:
     sys.exit(f"FAIL: missing critical contracts {sorted(missing)}")
-if seen != 2033 or unique_seen != 2033:
-    print(f"FAIL: expected exactly 2033 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
+if seen != 2034 or unique_seen != 2034:
+    print(f"FAIL: expected exactly 2034 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
     sys.exit(1)
 
 if bad:

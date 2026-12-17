@@ -1600,3 +1600,97 @@ fn sealed_alcove_visit_resumes_paid_world_from_a_verified_archive() {
         "same accepted view did not show the paid world's later local surface"
     );
 }
+
+/// A hot plan is not a camera authorization. Put the visitor into the
+/// footprint of an absent wall, close it, then remove it again. The
+/// pose and all static request fields stay identical throughout.
+#[test]
+fn resident_scanout_rechecks_the_wall_and_binds_each_new_state() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../cartridges/showcase/NorthlightLiving.Wrela");
+    let client = OracleClient::discover(None).unwrap();
+    let mut owner = client.spawn_worker().unwrap();
+    let linked = owner
+        .link_file(&path, &std::fs::read(&path).unwrap())
+        .unwrap();
+    assert!(linked.accepted, "{}", linked.metadata);
+    let mut world = wrela_tune::world::World::load_checked(&mut owner, &linked.artifact).unwrap();
+    let mut observer = client.spawn_worker().unwrap();
+    let mut hashes = std::collections::BTreeSet::new();
+    let mut authorized = None;
+    let eye = [-6000_i32, 8000, -2000];
+    for (i, cfg) in [2_i32, 2, 2, 3, 2].into_iter().enumerate() {
+        assert!(world
+            .push_channel("valley_cfg", &cfg.to_le_bytes())
+            .unwrap());
+        if i == 1 {
+            assert!(world
+                .push_channel("visitor_motion_v1", &1_i32.to_le_bytes())
+                .unwrap());
+            for (axis, mm) in ["x", "y", "z"].into_iter().zip(eye) {
+                let channel = format!("visitor_motion_{axis}_mm_v1");
+                assert!(world
+                    .push_channel(&channel, &(mm + 32769).to_le_bytes())
+                    .unwrap());
+            }
+        }
+        let laws = world.run(1).unwrap()["laws"].as_object().unwrap();
+        assert_eq!(laws.len(), 10);
+        assert!(laws.values().all(|v| *v == true));
+        if i == 0 {
+            continue;
+        }
+        let position_mm = ["x", "y", "z"].map(|axis| {
+            world
+                .read_field::<i32>(&format!("visitor_pose_{axis}_mm_v1"), 0)
+                .unwrap()
+        });
+        assert_eq!(position_mm, eye);
+        assert_eq!(
+            world.read_field::<i32>("wall_present", 0).unwrap(),
+            i32::from(i == 3)
+        );
+        let pose = AlcovePose {
+            tick: (i + 1) as u64,
+            header_tick: u32::from_le_bytes(world.state()[..4].try_into().unwrap()),
+            position_mm,
+            look_dir_q14: [0, 0, 16384],
+        };
+        let shot = AlcoveCapture {
+            extent: AlcoveExtent::Still,
+            pose,
+            state: Arc::from(world.state()),
+        };
+        let request = |worker: &mut OracleWorker| {
+            request_alcove(
+                worker,
+                &client,
+                &linked.artifact,
+                &shot,
+                Instant::now() + Duration::from_secs(8),
+                true,
+            )
+            .unwrap()
+        };
+        let hot = request(&mut observer);
+        let fresh = request(&mut client.spawn_worker().unwrap());
+        assert_eq!(hot.accepted, fresh.accepted);
+        assert_eq!(hot.metadata, fresh.metadata);
+        assert_eq!(hot.artifact, fresh.artifact);
+        if i == 3 {
+            assert!(!hot.accepted && hot.artifact.is_empty());
+            assert_eq!(
+                hot.metadata["stage"],
+                "visitor eye is inside solid geometry"
+            );
+        } else {
+            assert!(hot.accepted && !hot.artifact.is_empty());
+            assert!(hashes.insert(hot.metadata["filmStateHash"].as_u64().unwrap()));
+            assert_eq!(
+                &hot.artifact,
+                authorized.get_or_insert_with(|| hot.artifact.clone())
+            );
+        }
+    }
+    assert_eq!(hashes.len(), 3);
+}
