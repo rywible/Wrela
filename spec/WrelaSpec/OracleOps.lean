@@ -1,5 +1,5 @@
 import WrelaSpec.OracleV2
-import WrelaSpec.EndToEndSound
+import WrelaSpec.EndToEndPipeline
 
 namespace WrelaSpec.OracleOps
 
