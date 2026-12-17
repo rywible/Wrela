@@ -9,13 +9,12 @@
 //!   `/api/talk` (acoustic transcript, physical pointing ray/hit, dual-LOS
 //!   telemetry, integer mJ energy ledger with `0 mJ` drift, and aggregate sleep
 //!   counters — never private mind weights or secret internal beliefs).
-//! - Pluggable via `DialogueSessionBackend`: usable standalone (`wrela-web --dialogue`)
-//!   via `StandaloneDialogueBackend` OR backed directly by `wrela-host`'s
-//!   `dialogue_channel::DialogueWorld<R>` (including `real-mind`'s learned
-//!   1M–16M `AgentMindV2` once merged).
+//! - Pure TCB HTTP/JSON + SSE transport ONLY: zero Rust physics, zero raycasting,
+//!   zero acoustic/mind simulation. All simulation runs strictly inside checked `.Wrela`
+//!   cartridges (`NorthlightLiving.Wrela` + `byte_latent_mind.Wrela`) mounted via
+//!   `DialogueSessionBackend`.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1478,893 +1477,194 @@ fn write_api_error(stream: &mut TcpStream, err: ApiError) -> std::io::Result<()>
     }
 }
 
+
 // ============================================================================
-// Standalone physical dialogue backend (used by `wrela-web --dialogue` and
-// `wrela-web` unit tests without creating a rank-1 dependency on `wrela-host`).
+// Fail-closed TCB stub for standalone `wrela-web --dialogue` (zero Rust physics
+// or mind simulation; real sessions mount checked `.Wrela` via `wrela dialogue`).
 // ============================================================================
 
-const STANDALONE_REF_DIST_MM: i64 = 1_000;
-const STANDALONE_HEARING_FLOOR_UJ: u64 = 40;
-const STANDALONE_INIT_HEAT_MJ: u64 = 2;
-const STANDALONE_TOKEN_HEAT_MJ: u64 = 2;
-const STANDALONE_DEFAULT_INTENSITY_MJ: u32 = 4;
-const STANDALONE_MAX_POINT_MM: i64 = 20_000;
-
-#[derive(Clone, Debug)]
-struct StandaloneLedger {
-    initial_total_mj: u64,
-    available_mj: u64,
-    thermal_heat_mj: u64,
-    acoustic_radiated_mj: u64,
-}
-
-impl StandaloneLedger {
-    fn new(initial: u64) -> Self {
-        Self {
-            initial_total_mj: initial,
-            available_mj: initial,
-            thermal_heat_mj: 0,
-            acoustic_radiated_mj: 0,
-        }
-    }
-
-    fn to_dto(&self) -> EnergyLedgerDto {
-        let spent = self.thermal_heat_mj + self.acoustic_radiated_mj;
-        let drift = (self.available_mj + spent) as i64 - self.initial_total_mj as i64;
-        EnergyLedgerDto {
-            initial_total_mj: self.initial_total_mj,
-            available_mj: self.available_mj,
-            thermal_heat_mj: self.thermal_heat_mj,
-            acoustic_radiated_mj: self.acoustic_radiated_mj,
-            total_spent_mj: spent,
-            drift_mj: drift,
-        }
-    }
-
-    fn debit_utterance(&mut self, tokens: &[TokenDto]) -> Result<u64, u64> {
-        if tokens.is_empty() {
-            return Ok(0);
-        }
-        let heat = STANDALONE_INIT_HEAT_MJ + (tokens.len() as u64) * STANDALONE_TOKEN_HEAT_MJ;
-        let acoustic: u64 = tokens.iter().map(|t| t.intensity_mj.max(1) as u64).sum();
-        let req = heat + acoustic;
-        if self.available_mj < req {
-            return Err(req);
-        }
-        self.available_mj -= req;
-        self.thermal_heat_mj += heat;
-        self.acoustic_radiated_mj += acoustic;
-        Ok(req)
-    }
-}
-
-#[derive(Clone, Debug)]
-struct StandaloneObject {
-    id: u32,
-    label: String,
-    min_mm: [i32; 3],
-    max_mm: [i32; 3],
-    signature: [i16; 8],
-    opaque: bool,
-}
-
-#[derive(Clone, Debug)]
-struct StandaloneWall {
-    id: u32,
-    name: String,
-    min_mm: [i32; 3],
-    max_mm: [i32; 3],
-    acoustic_attenuation_permille: u32,
-}
-
-#[derive(Clone, Debug)]
-struct StandaloneResident {
-    id: u32,
-    name: String,
-    position_mm: [i32; 3],
-    look_dir_q14: [i32; 3],
-    ledger: StandaloneLedger,
-    heard_symbols: BTreeMap<u32, String>,
-    signature_lexicon: Vec<([i16; 8], BTreeMap<u32, i32>)>,
-    episodes: Vec<(Option<[i16; 8]>, Vec<u32>)>,
-    last_tokens: Vec<TokenDto>,
-    last_pointing_dir_q14: Option<[i32; 3]>,
-    last_heard_count: usize,
-    last_saw_pointing: bool,
-    sleep_cycles: u64,
-    episodes_consolidated: usize,
-}
-
-/// Self-contained physical dialogue session backend for standalone `wrela-web --dialogue`.
-pub struct StandaloneDialogueBackend {
-    tick: u64,
-    human_pos_mm: [i32; 3],
-    human_look_q14: [i32; 3],
-    human_ledger: StandaloneLedger,
-    human_last_point: Option<([i32; 3], [i32; 3])>,
-    objects: Vec<StandaloneObject>,
-    walls: Vec<StandaloneWall>,
-    residents: Vec<StandaloneResident>,
-}
+/// Zero-simulation fail-closed placeholder backend used only when `wrela-web`
+/// is launched standalone without a compiled `.Wrela` cartridge backend.
+pub struct StandaloneDialogueBackend;
 
 impl StandaloneDialogueBackend {
     pub fn default_fold_valley_room() -> Self {
-        Self::with_energy(500, 500)
+        Self
     }
 
-    pub fn with_energy(human_initial_mj: u64, resident_initial_mj: u64) -> Self {
-        Self {
-            tick: 0,
-            human_pos_mm: [0, 1_600, 0],
-            human_look_q14: [DIR_Q14_ONE, 0, 0],
-            human_ledger: StandaloneLedger::new(human_initial_mj),
-            human_last_point: None,
-            objects: vec![
-                StandaloneObject {
-                    id: 1,
-                    label: "basalt_stone".to_string(),
-                    min_mm: [3_000, 800, -300],
-                    max_mm: [3_600, 1_400, 300],
-                    signature: [120, -40, 80, 15, 200, -10, 45, 90],
-                    opaque: true,
-                },
-                StandaloneObject {
-                    id: 2,
-                    label: "water_basin".to_string(),
-                    min_mm: [2_800, 700, 1_800],
-                    max_mm: [3_500, 1_300, 2_500],
-                    signature: [-90, 180, -30, 140, -20, 160, -15, 70],
-                    opaque: true,
-                },
-            ],
-            walls: Vec::new(),
-            residents: vec![StandaloneResident {
-                id: 1,
-                name: "resident_alpha".to_string(),
-                position_mm: [4_000, 1_600, 1_000],
-                look_dir_q14: [-DIR_Q14_ONE, 0, 0],
-                ledger: StandaloneLedger::new(resident_initial_mj),
-                heard_symbols: BTreeMap::new(),
-                signature_lexicon: Vec::new(),
-                episodes: Vec::new(),
-                last_tokens: Vec::new(),
-                last_pointing_dir_q14: None,
-                last_heard_count: 0,
-                last_saw_pointing: false,
-                sleep_cycles: 0,
-                episodes_consolidated: 0,
-            }],
-        }
-    }
-
-    pub fn add_stone_wall(&mut self, id: u32, name: impl Into<String>, min_mm: [i32; 3], max_mm: [i32; 3]) {
-        self.walls.push(StandaloneWall {
-            id,
-            name: name.into(),
-            min_mm,
-            max_mm,
-            acoustic_attenuation_permille: 1_000,
-        });
-    }
-
-    fn raycast(&self, origin: [i32; 3], dir: [i32; 3]) -> PointingHitDto {
-        let mut best_d = STANDALONE_MAX_POINT_MM + 1;
-        let mut hit = PointingHitDto::none();
-        for w in &self.walls {
-            if let Some(d) = ray_aabb(origin, dir, STANDALONE_MAX_POINT_MM, w.min_mm, w.max_mm) {
-                if d < best_d {
-                    best_d = d;
-                    hit = PointingHitDto {
-                        kind: "wall".to_string(),
-                        object_id: None,
-                        object_label: None,
-                        wall_id: Some(w.id),
-                        hit_point_mm: Some(point_along(origin, dir, d)),
-                        distance_mm: Some(d),
-                    };
-                }
-            }
-        }
-        for o in &self.objects {
-            if let Some(d) = ray_aabb(origin, dir, STANDALONE_MAX_POINT_MM, o.min_mm, o.max_mm) {
-                if d < best_d {
-                    best_d = d;
-                    hit = PointingHitDto {
-                        kind: "object".to_string(),
-                        object_id: Some(o.id),
-                        object_label: Some(o.label.clone()),
-                        wall_id: None,
-                        hit_point_mm: Some(point_along(origin, dir, d)),
-                        distance_mm: Some(d),
-                    };
-                }
-            }
-        }
-        hit
-    }
-
-    fn has_los(&self, a: [i32; 3], b: [i32; 3]) -> bool {
-        if dist_mm(a, b) > 25_000 {
-            return false;
-        }
-        for w in &self.walls {
-            if seg_aabb(a, b, w.min_mm, w.max_mm) {
-                return false;
-            }
-        }
-        true
+    fn require_wrela_cartridge() -> ApiError {
+        ApiError::BadRequest(
+            "no compiled .Wrela cartridge mounted; run `wrela dialogue --world northlight-living`"
+                .to_string(),
+        )
     }
 }
 
 impl DialogueSessionBackend for StandaloneDialogueBackend {
     fn get_state(&self) -> SessionStateDto {
         SessionStateDto {
-            tick: self.tick,
-            human_position_mm: self.human_pos_mm,
-            human_look_dir_q14: self.human_look_q14,
-            human_energy_ledger: self.human_ledger.to_dto(),
-            objects: self
-                .objects
-                .iter()
-                .map(|o| WorldObjectDto {
-                    id: o.id,
-                    label: o.label.clone(),
-                    min_mm: o.min_mm,
-                    max_mm: o.max_mm,
-                    opaque: o.opaque,
-                })
-                .collect(),
-            walls: self
-                .walls
-                .iter()
-                .map(|w| OpaqueWallDto {
-                    id: w.id,
-                    name: w.name.clone(),
-                    min_mm: w.min_mm,
-                    max_mm: w.max_mm,
-                    acoustic_attenuation_permille: w.acoustic_attenuation_permille,
-                })
-                .collect(),
-            residents: self
-                .residents
-                .iter()
-                .map(|r| ResidentPublicStateDto {
-                    resident_id: r.id,
-                    name: r.name.clone(),
-                    position_mm: r.position_mm,
-                    look_dir_q14: r.look_dir_q14,
-                    energy_ledger: r.ledger.to_dto(),
-                    last_utterance_transcript: r
-                        .last_tokens
-                        .iter()
-                        .map(|t| t.symbol.as_str())
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                    last_utterance_tokens: r.last_tokens.clone(),
-                    last_pointing_dir_q14: r.last_pointing_dir_q14,
-                    last_heard_token_count: r.last_heard_count,
-                    last_saw_pointing: r.last_saw_pointing,
-                    sleep_cycles: r.sleep_cycles,
-                    episodes_consolidated: r.episodes_consolidated,
-                    learned_associations_count: r.signature_lexicon.iter().map(|(_, m)| m.len()).sum(),
-                })
-                .collect(),
+            tick: 0,
+            human_position_mm: [0, 0, 0],
+            human_look_dir_q14: [DIR_Q14_ONE, 0, 0],
+            human_energy_ledger: EnergyLedgerDto {
+                initial_total_mj: 0,
+                available_mj: 0,
+                thermal_heat_mj: 0,
+                acoustic_radiated_mj: 0,
+                total_spent_mj: 0,
+                drift_mj: 0,
+            },
+            objects: Vec::new(),
+            walls: Vec::new(),
+            residents: Vec::new(),
         }
     }
 
-    fn move_human(&mut self, req: MoveRequest) -> Result<MoveResponse, ApiError> {
-        let next = if let Some(pos) = req.position_mm {
-            pos
-        } else if let Some(delta) = req.delta_mm {
-            [
-                self.human_pos_mm[0].saturating_add(delta[0]),
-                self.human_pos_mm[1].saturating_add(delta[1]),
-                self.human_pos_mm[2].saturating_add(delta[2]),
-            ]
-        } else {
-            return Err(ApiError::BadRequest(
-                "move requires position_mm or delta_mm".to_string(),
-            ));
-        };
-        for w in &self.walls {
-            if point_in_aabb(next, w.min_mm, w.max_mm) {
-                return Err(ApiError::Collision(format!(
-                    "position collides with wall '{}'",
-                    w.name
-                )));
-            }
-        }
-        self.tick += 1;
-        self.human_pos_mm = next;
-        Ok(MoveResponse {
-            ok: true,
-            tick: self.tick,
-            position_mm: self.human_pos_mm,
-            look_dir_q14: self.human_look_q14,
-        })
+    fn move_human(&mut self, _req: MoveRequest) -> Result<MoveResponse, ApiError> {
+        Err(Self::require_wrela_cartridge())
     }
 
-    fn look_human(&mut self, req: LookRequest) -> Result<LookResponse, ApiError> {
-        let dir = if let Some(target) = req.target_mm {
-            normalize_q14([
-                target[0] as i64 - self.human_pos_mm[0] as i64,
-                target[1] as i64 - self.human_pos_mm[1] as i64,
-                target[2] as i64 - self.human_pos_mm[2] as i64,
-            ])
-            .ok_or_else(|| ApiError::BadRequest("look target equals human position".to_string()))?
-        } else if let Some(d) = req.dir_q14 {
-            normalize_q14([d[0] as i64, d[1] as i64, d[2] as i64])
-                .ok_or_else(|| ApiError::BadRequest("zero look direction".to_string()))?
-        } else {
-            return Err(ApiError::BadRequest(
-                "look requires dir_q14 or target_mm".to_string(),
-            ));
-        };
-        self.tick += 1;
-        self.human_look_q14 = dir;
-        Ok(LookResponse {
-            ok: true,
-            tick: self.tick,
-            position_mm: self.human_pos_mm,
-            look_dir_q14: self.human_look_q14,
-        })
+    fn look_human(&mut self, _req: LookRequest) -> Result<LookResponse, ApiError> {
+        Err(Self::require_wrela_cartridge())
     }
 
-    fn point_human(&mut self, req: PointRequest) -> Result<PointResponse, ApiError> {
-        let origin = req.origin_mm.unwrap_or(self.human_pos_mm);
-        let dir = if let Some(target) = req.target_mm {
-            normalize_q14([
-                target[0] as i64 - origin[0] as i64,
-                target[1] as i64 - origin[1] as i64,
-                target[2] as i64 - origin[2] as i64,
-            ])
-            .ok_or_else(|| ApiError::BadRequest("point target equals origin".to_string()))?
-        } else if let Some(d) = req.dir_q14 {
-            normalize_q14([d[0] as i64, d[1] as i64, d[2] as i64])
-                .ok_or_else(|| ApiError::BadRequest("zero point direction".to_string()))?
-        } else {
-            self.human_look_q14
-        };
-        self.tick += 1;
-        self.human_last_point = Some((origin, dir));
-        let hit = self.raycast(origin, dir);
-        let resident_los = self
-            .residents
-            .iter()
-            .map(|r| {
-                let sees_speaker_gesture = self.has_los(r.position_mm, self.human_pos_mm);
-                let sees_referent = match (&hit.kind[..], hit.hit_point_mm) {
-                    ("object", Some(pt)) => self.has_los(r.position_mm, pt),
-                    _ => false,
-                };
-                ListenerPointingLosDto {
-                    resident_id: r.id,
-                    sees_speaker_gesture,
-                    sees_referent,
-                    dual_los_clear: sees_speaker_gesture && sees_referent,
-                }
-            })
-            .collect();
-        Ok(PointResponse {
-            ok: true,
-            tick: self.tick,
-            origin_mm: origin,
-            dir_q14: dir,
-            hit,
-            resident_los,
-        })
+    fn point_human(&mut self, _req: PointRequest) -> Result<PointResponse, ApiError> {
+        Err(Self::require_wrela_cartridge())
     }
 
-    fn talk(&mut self, req: TalkRequest) -> Result<TalkResponse, ApiError> {
-        let intensity = req
-            .intensity_per_token_mj
-            .unwrap_or(STANDALONE_DEFAULT_INTENSITY_MJ)
-            .max(1);
-        let raw_syms: Vec<String> = if let Some(toks) = req.tokens {
-            toks.into_iter()
-                .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| !s.is_empty())
-                .collect()
-        } else if let Some(text) = req.text {
-            text.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_ascii_lowercase())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        if raw_syms.len() > MAX_UTTERANCE_TOKENS {
-            return Err(ApiError::BadRequest(format!(
-                "sequence length {} exceeds maximum {MAX_UTTERANCE_TOKENS}",
-                raw_syms.len()
-            )));
-        }
-
-        let point_ray = if let Some(target) = req.point_target_mm {
-            let d = normalize_q14([
-                target[0] as i64 - self.human_pos_mm[0] as i64,
-                target[1] as i64 - self.human_pos_mm[1] as i64,
-                target[2] as i64 - self.human_pos_mm[2] as i64,
-            ])
-            .ok_or_else(|| ApiError::BadRequest("point target equals human position".to_string()))?;
-            Some((self.human_pos_mm, d))
-        } else if let Some(d) = req.point_dir_q14 {
-            let nd = normalize_q14([d[0] as i64, d[1] as i64, d[2] as i64])
-                .ok_or_else(|| ApiError::BadRequest("zero point direction".to_string()))?;
-            Some((self.human_pos_mm, nd))
-        } else if req.use_last_point.unwrap_or(false) {
-            self.human_last_point
-        } else {
-            None
-        };
-
-        if raw_syms.is_empty() && point_ray.is_none() {
-            return Err(ApiError::BadRequest(
-                "talk requires non-empty text/tokens or a pointing ray".to_string(),
-            ));
-        }
-
-        let tokens: Vec<TokenDto> = raw_syms
-            .into_iter()
-            .enumerate()
-            .map(|(i, sym)| TokenDto {
-                token_id: fnv1a_32_local(sym.as_bytes()),
-                duration_ms: ((sym.len().clamp(1, 16) as u16) * 45) + 90,
-                pitch_q8: ((i as i16 % 5) - 2) * 32,
-                intensity_mj: intensity,
-                symbol: sym,
-            })
-            .collect();
-
-        let speaker_cost_mj = match self.human_ledger.debit_utterance(&tokens) {
-            Ok(c) => c,
-            Err(required_mj) => {
-                return Err(ApiError::InsufficientEnergy {
-                    tick: self.tick,
-                    required_mj,
-                    available_mj: self.human_ledger.available_mj,
-                    ledger: self.human_ledger.to_dto(),
-                });
-            }
-        };
-
-        self.tick += 1;
-        if let Some(pr) = point_ray {
-            self.human_last_point = Some(pr);
-        }
-        let pointing_hit = point_ray
-            .map(|(o, d)| self.raycast(o, d))
-            .unwrap_or_else(PointingHitDto::none);
-
-        let objects_snap = self.objects.clone();
-        let walls_snap = self.walls.clone();
-        let human_pos = self.human_pos_mm;
-
-        let mut outcomes = Vec::with_capacity(self.residents.len());
-        for r in &mut self.residents {
-            let dist = dist_mm(human_pos, r.position_mm);
-            let d_eff = dist.max(STANDALONE_REF_DIST_MM) as u128;
-            let inv_sq_q16 = ((STANDALONE_REF_DIST_MM as u128) * (STANDALONE_REF_DIST_MM as u128)
-                * 65_536u128
-                / (d_eff * d_eff))
-                .min(65_536) as u32;
-
-            let mut transmission: u64 = 1_000;
-            let mut occluded = false;
-            for w in &walls_snap {
-                if seg_aabb(human_pos, r.position_mm, w.min_mm, w.max_mm) {
-                    occluded = true;
-                    let pass = 1_000u64.saturating_sub(w.acoustic_attenuation_permille as u64);
-                    transmission = (transmission * pass) / 1_000;
-                }
-            }
-
-            let mut received = Vec::new();
-            for tok in &tokens {
-                let emitted_uj = (tok.intensity_mj as u64) * 1_000;
-                let after_dist = (emitted_uj as u128 * inv_sq_q16 as u128) / 65_536u128;
-                let recv_uj = ((after_dist * transmission as u128) / 1_000u128) as u64;
-                if recv_uj >= STANDALONE_HEARING_FLOOR_UJ {
-                    let snr = ((recv_uj * 4_096) / STANDALONE_HEARING_FLOOR_UJ).min(65_535) as u16;
-                    received.push(ReceivedTokenDto {
-                        token: tok.clone(),
-                        received_energy_uj: recv_uj,
-                        snr_q12: snr,
-                    });
-                }
-            }
-            let out_of_range = !tokens.is_empty() && received.is_empty() && !occluded;
-            let recv_transcript = received
-                .iter()
-                .map(|t| t.token.symbol.as_str())
-                .collect::<Vec<_>>()
-                .join(" ");
-
-            let pointing_los = point_ray.map(|_| {
-                let sees_speaker = !walls_snap
-                    .iter()
-                    .any(|w| seg_aabb(r.position_mm, human_pos, w.min_mm, w.max_mm))
-                    && dist_mm(r.position_mm, human_pos) <= 25_000;
-                let sees_ref = match (&pointing_hit.kind[..], pointing_hit.hit_point_mm) {
-                    ("object", Some(pt)) => {
-                        !walls_snap
-                            .iter()
-                            .any(|w| seg_aabb(r.position_mm, pt, w.min_mm, w.max_mm))
-                            && dist_mm(r.position_mm, pt) <= 25_000
-                    }
-                    _ => false,
-                };
-                ListenerPointingLosDto {
-                    resident_id: r.id,
-                    sees_speaker_gesture: sees_speaker,
-                    sees_referent: sees_ref,
-                    dual_los_clear: sees_speaker && sees_ref,
-                }
-            });
-
-            r.last_heard_count = received.len();
-            let dual_ok = pointing_los.as_ref().is_some_and(|l| l.dual_los_clear);
-            r.last_saw_pointing = dual_ok;
-
-            let perceived_sig = if dual_ok {
-                pointing_hit
-                    .object_id
-                    .and_then(|oid| objects_snap.iter().find(|o| o.id == oid))
-                    .map(|o| o.signature)
-            } else {
-                None
-            };
-
-            let mut heard_ids = Vec::with_capacity(received.len());
-            for rt in &received {
-                r.heard_symbols
-                    .entry(rt.token.token_id)
-                    .or_insert_with(|| rt.token.symbol.clone());
-                heard_ids.push(rt.token.token_id);
-            }
-            if !heard_ids.is_empty() {
-                if let Some(sig) = perceived_sig {
-                    let entry = match r.signature_lexicon.iter_mut().find(|(s, _)| *s == sig) {
-                        Some((_, m)) => m,
-                        None => {
-                            r.signature_lexicon.push((sig, BTreeMap::new()));
-                            &mut r.signature_lexicon.last_mut().unwrap().1
-                        }
-                    };
-                    for &tid in &heard_ids {
-                        *entry.entry(tid).or_insert(0) += 2;
-                    }
-                }
-                r.episodes.push((perceived_sig, heard_ids.clone()));
-            }
-
-            let mut resp_tokens = Vec::new();
-            let mut resp_point_hit = None;
-            if dual_ok {
-                if let Some(pt) = pointing_hit.hit_point_mm {
-                    let pdir = normalize_q14([
-                        pt[0] as i64 - r.position_mm[0] as i64,
-                        pt[1] as i64 - r.position_mm[1] as i64,
-                        pt[2] as i64 - r.position_mm[2] as i64,
-                    ]);
-                    r.last_pointing_dir_q14 = pdir;
-                    if let Some(d) = pdir {
-                        resp_point_hit = Some(PointingHitDto {
-                            kind: pointing_hit.kind.clone(),
-                            object_id: pointing_hit.object_id,
-                            object_label: pointing_hit.object_label.clone(),
-                            wall_id: None,
-                            hit_point_mm: Some(pt),
-                            distance_mm: Some(dist_mm(r.position_mm, pt)),
-                        });
-                        r.look_dir_q14 = d;
-                    }
-                }
-                if let Some(sig) = perceived_sig {
-                    if let Some((_, weights)) =
-                        r.signature_lexicon.iter().find(|(s, _)| *s == sig)
-                    {
-                        let mut ranked: Vec<(u32, i32)> =
-                            weights.iter().map(|(&k, &v)| (k, v)).collect();
-                        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                        for (tid, _) in ranked.into_iter().take(4) {
-                            if let Some(sym) = r.heard_symbols.get(&tid) {
-                                resp_tokens.push(TokenDto {
-                                    token_id: tid,
-                                    symbol: sym.clone(),
-                                    duration_ms: ((sym.len().clamp(1, 16) as u16) * 45) + 90,
-                                    pitch_q8: 0,
-                                    intensity_mj: STANDALONE_DEFAULT_INTENSITY_MJ,
-                                });
-                            }
-                        }
-                    }
-                }
-            } else if !heard_ids.is_empty() {
-                if let Some(sym) = r.heard_symbols.get(&heard_ids[0]) {
-                    resp_tokens.push(TokenDto {
-                        token_id: heard_ids[0],
-                        symbol: sym.clone(),
-                        duration_ms: ((sym.len().clamp(1, 16) as u16) * 45) + 90,
-                        pitch_q8: 0,
-                        intensity_mj: STANDALONE_DEFAULT_INTENSITY_MJ,
-                    });
-                }
-            }
-
-            let mut resp_cost_mj = 0;
-            let mut resp_rejected = false;
-            if !resp_tokens.is_empty() {
-                match r.ledger.debit_utterance(&resp_tokens) {
-                    Ok(c) => {
-                        resp_cost_mj = c;
-                        r.last_tokens = resp_tokens.clone();
-                    }
-                    Err(_) => {
-                        resp_tokens.clear();
-                        resp_rejected = true;
-                        r.last_tokens.clear();
-                    }
-                }
-            } else {
-                r.last_tokens.clear();
-            }
-
-            let resp_transcript = resp_tokens
-                .iter()
-                .map(|t| t.symbol.as_str())
-                .collect::<Vec<_>>()
-                .join(" ");
-
-            outcomes.push(ResidentTalkOutcomeDto {
-                resident_id: r.id,
-                resident_name: r.name.clone(),
-                acoustic_arrival: AcousticArrivalDto {
-                    distance_mm: dist,
-                    inv_square_gain_q16: inv_sq_q16,
-                    wall_transmission_permille: transmission as u32,
-                    occluded_by_wall: occluded,
-                    out_of_range,
-                    received_tokens: received,
-                    received_transcript: recv_transcript,
-                },
-                pointing_los,
-                response_transcript: resp_transcript,
-                response_tokens: resp_tokens,
-                response_energy_cost_mj: resp_cost_mj,
-                response_energy_rejected: resp_rejected,
-                response_pointing_hit: resp_point_hit,
-                resident_energy_ledger: r.ledger.to_dto(),
-            });
-        }
-
-        let emitted_transcript = tokens
-            .iter()
-            .map(|t| t.symbol.as_str())
-            .collect::<Vec<_>>()
-            .join(" ");
-
-        Ok(TalkResponse {
-            ok: true,
-            error: None,
-            tick: self.tick,
-            emitted_transcript,
-            emitted_tokens: tokens,
-            speaker_energy_cost_mj: speaker_cost_mj,
-            speaker_energy_ledger: self.human_ledger.to_dto(),
-            pointing_hit,
-            resident_outcomes: outcomes,
-        })
+    fn talk(&mut self, _req: TalkRequest) -> Result<TalkResponse, ApiError> {
+        Err(Self::require_wrela_cartridge())
     }
 
-    fn sleep(&mut self, req: SleepRequest) -> Result<SleepResponse, ApiError> {
-        let ticks = req.ticks.unwrap_or(2).max(1);
-        self.tick += 1;
-        let mut reports = Vec::new();
-        for r in &mut self.residents {
-            if req.resident_id.is_some() && req.resident_id != Some(r.id) {
-                continue;
-            }
-            let eps = r.episodes.clone();
-            let mut replayed = 0usize;
-            for _ in 0..ticks {
-                for (sig_opt, toks) in &eps {
-                    if let Some(sig) = sig_opt {
-                        if let Some((_, map)) =
-                            r.signature_lexicon.iter_mut().find(|(s, _)| s == sig)
-                        {
-                            for &tid in toks {
-                                *map.entry(tid).or_insert(0) += 1;
-                            }
-                        }
-                    }
-                    replayed += 1;
-                }
-            }
-            r.sleep_cycles += 1;
-            r.episodes_consolidated += replayed;
-            let assoc: usize = r.signature_lexicon.iter().map(|(_, m)| m.len()).sum();
-            reports.push(SleepReportDto {
-                resident_id: r.id,
-                sleep_ticks: ticks,
-                episodes_replayed: replayed,
-                associations_consolidated: assoc,
-                prototype_clusters: r.signature_lexicon.len(),
-            });
-        }
-        Ok(SleepResponse {
-            ok: true,
-            tick: self.tick,
-            reports,
-        })
+    fn sleep(&mut self, _req: SleepRequest) -> Result<SleepResponse, ApiError> {
+        Err(Self::require_wrela_cartridge())
     }
-}
-
-fn fnv1a_32_local(bytes: &[u8]) -> u32 {
-    let mut h: u32 = 0x811c_9dc5;
-    for &b in bytes {
-        h ^= b as u32;
-        h = h.wrapping_mul(0x0100_0193);
-    }
-    h
-}
-
-fn isqrt_u128_local(n: u128) -> u128 {
-    if n < 2 {
-        return n;
-    }
-    let mut x = 1u128 << ((128 - n.leading_zeros() + 1) / 2);
-    loop {
-        let y = (x + n / x) >> 1;
-        if y >= x {
-            return x;
-        }
-        x = y;
-    }
-}
-
-fn dist_mm(a: [i32; 3], b: [i32; 3]) -> i64 {
-    let dx = ((a[0] as i64) - (b[0] as i64)).unsigned_abs() as u128;
-    let dy = ((a[1] as i64) - (b[1] as i64)).unsigned_abs() as u128;
-    let dz = ((a[2] as i64) - (b[2] as i64)).unsigned_abs() as u128;
-    isqrt_u128_local(dx * dx + dy * dy + dz * dz) as i64
-}
-
-fn normalize_q14(d: [i64; 3]) -> Option<[i32; 3]> {
-    let len_sq = (d[0].unsigned_abs() as u128).pow(2)
-        + (d[1].unsigned_abs() as u128).pow(2)
-        + (d[2].unsigned_abs() as u128).pow(2);
-    if len_sq == 0 {
-        return None;
-    }
-    let len = isqrt_u128_local(len_sq) as i128;
-    if len == 0 {
-        return None;
-    }
-    let s = DIR_Q14_ONE as i128;
-    Some([
-        ((d[0] as i128 * s) / len).clamp(-s, s) as i32,
-        ((d[1] as i128 * s) / len).clamp(-s, s) as i32,
-        ((d[2] as i128 * s) / len).clamp(-s, s) as i32,
-    ])
-}
-
-fn point_in_aabb(p: [i32; 3], min: [i32; 3], max: [i32; 3]) -> bool {
-    p[0] >= min[0]
-        && p[0] <= max[0]
-        && p[1] >= min[1]
-        && p[1] <= max[1]
-        && p[2] >= min[2]
-        && p[2] <= max[2]
-}
-
-fn point_along(origin: [i32; 3], dir: [i32; 3], d_mm: i64) -> [i32; 3] {
-    let s = DIR_Q14_ONE as i64;
-    [
-        origin[0].saturating_add(((d_mm * dir[0] as i64) / s) as i32),
-        origin[1].saturating_add(((d_mm * dir[1] as i64) / s) as i32),
-        origin[2].saturating_add(((d_mm * dir[2] as i64) / s) as i32),
-    ]
-}
-
-fn ray_aabb(
-    origin: [i32; 3],
-    dir: [i32; 3],
-    max_dist: i64,
-    min: [i32; 3],
-    max: [i32; 3],
-) -> Option<i64> {
-    let mut t_min_n: i128 = 0;
-    let mut t_min_d: i128 = 1;
-    let mut t_max_n: i128 = max_dist as i128;
-    let mut t_max_d: i128 = 1;
-    let scale = DIR_Q14_ONE as i128;
-    for i in 0..3 {
-        let o = origin[i] as i128;
-        let d = dir[i] as i128;
-        let lo = min[i] as i128;
-        let hi = max[i] as i128;
-        if d == 0 {
-            if o < lo || o > hi {
-                return None;
-            }
-            continue;
-        }
-        let (n0, n1, den) = if d > 0 {
-            ((lo - o) * scale, (hi - o) * scale, d)
-        } else {
-            ((o - hi) * scale, (o - lo) * scale, -d)
-        };
-        if n0 * t_min_d > t_min_n * den {
-            t_min_n = n0;
-            t_min_d = den;
-        }
-        if n1 * t_max_d < t_max_n * den {
-            t_max_n = n1;
-            t_max_d = den;
-        }
-        if t_min_n * t_max_d > t_max_n * t_min_d {
-            return None;
-        }
-    }
-    if t_max_n < 0 {
-        return None;
-    }
-    let hit = if t_min_n <= 0 {
-        0
-    } else {
-        (t_min_n / t_min_d) as i64
-    };
-    (hit <= max_dist).then_some(hit)
-}
-
-fn seg_aabb(a: [i32; 3], b: [i32; 3], min: [i32; 3], max: [i32; 3]) -> bool {
-    let mut t_min_n: i128 = 0;
-    let mut t_min_d: i128 = 1;
-    let mut t_max_n: i128 = 1;
-    let mut t_max_d: i128 = 1;
-    for i in 0..3 {
-        let o = a[i] as i128;
-        let d = (b[i] as i128) - o;
-        let lo = min[i] as i128;
-        let hi = max[i] as i128;
-        if d == 0 {
-            if o < lo || o > hi {
-                return false;
-            }
-            continue;
-        }
-        let (n0, n1, den) = if d > 0 {
-            (lo - o, hi - o, d)
-        } else {
-            (o - hi, o - lo, -d)
-        };
-        if n0 * t_min_d > t_min_n * den {
-            t_min_n = n0;
-            t_min_d = den;
-        }
-        if n1 * t_max_d < t_max_n * den {
-            t_max_n = n1;
-            t_max_d = den;
-        }
-        if t_min_n * t_max_d > t_max_n * t_min_d {
-            return false;
-        }
-    }
-    true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn http_request(addr: SocketAddr, method: &str, path: &str, body: Option<&str>) -> (u16, String) {
-        let mut stream = TcpStream::connect(addr).expect("connect to dialogue server");
+    struct MockTransportBackend {
+        tick: u64,
+        fail_energy: bool,
+    }
+
+    impl DialogueSessionBackend for MockTransportBackend {
+        fn get_state(&self) -> SessionStateDto {
+            SessionStateDto {
+                tick: self.tick,
+                human_position_mm: [0, 1_600, 0],
+                human_look_dir_q14: [DIR_Q14_ONE, 0, 0],
+                human_energy_ledger: EnergyLedgerDto {
+                    initial_total_mj: 20_000,
+                    available_mj: if self.fail_energy { 0 } else { 20_000 },
+                    thermal_heat_mj: 0,
+                    acoustic_radiated_mj: 0,
+                    total_spent_mj: 0,
+                    drift_mj: 0,
+                },
+                objects: Vec::new(),
+                walls: Vec::new(),
+                residents: Vec::new(),
+            }
+        }
+
+        fn move_human(&mut self, req: MoveRequest) -> Result<MoveResponse, ApiError> {
+            self.tick += 1;
+            Ok(MoveResponse {
+                ok: true,
+                tick: self.tick,
+                position_mm: req.position_mm.unwrap_or([0, 1_600, 0]),
+                look_dir_q14: [DIR_Q14_ONE, 0, 0],
+            })
+        }
+
+        fn look_human(&mut self, req: LookRequest) -> Result<LookResponse, ApiError> {
+            self.tick += 1;
+            Ok(LookResponse {
+                ok: true,
+                tick: self.tick,
+                position_mm: [0, 1_600, 0],
+                look_dir_q14: req.dir_q14.unwrap_or([DIR_Q14_ONE, 0, 0]),
+            })
+        }
+
+        fn point_human(&mut self, req: PointRequest) -> Result<PointResponse, ApiError> {
+            self.tick += 1;
+            Ok(PointResponse {
+                ok: true,
+                tick: self.tick,
+                origin_mm: req.origin_mm.unwrap_or([0, 1_600, 0]),
+                dir_q14: req.dir_q14.unwrap_or([0, 0, DIR_Q14_ONE]),
+                hit: PointingHitDto::none(),
+                resident_los: Vec::new(),
+            })
+        }
+
+        fn talk(&mut self, req: TalkRequest) -> Result<TalkResponse, ApiError> {
+            if self.fail_energy {
+                return Err(ApiError::InsufficientEnergy {
+                    tick: self.tick,
+                    required_mj: 8,
+                    available_mj: 0,
+                    ledger: EnergyLedgerDto {
+                        initial_total_mj: 0,
+                        available_mj: 0,
+                        thermal_heat_mj: 0,
+                        acoustic_radiated_mj: 0,
+                        total_spent_mj: 0,
+                        drift_mj: 0,
+                    },
+                });
+            }
+            self.tick += 1;
+            Ok(TalkResponse {
+                ok: true,
+                error: None,
+                tick: self.tick,
+                emitted_transcript: req.text.unwrap_or_default(),
+                emitted_tokens: Vec::new(),
+                speaker_energy_cost_mj: 8,
+                speaker_energy_ledger: EnergyLedgerDto {
+                    initial_total_mj: 20_000,
+                    available_mj: 19_992,
+                    thermal_heat_mj: 4,
+                    acoustic_radiated_mj: 4,
+                    total_spent_mj: 8,
+                    drift_mj: 0,
+                },
+                pointing_hit: PointingHitDto::none(),
+                resident_outcomes: Vec::new(),
+            })
+        }
+
+        fn sleep(&mut self, _req: SleepRequest) -> Result<SleepResponse, ApiError> {
+            self.tick += 1;
+            Ok(SleepResponse {
+                ok: true,
+                tick: self.tick,
+                reports: Vec::new(),
+            })
+        }
+    }
+
+    fn http_request(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+    ) -> (u16, String) {
+        let mut stream = TcpStream::connect(addr).expect("connect test server");
         let payload = body.unwrap_or("");
-        let req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-            payload.len()
-        );
+        let req = if body.is_some() {
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            )
+        } else {
+            format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+        };
         stream.write_all(req.as_bytes()).unwrap();
         let mut raw = String::new();
         stream.read_to_string(&mut raw).unwrap();
@@ -2382,10 +1682,13 @@ mod tests {
     }
 
     #[test]
-    fn standalone_http_dialogue_server_walk_point_talk_sleep_and_sse() {
+    fn http_dialogue_transport_routes_and_sse_without_rust_sim() {
         let server = DialogueSessionServer::start(
             "127.0.0.1:0",
-            Box::new(StandaloneDialogueBackend::default_fold_valley_room()),
+            Box::new(MockTransportBackend {
+                tick: 0,
+                fail_energy: false,
+            }),
         )
         .unwrap();
         let addr = server.local_addr();
@@ -2404,63 +1707,53 @@ mod tests {
         let mv_dto: MoveResponse = serde_json::from_str(&mv).unwrap();
         assert_eq!(mv_dto.position_mm, [2000, 1600, 0]);
 
-        let (st, pt) = http_request(
-            addr,
-            "POST",
-            "/api/point",
-            Some(r#"{"target_mm":[3300,1100,0]}"#),
-        );
-        assert_eq!(st, 200);
-        let pt_dto: PointResponse = serde_json::from_str(&pt).unwrap();
-        assert_eq!(pt_dto.hit.kind, "object");
-        assert_eq!(pt_dto.hit.object_id, Some(1));
-        assert!(pt_dto.resident_los[0].dual_los_clear);
-
-        let (st, tk) = http_request(
-            addr,
-            "POST",
-            "/api/talk",
-            Some(r#"{"text":"warm basalt stone","use_last_point":true}"#),
-        );
+        let (st, tk) = http_request(addr, "POST", "/api/talk", Some(r#"{"text":"hello"}"#));
         assert_eq!(st, 200);
         let tk_dto: TalkResponse = serde_json::from_str(&tk).unwrap();
         assert!(tk_dto.ok);
-        assert_eq!(tk_dto.emitted_tokens.len(), 3);
         assert_eq!(tk_dto.speaker_energy_ledger.drift_mj, 0);
-        assert_eq!(tk_dto.resident_outcomes[0].acoustic_arrival.received_tokens.len(), 3);
-        assert!(!tk_dto.resident_outcomes[0].response_tokens.is_empty());
-
-        let (st, slp) = http_request(addr, "POST", "/api/sleep", Some(r#"{"ticks":2}"#));
-        assert_eq!(st, 200);
-        let slp_dto: SleepResponse = serde_json::from_str(&slp).unwrap();
-        assert_eq!(slp_dto.reports[0].episodes_replayed, 2);
 
         let (st, sse) = http_request(addr, "GET", "/api/events?since=0", None);
         assert_eq!(st, 200);
         assert!(sse.contains("event: move"));
-        assert!(sse.contains("event: point"));
         assert!(sse.contains("event: talk"));
-        assert!(sse.contains("event: sleep"));
 
         server.shutdown();
     }
 
     #[test]
-    fn standalone_zero_energy_fails_closed_with_422() {
+    fn transport_maps_insufficient_energy_to_422_and_standalone_fails_closed() {
         let server = DialogueSessionServer::start(
             "127.0.0.1:0",
-            Box::new(StandaloneDialogueBackend::with_energy(0, 500)),
+            Box::new(MockTransportBackend {
+                tick: 0,
+                fail_energy: true,
+            }),
         )
         .unwrap();
-        let addr = server.local_addr();
-        let (st, body) = http_request(addr, "POST", "/api/talk", Some(r#"{"text":"hello world"}"#));
+        let (st, body) = http_request(
+            server.local_addr(),
+            "POST",
+            "/api/talk",
+            Some(r#"{"text":"hello"}"#),
+        );
         assert_eq!(st, 422);
         let resp: TalkResponse = serde_json::from_str(&body).unwrap();
         assert!(!resp.ok);
-        assert!(resp.emitted_tokens.is_empty());
-        assert_eq!(resp.speaker_energy_cost_mj, 0);
-        assert_eq!(resp.speaker_energy_ledger.available_mj, 0);
-        assert_eq!(resp.speaker_energy_ledger.drift_mj, 0);
         server.shutdown();
+
+        let stub = DialogueSessionServer::start(
+            "127.0.0.1:0",
+            Box::new(StandaloneDialogueBackend::default_fold_valley_room()),
+        )
+        .unwrap();
+        let (st_stub, _) = http_request(
+            stub.local_addr(),
+            "POST",
+            "/api/talk",
+            Some(r#"{"text":"hello"}"#),
+        );
+        assert_eq!(st_stub, 400);
+        stub.shutdown();
     }
 }

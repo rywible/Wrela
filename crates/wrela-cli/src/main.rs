@@ -8,9 +8,9 @@
 //! - `wrela test`  : Discover `test_*` exports, spray seeds across all physical CPU cores, verify `@eval` non-interference, and support `--replay <seed> --dump-tick <T>`
 //! - `wrela bench` : Report deterministic fuel, throughput, and `state` clone latency
 
-mod dialogue_cmd;
 mod spatial_cmd;
 mod train_cmd;
+use wrela_cli::dialogue_cmd;
 use wrela_cli::inspect;
 
 use std::path::PathBuf;
