@@ -2160,3 +2160,6 @@ import WrelaBackends.Scanout
 #print axioms WrelaVerify.LiveDeltaCredit.masked_rank_one_nonexpansive
 #print axioms WrelaVerify.LiveDeltaCredit.sharp_unmasked_expands_on_key
 #print axioms WrelaVerify.ActuatorEgress.paid_handoff
+#print axioms WrelaVerify.StagedLedger.kept
+#print axioms WrelaVerify.StagedLedger.one_step
+#print axioms WrelaVerify.StagedLedger.reachable

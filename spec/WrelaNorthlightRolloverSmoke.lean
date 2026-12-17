@@ -6,6 +6,7 @@ import WrelaLang.DeclModule
 import WrelaLang.DeclEval
 import WrelaIR.WordRegion
 import WrelaIR.WordEval
+import WrelaVerify.StagedLedger
 import WrelaBackends.FilmModular
 import WrelaBackends.Scanout
 
@@ -664,12 +665,49 @@ private def checkLocalConstructionSense (p : TypedDeclProg) (l : SoaLayout)
     "measured consequences did not reach the existing checked policy state"
   IO.println "Northlight construction sensory provenance: matched spend, expired receipt, same-site observer, isolation and SSM sensitivity"
 
+private def checkResidentLedger (p : TypedDeclProg) (l : SoaLayout) (rs : List WordRegion)
+    (source : String) (graph : ModuleGraph) : IO Unit := do
+  let k := WrelaVerify.StagedLedger.northlightSlot p
+  let wire := WrelaVerify.StagedLedger.northlight
+  demand (WrelaVerify.StagedLedger.certifyNorthlight p l)
+    "the real four resident balances and their three ordered transfers failed admission"
+  let m ← stageValues p l (initDeclMem p l)
+    [("valley_cfg",41),("agent_cmd0",6),("agent_cmd1",2),("shared_payload",65)]
+  let .ok actual := WordRegion.executeSchedule rs m
+      | throw (IO.userError "resident ledger WordRegion execution failed")
+  let ref := (evalDeclStep p l m).1
+  demand (sameFrame actual ref && (evalLaws p l actual).all (·.2))
+    "real reserve/work/acoustic posting diverged or violated a law"
+  let before := WrelaVerify.Projection.atEntry p l k m
+  let plan := (List.range 3).foldl (fun mm i =>
+    wire.transfers.foldl (fun ss t => WrelaVerify.StagedLedger.post l ss i t) mm) before
+  let watched := WrelaVerify.Ledger.view l (WrelaVerify.StagedLedger.money wire 3)
+  demand (WrelaVerify.Projection.equalOn watched actual plan)
+    "canonical staged plan was not the live account posting"
+  let books := fun i => wire.accounts.map (fun key => readField l actual key i)
+  demand (books 0 == [1,19991,4,4] && books 1 == [7,19991,2,0] && books 2 == [8,19991,1,0])
+    "same source balance did not fund reserve first, work second and radiate last"
+  let hold := "      let held = clamp(pending_r_hold[a], 0, res_energy_mj[a]);\n      store res_energy_mj[a] = res_energy_mj[a] - held;\n      store res_reserve_mj[a] = res_reserve_mj[a] + held;\n"
+  let spent := "      let spent = clamp(pending_r_spent[a], 0, res_energy_mj[a]);\n      store res_energy_mj[a] = res_energy_mj[a] - spent;\n      store res_heat_mj[a] = res_heat_mj[a] + spent;\n"
+  let foreign ← replaceOnce source "clamp(pending_r_spent[a], 0, res_energy_mj[a])"
+    "clamp(pending_r_spent[index_at(a, 2 - to_i32(a))], 0, res_energy_mj[a])"
+  let reordered ← replaceOnce source (hold ++ spent) (spent ++ hold)
+  let uncredited ← replaceOnce source "store res_acoustic_mj[a] = res_acoustic_mj[a] + rad;"
+    "store res_acoustic_mj[a] = res_acoustic_mj[a];"
+  for (name, mutant) in [("foreign owner quote",foreign),("reserve order",reordered),("missing credit",uncredited)] do
+    let (root, _) ← checked name (declSpanParseUnit entry mutant.toUTF8)
+    let (altered,layout) ← compileWorld { graph with units := root :: graph.units.filter (·.path != entry) }
+    demand (!WrelaVerify.StagedLedger.certifyNorthlight altered layout)
+      s!"exact live ledger admitted {name}"
+  IO.println "Northlight resident ledger: exact reserve, work and acoustic posting; foreign quote, order and credit rejected"
+
 def main : IO Unit := do
   checkNestedIndex
   let source ← IO.FS.readFile (cartridgeRoot / entry)
   let graph ← sourceGraph source
   let (good, l) ← compileWorld graph
   let regions ← checked "Northlight WordRegion lowering" (WordRegion.lowerProgram (lowerToParIR good l))
+  checkResidentLedger good l regions source graph
   checkMountedStock good l regions
   checkAlcoveAir good l
   checkAlcoveReflections good l

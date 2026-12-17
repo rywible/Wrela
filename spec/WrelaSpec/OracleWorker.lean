@@ -16,6 +16,7 @@ import WrelaVerify.AdjointPlan
 import WrelaVerify.ColumnWasm
 import WrelaVerify.SourceLaws
 import WrelaVerify.FloorPayment
+import WrelaVerify.StagedLedger
 import WrelaVerify.PrivateHistory
 import WrelaVerify.ActuatorEgress
 import WrelaVerify.OnlineGain
@@ -417,6 +418,14 @@ private def inspectSource (w : CheckedV2) (stage : String) : OracleFrame := Id.r
         ("freshness", toJson "staticSourceOnlyNoCommittedActuation")
       ]),
       ("settlement",settlementInfo tp lay),
+      ("northlightResidentLedger", by
+        let ok := WrelaVerify.StagedLedger.certifyNorthlight tp lay
+        exact Json.mkObj [
+          ("proved", toJson ok),
+          ("posting", if ok then toJson (toString ``WrelaVerify.StagedLedger.one_step) else Json.null),
+          ("reachable", if ok then toJson (toString ``WrelaVerify.StagedLedger.reachable) else Json.null),
+          ("scope", toJson "same-owner source posting from staged amounts; not production or action authority")
+        ]),
       ("physicalDependencies",toJson false)]
   let manifest := WrelaLang.buildCartridgeManifest tp lay
   let pp := match w.plan.get with
