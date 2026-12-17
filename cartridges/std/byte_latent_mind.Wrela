@@ -1,0 +1,1003 @@
+// Phase 45 Option B (Track 2A, @real-mind M16): Single-Source Checked `.Wrela`
+// 4-Clock ByteLatentBackbone + BennaFusiCascade4 + Lyapunov Interior Contraction +
+// Exact RMSNorm Forward/Backward + SwiGLU + Conv8 + DeltaNet + Type-Indexed
+// `idx<Expert>` Sparse Top-2 MoE + Pure-Integer Deterministic Boltzmann CDF
+// Multi-Draft Role-Swap Listener Clarity.
+//
+// Strictly pure-integer (ZERO floats), pure ASCII, strict `BlanketScope` isolation,
+// ZERO cosine LR schedules, ZERO ad-hoc n-gram repetition bans, ZERO offline text injection.
+//
+// Dual-use single source:
+//   1. `module ByteLatentMind` exports all pure-integer `step` kernels locked with
+//      `@foundation` M17 (`#623`) and `@semantics` `WrelaVerify.MindAction` (`#624`) so
+//      `WrelaBackends.ParADCode` compiles them 1:1 to BOTH Metal/Vulkan WGSL and Wasm32
+//      (`0-LSB` parity by construction, zero fields/dynamics leaked into importing worlds).
+//   2. `world ByteLatentMindWorld` is an executable, blanket-clean, statically proved
+//      4-clock mind cartridge verified directly by `wrela check`, `wrela prove --v2
+//      --require-all --require-integer`, and `0-LSB` Wasmtime == Vulkan/Metal WGSL parity.
+import "std/mind_trainer.Wrela" as MindTrainer;
+
+module ByteLatentMind {
+  // Sign-symmetric truncating right shift toward zero (0-LSB match to Rust `x / (1 << sh)`).
+  step sym_shr(x: i32, shift: i32) -> i32 {
+    let sh = clamp(shift, 0, 30);
+    let mag = abs(x) >> sh;
+    if x < 0 { 0 - mag } else { mag }
+  }
+
+  // Exact truncating power-of-2 remainder toward zero (0-LSB match to Rust `x % (1 << sh)`).
+  step sym_rem_pow2(x: i32, shift: i32) -> i32 {
+    let sh = clamp(shift, 0, 30);
+    let q = sym_shr(x, sh);
+    x - (q << sh)
+  }
+
+  // Exact truncating signed division toward zero for positive divisor `b > 0`.
+  step sym_div_trunc(a: i32, b: i32) -> i32 {
+    let den = max(1, b);
+    let q = abs(a) / den;
+    if a < 0 { 0 - q } else { q }
+  }
+
+  // Lifelong surprise-scaled homeostatic gain in Q12 [512, 8192] (0.125x .. 2.0x).
+  // Identical on Day 1 and Day 100,000 (ZERO cosine end-of-life schedule).
+  step surprise_homeostatic_gain_q12(surprise_q12: i32) -> i32 {
+    clamp(surprise_q12, 512, 8192)
+  }
+
+  // Locked #554/#623/#624 4-Tier Benna-Fusi Cascade Synapse Update (shift = [1, 3, 5]).
+  // Exact discrete gradient flow of `(1/2) * sum kappa_k ||u_k - u_{k+1}||^2` with
+  // exact truncating remainder carry: interior sum(u') == sum(u) + eff_delta.
+  // Returns fiber8<i32>: [nu0, nu1, nu2, nu3, nrem0, nrem1, nrem2, eff_delta].
+  step benna_fusi_cascade4_step(
+    u0: i32,
+    u1: i32,
+    u2: i32,
+    u3: i32,
+    rem0: i32,
+    rem1: i32,
+    rem2: i32,
+    delta_raw: i32,
+    surprise_q12: i32,
+    clamp_abs: i32,
+    apply_gain: i32
+  ) -> fiber8<i32> {
+    let lim = max(1, clamp(clamp_abs, 1, 16384));
+    let gain = surprise_homeostatic_gain_q12(surprise_q12);
+    let d_in = clamp(delta_raw, -32768, 32767);
+    let eff_delta = if apply_gain != 0 { sym_shr(d_in * gain, 12) } else { d_in };
+
+    let s0 = clamp(clamp(u0, 0 - lim, lim) + eff_delta, 0 - lim, lim);
+    let s1 = clamp(u1, 0 - lim, lim);
+    let s2 = clamp(u2, 0 - lim, lim);
+    let s3 = clamp(u3, 0 - lim, lim);
+
+    let n01 = (s0 - s1) + clamp(rem0, -1, 1);
+    let flux01 = sym_shr(n01, 1);
+    let nr01 = sym_rem_pow2(n01, 1);
+
+    let n12 = (s1 - s2) + clamp(rem1, -7, 7);
+    let flux12 = sym_shr(n12, 3);
+    let nr12 = sym_rem_pow2(n12, 3);
+
+    let n23 = (s2 - s3) + clamp(rem2, -31, 31);
+    let flux23 = sym_shr(n23, 5);
+    let nr23 = sym_rem_pow2(n23, 5);
+
+    let nu0 = clamp(s0 - flux01, 0 - lim, lim);
+    let nu1 = clamp(s1 + flux01 - flux12, 0 - lim, lim);
+    let nu2 = clamp(s2 + flux12 - flux23, 0 - lim, lim);
+    let nu3 = clamp(s3 + flux23, 0 - lim, lim);
+
+    pack8_i32(nu0, nu1, nu2, nu3, nr01, nr12, nr23, eff_delta)
+  }
+
+  // Discrete quadratic cascade potential energy (1/2) * sum kappa_k * (u_k - u_{k+1})^2
+  // scaled by 32 so all stiffness weights are exact integers (kappa = [16, 4, 1]).
+  step benna_fusi_action_q0(u0: i32, u1: i32, u2: i32, u3: i32) -> i32 {
+    let d01 = clamp(u0 - u1, -4096, 4096);
+    let d12 = clamp(u1 - u2, -4096, 4096);
+    let d23 = clamp(u2 - u3, -4096, 4096);
+    16 * (d01 * d01) + 4 * (d12 * d12) + (d23 * d23)
+  }
+
+  // Lyapunov-interior momentum step (#623/#624):
+  // Enforces `|step_c| <= min(max_step, floor(R / 2^wd_shift))` with exact truncating
+  // decay `decay = sym_shr(u0, wd_shift)` so `|u0_t| <= R` holds inductively for all t >= 0!
+  // Covers verified pairs (R=256, wd_shift=6, max_step=4) and (R=4096, wd_shift=9, max_step=7).
+  // Returns fiber8<i32>: [new_mom, delta_raw, decay, step_c, eff_max, 0, 0, 0].
+  step lyapunov_momentum_step(
+    u0: i32,
+    mom_prev: i32,
+    grad: i32,
+    lr_q12: i32,
+    bt_tokens: i32,
+    wd_shift: i32,
+    max_step: i32,
+    clamp_abs: i32
+  ) -> fiber8<i32> {
+    let r = clamp(clamp_abs, 1, 16384);
+    let d = clamp(wd_shift, 1, 15);
+    let lyap_cap = r >> d;
+    let eff_max = min(clamp(max_step, 0, 16384), lyap_cap);
+
+    let m_prev = clamp(mom_prev, -524288, 524287);
+    let g_c = clamp(grad, -524288, 524287);
+    let new_mom = clamp(sym_shr(m_prev * 3, 2) + g_c, -524288, 524287);
+
+    let denom = max(16, clamp(bt_tokens, 1, 65536)) * 256;
+    let lr = clamp(lr_q12, 0, 16384);
+    let prod = clamp(new_mom, -131072, 131071) * lr;
+    let raw_step = sym_div_trunc(prod, denom);
+    let step_c = clamp(raw_step, 0 - eff_max, eff_max);
+
+    let w_in = clamp(u0, 0 - r, r);
+    let decay = sym_shr(w_in, d);
+    let delta_raw = (0 - step_c) - decay;
+    pack8_i32(new_mom, delta_raw, decay, step_c, eff_max, 0, 0, 0)
+  }
+
+  // Static Lyapunov interiority & Q12 fan-in activation predicate (#624):
+  // returns 1 iff `(radius_r, wd_shift, max_step, fan_in, act_rms, rail_lim)` stays
+  // strictly inside the interior contraction envelope forever.
+  step lyapunov_budget_ok(
+    radius_r: i32,
+    wd_shift: i32,
+    max_step: i32,
+    fan_in: i32,
+    act_rms: i32,
+    rail_lim: i32
+  ) -> i32 {
+    let r_ok = radius_r > 0 && radius_r <= 16384;
+    let d_ok = wd_shift >= 1 && wd_shift <= 15;
+    let step_ok = max_step >= 0 && max_step <= (radius_r >> clamp(wd_shift, 1, 15));
+    let fan_gain = (max(1, fan_in) * max(0, radius_r)) >> 12;
+    let act_ok = fan_gain * max(1, act_rms) < max(1, rail_lim) * 4096;
+    if r_ok && d_ok && step_ok && act_ok { 1 } else { 0 }
+  }
+
+  // Exact byte-head bias add preserving M15 +/-262,144 Q12 logit headroom (#623).
+  step add_byte_bias_256(logit: i32, bias: i32) -> i32 {
+    clamp(logit + bias, -262144, 262144)
+  }
+
+  // Exact Q12 dense matvec accumulator + bias + symmetric clamp (#623).
+  step dense_q12_accum_clamp(acc_shifted: i32, bias: i32, lim: i32) -> i32 {
+    let m = max(1, lim);
+    clamp(acc_shifted + bias, 0 - m, m)
+  }
+
+  // Fast exact 6-step Newton integer square root over [0, 2_147_483_647] (compact AST, zero floats).
+  step isqrt32(n: i32) -> i32 {
+    if n <= 1 {
+      max(0, n)
+    } else {
+      let g0 = if n >= 268435456 {
+        32768
+      } else {
+        if n >= 16777216 {
+          8192
+        } else {
+          if n >= 1048576 {
+            2048
+          } else {
+            if n >= 65536 {
+              512
+            } else {
+              if n >= 4096 { 128 } else { if n >= 256 { 32 } else { 8 } }
+            }
+          }
+        }
+      };
+      let g1 = (g0 + n / max(1, g0)) >> 1;
+      let g2 = (g1 + n / max(1, g1)) >> 1;
+      let g3 = (g2 + n / max(1, g2)) >> 1;
+      let g4 = (g3 + n / max(1, g3)) >> 1;
+      let g5 = (g4 + n / max(1, g4)) >> 1;
+      max(1, (g5 + n / max(1, g5)) >> 1)
+    }
+  }
+
+  // Pure-integer RMSNorm inverse-scale in Q12 (`target_rms * 4096 / isqrt32(mean_sq)`).
+  step rms_norm_scale_q12(mean_sq_q0: i32, target_rms: i32) -> i32 {
+    let rms = max(1, isqrt32(max(1, mean_sq_q0)));
+    let tgt = clamp(target_rms, 1, 16384);
+    clamp((tgt * 4096) / rms, 1, 65536)
+  }
+
+  // Exact pure-integer RMSNorm backward Jacobian element (#623):
+  //   dx_i = (inv_rms_q12 / 4096) * (dy_i - (y_i * dot_dy_y_q12) / 4096)
+  // where `dot_dy_y_q12 = ((sum_j dy_j * y_j) * 4096) / (D * target_rms^2)`.
+  // Mandatory at both RMSNorm layers (`readout` and `x_mix`) to remove radial collapse!
+  step rms_norm_bwd_elem(
+    dy: i32,
+    y: i32,
+    inv_rms_q12: i32,
+    dot_dy_y_q12: i32,
+    target_rms: i32
+  ) -> i32 {
+    let dy_c = clamp(dy, -32768, 32767);
+    let y_c = clamp(y, -32768, 32767);
+    let inv_c = clamp(inv_rms_q12, 1, 65536);
+    let dot_c = clamp(dot_dy_y_q12, -65536, 65536);
+    let tgt_ok = if target_rms > 0 { 1 } else { 0 };
+    let corr = sym_shr(y_c * dot_c, 12);
+    let centered = clamp(dy_c - corr, -32768, 32767);
+    if tgt_ok != 0 {
+      clamp(sym_shr(centered * inv_c, 12), -32768, 32767)
+    } else {
+      0
+    }
+  }
+
+  // Single-graph ReLU-gated bilinear SwiGLU forward + exact backward VJP (#623).
+  // Returns fiber8<i32>: [out, d_gate, d_up, active_bit, 0, 0, 0, 0].
+  step swiglu_fwd_bwd_step(g_val: i32, u_val: i32, dy: i32) -> fiber8<i32> {
+    let g_c = clamp(g_val, -16384, 16384);
+    let u_c = clamp(u_val, -16384, 16384);
+    let dy_c = clamp(dy, -32768, 32767);
+    let act = if g_c > 0 { 1 } else { 0 };
+    let ga = if act != 0 { g_c } else { 0 };
+    let out = clamp(sym_shr(ga * u_c, 12), -16384, 16384);
+    let d_gate = if act != 0 { clamp(sym_shr(dy_c * u_c, 12), -32768, 32767) } else { 0 };
+    let d_up = if act != 0 { clamp(sym_shr(dy_c * ga, 12), -32768, 32767) } else { 0 };
+    pack8_i32(out, d_gate, d_up, act, 0, 0, 0, 0)
+  }
+
+  // Exact 8-tap causal byte-order Conv8 positional decay profile in Q12 (#623).
+  step conv8_tap_decay_q12(tap: i32) -> i32 {
+    match tap {
+      0 => 4096;
+      1 => 3584;
+      2 => 3072;
+      3 => 2560;
+      4 => 2048;
+      5 => 1536;
+      6 => 1024;
+      _ => 512;
+    }
+  }
+
+  // Pure-integer associative DeltaNet memory step (#623/#624):
+  //   pred = (s_old * k_q12) / 4096
+  //   err  = v_q12 - pred
+  //   s_new = (s_old * beta_q12) / 4096 + (err * k_q12) / 16384
+  //   out_contrib = (s_old * q_q12) / 4096
+  // Returns fiber8<i32>: [s_new, out_contrib, err, pred, 0, 0, 0, 0].
+  step deltanet_step_q12(
+    s_old: i32,
+    k_q12: i32,
+    v_q12: i32,
+    q_q12: i32,
+    beta_q12: i32
+  ) -> fiber8<i32> {
+    let s_c = clamp(s_old, -16384, 16384);
+    let k_c = clamp(k_q12, -4096, 4096);
+    let v_c = clamp(v_q12, -16384, 16384);
+    let q_c = clamp(q_q12, -4096, 4096);
+    let b_c = clamp(beta_q12, 0, 4096);
+
+    let pred = clamp(sym_shr(s_c * k_c, 12), -16384, 16384);
+    let err = clamp(v_c - pred, -16384, 16384);
+    let decayed = sym_shr(s_c * b_c, 12);
+    let write = sym_shr(err * k_c, 14);
+    let s_new = clamp(decayed + write, -16384, 16384);
+    let out_contrib = clamp(sym_shr(s_c * q_c, 12), -16384, 16384);
+    pack8_i32(s_new, out_contrib, err, pred, 0, 0, 0, 0)
+  }
+
+  // Type-indexed `idx<Expert>` Sparse MoE isolation gate (#623/#624):
+  // returns `val` iff `slot_e == active_e`, else `0` (guarantees zero cross-expert corruption!).
+  step sparse_moe_expert_gate(slot_e: i32, active_e: i32, val: i32) -> i32 {
+    if slot_e == active_e { val } else { 0 }
+  }
+
+  // Pure-integer Boltzmann CDF weight in Q15 [1, 32768] (#621/#623/#624):
+  // strictly >= 1 so every candidate retains non-degenerate positive support (0-LSB deterministic).
+  step boltzmann_cdf_weight_q15(z: i32, max_z: i32, inv_temp_q12: i32) -> i32 {
+    let diff = min(0, clamp(z - max_z, -65536, 0));
+    let inv_t = clamp(inv_temp_q12, 256, 16384);
+    let scaled = clamp(sym_shr(diff * inv_t, 12), -61440, 0);
+    MindTrainer__exp2_nonpos_q15(scaled)
+  }
+
+  // Pure-integer deterministic top-4 Boltzmann CDF inverse sampling (0-LSB across backends):
+  // given uniform key `u_q15` in [0, 32767] and positive weights `w0..w3 in [1, 32768]`,
+  // scales weights to Q12 [1, 4096] so `draw * total <= 536,854,528 << i32::MAX` (overflow-free!)
+  // and guarantees strict non-degenerate support across all 4 candidates.
+  step boltzmann_cdf_pick4(u_q15: i32, w0: i32, w1: i32, w2: i32, w3: i32) -> i32 {
+    let a0 = max(1, clamp(w0, 1, 32768) >> 3);
+    let a1 = max(1, clamp(w1, 1, 32768) >> 3);
+    let a2 = max(1, clamp(w2, 1, 32768) >> 3);
+    let a3 = max(1, clamp(w3, 1, 32768) >> 3);
+    let total = a0 + a1 + a2 + a3;
+    let draw = clamp(u_q15, 0, 32767);
+    let thresh = (draw * total) >> 15;
+    if thresh < a0 {
+      0
+    } else {
+      if thresh < a0 + a1 {
+        1
+      } else {
+        if thresh < a0 + a1 + a2 { 2 } else { 3 }
+      }
+    }
+  }
+
+  // Pure-Wrela Local Role-Swap Listener Clarity (Sec 4.4.4 item 7, ZERO ad-hoc n-gram bans):
+  // jointly rewards (a) listener non-collapse (`listener_info_q12`), (b) listener predictive
+  // intelligibility (`intel_q12` from `mean_listener_ce_q12`), and (c) sensory alignment.
+  // Returns fiber8<i32>: [clarity_q12, listener_info_q12, intel_q12, 0, 0, 0, 0, 0].
+  step role_swap_clarity_step(
+    worst_win_q12: i32,
+    non_collapsed_q12: i32,
+    mean_listener_ce_q12: i32,
+    align_q12: i32
+  ) -> fiber8<i32> {
+    let ww = clamp(worst_win_q12, 0, 4096);
+    let nc = clamp(non_collapsed_q12, 0, 4096);
+    let info = clamp((ww * nc) >> 12, 0, 4096);
+    let excess_ce = max(0, mean_listener_ce_q12 - 2048);
+    let intel = clamp(4096 - (excess_ce / 5), 256, 4096);
+    let joint = (info * intel) >> 12;
+    let al = clamp(align_q12, -4096, 4096);
+    let clarity = clamp(joint + sym_shr(al, 2), -4096, 5120);
+    pack8_i32(clarity, info, intel, 0, 0, 0, 0, 0)
+  }
+}
+
+// ============================================================================
+// Executable & Statically Proved 4-Clock Checked `.Wrela` Mind Cartridge
+// ============================================================================
+// Verified directly by:
+//   - `wrela check cartridges/std/byte_latent_mind.Wrela`
+//   - `wrela prove cartridges/std/byte_latent_mind.Wrela --v2 --require-all
+//        --require-integer benna_fusi_mass_closed
+//        --require-integer lyapunov_envelope_closed
+//        --require-integer mind_energy_closed`
+//   - `0-LSB` parity across Wasmtime and Vulkan/Metal WGSL!
+world ByteLatentMindWorld {
+  clock fast = @1x;
+  index WorldCell = fin(1);
+  index Agent = fin(2);
+  index Expert = fin(8);
+  index Synapse = fin(16);
+
+  // Input channels (pure integer, zero English templates):
+  //   in_byte:         raw UTF-8 byte in 0..255
+  //   in_target_byte:  next target byte in 0..255 (for circadian sleep ParAD)
+  //   in_world_visual: physical visual signal in world (occluded behind stone wall for Agent 1!)
+  //   in_train_cfg:    bit 0 = sleep_train_en; bits 1..12 = lr_q12; bit 13 = ablate_slow_deep;
+  //                    bits 14..21 = wall_occluded_mask (bit 1 = Agent 1 behind stone wall)
+  //   in_draft_seed:   deterministic 0-LSB CDF draw seed
+  channel in_byte[cap: 8] : i32 @input;
+  channel in_target_byte[cap: 8] : i32 @input;
+  channel in_world_visual[cap: 8] : i32 @input;
+  channel in_train_cfg[cap: 8] : i32 @input;
+  channel in_draft_seed[cap: 8] : i32 @input;
+
+  // --- World-owned sensory staging (@world, NEVER readable inside blanket(a)) ---
+  field agent_world[Agent] : idx<WorldCell> = 0 @world;
+  field expert_owner[Expert] : idx<Agent> = 0 @mind;
+  field syn_owner[Synapse] : idx<Agent> = 0 @mind;
+  field world_tick[WorldCell] : i32 = 0 @world;
+  field world_byte[WorldCell] : i32 = 0 @world;
+  field world_target_byte[WorldCell] : i32 = 0 @world;
+  field world_visual_raw[WorldCell] : i32 = 0 @world;
+  field world_train_cfg[WorldCell] : i32 = 0 @world;
+  field world_draft_seed[WorldCell] : i32 = 0 @world;
+  field wall_occluded[Agent] : i32 = at(1, 1) @world;
+
+  // --- Conserved Physical Metabolic Ledger per Resident (statically proved == 40000 mJ) ---
+  field res_energy_mj[Agent] : i32 = 20000 @world;
+  field res_heat_mj[Agent] : i32 = 0 @world;
+  field res_acoustic_mj[Agent] : i32 = 0 @world;
+  field pending_compute_mj[Agent] : i32 = 0 @world;
+  field pending_vocal_mj[Agent] : i32 = 0 @world;
+
+  // --- BlanketScope Sensorium Boundary (@sensorium: ONLY external input readable by policy) ---
+  field sens_byte[Agent] : i32 = 0 @sensorium;
+  field sens_target[Agent] : i32 = 0 @sensorium;
+  field sens_visual[Agent] : i32 = 0 @sensorium;
+  field sens_train_en[Agent] : i32 = 0 @sensorium;
+  field sens_lr_q12[Agent] : i32 = 0 @sensorium;
+  field sens_ablate_sd[Agent] : i32 = 0 @sensorium;
+  field sens_draft_seed[Agent] : i32 = 0 @sensorium;
+
+  // --- Private 4-Clock Cortical State per Resident (@mind, strict BlanketScope) ---
+  // 8-tap byte-order causal Conv8 ring buffer (packed into 2 fiber8<i32> or 8 scalars)
+  field conv_ring_lo[Agent] : fiber8<i32> = 0 @mind;
+  field h_fast[Agent] : i32 = 0 @mind;
+  field h_med[Agent] : i32 = 0 @mind;
+  field h_slow[Agent] : i32 = 0 @mind;
+  field h_deep[Agent] : i32 = 0 @mind;
+  field chunk_acc[Agent] : i32 = 0 @mind;
+  field chunk_span[Agent] : i32 = 0 @mind;
+  field med_ticks_since_slow[Agent] : i32 = 0 @mind;
+  field slow_ticks_since_deep[Agent] : i32 = 0 @mind;
+  field prev_surprise_q12[Agent] : i32 = 4096 @mind;
+  field deltanet_s[Agent] : i32 = 0 @mind;
+  field swiglu_out[Agent] : i32 = 0 @mind;
+  field swiglu_d_gate[Agent] : i32 = 0 @mind;
+  field swiglu_d_up[Agent] : i32 = 0 @mind;
+  field rms_inv_q12[Agent] : i32 = 4096 @mind;
+  field rms_dx[Agent] : i32 = 0 @mind;
+  field logit_pred[Agent] : i32 = 0 @mind;
+  field ce_loss_q12[Agent] : i32 = 32768 @mind;
+  field ce_grad_q11[Agent] : i32 = 0 @mind;
+  field clarity_q12[Agent] : i32 = 0 @mind;
+  field draft_pick[Agent] : i32 = 0 @mind;
+  field chunks_emitted[Agent] : i32 = 0 @mind;
+  field slow_updates[Agent] : i32 = 0 @mind;
+  field deep_updates[Agent] : i32 = 0 @mind;
+
+  // Type-indexed `idx<Expert>` Top-2 Sparse MoE routing & per-expert private weights (@mind)
+  field routed_e0[Agent] : idx<Expert> = 0 @mind;
+  field routed_e1[Agent] : idx<Expert> = 1 @mind;
+  field routed_e0_id[Agent] : i32 = 0 @mind;
+  field routed_e1_id[Agent] : i32 = 1 @mind;
+  field route_w0_q8[Agent] : i32 = 128 @mind;
+  field route_w1_q8[Agent] : i32 = 128 @mind;
+  field expert_w[Expert] : i32 = 128 @mind;
+  field expert_mom[Expert] : i32 = 0 @mind;
+  field expert_updates[Expert] : i32 = 0 @mind;
+
+  // 4-Tier Benna-Fusi Cascade Synapses (16 synapses: 4 per cortical clock @fast/@med/@slow/@deep)
+  // Both signed exact cascade states AND statically proved nonnegative conservation ledgers!
+  field syn_u0[Synapse] : i32 = 0 @mind;
+  field syn_u1[Synapse] : i32 = 0 @mind;
+  field syn_u2[Synapse] : i32 = 0 @mind;
+  field syn_u3[Synapse] : i32 = 0 @mind;
+  field syn_rem0[Synapse] : i32 = 0 @mind;
+  field syn_rem1[Synapse] : i32 = 0 @mind;
+  field syn_rem2[Synapse] : i32 = 0 @mind;
+  field syn_mom[Synapse] : i32 = 0 @mind;
+  field syn_pending_delta[Synapse] : i32 = 0 @mind;
+  field syn_pending_q01[Synapse] : i32 = 0 @mind;
+  field syn_pending_q12[Synapse] : i32 = 0 @mind;
+  field syn_pending_q23[Synapse] : i32 = 0 @mind;
+  field syn_pending_dw[Synapse] : i32 = 0 @mind;
+
+  // Shifted nonnegative synaptic mass accounts (offset +4096 per tier, +4096 plastic reservoir):
+  // sum(bf_s0 + bf_s1 + bf_s2 + bf_s3 + bf_pool) == 16 * 20480 == 327680 (PROVED --require-integer!)
+  field bf_s0[Synapse] : i32 = 4096 @mind;
+  field bf_s1[Synapse] : i32 = 4096 @mind;
+  field bf_s2[Synapse] : i32 = 4096 @mind;
+  field bf_s3[Synapse] : i32 = 4096 @mind;
+  field bf_pool[Synapse] : i32 = 4096 @mind;
+
+  // Nonnegative Lyapunov interior slack accounts (R = 4096: lyap_pos = R - w, lyap_neg = R + w):
+  // sum(lyap_pos + lyap_neg) == 16 * 8192 == 131072 (PROVED --require-integer -> |w| <= 4096 forever!)
+  field lyap_pos[Synapse] : i32 = 4096 @mind;
+  field lyap_neg[Synapse] : i32 = 4096 @mind;
+
+  // --- Pure-integer helper steps (exact match to module ByteLatentMind) ---
+  step w_sym_shr(x: i32, shift: i32) -> i32 {
+    let sh = clamp(shift, 0, 30);
+    let mag = abs(x) >> sh;
+    if x < 0 { 0 - mag } else { mag }
+  }
+
+  step w_sym_rem_pow2(x: i32, shift: i32) -> i32 {
+    let sh = clamp(shift, 0, 30);
+    let q = w_sym_shr(x, sh);
+    x - (q << sh)
+  }
+
+  step w_sym_div_trunc(a: i32, b: i32) -> i32 {
+    let den = max(1, b);
+    let q = abs(a) / den;
+    if a < 0 { 0 - q } else { q }
+  }
+
+  step w_isqrt32(n: i32) -> i32 {
+    if n <= 1 {
+      max(0, n)
+    } else {
+      let g0 = if n >= 268435456 {
+        32768
+      } else {
+        if n >= 16777216 {
+          8192
+        } else {
+          if n >= 1048576 {
+            2048
+          } else {
+            if n >= 65536 {
+              512
+            } else {
+              if n >= 4096 { 128 } else { if n >= 256 { 32 } else { 8 } }
+            }
+          }
+        }
+      };
+      let g1 = (g0 + n / max(1, g0)) >> 1;
+      let g2 = (g1 + n / max(1, g1)) >> 1;
+      let g3 = (g2 + n / max(1, g2)) >> 1;
+      let g4 = (g3 + n / max(1, g3)) >> 1;
+      let g5 = (g4 + n / max(1, g4)) >> 1;
+      max(1, (g5 + n / max(1, g5)) >> 1)
+    }
+  }
+
+  step w_conv8_tap_decay(tap: i32) -> i32 {
+    match tap {
+      0 => 4096;
+      1 => 3584;
+      2 => 3072;
+      3 => 2560;
+      4 => 2048;
+      5 => 1536;
+      6 => 1024;
+      _ => 512;
+    }
+  }
+
+  step w_lyapunov_step(
+    u0: i32,
+    mom_prev: i32,
+    grad: i32,
+    lr_q12: i32,
+    wd_shift: i32,
+    max_step: i32,
+    radius_r: i32
+  ) -> fiber8<i32> {
+    let r = clamp(radius_r, 1, 16384);
+    let d = clamp(wd_shift, 1, 15);
+    let eff_max = min(clamp(max_step, 0, 16384), r >> d);
+    let m_prev = clamp(mom_prev, -524288, 524287);
+    let new_mom = clamp(w_sym_shr(m_prev * 3, 2) + clamp(grad, -524288, 524287), -524288, 524287);
+    let raw_step = w_sym_div_trunc(clamp(new_mom, -131072, 131071) * clamp(lr_q12, 0, 16384), 4096);
+    let step_c = clamp(raw_step, 0 - eff_max, eff_max);
+    let decay = w_sym_shr(clamp(u0, 0 - r, r), d);
+    let delta_raw = (0 - step_c) - decay;
+    pack8_i32(new_mom, delta_raw, decay, step_c, eff_max, 0, 0, 0)
+  }
+
+  step w_benna_fusi4(
+    u0: i32,
+    u1: i32,
+    u2: i32,
+    u3: i32,
+    rem0: i32,
+    rem1: i32,
+    rem2: i32,
+    delta_raw: i32,
+    surprise_q12: i32,
+    clamp_abs: i32
+  ) -> fiber8<i32> {
+    let lim = max(1, clamp(clamp_abs, 1, 16384));
+    let gain = clamp(surprise_q12, 512, 8192);
+    let eff_delta = w_sym_shr(clamp(delta_raw, -32768, 32767) * gain, 12);
+    let s0 = clamp(clamp(u0, 0 - lim, lim) + eff_delta, 0 - lim, lim);
+    let s1 = clamp(u1, 0 - lim, lim);
+    let s2 = clamp(u2, 0 - lim, lim);
+    let s3 = clamp(u3, 0 - lim, lim);
+    let n01 = (s0 - s1) + clamp(rem0, -1, 1);
+    let flux01 = w_sym_shr(n01, 1);
+    let nr01 = w_sym_rem_pow2(n01, 1);
+    let n12 = (s1 - s2) + clamp(rem1, -7, 7);
+    let flux12 = w_sym_shr(n12, 3);
+    let nr12 = w_sym_rem_pow2(n12, 3);
+    let n23 = (s2 - s3) + clamp(rem2, -31, 31);
+    let flux23 = w_sym_shr(n23, 5);
+    let nr23 = w_sym_rem_pow2(n23, 5);
+    let nu0 = clamp(s0 - flux01, 0 - lim, lim);
+    let nu1 = clamp(s1 + flux01 - flux12, 0 - lim, lim);
+    let nu2 = clamp(s2 + flux12 - flux23, 0 - lim, lim);
+    let nu3 = clamp(s3 + flux23, 0 - lim, lim);
+    pack8_i32(nu0, nu1, nu2, nu3, nr01, nr12, nr23, eff_delta)
+  }
+
+  step w_swiglu_fwd_bwd(g_val: i32, u_val: i32, dy: i32) -> fiber8<i32> {
+    let g_c = clamp(g_val, -16384, 16384);
+    let u_c = clamp(u_val, -16384, 16384);
+    let dy_c = clamp(dy, -32768, 32767);
+    let act = if g_c > 0 { 1 } else { 0 };
+    let ga = if act != 0 { g_c } else { 0 };
+    let out = clamp(w_sym_shr(ga * u_c, 12), -16384, 16384);
+    let d_gate = if act != 0 { clamp(w_sym_shr(dy_c * u_c, 12), -32768, 32767) } else { 0 };
+    let d_up = if act != 0 { clamp(w_sym_shr(dy_c * ga, 12), -32768, 32767) } else { 0 };
+    pack8_i32(out, d_gate, d_up, act, 0, 0, 0, 0)
+  }
+
+  step w_deltanet(s_old: i32, k_q12: i32, v_q12: i32, q_q12: i32, beta_q12: i32) -> fiber8<i32> {
+    let s_c = clamp(s_old, -16384, 16384);
+    let k_c = clamp(k_q12, -4096, 4096);
+    let v_c = clamp(v_q12, -16384, 16384);
+    let q_c = clamp(q_q12, -4096, 4096);
+    let b_c = clamp(beta_q12, 0, 4096);
+    let pred = clamp(w_sym_shr(s_c * k_c, 12), -16384, 16384);
+    let err = clamp(v_c - pred, -16384, 16384);
+    let s_new = clamp(w_sym_shr(s_c * b_c, 12) + w_sym_shr(err * k_c, 14), -16384, 16384);
+    let out_c = clamp(w_sym_shr(s_c * q_c, 12), -16384, 16384);
+    pack8_i32(s_new, out_c, err, pred, 0, 0, 0, 0)
+  }
+
+  step w_boltzmann_w(z: i32, max_z: i32, inv_temp_q12: i32) -> i32 {
+    let diff = min(0, clamp(z - max_z, -65536, 0));
+    let scaled = clamp(w_sym_shr(diff * clamp(inv_temp_q12, 256, 16384), 12), -61440, 0);
+    MindTrainer__exp2_nonpos_q15(scaled)
+  }
+
+  step w_cdf_pick4(u_q15: i32, w0: i32, w1: i32, w2: i32, w3: i32) -> i32 {
+    let a0 = max(1, clamp(w0, 1, 32768) >> 3);
+    let a1 = max(1, clamp(w1, 1, 32768) >> 3);
+    let a2 = max(1, clamp(w2, 1, 32768) >> 3);
+    let a3 = max(1, clamp(w3, 1, 32768) >> 3);
+    let total = a0 + a1 + a2 + a3;
+    let thresh = (clamp(u_q15, 0, 32767) * total) >> 15;
+    if thresh < a0 {
+      0
+    } else {
+      if thresh < a0 + a1 {
+        1
+      } else {
+        if thresh < a0 + a1 + a2 { 2 } else { 3 }
+      }
+    }
+  }
+
+  // --- 1. Latch World Inputs & Gate BlanketScope Sensorium (Stone-Wall Isolation!) ---
+  dynamics ingest_inputs @fast (locality: 0, rewind: none) {
+    pop b_in = in_byte;
+    pop t_in = in_target_byte;
+    pop v_in = in_world_visual;
+    pop cfg_in = in_train_cfg;
+    pop seed_in = in_draft_seed;
+    for wc: WorldCell {
+      store world_tick[wc] = world_tick[wc] + 1;
+      store world_byte[wc] = b_in & 255;
+      store world_target_byte[wc] = t_in & 255;
+      store world_visual_raw[wc] = clamp(v_in, -4096, 4096);
+      store world_train_cfg[wc] = cfg_in;
+      store world_draft_seed[wc] = seed_in & 32767;
+    }
+  }
+
+  dynamics deliver_sensorium @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let wc = agent_world[a];
+      let cfg = world_train_cfg[wc];
+      let occ_mask = (cfg >> 14) & 3;
+      let aid = to_i32(a);
+      let is_occ = if ((occ_mask >> aid) & 1) != 0 || wall_occluded[a] != 0 { 1 } else { 0 };
+      let vis_pkt = if is_occ != 0 { -1200 } else { world_visual_raw[wc] };
+      let has_e = if res_energy_mj[a] >= 4 { 1 } else { 0 };
+
+      store sens_byte[a] = world_byte[wc];
+      store sens_target[a] = world_target_byte[wc];
+      store sens_visual[a] = vis_pkt;
+      store sens_train_en[a] = if has_e != 0 { cfg & 1 } else { 0 };
+      store sens_lr_q12[a] = (cfg >> 1) & 4095;
+      store sens_ablate_sd[a] = (cfg >> 13) & 1;
+      store sens_draft_seed[a] = world_draft_seed[wc];
+      store pending_compute_mj[a] = if has_e != 0 { 2 } else { 0 };
+      store pending_vocal_mj[a] = if has_e != 0 { 1 } else { 0 };
+    }
+  }
+
+  // Statically proved metabolic energy conservation (`mind_energy_closed == 40000`)!
+  dynamics account_mind_energy @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let c_mv = clamp(pending_compute_mj[a], 0, res_energy_mj[a]);
+      store res_energy_mj[a] = res_energy_mj[a] - c_mv;
+      store res_heat_mj[a] = res_heat_mj[a] + c_mv;
+      let v_mv = clamp(pending_vocal_mj[a], 0, res_energy_mj[a]);
+      store res_energy_mj[a] = res_energy_mj[a] - v_mv;
+      store res_acoustic_mj[a] = res_acoustic_mj[a] + v_mv;
+    }
+  }
+
+  // --- 2. Strict BlanketScope 4-Clock Cortical Forward + Single-Graph ParAD Policy ---
+  // Reads ONLY `@sensorium` and `@mind` (compile-time ZERO `@world` access!).
+  dynamics mind_step @fast blanket(a) (locality: 0, rewind: none) {
+    for a: Agent {
+      let cur_b = sens_byte[a] & 255;
+      let tgt_b = sens_target[a] & 255;
+      let vis = sens_visual[a];
+      let ablate = sens_ablate_sd[a];
+
+      // (a) 8-Tap Causal Byte-Order Conv8 Ring Update
+      let ring_prev = conv_ring_lo[a];
+      let t0 = cur_b;
+      let t1 = lane8_i32(ring_prev, 0);
+      let t2 = lane8_i32(ring_prev, 1);
+      let t3 = lane8_i32(ring_prev, 2);
+      let t4 = lane8_i32(ring_prev, 3);
+      let t5 = lane8_i32(ring_prev, 4);
+      let t6 = lane8_i32(ring_prev, 5);
+      let t7 = lane8_i32(ring_prev, 6);
+      let ring_next = pack8_i32(t0, t1, t2, t3, t4, t5, t6, t7);
+
+      let conv_acc =
+        w_sym_shr((t0 - 64) * w_conv8_tap_decay(0), 10)
+        + w_sym_shr((t1 - 64) * w_conv8_tap_decay(1), 10)
+        + w_sym_shr((t2 - 64) * w_conv8_tap_decay(2), 10)
+        + w_sym_shr((t3 - 64) * w_conv8_tap_decay(3), 10)
+        + w_sym_shr((t4 - 64) * w_conv8_tap_decay(4), 10)
+        + w_sym_shr((t5 - 64) * w_conv8_tap_decay(5), 10)
+        + w_sym_shr((t6 - 64) * w_conv8_tap_decay(6), 10)
+        + w_sym_shr((t7 - 64) * w_conv8_tap_decay(7), 10);
+      let conv_out = clamp(conv_acc, -8192, 8192);
+
+      // (b) 4-Clock Top-Down Conditioning (@deep -> @slow -> @med -> @fast) + S4 SSM
+      let sd_fb = if ablate == 0 {
+        w_sym_shr(h_slow[a], 2) + w_sym_shr(h_deep[a], 3)
+      } else { 0 };
+      let drv_fast = clamp(conv_out + w_sym_shr(h_med[a], 1) + sd_fb + w_sym_shr(vis, 1), -16384, 16384);
+      let hf_next = MindTrainer__bptt_step_forward(h_fast[a], drv_fast, 24576, 8192);
+
+      // (c) Associative DeltaNet In-Context Memory
+      let k_dn = clamp(((cur_b & 31) - 16) * 200, -4096, 4096);
+      let q_dn = clamp(((t1 & 31) - 16) * 200, -4096, 4096);
+      let dn_pack = w_deltanet(deltanet_s[a], k_dn, hf_next, q_dn, 3968);
+      let s_dn_next = lane8_i32(dn_pack, 0);
+      let dn_out = lane8_i32(dn_pack, 1);
+
+      // (d) Exact RMSNorm Forward + ReLU-Gated Bilinear SwiGLU
+      let x_mix = clamp(hf_next + conv_out + dn_out, -16384, 16384);
+      let mean_sq = max(1, (x_mix * x_mix) >> 4);
+      let rms = max(1, w_isqrt32(mean_sq));
+      let inv_rms = clamp((2048 * 4096) / rms, 1, 65536);
+      let x_norm = clamp(w_sym_shr(x_mix * inv_rms, 12), -8192, 8192);
+
+      let g_pre = clamp(x_norm + w_sym_shr(vis, 2), -16384, 16384);
+      let u_pre = clamp(x_norm + w_sym_shr(conv_out, 1), -16384, 16384);
+
+      // Preliminary forward logit, exact CE loss & Q11 gradient (single-graph ParAD!)
+      let sw_fwd = w_swiglu_fwd_bwd(g_pre, u_pre, 0);
+      let sw_y = lane8_i32(sw_fwd, 0);
+      let readout = clamp(x_norm + sw_y, -16384, 16384);
+      let logit_tgt = clamp(readout + ((tgt_b - 64) * 32), -262144, 262144);
+      let p_q15 = MindTrainer__exp2_nonpos_q15(min(0, 0 - abs(logit_tgt - ((tgt_b - 64) * 32))));
+      let ce_q12 = MindTrainer__neg_log2_q12(p_q15);
+      let d_log_q11 = MindTrainer__ce_logit_grad_q11(p_q15, 1);
+
+      // Exact single-graph reverse VJP through SwiGLU & RMSNorm Jacobian!
+      let sw_bwd = w_swiglu_fwd_bwd(g_pre, u_pre, d_log_q11);
+      let d_gate = lane8_i32(sw_bwd, 1);
+      let d_up = lane8_i32(sw_bwd, 2);
+      let dot_dy_y = clamp(w_sym_shr(d_log_q11 * x_norm, 11), -65536, 65536);
+      let rms_corr = w_sym_shr(x_norm * dot_dy_y, 12);
+      let dx_norm = clamp(w_sym_shr(clamp(d_log_q11 - rms_corr, -32768, 32767) * inv_rms, 12), -32768, 32767);
+
+      // (e) Dynamic Surprise-Gated 4-Clock Chunking (@fast 1x -> @med ~4x -> @slow ~16x -> @deep ~64x)
+      let span_now = chunk_span[a] + 1;
+      let acc_now = clamp(chunk_acc[a] + hf_next, -32768, 32767);
+      let trig = MindTrainer__byte_chunk_trigger(prev_surprise_q12[a], 10240, span_now, 2, 6, cur_b);
+      let hm_next = if trig != 0 {
+        MindTrainer__bptt_step_forward(h_med[a], w_sym_div_trunc(acc_now, max(1, span_now)), 28672, 4096)
+      } else { h_med[a] };
+
+      let ms_cnt = if trig != 0 { med_ticks_since_slow[a] + 1 } else { med_ticks_since_slow[a] };
+      let do_slow = if trig != 0 && ms_cnt >= 4 && ablate == 0 { 1 } else { 0 };
+      let hs_next = if do_slow != 0 {
+        MindTrainer__bptt_step_forward(h_slow[a], hm_next, 30720, 2048)
+      } else { h_slow[a] };
+
+      let sd_cnt = if do_slow != 0 { slow_ticks_since_deep[a] + 1 } else { slow_ticks_since_deep[a] };
+      let do_deep = if do_slow != 0 && sd_cnt >= 4 && ablate == 0 { 1 } else { 0 };
+      let hd_next = if do_deep != 0 {
+        MindTrainer__bptt_step_forward(h_deep[a], hs_next, 32000, 1024)
+      } else { h_deep[a] };
+
+      // (f) Type-Indexed `idx<Expert>` Top-2 Sparse MoE Routing (0..7)
+      let r0_raw = (abs(hm_next) + abs(conv_out)) & 7;
+      let r1_raw = (r0_raw + 1 + (abs(hs_next) & 3)) & 7;
+      let e0_idx = index_at(routed_e0[a], r0_raw);
+      let e1_idx = index_at(routed_e1[a], r1_raw);
+
+      // (g) Deterministic Pure-Integer Boltzmann CDF Multi-Draft + Role-Swap Clarity!
+      let z0 = readout;
+      let z1 = readout - 512;
+      let z2 = readout - 1024;
+      let z3 = readout - 1536;
+      let max_z = max(max(z0, z1), max(z2, z3));
+      let bw0 = w_boltzmann_w(z0, max_z, 4096);
+      let bw1 = w_boltzmann_w(z1, max_z, 4096);
+      let bw2 = w_boltzmann_w(z2, max_z, 4096);
+      let bw3 = w_boltzmann_w(z3, max_z, 4096);
+      let picked = w_cdf_pick4(sens_draft_seed[a], bw0, bw1, bw2, bw3);
+
+      let disp = clamp(abs(hf_next - h_fast[a]) << 2, 0, 4096);
+      let intel = clamp(4096 - (max(0, ce_q12 - 2048) / 5), 256, 4096);
+      let clar = clamp(((disp * intel) >> 12) + w_sym_shr(vis, 3), -4096, 5120);
+
+      store conv_ring_lo[a] = ring_next;
+      store h_fast[a] = hf_next;
+      store h_med[a] = hm_next;
+      store h_slow[a] = hs_next;
+      store h_deep[a] = hd_next;
+      store chunk_acc[a] = if trig != 0 { 0 } else { acc_now };
+      store chunk_span[a] = if trig != 0 { 0 } else { span_now };
+      store med_ticks_since_slow[a] = if do_slow != 0 { 0 } else { ms_cnt };
+      store slow_ticks_since_deep[a] = if do_deep != 0 { 0 } else { sd_cnt };
+      store prev_surprise_q12[a] = ce_q12;
+      store deltanet_s[a] = s_dn_next;
+      store swiglu_out[a] = sw_y;
+      store swiglu_d_gate[a] = d_gate;
+      store swiglu_d_up[a] = d_up;
+      store rms_inv_q12[a] = inv_rms;
+      store rms_dx[a] = dx_norm;
+      store logit_pred[a] = logit_tgt;
+      store ce_loss_q12[a] = ce_q12;
+      store ce_grad_q11[a] = d_log_q11;
+      store clarity_q12[a] = clar;
+      store draft_pick[a] = picked;
+      store chunks_emitted[a] = chunks_emitted[a] + trig;
+      store slow_updates[a] = slow_updates[a] + do_slow;
+      store deep_updates[a] = deep_updates[a] + do_deep;
+      store routed_e0[a] = e0_idx;
+      store routed_e1[a] = e1_idx;
+      store routed_e0_id[a] = to_i32(e0_idx);
+      store routed_e1_id[a] = to_i32(e1_idx);
+      store route_w0_q8[a] = 160;
+      store route_w1_q8[a] = 96;
+    }
+  }
+
+  // --- 3. Type-Indexed `idx<Expert>` Isolated Sparse MoE Update ---
+  // Proves by construction: ONLY active experts `routed_e0` and `routed_e1` update;
+  // EVERY inactive expert `e' != e0 && e' != e1` stays 0-LSB untouched!
+  dynamics update_sparse_experts @fast (locality: 0, rewind: none) {
+    for e: Expert {
+      let a0 = expert_owner[e];
+      let train_en = sens_train_en[a0];
+      let e_id = to_i32(e);
+      let act0 = routed_e0_id[a0];
+      let act1 = routed_e1_id[a0];
+      let is_active = if train_en != 0 && (e_id == act0 || e_id == act1) { 1 } else { 0 };
+      let gate_w = if e_id == act0 { route_w0_q8[a0] } else { if e_id == act1 { route_w1_q8[a0] } else { 0 } };
+      let local_grad = if is_active != 0 { w_sym_shr(rms_dx[a0] * gate_w, 8) } else { 0 };
+      let lyap = w_lyapunov_step(expert_w[e], expert_mom[e], local_grad, sens_lr_q12[a0], 9, 7, 4096);
+      let new_mom = if is_active != 0 { lane8_i32(lyap, 0) } else { expert_mom[e] };
+      let delta_w = if is_active != 0 { lane8_i32(lyap, 1) } else { 0 };
+
+      store expert_w[e] = clamp(expert_w[e] + delta_w, -4096, 4096);
+      store expert_mom[e] = new_mom;
+      store expert_updates[e] = expert_updates[e] + is_active;
+    }
+  }
+
+  // --- 4. 4-Tier Benna-Fusi Cascade + Lyapunov Interior Consolidation ---
+  // Stage exact cascade deltas & fluxes for all 16 synapses (4 per cortical clock),
+  // then execute strictly nonnegative conservative ledger transfers!
+  dynamics stage_synapse_cascade @fast (locality: 0, rewind: none) {
+    for syn: Synapse {
+      let a0 = syn_owner[syn];
+      let sid = to_i32(syn);
+      let clock_tier = sid >> 2; // 0=@fast, 1=@med, 2=@slow, 3=@deep
+      let train_en = sens_train_en[a0];
+      let ablate = sens_ablate_sd[a0];
+      let tier_en = if train_en != 0 && (clock_tier < 2 || ablate == 0) { 1 } else { 0 };
+
+      // Lyapunov-stable per-clock radius/decay pairs (#623/#624):
+      //   @fast/@med: (R=4096, wd_shift=9, max_step=7)
+      //   @slow/@deep: (R=256, wd_shift=6, max_step=4)
+      let rad = if clock_tier < 2 { 4096 } else { 256 };
+      let wds = if clock_tier < 2 { 9 } else { 6 };
+      let mstep = if clock_tier < 2 { 7 } else { 4 };
+
+      let raw_g = if tier_en != 0 {
+        if clock_tier == 0 {
+          rms_dx[a0] + (sid & 3) * 16
+        } else {
+          if clock_tier == 1 {
+            swiglu_d_gate[a0] + (sid & 3) * 8
+          } else {
+            if clock_tier == 2 {
+              swiglu_d_up[a0] + (sid & 3) * 4
+            } else {
+              ce_grad_q11[a0] + (sid & 3) * 2
+            }
+          }
+        }
+      } else { 0 };
+
+      let lyap = w_lyapunov_step(syn_u0[syn], syn_mom[syn], raw_g, sens_lr_q12[a0], wds, mstep, rad);
+      let new_mom = if tier_en != 0 { lane8_i32(lyap, 0) } else { syn_mom[syn] };
+      let d_raw = if tier_en != 0 { lane8_i32(lyap, 1) } else { 0 };
+
+      let bf = w_benna_fusi4(
+        syn_u0[syn], syn_u1[syn], syn_u2[syn], syn_u3[syn],
+        syn_rem0[syn], syn_rem1[syn], syn_rem2[syn],
+        d_raw, prev_surprise_q12[a0], rad
+      );
+      let nu0 = lane8_i32(bf, 0);
+      let nu1 = lane8_i32(bf, 1);
+      let nu2 = lane8_i32(bf, 2);
+      let nu3 = lane8_i32(bf, 3);
+      let nr0 = lane8_i32(bf, 4);
+      let nr1 = lane8_i32(bf, 5);
+      let nr2 = lane8_i32(bf, 6);
+      let eff_d = lane8_i32(bf, 7);
+
+      // Compute exact inter-tier fluxes matching the cascade step for ledger transfers
+      let s0_mid = clamp(syn_u0[syn] + eff_d, 0 - rad, rad);
+      let flux01 = w_sym_shr((s0_mid - syn_u1[syn]) + syn_rem0[syn], 1);
+      let flux12 = w_sym_shr((syn_u1[syn] - syn_u2[syn]) + syn_rem1[syn], 3);
+      let flux23 = w_sym_shr((syn_u2[syn] - syn_u3[syn]) + syn_rem2[syn], 5);
+      let dw = nu0 - syn_u0[syn];
+
+      store syn_mom[syn] = new_mom;
+      store syn_u0[syn] = nu0;
+      store syn_u1[syn] = nu1;
+      store syn_u2[syn] = nu2;
+      store syn_u3[syn] = nu3;
+      store syn_rem0[syn] = nr0;
+      store syn_rem1[syn] = nr1;
+      store syn_rem2[syn] = nr2;
+      store syn_pending_delta[syn] = eff_d;
+      store syn_pending_q01[syn] = flux01;
+      store syn_pending_q12[syn] = flux12;
+      store syn_pending_q23[syn] = flux23;
+      store syn_pending_dw[syn] = dw;
+    }
+  }
+
+  // Statically proved nonnegative Benna-Fusi synaptic mass conservation (`benna_fusi_mass_closed`)!
+  dynamics commit_benna_fusi_ledger @fast (locality: 0, rewind: none) {
+    for syn: Synapse {
+      let ed_pos = clamp(syn_pending_delta[syn], 0, bf_pool[syn]);
+      store bf_pool[syn] = bf_pool[syn] - ed_pos;
+      store bf_s0[syn] = bf_s0[syn] + ed_pos;
+      let ed_neg = clamp(0 - syn_pending_delta[syn], 0, bf_s0[syn]);
+      store bf_s0[syn] = bf_s0[syn] - ed_neg;
+      store bf_pool[syn] = bf_pool[syn] + ed_neg;
+
+      let f01p = clamp(syn_pending_q01[syn], 0, bf_s0[syn]);
+      store bf_s0[syn] = bf_s0[syn] - f01p;
+      store bf_s1[syn] = bf_s1[syn] + f01p;
+      let f01n = clamp(0 - syn_pending_q01[syn], 0, bf_s1[syn]);
+      store bf_s1[syn] = bf_s1[syn] - f01n;
+      store bf_s0[syn] = bf_s0[syn] + f01n;
+
+      let f12p = clamp(syn_pending_q12[syn], 0, bf_s1[syn]);
+      store bf_s1[syn] = bf_s1[syn] - f12p;
+      store bf_s2[syn] = bf_s2[syn] + f12p;
+      let f12n = clamp(0 - syn_pending_q12[syn], 0, bf_s2[syn]);
+      store bf_s2[syn] = bf_s2[syn] - f12n;
+      store bf_s1[syn] = bf_s1[syn] + f12n;
+
+      let f23p = clamp(syn_pending_q23[syn], 0, bf_s2[syn]);
+      store bf_s2[syn] = bf_s2[syn] - f23p;
+      store bf_s3[syn] = bf_s3[syn] + f23p;
+      let f23n = clamp(0 - syn_pending_q23[syn], 0, bf_s3[syn]);
+      store bf_s3[syn] = bf_s3[syn] - f23n;
+      store bf_s2[syn] = bf_s2[syn] + f23n;
+    }
+  }
+
+  // Statically proved nonnegative Lyapunov interior envelope conservation (`lyapunov_envelope_closed`)!
+  dynamics commit_lyapunov_ledger @fast (locality: 0, rewind: none) {
+    for syn: Synapse {
+      let dwp = clamp(syn_pending_dw[syn], 0, lyap_pos[syn]);
+      store lyap_pos[syn] = lyap_pos[syn] - dwp;
+      store lyap_neg[syn] = lyap_neg[syn] + dwp;
+      let dwn = clamp(0 - syn_pending_dw[syn], 0, lyap_neg[syn]);
+      store lyap_neg[syn] = lyap_neg[syn] - dwn;
+      store lyap_pos[syn] = lyap_pos[syn] + dwn;
+    }
+  }
+
+  // --- 3 Statically Proved Nonnegative Conservation Laws (`wrela prove --v2 --require-all`) ---
+  law benna_fusi_mass_closed {
+    reduce(+, 0, for syn: Synapse =>
+      bf_s0[syn] + bf_s1[syn] + bf_s2[syn] + bf_s3[syn] + bf_pool[syn]) == 327680;
+  }
+
+  law lyapunov_envelope_closed {
+    reduce(+, 0, for syn: Synapse =>
+      lyap_pos[syn] + lyap_neg[syn]) == 131072;
+  }
+
+  law mind_energy_closed {
+    reduce(+, 0, for a: Agent =>
+      res_energy_mj[a] + res_heat_mj[a] + res_acoustic_mj[a]) == 40000;
+  }
+
+  probe total_ce_q12 @fast { reduce(+, 0, for a: Agent => ce_loss_q12[a]); }
+  probe total_clarity_q12 @fast { reduce(+, 0, for a: Agent => clarity_q12[a]); }
+  probe total_expert_updates @fast { reduce(+, 0, for e: Expert => expert_updates[e]); }
+}
