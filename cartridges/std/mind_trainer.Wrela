@@ -399,26 +399,31 @@ module MindTrainer {
     }
   }
 
-  // Exact pure-integer 32x32 DeltaNet associative memory cell forward update.
-  // Packed fiber8<i32> output lanes:
-  //   0: s_new, 1: out_contrib, 2..7: 0
-  step deltanet_step_q12(
-    s_old: i32,
-    k_q12: i32,
-    v_q12: i32,
-    q_q12: i32,
-    beta_q12: i32
-  ) -> fiber8<i32> {
-    let sc = clamp(s_old, -8192, 8192);
-    let kc = clamp(k_q12, -4096, 4096);
-    let vc = clamp(v_q12, -4096, 4096);
-    let qc = clamp(q_q12, -4096, 4096);
-    let bc = clamp(beta_q12, 0, 4096);
-    let pred = sym_shr(sc * kc, 12);
-    let err = clamp(vc - pred, -8192, 8192);
-    let s_new = clamp(sc + sym_shr(bc * err, 12), -8192, 8192);
-    let out_c = sym_shr(s_new * qc, 12);
-    pack8_i32(s_new, out_c, 0, 0, 0, 0, 0, 0)
+  // Live episode DeltaNet row law. The exact generic wide dot/product
+  // arithmetic floors at these checked scales before the scalar laws.
+  // These two source literals are required by both ParAD backends.
+  step deltanet_episode_dot_shift() -> i32 { 12 }
+  step deltanet_episode_write_shift() -> i32 { 14 }
+
+  // A reset clears the old row before its query is read or its value written.
+  step deltanet_episode_clear(control: i32) -> i32 {
+    control & 256
+  }
+
+  step deltanet_episode_read(dot_q12: i32) -> i32 {
+    clamp(dot_q12, -16384, 16384)
+  }
+
+  step deltanet_episode_error(v: i32, dot_q12: i32) -> i32 {
+    let pred = clamp(dot_q12, -32768, 32767);
+    clamp(v - pred, -16384, 16384)
+  }
+
+  step deltanet_episode_write(state_cell: i32, correction_q12: i32) -> i32 {
+    // The emitter initializes at zero and feeds this function's last
+    // result back. The state is on the rail, so the decay multiply fits.
+    let decay = (state_cell * 32400) >> 15;
+    clamp(decay + clamp(correction_q12, -32768, 32767), -16384, 16384)
   }
 
   // Type-indexed SparseMoE expert isolation gate (WrelaVerify.MindAdjoint):

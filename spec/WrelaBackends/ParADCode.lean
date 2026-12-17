@@ -172,7 +172,6 @@ structure ExtendedSteps where
   rmsNormBwdElem : TypedStepDecl
   swigluFwdBwd : TypedStepDecl
   conv8TapDecay : TypedStepDecl
-  deltanetStep : TypedStepDecl
   sparseMoeGate : TypedStepDecl
   boltzmannWeight : TypedStepDecl
 
@@ -201,6 +200,24 @@ private def optionalStep (prog : TypedDeclProg) (base : String)
       else none
   | none => none
 
+-- Neither backend may fall back to a hand-authored row update when the
+-- checked live DeltaNet law is absent or incompatible.
+structure DeltaForwardSteps where
+  dotShift : Nat
+  writeShift : Nat
+  clear : TypedStepDecl
+  read : TypedStepDecl
+  error : TypedStepDecl
+  write : TypedStepDecl
+
+structure DeltaForwardIds where
+  dotShift : Nat
+  writeShift : Nat
+  clear : Nat
+  read : Nat
+  error : Nat
+  write : Nat
+
 def resolveExtendedSteps (p : ParProg) : Option ExtendedSteps := do
   return {
     bennaFusi := ← optionalStep p.prog "benna_fusi_cascade4_step" 11 (.fiber8 .i32)
@@ -211,7 +228,6 @@ def resolveExtendedSteps (p : ParProg) : Option ExtendedSteps := do
     rmsNormBwdElem := ← optionalStep p.prog "rms_norm_bwd_elem" 5 .i32
     swigluFwdBwd := ← optionalStep p.prog "swiglu_fwd_bwd_step" 3 (.fiber8 .i32)
     conv8TapDecay := ← optionalStep p.prog "conv8_tap_decay_q12" 1 .i32
-    deltanetStep := ← optionalStep p.prog "deltanet_step_q12" 5 (.fiber8 .i32)
     sparseMoeGate := ← optionalStep p.prog "sparse_moe_expert_gate" 3 .i32
     boltzmannWeight := ← optionalStep p.prog "boltzmann_cdf_weight_q15" 3 .i32
   }
@@ -237,6 +253,20 @@ private def requireStep (prog : TypedDeclProg) (sp : Span) (base : String)
     throw { code := "E9141", span := st.span,
             message := s!"ParAD trainer step '{st.name}' has incompatible pure-integer signature" }
   return st
+
+private def resolveDeltaForwardSteps (p : ParProg) : Except Diag DeltaForwardSteps := do
+  let step (base : String) (arity : Nat) := requireStep p.prog p.prog.span base arity .i32
+  let shift (base : String) : Except Diag Nat := do
+    let st ← step base 0
+    match st.body with
+    | .lit _ _ _ _ n =>
+        if n < 32 then return n
+        else throw { code := "E9141", span := st.span, message := s!"ParAD scale '{base}' must be below 32" }
+    | _ =>
+        throw { code := "E9141", span := st.span, message := s!"ParAD scale '{base}' must be a nonnegative literal" }
+  return ⟨← shift "deltanet_episode_dot_shift", ← shift "deltanet_episode_write_shift",
+          ← step "deltanet_episode_clear" 1, ← step "deltanet_episode_read" 1,
+          ← step "deltanet_episode_error" 2, ← step "deltanet_episode_write" 2⟩
 
 def resolveTrainerSteps (p : ParProg) : Except Diag TrainerSteps := do
   let sp := p.prog.span
@@ -1280,7 +1310,7 @@ private def wgslExtendedEntries (idBf idLyap idBias idDense idRmsScale idRmsBwd 
   s!"  bptt_scratch[k] = sum_w;\n" ++
   s!"}\n"
 
-private def wgslM18Entries (idExp2 idNegLog2 idBf idMupMom idLyapBias idCeSal idS4Fwd idS4Bwd idAdjTgt idVecAdd : Nat) : String :=
+private def wgslM18Entries (idExp2 idNegLog2 idBf idMupMom idLyapBias idCeSal idS4Fwd idS4Bwd idAdjTgt idVecAdd : Nat) (delta : DeltaForwardIds) : String :=
   s!"\n@compute @workgroup_size(64, 1, 1)\n" ++
   s!"fn mup_benna_fusi_momentum_main(\n" ++
   s!"  @builtin(workgroup_id) wgid: vec3<u32>,\n" ++
@@ -1574,7 +1604,7 @@ private def wgslM18Entries (idExp2 idNegLog2 idBf idMupMom idLyapBias idCeSal id
   s!"  for (var c: u32 = 0u; c < 32u; c = c + 1u) \{ s_row[c] = 0i; }\n" ++
   s!"  for (var t: u32 = 0u; t < t_len; t = t + 1u) \{\n" ++
   s!"    let pos = b * t_len + t;\n" ++
-  s!"    if ((bitcast<u32>(seq_targets[pos]) & 256u) != 0u) \{\n" ++
+  s!"    if (w_step_{delta.clear}(bitcast<u32>(seq_targets[pos])) != 0u) \{\n" ++
   s!"      for (var c: u32 = 0u; c < 32u; c = c + 1u) \{ s_row[c] = 0i; }\n" ++
   s!"    }\n" ++
   s!"    let q_base = pos * 32u;\n" ++
@@ -1584,17 +1614,15 @@ private def wgslM18Entries (idExp2 idNegLog2 idBf idMupMom idLyapBias idCeSal id
   s!"    for (var c: u32 = 0u; c < 32u; c = c + 1u) \{\n" ++
   s!"      r_acc = i64_add(r_acc, i64_mul_i32(s_row[c], seq_inputs[q_base + c]));\n" ++
   s!"    }\n" ++
-  s!"    bptt_scratch[pos * 32u + r] = i64_shr_clamp(r_acc, 12u, -16384i, 16384i);\n" ++
+  s!"    bptt_scratch[pos * 32u + r] = bitcast<i32>(w_step_{delta.read}(bitcast<u32>(i64_shr_clamp(r_acc, {delta.dotShift}u, -2147483647i-1i, 2147483647i))));\n" ++
   s!"    var vh_acc: I64 = i64_zero();\n" ++
   s!"    for (var c: u32 = 0u; c < 32u; c = c + 1u) \{\n" ++
   s!"      vh_acc = i64_add(vh_acc, i64_mul_i32(s_row[c], seq_inputs[k_base + c]));\n" ++
   s!"    }\n" ++
-  s!"    let v_hat = i64_shr_clamp(vh_acc, 12u, -32768i, 32767i);\n" ++
-  s!"    let err = clamp(seq_inputs[v_base + r] - v_hat, -16384i, 16384i);\n" ++
+  s!"    let err = bitcast<i32>(w_step_{delta.error}(bitcast<u32>(seq_inputs[v_base + r]), bitcast<u32>(i64_shr_clamp(vh_acc, {delta.dotShift}u, -2147483647i-1i, 2147483647i))));\n" ++
   s!"    for (var c: u32 = 0u; c < 32u; c = c + 1u) \{\n" ++
-  s!"      let dec = i64_shr_clamp(i64_mul_i32(s_row[c], 32400i), 15u, -32768i, 32767i);\n" ++
-  s!"      let wrt = i64_shr_clamp(i64_mul_i32(err, seq_inputs[k_base + c]), 14u, -32768i, 32767i);\n" ++
-  s!"      s_row[c] = clamp(dec + wrt, -16384i, 16384i);\n" ++
+  s!"      let product = i64_mul_i32(err, seq_inputs[k_base + c]);\n" ++
+  s!"      s_row[c] = bitcast<i32>(w_step_{delta.write}(bitcast<u32>(s_row[c]), bitcast<u32>(i64_shr_clamp(product, {delta.writeShift}u, -2147483647i-1i, 2147483647i))));\n" ++
   s!"    }\n" ++
   s!"  }\n" ++
   s!"}\n\n" ++
@@ -1751,8 +1779,9 @@ def compileParADWgsl (p : ParProg) : Except Diag String := do
   let ts ← resolveTrainerSteps p
   let extOpt := resolveExtendedSteps p
   let m18Opt := resolveM18Steps p
+  let deltaOpt ← if m18Opt.isSome then some <$> resolveDeltaForwardSteps p else pure none
   let drawOpt := optionalStep p.prog "boltzmann_draw8_q15" 10 .i32
-  let action : WgslM (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Option (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat) × Option (Nat × Nat × Nat × Nat × Nat × Nat × Nat) × Option (Nat × Nat) × Option (Nat × Nat)) := do
+  let action : WgslM (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Option (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat) × Option (Nat × Nat × Nat × Nat × Nat × Nat × Nat × DeltaForwardIds) × Option (Nat × Nat) × Option (Nat × Nat)) := do
     let idFwd ← ensureWgslStep p ts.bpttForward 128
     let idMask ← ensureWgslStep p ts.bpttActiveMask 128
     let idLoss ← ensureWgslStep p ts.huberLossVal 128
@@ -1775,13 +1804,12 @@ def compileParADWgsl (p : ParProg) : Except Diag String := do
           let idRmsBwd ← ensureWgslStep p ext.rmsNormBwdElem 128
           let idSwiglu ← ensureWgslStep p ext.swigluFwdBwd 128
           let _ ← ensureWgslStep p ext.conv8TapDecay 128
-          let _ ← ensureWgslStep p ext.deltanetStep 128
           let idMoeGate ← ensureWgslStep p ext.sparseMoeGate 128
           let idBoltz ← ensureWgslStep p ext.boltzmannWeight 128
           pure (some (idBf, idLyap, idBias, idDense, idRmsScale, idRmsBwd, idSwiglu, idMoeGate, idBoltz))
       | none => pure none
-    let m18Ids ← match m18Opt with
-      | some m18 =>
+    let m18Ids ← match m18Opt, deltaOpt with
+      | some m18, some delta =>
           let idMupMom ← ensureWgslStep p m18.mupHiddenMom 128
           let idLyapBias ← ensureWgslStep p m18.lyapunovBias 128
           let idCeSal ← ensureWgslStep p m18.ceSalientGrad 128
@@ -1789,8 +1817,11 @@ def compileParADWgsl (p : ParProg) : Except Diag String := do
           let idS4Bwd ← ensureWgslStep p m18.s4FastBwd 128
           let idAdjTgt ← ensureWgslStep p m18.adjointTarget 128
           let idVecAdd ← ensureWgslStep p m18.vecAddClamp 128
-          pure (some (idMupMom, idLyapBias, idCeSal, idS4Fwd, idS4Bwd, idAdjTgt, idVecAdd))
-      | none => pure none
+          let ids : DeltaForwardIds := ⟨delta.dotShift, delta.writeShift, ← ensureWgslStep p delta.clear 128,
+            ← ensureWgslStep p delta.read 128, ← ensureWgslStep p delta.error 128,
+            ← ensureWgslStep p delta.write 128⟩
+          pure (some (idMupMom, idLyapBias, idCeSal, idS4Fwd, idS4Bwd, idAdjTgt, idVecAdd, ids))
+      | _, _ => pure none
     let drawIds ← match extIds, drawOpt with
       | some (_, _, _, _, _, _, _, _, idBoltz), some select8 =>
           let idDraw ← ensureWgslStep p select8 128
@@ -1810,8 +1841,8 @@ def compileParADWgsl (p : ParProg) : Except Diag String := do
         wgslExtendedEntries idBf idLyap idBias idDense idRmsScale idRmsBwd idSwiglu idMoeGate idBoltz
     | none => ""
   let m18Code := match extIds, m18Ids with
-    | some (idBf, _, _, _, _, _, _, _, _), some (idMupMom, idLyapBias, idCeSal, idS4Fwd, idS4Bwd, idAdjTgt, idVecAdd) =>
-        wgslM18Entries idExp2 idNegLog2 idBf idMupMom idLyapBias idCeSal idS4Fwd idS4Bwd idAdjTgt idVecAdd
+    | some (idBf, _, _, _, _, _, _, _, _), some (idMupMom, idLyapBias, idCeSal, idS4Fwd, idS4Bwd, idAdjTgt, idVecAdd, delta) =>
+        wgslM18Entries idExp2 idNegLog2 idBf idMupMom idLyapBias idCeSal idS4Fwd idS4Bwd idAdjTgt idVecAdd delta
     | _, _ => ""
   let drawCode := match drawIds with
     | some (idBoltz, idDraw) => wgslDraw8Entry idBoltz idDraw
@@ -3704,8 +3735,9 @@ private def mkWasmEntryS4FastEpisodeBwd (idS4Bwd : Nat) : FuncDef :=
         .localGet 8, .i32Const 1, .i32Add, .localSet 8, .br 0]],
       .i32Const 0 ] }
 
-private def mkWasmEntryDeltaNetEpisodeFwd : FuncDef :=
-  -- 0:b_sz, 1:t_len, 2:bt, 3:p_in, 4:p_tgt, 5:p_scr, 6:b, 7:r, 8:t, 9:pos, 10:c, 11:q_base, 12:k_base, 13:err, 14:s_new,
+
+private def mkWasmEntryDeltaNetEpisodeFwd (delta : DeltaForwardIds) : FuncDef :=
+  -- 0:b_sz, 1:t_len, 2:bt, 3:p_in, 4:p_tgt, 5:p_scr, 6:b, 7:r, 8:t, 9:pos, 10:c, 11:q_base, 12:k_base, 13:err,
   -- 15:acc(i64), 16:tmp64(i64)
   { sig := { params := [], results := [.i32] }
     locals := List.replicate 15 .i32 ++ [.i64, .i64]
@@ -3731,7 +3763,7 @@ private def mkWasmEntryDeltaNetEpisodeFwd : FuncDef :=
           .block .empty [.loop .empty ([
             .localGet 8, .localGet 1, .i32GeU, .brIf 1,
             .localGet 6, .localGet 1, .i32Mul, .localGet 8, .i32Add, .localSet 9,
-            .localGet 4, .localGet 9, .i32Const 2, .i32Shl, .i32Add, .i32Load 2 0, .i32Const 256, .i32And,
+            .localGet 4, .localGet 9, .i32Const 2, .i32Shl, .i32Add, .i32Load 2 0, .call delta.clear,
             .ifElse .empty [
               .i32Const 0, .localSet 10,
               .block .empty [.loop .empty [
@@ -3750,7 +3782,7 @@ private def mkWasmEntryDeltaNetEpisodeFwd : FuncDef :=
               .i64Mul, .localGet 15, .i64Add, .localSet 15,
               .localGet 10, .i32Const 1, .i32Add, .localSet 10, .br 0]],
             .localGet 5, .localGet 9, .i32Const 32, .i32Mul, .localGet 7, .i32Add, .i32Const 2, .i32Shl, .i32Add,
-            .localGet 15] ++ opI64ShrClamp 16 12 (-16384) 16384 ++ [.i32Store 2 0,
+            .localGet 15] ++ opI64ShrClamp 16 delta.dotShift (-2147483648) 2147483647 ++ [.call delta.read, .i32Store 2 0,
             .i64Const 0, .localSet 15,
             .i32Const 0, .localSet 10,
             .block .empty [.loop .empty [
@@ -3760,20 +3792,16 @@ private def mkWasmEntryDeltaNetEpisodeFwd : FuncDef :=
               .i64Mul, .localGet 15, .i64Add, .localSet 15,
               .localGet 10, .i32Const 1, .i32Add, .localSet 10, .br 0]],
             .localGet 3, .i32Const 2, .localGet 2, .i32Mul, .localGet 9, .i32Add, .i32Const 32, .i32Mul, .localGet 7, .i32Add, .i32Const 2, .i32Shl, .i32Add, .i32Load 2 0,
-            .localGet 15] ++ opI64ShrClamp 16 12 (-32768) 32767 ++ [.i32Sub, .localTee 13,
-            .i32Const (-16384), .i32LtS, .ifElse .empty [.i32Const (-16384), .localSet 13] [],
-            .localGet 13, .i32Const 16384, .i32GtS, .ifElse .empty [.i32Const 16384, .localSet 13] [],
+            .localGet 15] ++ opI64ShrClamp 16 delta.dotShift (-2147483648) 2147483647 ++ [.call delta.error, .localSet 13,
             .i32Const 0, .localSet 10,
             .block .empty [.loop .empty ([
               .localGet 10, .i32Const 32, .i32GeU, .brIf 1,
-              .i32Const offDeltaRow, .localGet 10, .i32Const 2, .i32Shl, .i32Add, .i32Load 2 0, .i64ExtendI32S,
-              .i64Const 32400, .i64Mul] ++ opI64ShrClamp 16 15 (-32768) 32767 ++ [
+              .i32Const offDeltaRow, .localGet 10, .i32Const 2, .i32Shl, .i32Add,
+              .i32Const offDeltaRow, .localGet 10, .i32Const 2, .i32Shl, .i32Add, .i32Load 2 0,
               .localGet 13, .i64ExtendI32S,
-              .localGet 3, .localGet 12, .localGet 10, .i32Add, .i32Const 2, .i32Shl, .i32Add, .i32Load 2 0, .i64ExtendI32S,
-              .i64Mul] ++ opI64ShrClamp 16 14 (-32768) 32767 ++ [.i32Add, .localTee 14,
-              .i32Const (-16384), .i32LtS, .ifElse .empty [.i32Const (-16384), .localSet 14] [],
-              .localGet 14, .i32Const 16384, .i32GtS, .ifElse .empty [.i32Const 16384, .localSet 14] [],
-              .i32Const offDeltaRow, .localGet 10, .i32Const 2, .i32Shl, .i32Add, .localGet 14, .i32Store 2 0,
+              .localGet 3, .localGet 12, .localGet 10, .i32Add, .i32Const 2, .i32Shl, .i32Add, .i32Load 2 0,
+              .i64ExtendI32S, .i64Mul] ++ opI64ShrClamp 16 delta.writeShift (-2147483648) 2147483647 ++ [
+              .call delta.write, .i32Store 2 0,
               .localGet 10, .i32Const 1, .i32Add, .localSet 10, .br 0])],
             .localGet 8, .i32Const 1, .i32Add, .localSet 8, .br 0])],
           .localGet 7, .i32Const 1, .i32Add, .localSet 7, .br 0]],
@@ -4021,8 +4049,9 @@ private def compileParADWasmCore (p : ParProg) (denseVisits : Bool) : Except Dia
   let ts ← resolveTrainerSteps p
   let extOpt := resolveExtendedSteps p
   let m18Opt := resolveM18Steps p
+  let deltaOpt ← if m18Opt.isSome then some <$> resolveDeltaForwardSteps p else pure none
   let drawOpt := optionalStep p.prog "boltzmann_draw8_q15" 10 .i32
-  let action : WasmM (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Option (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat) × Option (Nat × Nat × Nat × Nat × Nat × Nat × Nat) × Option (Nat × Nat) × Option (Nat × Nat)) := do
+  let action : WasmM (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Option (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat) × Option (Nat × Nat × Nat × Nat × Nat × Nat × Nat × DeltaForwardIds) × Option (Nat × Nat) × Option (Nat × Nat)) := do
     let idFwd ← ensureWasmStep p ts.bpttForward 128
     let idMask ← ensureWasmStep p ts.bpttActiveMask 128
     let idLoss ← ensureWasmStep p ts.huberLossVal 128
@@ -4045,13 +4074,12 @@ private def compileParADWasmCore (p : ParProg) (denseVisits : Bool) : Except Dia
           let idRmsBwd ← ensureWasmStep p ext.rmsNormBwdElem 128
           let idSwiglu ← ensureWasmStep p ext.swigluFwdBwd 128
           let _ ← ensureWasmStep p ext.conv8TapDecay 128
-          let _ ← ensureWasmStep p ext.deltanetStep 128
           let idMoeGate ← ensureWasmStep p ext.sparseMoeGate 128
           let idBoltz ← ensureWasmStep p ext.boltzmannWeight 128
           pure (some (idBf, idLyap, idBias, idDense, idRmsScale, idRmsBwd, idSwiglu, idMoeGate, idBoltz))
       | none => pure none
-    let m18Ids ← match m18Opt with
-      | some m18 =>
+    let m18Ids ← match m18Opt, deltaOpt with
+      | some m18, some delta =>
           let idMupMom ← ensureWasmStep p m18.mupHiddenMom 128
           let idLyapBias ← ensureWasmStep p m18.lyapunovBias 128
           let idCeSal ← ensureWasmStep p m18.ceSalientGrad 128
@@ -4059,8 +4087,11 @@ private def compileParADWasmCore (p : ParProg) (denseVisits : Bool) : Except Dia
           let idS4Bwd ← ensureWasmStep p m18.s4FastBwd 128
           let idAdjTgt ← ensureWasmStep p m18.adjointTarget 128
           let idVecAdd ← ensureWasmStep p m18.vecAddClamp 128
-          pure (some (idMupMom, idLyapBias, idCeSal, idS4Fwd, idS4Bwd, idAdjTgt, idVecAdd))
-      | none => pure none
+          let ids : DeltaForwardIds := ⟨delta.dotShift, delta.writeShift, ← ensureWasmStep p delta.clear 128,
+            ← ensureWasmStep p delta.read 128, ← ensureWasmStep p delta.error 128,
+            ← ensureWasmStep p delta.write 128⟩
+          pure (some (idMupMom, idLyapBias, idCeSal, idS4Fwd, idS4Bwd, idAdjTgt, idVecAdd, ids))
+      | _, _ => pure none
     let drawIds ← match extIds, drawOpt with
       | some (_, _, _, _, _, _, _, _, idBoltz), some select8 =>
           let idDraw ← ensureWasmStep p select8 128
@@ -4125,7 +4156,7 @@ private def compileParADWasmCore (p : ParProg) (denseVisits : Bool) : Except Dia
         ])
     | none => ([], [])
   let (m18Entries, m18Exports) := match extIds, m18Ids with
-    | some (idBf, _, _, _, _, _, _, _, _), some (idMupMom, idLyapBias, idCeSal, idS4Fwd, idS4Bwd, idAdjTgt, idVecAdd) =>
+    | some (idBf, _, _, _, _, _, _, _, _), some (idMupMom, idLyapBias, idCeSal, idS4Fwd, idS4Bwd, idAdjTgt, idVecAdd, delta) =>
         let mBase := baseEntry + 8 + extEntries.length
         ([
           mkWasmEntryMupBennaFusiMomentum idMupMom idBf,
@@ -4136,7 +4167,7 @@ private def compileParADWasmCore (p : ParProg) (denseVisits : Bool) : Except Dia
           mkWasmEntryEmbedScatterUpdate idLyapBias,
           mkWasmEntryS4FastEpisodeFwd idS4Fwd,
           mkWasmEntryS4FastEpisodeBwd idS4Bwd,
-          mkWasmEntryDeltaNetEpisodeFwd,
+          mkWasmEntryDeltaNetEpisodeFwd delta,
           mkWasmEntryAdjointTargetShift idAdjTgt,
           mkWasmEntryVecAddClamp idVecAdd,
           mkWasmEntryEmbedGatherFwd,

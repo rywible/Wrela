@@ -8,6 +8,9 @@ use wrela_gpu::mind_gpu::{dispatch_2d_wg64, ParADGpuTrainer, ParADWasmRunner};
 use wrela_gpu::{validate_wgsl_zero_float, GpuContext};
 use wrela_tune::oracle::{Operation, OracleClient};
 
+#[path = "support/parad_deltanet_forward.rs"]
+mod deltanet_forward;
+
 const SOURCE: &str = r#"
 import "std/mind_trainer.Wrela" as MindTrainer;
 import "std/byte_latent_mind.Wrela" as ByteLatentMind;
