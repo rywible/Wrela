@@ -574,6 +574,13 @@ private def checkSiteArbitration (p : TypedDeclProg) (l : SoaLayout)
       word scroll "res_energy_mj" 1 + 2 == prior 1 &&
       ([work,voice,scroll].all fun f => word f "res_energy_mj" 0 + 5 == prior 0))
     "real work was displaced by a paid non-site action or pricing changed"
+  -- One radiated pulse is sampled, not deposited by each receiver.
+  -- The work command and an idle control see the same co-located wave.
+  for f in [voice,none] do
+    demand (word f "peer_dist_dm" 0 == 0 && word f "peer_gain_q16" 0 == 65536 &&
+        word f "peer_open_uj" 0 == 4000 && word f "peer_recv_uj" 0 == 4000 &&
+        word f "obs_peer_byte_v1" 0 == 66 && word f "peer_recv_uj" 1 == 0)
+      "co-located transfer amplified the paid pulse or fed back to its emitter"
   demand (unplaced none && word none "agent_spoke_ok" 1 == 1 &&
       placed double 2 && word double "res_energy_mj" 1 + 5 == prior 1)
     "speech manufactured stock or simultaneous competitors duplicated the transfer"

@@ -1020,19 +1020,6 @@ world NorthlightLiving {
     } else { -1 }
   }
 
-  step isqrt_dm(n: i32) -> i32 {
-    if n <= 1 {
-      max(0, n)
-    } else {
-      let g0 = if n > 4096 { 96 } else { if n > 256 { 32 } else { 8 } };
-      let g1 = (g0 + n / max(1, g0)) >> 1;
-      let g2 = (g1 + n / max(1, g1)) >> 1;
-      let g3 = (g2 + n / max(1, g2)) >> 1;
-      let g4 = (g3 + n / max(1, g3)) >> 1;
-      max(1, (g4 + n / max(1, g4)) >> 1)
-    }
-  }
-
   step acoustic_sqrt_bit(n: i32, root: i32, bit: i32) -> i32 {
     let b = root | bit;
     if b * b <= n { b } else { root }
@@ -1053,15 +1040,16 @@ world NorthlightLiving {
     acoustic_sqrt_bit(n, r1, 1)
   }
 
-  // Shared physical path for inbound and outbound visitor pulses. The legacy
-  // peer path retains its existing coupling; both visitor directions cap it.
+  // One geometry and transfer law for visitor and peer pulses. At or
+  // inside the two-metre aperture the gain is unity, never larger.
+  // Lanes 4 and 5 are open and transmitted samples, not deposited energy.
   step acoustic_path(wp: i32, sp: i32, ax: i32, ay: i32, az: i32,
-                     sx: i32, sy: i32, sz: i32, bounded: i32) -> fiber8<i32> {
+                     sx: i32, sy: i32, sz: i32, radiated_mj: i32) -> fiber8<i32> {
     let dx = sx - ax;
     let dy = sy - ay;
     let dz = sz - az;
     let d2 = dx * dx + dy * dy + dz * dz;
-    let dist = if bounded != 0 { acoustic_distance_dm(d2) } else { isqrt_dm(max(1, d2)) };
+    let dist = acoustic_distance_dm(d2);
     let ux = if d2 > 0 { (dx * 256) / dist } else { 0 };
     let uy = if d2 > 0 { (dy * 256) / dist } else { 0 };
     let uz = if d2 > 0 { (dz * 256) / dist } else { 256 };
@@ -1072,8 +1060,12 @@ world NorthlightLiving {
     let hit = if wp == 0 { h_open } else { h_wall };
     let los = if d2 == 0 || to_i32(hit) >= max(1, dist - 8) { 1 } else { 0 };
     let trans = if wp == 0 || los == 1 { 1000 } else { if sp != 0 { 0 } else { 800 } };
-    let denom = max(if bounded != 0 { 400 } else { 100 }, d2);
-    pack8_i32(dist, los, trans, denom, 0, 0, 0, 0)
+    let denom = max(400, d2);
+    // mJ to microjoules times the 20 dm reference radius squared.
+    // Restrict the pulse to this tariff before the signed word product.
+    let pulse = if radiated_mj >= 0 && radiated_mj <= 4 { radiated_mj } else { 0 };
+    let open_uj = (pulse * 400000) / denom;
+    pack8_i32(dist, los, trans, denom, open_uj, (open_uj * trans) / 1000, 0, 0)
   }
 
   step chess_sq_hash(sq: i32, kind: i32) -> i32 {
@@ -1962,19 +1954,20 @@ world NorthlightLiving {
       };
       let ax = agent_x[a] * 40;
       let az = agent_z[a] * 40;
+      let pulse_mj = if visitor { pending_h_rad[b] } else { pending_r_rad[index_at(a, spk_id)] };
       let path = if has_spk && !is_self {
-        acoustic_path(wp, sp, ax, 80, az, sx, sy, sz, if visitor { 1 } else { 0 })
+        acoustic_path(wp, sp, ax, 80, az, sx, sy, sz, pulse_mj)
       } else {
         // No pulse: preserve the legacy idle/self transmittance convention.
         let trans = if wp == 0 { 1000 } else { if sp != 0 { 0 } else { 800 } };
-        pack8_i32(0, 0, trans, 100, 0, 0, 0, 0)
+        pack8_i32(0, 0, trans, 400, 0, 0, 0, 0)
       };
       let dist = lane8_i32(path, 0);
       let ok_los = lane8_i32(path, 1);
       let trans = lane8_i32(path, 2);
       let denom = lane8_i32(path, 3);
-      let open_uj = if has_spk && !is_self { 1600000 / denom } else { 0 };
-      let recv_uj = (open_uj * trans) / 1000;
+      let open_uj = lane8_i32(path, 4);
+      let recv_uj = lane8_i32(path, 5);
       let word = if visitor { visitor_speech_word_v1[b] - 1 } else { payload_latched[b] };
       let heard = if recv_uj >= 40 { word } else { 0 };
 
@@ -2008,8 +2001,8 @@ world NorthlightLiving {
         };
         let path = acoustic_path(wall_present[b], soundproof_wall[b],
           visitor_speech_x_dm_v1[b], visitor_speech_y_dm_v1[b], visitor_speech_z_dm_v1[b],
-          sx, 80, sz, 1);
-        ((1600000 / lane8_i32(path, 3)) * lane8_i32(path, 2)) / 1000
+          sx, 80, sz, pending_r_rad[index_at(anchor, if spk0 { 0 } else { if spk1 { 1 } else { 2 } })]);
+        lane8_i32(path, 5)
       } else { 0 };
       store visitor_reply_paid_v1[b] = if paid { 1 } else { 0 };
       store visitor_heard_byte_v1[b] = if recv >= 40 { word + 1 } else { 0 };

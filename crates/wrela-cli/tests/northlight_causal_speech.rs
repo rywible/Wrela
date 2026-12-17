@@ -253,6 +253,32 @@ fn northlight_visitor_bytes_require_paid_observable_arrival() {
     // Egress's speaker is an explicit actuator fixture, not a simulated
     // mind reply. It isolates transport independently from the sampler.
     let speech = Input { word: -1, resident_commands: [6, 0, 0], legacy_payload: 172, ..Input::IDLE };
+    // The resident path cannot amplify a pulse by choosing the source's
+    // cell. Move through the same paid inputs as the live visitor. Compare
+    // two real listeners at the same location, not a synthetic attenuation.
+    for (move_terrace, listener_z, distance, gain, intensity) in [
+        (1, -2_000, 0, 65_536, 4_000),
+        (0, 2_000, 40, 16_384, 1_000),
+    ] {
+        let mut vm = spawn();
+        let moved = step(&mut vm, Input {
+            cfg: 1, resident_commands: [2, move_terrace, 0], ..Input::IDLE
+        });
+        let sent = step(&mut vm, Input {
+            cfg: 1, origin_mm: [4_000, 8_000, listener_z], ..speech
+        });
+        assert_eq!(sent.resident[HEARTH][3] - moved.resident[HEARTH][3], 4);
+        assert_eq!(moved.resident[HEARTH][0] - sent.resident[HEARTH][0], 8);
+        let peer = &sent.listeners[1];
+        assert_eq!((peer.distance_dm, peer.gain_q16), (distance, gain));
+        assert_eq!((peer.open_uj, peer.received_uj), (intensity, intensity));
+        assert_eq!(sent.reply, [1, 173, intensity]);
+        assert_eq!(peer.audible(), Some(172));
+        assert_eq!(vm.read_field::<i32>("obs_peer_byte_v1", 1).unwrap(), 173);
+        sent.listeners[HEARTH].assert_no_wave();
+        let idle = step(&mut vm, Input { cfg: 1, ..Input::IDLE });
+        idle.listeners.iter().for_each(Listener::assert_no_wave);
+    }
     let reply = one(speech);
     assert_eq!(reply.reply, [1, 173, open.listeners[HEARTH].received_uj]);
     assert_eq!(reply.visitor, [20_000, 0, 0, 0]);
