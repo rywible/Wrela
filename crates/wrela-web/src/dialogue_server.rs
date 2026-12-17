@@ -603,12 +603,12 @@ pub struct LibraryReadRequest {
     /// When `true`, reads the Physical 3D Chess Rulebook `WaveScroll` (`volume_id = 2`, `lib_op = 2`).
     #[serde(default)]
     pub rulebook: Option<bool>,
-    /// When `true` (default), speaks page keywords aloud through physical inverse-square acoustics.
+    /// Northlight currently accepts only silent reads (false or omitted).
     #[serde(default)]
     pub read_aloud: Option<bool>,
 }
 
-/// Per-resident observable shelf-brick optical + acoustic outcome from a physical library read.
+/// Public body preview. A nonzero glyph is not proof of optical detection or hearing.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LibraryResidentReadDto {
     pub resident_id: u32,
@@ -1392,11 +1392,13 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<Mutex<ServerShared>>, b
                 let mut guard = shared.lock().unwrap();
                 match guard.backend.scroll_shelf(req) {
                     Ok(resp) => {
-                        guard.push_event(
-                            resp.tick,
-                            "scroll",
-                            serde_json::to_value(&resp).unwrap_or(serde_json::Value::Null),
-                        );
+                        if resp.action != "list" {
+                            guard.push_event(
+                                resp.tick,
+                                "scroll",
+                                serde_json::to_value(&resp).unwrap_or(serde_json::Value::Null),
+                            );
+                        }
                         let _ = write_json_response(&mut stream, 200, "OK", &resp);
                     }
                     Err(err) => {

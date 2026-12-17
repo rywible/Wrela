@@ -45,3 +45,9 @@ The receipt journal and read cursor are live session state, not part of WMIND04.
 The development checkpoint load validates and decodes all three WMIND04 files, including each embedded resident slot, before replacing any resident. A missing, corrupt or swapped file leaves the prior live session untouched. Named and legacy filenames are accepted for their matching slots. Startup can still initialize absent slots from scratch; a single explicit mind file targets Hearth (slot 0), and its embedded identity must agree.
 
 Successful load imports weights with fresh optimizer buffers. It does not rewind the world or its existing journals, reconstruct momentum, or certify a common save generation. Saves remain atomic per file only. A durable whole-session checkpoint requires a separate cross-file commit protocol and replay evidence.
+
+### Shelf transport is not a teacher
+
+`POST /api/scroll` supports one slot (0). `list` is an occupancy query only: no tick, event or ink. `write` (alias `inscribe`) requires exactly one explicit i32 word. `read` takes no payload and returns at most one word, the chosen body's public preview. The default actor remains slot 2. A valid attempt advances the world; `ok` reports the checked actor's command receipt, not mounted custody or successful reading. Unsupported actions and malformed requests are refused before dispatch. There is no host corruption or restoration switch.
+
+`POST /api/library/read` returns an open page to the operator only after a checked shelf debit. Sealed requests, pages outside the volume or three-bit ABI, and requests for unsupported speech do not dispatch. Body glyphs are legacy previews, not evidence of seeing, speaking, or learning. Neither endpoint appends text to a replay journal.

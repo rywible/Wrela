@@ -655,6 +655,14 @@ impl NorthlightWrelaBackend {
         .map_err(|e| ApiError::BadRequest(format!("compiled boltzmann reply: {e}")))
     }
 
+    fn scroll_summary(&self) -> Result<ScrollShelfSummaryDto, ApiError> {
+        Ok(ScrollShelfSummaryDto {
+            slot_count: 1,
+            occupied_slots: u32::from(self.world_receipt("scroll_word", 0)? != 0),
+            last_event: format!("intact={}", self.world_receipt("scroll_intact", 0)? != 0),
+        })
+    }
+
     fn world_receipt(&self, field: &str, index: usize) -> Result<i32, ApiError> {
         self.world_vm.read_field::<i32>(field, index)
             .map_err(ApiError::BadRequest)
@@ -1321,17 +1329,7 @@ impl DialogueSessionBackend for NorthlightWrelaBackend {
             checkpoint_dir: self.checkpoint_dir.as_ref().map(|p| p.display().to_string()),
             checkpoints: self.resident_summaries(),
             recent_exchanges: self.recent_exchanges.clone(),
-            scroll_shelf: Some(ScrollShelfSummaryDto {
-                slot_count: 1,
-                occupied_slots: u32::from(
-                    self.world_vm.read_field::<i32>("scroll_word", 0).unwrap_or(0) != 0,
-                ),
-                last_event: format!(
-                    "intact={} word={}",
-                    self.world_vm.read_field::<i32>("scroll_intact", 0).unwrap_or(1) != 0,
-                    self.world_vm.read_field::<i32>("scroll_word", 0).unwrap_or(0)
-                ),
-            }),
+            scroll_shelf: self.scroll_summary().ok(),
         }
     }
 
@@ -1458,44 +1456,43 @@ impl DialogueSessionBackend for NorthlightWrelaBackend {
 
     fn scroll_shelf(&mut self, req: ScrollRequest) -> Result<ScrollResponse, ApiError> {
         let action = req.action.trim().to_ascii_lowercase();
-        let word_in = req
-            .payload
-            .as_ref()
-            .and_then(|p| p.first().copied())
-            .unwrap_or(0x5A3C);
-        match action.as_str() {
-            "write" | "inscribe" => {
-                self.step_world([0, 0, 14], word_in, 0, 0, 0)
-                    .map_err(ApiError::BadRequest)?;
-            }
-            "corrupt" => {
-                self.step_world([0, 0, 0], 0, 0, 0, 1 << 3)
-                    .map_err(ApiError::BadRequest)?;
-            }
-            "restore" => {
-                self.step_world([0, 0, 0], 0, 0, 0, 1 << 2)
-                    .map_err(ApiError::BadRequest)?;
-            }
-            _ => {
-                self.step_world([0, 0, 15], 0, 0, 0, 0)
-                    .map_err(ApiError::BadRequest)?;
-            }
+        let actor = req.resident_id.unwrap_or(2) as usize;
+        if req.slot.unwrap_or(0) != 0 || actor >= RESIDENT_NAMES.len() {
+            return Err(ApiError::BadRequest("unknown scroll slot or resident".into()));
         }
-        let reads: Vec<i32> = (0..3)
-            .map(|idx| self.world_vm.read_field::<i32>("obs_scroll_out", idx).unwrap_or(0))
-            .collect();
-        let word_now = self.world_vm.read_field::<i32>("scroll_word", 0).unwrap_or(0);
+        let (cmd, word, receipt) = match (action.as_str(), req.payload.as_deref().unwrap_or_default()) {
+            ("list", []) => return Ok(ScrollResponse {
+                ok: true,
+                tick: self.current_tick(),
+                action,
+                slot: Some(0),
+                payload: Vec::new(),
+                shelf: self.scroll_summary()?,
+            }),
+            ("write" | "inscribe", [word]) => (14, *word, "agent_scroll_wr_ok"),
+            ("read", []) => (15, 0, "agent_scroll_rd_ok"),
+            _ => return Err(ApiError::BadRequest(
+                "expected list/read without a payload or write with exactly one scroll word".into(),
+            )),
+        };
+        let mut cmds = [0; 3];
+        cmds[actor] = cmd;
+        self.step_world(cmds, word, 0, 0, 0).map_err(ApiError::BadRequest)?;
+        let ok = self.world_receipt(receipt, actor)? == 1;
+        // This is only the selected body's legacy preview. A successful
+        // command does not attest mounted-ink custody or optical recognition.
+        let payload = if ok && action == "read" {
+            vec![self.world_receipt("obs_scroll_out", actor)?]
+        } else {
+            Vec::new()
+        };
         Ok(ScrollResponse {
-            ok: true,
+            ok,
             tick: self.current_tick(),
-            action: action.clone(),
-            slot: req.slot.or(Some(0)),
-            payload: reads,
-            shelf: ScrollShelfSummaryDto {
-                slot_count: 1,
-                occupied_slots: u32::from(word_now != 0),
-                last_event: format!("{action}:word={word_now}"),
-            },
+            action,
+            slot: Some(0),
+            payload,
+            shelf: self.scroll_summary()?,
         })
     }
 
@@ -1661,9 +1658,6 @@ impl DialogueSessionBackend for NorthlightWrelaBackend {
             .find(vol_id)
             .is_some_and(|e| e.address.zone == SEALED_EVAL_ZONE);
         if vol_id >= 9600 || catalog_is_zone15 {
-            let vm_vol = if vol_id >= 9600 { vol_id.min(10_239) } else { 9600 };
-            let lcmd = pack_library_cmd(1, vm_vol, page, true, false);
-            let _ = self.step_world([0, 0, 0], 0, 0, lcmd, 0);
             return Err(ApiError::Forbidden(format!(
                 "Zone 15 sealed evaluation wing denied fail-closed for volume {vol_id}"
             )));
@@ -1673,12 +1667,18 @@ impl DialogueSessionBackend for NorthlightWrelaBackend {
             .find(vol_id)
             .cloned()
             .ok_or_else(|| ApiError::BadRequest(format!("unknown volume_id {vol_id}")))?;
+        if req.read_aloud == Some(true) {
+            return Err(ApiError::BadRequest("no checked read-aloud route".into()));
+        }
+        if page >= entry.page_count || page > 7 {
+            return Err(ApiError::BadRequest("page unavailable in this volume or shelf ABI".into()));
+        }
         let text = self
             .library_pager
             .read_page(vol_id, page, &self.library_store)
             .map_err(|e| ApiError::BadRequest(format!("read_page: {e:?}")))?;
         let lib_op = if is_rulebook { 2 } else { 1 };
-        let vm_shelf_vol_id = vol_id.min(9599);
+        let vm_shelf_vol_id = vol_id;
         let lcmd = pack_library_cmd(lib_op, vm_shelf_vol_id, page, true, false);
         self.step_world(
             [0, 0, 0],
@@ -1688,30 +1688,26 @@ impl DialogueSessionBackend for NorthlightWrelaBackend {
             0,
         )
         .map_err(ApiError::BadRequest)?;
-        let glyph = self.world_vm.read_field::<i32>("lib_glyph_word", 0).unwrap_or(0);
+        if self.world_receipt("lib_paid_ok", 0)? != 1 {
+            return Err(ApiError::Forbidden("no paid shelf read".into()));
+        }
+        let glyph = self.world_receipt("lib_glyph_word", 0)?;
+        // Public body previews are not resident sensorium or speech receipts.
         let resident_reads = (0..3)
             .map(|idx| {
-                let g = self
-                    .world_vm
-                    .read_field::<i32>("obs_library_glyph", idx)
-                    .unwrap_or(0);
-                let z = self
-                    .world_vm
-                    .read_field::<i32>("obs_library_zone", idx)
-                    .unwrap_or(-1);
-                LibraryResidentReadDto {
+                Ok(LibraryResidentReadDto {
                     resident_id: idx as u32,
                     resident_name: RESIDENT_NAMES[idx].to_string(),
-                    obs_library_glyph: g,
-                    obs_library_zone: z,
-                    shelf_visible: g != 0,
+                    obs_library_glyph: self.world_receipt("obs_library_glyph", idx)?,
+                    obs_library_zone: self.world_receipt("obs_library_zone", idx)?,
+                    shelf_visible: false,
                     mind_draft_grounded: false,
                     mind_socratic_chord: 0,
                     heard_words: Vec::new(),
                     response_transcript: String::new(),
-                }
+                })
             })
-            .collect();
+            .collect::<Result<_, ApiError>>()?;
         Ok(LibraryReadResponse {
             ok: true,
             tick: self.current_tick(),
@@ -2152,6 +2148,69 @@ fn unobserved_point_is_not_a_visibility_receipt_or_event() {
     assert!(before == get("/api/state"));
     assert!(events == get("/api/events?since=0"));
     server.shutdown();
+}
+
+#[test]
+fn northlight_shelf_commands_require_explicit_payload_and_paid_owner() {
+    let bundle = CompiledNorthlightBundle::compile(None).unwrap();
+    let mut world = NorthlightWrelaBackend::new(&bundle, false, None).unwrap();
+    let scroll = |action: &str, resident_id, payload| ScrollRequest {
+        action: action.to_string(), resident_id, payload, ..Default::default()
+    };
+    let snapshot = |b: &NorthlightWrelaBackend| (
+        b.world_vm.state().to_vec(), b.world_vm.input().to_vec(), b.world_vm.output().to_vec(),
+        b.library_pager.slab_reads, b.library_pager.cache_hits,
+    );
+    let ink = 23100;
+    let before = snapshot(&world);
+    for invalid in [
+        scroll("write", None, None),
+        scroll("write", None, Some(vec![ink, ink])),
+        scroll("write", Some(3), Some(vec![ink])),
+        scroll("read", None, Some(vec![ink])),
+        scroll("corrupt", None, None),
+        scroll("restore", None, None),
+        scroll("unknown", None, None),
+        ScrollRequest { slot: Some(1), ..scroll("read", None, None) },
+    ] {
+        assert!(matches!(world.scroll_shelf(invalid), Err(ApiError::BadRequest(_))));
+    }
+    for id in [1500, 9600] {
+        let req = LibraryReadRequest { volume_id: id, ..Default::default() };
+        assert!(matches!(world.read_library(req), Err(ApiError::Forbidden(_))));
+    }
+    let open = LibraryReadRequest { volume_id: 2, ..Default::default() };
+    for req in [
+        LibraryReadRequest { read_aloud: Some(true), ..open.clone() },
+        LibraryReadRequest { page: Some(8), ..open.clone() },
+    ] {
+        assert!(matches!(world.read_library(req), Err(ApiError::BadRequest(_))));
+    }
+    assert_eq!(snapshot(&world), before);
+    let declined = world.scroll_shelf(scroll("write", Some(1), Some(vec![ink]))).unwrap();
+    assert!(!declined.ok && declined.payload.is_empty());
+    assert_eq!(declined.shelf.occupied_slots, 0);
+    let written = world.scroll_shelf(scroll("inscribe", Some(0), Some(vec![ink]))).unwrap();
+    assert!(written.ok && written.payload.is_empty());
+    assert_eq!(world.world_receipt("agent_scroll_wr_ok", 0).unwrap(), 1);
+    assert_eq!(world.world_receipt("agent_scroll_wr_ok", 2).unwrap(), 0);
+    assert_eq!(world.world_receipt("scroll_word", 0).unwrap(), ink);
+    let after_write = snapshot(&world);
+    let list = world.scroll_shelf(scroll("list", None, None)).unwrap();
+    assert!(list.ok && list.payload.is_empty());
+    assert_eq!(list.shelf.occupied_slots, 1);
+    assert_eq!(world.get_village_info().scroll_shelf.unwrap(), list.shelf);
+    assert!(!list.shelf.last_event.contains(&ink.to_string()));
+    assert_eq!(snapshot(&world), after_write);
+    let read = world.scroll_shelf(scroll("read", None, None)).unwrap();
+    assert!(read.ok);
+    assert_eq!(world.world_receipt("agent_scroll_rd_ok", 2).unwrap(), 1);
+    assert_eq!(read.payload, [world.world_receipt("obs_scroll_out", 2).unwrap()]);
+    let page = world.read_library(open).unwrap();
+    assert!(page.ok && page.tokens_read_aloud.is_empty());
+    assert_eq!(world.world_receipt("lib_paid_ok", 0).unwrap(), 1);
+    assert!(page.resident_reads.iter().all(|r| !r.shelf_visible && r.heard_words.is_empty()));
+    assert!(world.lived_ring.iter().all(Vec::is_empty));
 }
 
 #[test]
