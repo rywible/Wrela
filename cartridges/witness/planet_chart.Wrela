@@ -1,0 +1,102 @@
+import "std/planet.Wrela" as Planet;
+import "std/sky.Wrela" as Sky;
+world PlanetMetricProbe {
+  index EdgePoint = fin(3084);
+  index Site = fin(96);
+  index Control = fin(12);
+  clock fast = @1x;
+  field ax[EdgePoint] : i32 = 0 @world;
+  field ay[EdgePoint] : i32 = 0 @world;
+  field az[EdgePoint] : i32 = 0 @world;
+  field bx[EdgePoint] : i32 = 0 @world;
+  field by[EdgePoint] : i32 = 0 @world;
+  field bz[EdgePoint] : i32 = 0 @world;
+  field lightA[EdgePoint] : i32 = 0 @world;
+  field lightB[EdgePoint] : i32 = 0 @world;
+  field nx[Site] : i32 = 0 @world;
+  field ny[Site] : i32 = 0 @world;
+  field nz[Site] : i32 = 0 @world;
+  field oldQ8[Site] : i32 = 0 @world;
+  field cosQ8[Site] : i32 = 0 @world;
+  field diagonalQ8[Site] : i32 = 0 @world;
+  field control[Control] : i32 = 0 @world;
+  dynamics emit @fast (locality: 0, rewind: none) {
+    for a: EdgePoint {
+      let i=to_i32(a);
+      let e=i/257;
+      let t=(i%257)-128;
+      let f=if e==0 { 0 } else { if e==1 { 1 } else { if e==2 { 2 } else { if e==3 { 3 } else { if e==4 { 0 } else { if e==5 { 1 } else { if e==6 { 2 } else { if e==7 { 3 } else { if e==8 { 0 } else { if e==9 { 1 } else { if e==10 { 2 } else { 3 } } } } } } } } } } };
+      let u=if e==0 { 128 } else { if e==1 { 128 } else { if e==2 { 128 } else { if e==3 { 128 } else { if e==4 { t } else { if e==5 { t } else { if e==6 { t } else { if e==7 { t } else { if e==8 { t } else { if e==9 { t } else { if e==10 { t } else { t } } } } } } } } } } };
+      let v=if e==0 { t } else { if e==1 { t } else { if e==2 { t } else { if e==3 { t } else { if e==4 { 128 } else { if e==5 { 128 } else { if e==6 { 128 } else { if e==7 { 128 } else { if e==8 { -128 } else { if e==9 { -128 } else { if e==10 { -128 } else { -128 } } } } } } } } } } };
+      let g=if e==0 { 1 } else { if e==1 { 2 } else { if e==2 { 3 } else { if e==3 { 0 } else { if e==4 { 4 } else { if e==5 { 4 } else { if e==6 { 4 } else { if e==7 { 4 } else { if e==8 { 5 } else { if e==9 { 5 } else { if e==10 { 5 } else { 5 } } } } } } } } } } };
+      let p=if e==0 { -128 } else { if e==1 { -128 } else { if e==2 { -128 } else { if e==3 { -128 } else { if e==4 { 128 } else { if e==5 { (0-t) } else { if e==6 { -128 } else { if e==7 { t } else { if e==8 { 128 } else { if e==9 { (0-t) } else { if e==10 { -128 } else { t } } } } } } } } } } };
+      let q=if e==0 { t } else { if e==1 { t } else { if e==2 { t } else { if e==3 { t } else { if e==4 { t } else { if e==5 { 128 } else { if e==6 { (0-t) } else { if e==7 { -128 } else { if e==8 { (0-t) } else { if e==9 { -128 } else { if e==10 { t } else { 128 } } } } } } } } } } };
+      let left=Planet__face_normal_q12(f,u,v);
+      let right=Planet__face_normal_q12(g,p,q);
+      store ax[a]=lane8_i32(left,0); store ay[a]=lane8_i32(left,1); store az[a]=lane8_i32(left,2);
+      store bx[a]=lane8_i32(right,0); store by[a]=lane8_i32(right,1); store bz[a]=lane8_i32(right,2);
+      store lightA[a]=Planet__face_incidence_q8(f,u,v,256,-93,131);
+      store lightB[a]=Planet__face_incidence_q8(g,p,q,256,-93,131);
+    }
+    for c: Site {
+      let i=to_i32(c);
+      let f=Planet__face_of(i);
+      let u=Planet__chart_centre(Planet__u_of(i));
+      let v=Planet__chart_centre(Planet__v_of(i));
+      let n=Planet__face_normal_q12(f,u,v);
+      store nx[c]=lane8_i32(n,0); store ny[c]=lane8_i32(n,1); store nz[c]=lane8_i32(n,2);
+      store oldQ8[c]=Sky__surface_insolation(Planet__cube_x(i),Planet__cube_y(i),Planet__cube_z(i),
+        256,0,0,0,0,0,0);
+      store cosQ8[c]=Planet__face_incidence_q8(f,u,v,256,0,0);
+      store diagonalQ8[c]=Planet__face_incidence_q8(f,u,v,256,-93,131);
+    }
+    for k: Control {
+      let i=to_i32(k);
+      let a=Planet__face_incidence_q8(0,0,0,0,0,0);
+      let b=Planet__face_incidence_q8(6,0,0,256,0,0);
+      let c=Planet__face_incidence_q8(0,129,0,256,0,0);
+      let d=Planet__face_incidence_q8(0,0,0,257,0,0);
+      let e=Planet__face_incidence_q8(4,0,0,0,100,0);
+      let f=Planet__face_incidence_q8(4,0,0,0,-100,0);
+      let g=Planet__face_incidence_q8(4,0,0,0,0,100);
+      let h=Planet__face_incidence_q8(0,0,0,1,1,1);
+      // The scaled remainder is exactly one word to either side of half.
+      let below=Planet__face_normal_q12(0,102,74);
+      let belowNeg=Planet__face_normal_q12(0,102,-74);
+      let above=Planet__face_normal_q12(0,16,2);
+      let aboveNeg=Planet__face_normal_q12(0,16,-2);
+      store control[k] = if i==0 { a } else { if i==1 { b } else { if i==2 { c } else { if i==3 { d } else { if i==4 { e } else { if i==5 { f } else { if i==6 { g } else { if i==7 { h } else { if i==8 { lane8_i32(below,1) } else { if i==9 { lane8_i32(belowNeg,1) } else { if i==10 { lane8_i32(above,1) } else { lane8_i32(aboveNeg,1) } } } } } } } } } } };
+    }
+  }
+
+  // Compare independently addressed samples at every integer edge point,
+  // including all shared corners. A pair of fabricated zero vectors fails.
+  law common_radial_edge @fast {
+    reduce(+,0,for e:EdgePoint =>
+      if ax[e]!=bx[e] || ay[e]!=by[e] || az[e]!=bz[e] || lightA[e]!=lightB[e] ||
+         (ax[e]==0 && ay[e]==0 && az[e]==0) { 1 } else { 0 }) == 0;
+  }
+
+  // On the +X face, the normalized equinox cosine is not the old
+  // saturated cube dot. Distinguish corner, edge, and inner weights.
+  law physical_cosine @fast {
+    reduce(+,0,for c:Site =>
+      let i=to_i32(c);
+      let u=Planet__u_of(i);
+      let v=Planet__v_of(i);
+      let ue=u==0 || u==3;
+      let ve=v==0 || v==3;
+      let expected=if ue && ve { 176 } else { if ue || ve { 201 } else { 241 } };
+      if Planet__face_of(i)==0 && (cosQ8[c]!=expected || oldQ8[c]!=256) { 1 }
+      else { if Planet__face_of(i)==2 && cosQ8[c]!=0 { 1 } else { 0 } }) == 0;
+  }
+
+  law optical_controls @fast {
+    reduce(+,0,for c:Control =>
+      let i=to_i32(c);
+      let expected=if i<4 { -1 } else { if i==4 { 256 } else { if i<7 { 0 } else {
+        if i==7 { 148 } else { if i==8 { 1687 } else { if i==9 { -1687 } else {
+        if i==10 { 64 } else { -64 } } } } } } };
+      if control[c]!=expected { 1 } else { 0 }) == 0;
+  }
+}

@@ -44,31 +44,71 @@ module Planet {
   step v_of(cid: i32) -> i32 { (cid >> 2) & 3 }
   step cell_id(f: i32, u: i32, v: i32) -> i32 { (f << 4) | (v << 2) | u }
 
-  // 3D cube-projected unit coordinates in [-128, +128] for astronomical & tidal dot products.
-  step cube_x(cid: i32) -> i32 {
-    let f = face_of(cid);
-    let a = u_of(cid) * 64 - 96;
+  // Canonical oriented cube chart. Both the legacy cell-centre accessor
+  // and physical radial sampling use this one signed face map. These
+  // are cube coordinates (not unit normals).
+  step face_x(f: i32, u: i32, v: i32) -> i32 {
     if f == 0 { 128 } else {
-      if f == 1 { 0 - a } else {
-        if f == 2 { -128 } else { a }
+      if f == 1 { 0-u } else { if f == 2 { -128 } else { u } }
+    }
+  }
+  step face_y(f: i32, u: i32, v: i32) -> i32 {
+    if f == 4 { 128 } else { if f == 5 { -128 } else { v } }
+  }
+  step face_z(f: i32, u: i32, v: i32) -> i32 {
+    if f == 0 { u } else {
+      if f == 1 { 128 } else {
+        if f == 2 { 0-u } else {
+          if f == 3 { -128 } else { if f == 4 { v } else { 0-v } }
+        }
       }
     }
   }
-  step cube_y(cid: i32) -> i32 {
-    let f = face_of(cid);
-    let b = v_of(cid) * 64 - 96;
-    if f == 4 { 128 } else { if f == 5 { -128 } else { b } }
+  step chart_centre(i: i32) -> i32 { 64*i-96 }
+  step cube_x(cid: i32) -> i32 { face_x(face_of(cid),chart_centre(u_of(cid)),chart_centre(v_of(cid))) }
+  step cube_y(cid: i32) -> i32 { face_y(face_of(cid),chart_centre(u_of(cid)),chart_centre(v_of(cid))) }
+  step cube_z(cid: i32) -> i32 { face_z(face_of(cid),chart_centre(u_of(cid)),chart_centre(v_of(cid))) }
+
+  // d is floor(64*sqrt(x*x+y*y+z*z)); round each signed component
+  // symmetrically after the widened numerator. Valid inputs keep
+  // x*x+y*y+z*z <= 196608 and the scaled root argument < 2^30.
+  step normal_component_q12(axis: i32, d: i32) -> i32 {
+    let magnitude=(abs(axis)*262144+(d>>1))/d;
+    if axis<0 { 0-magnitude } else { magnitude }
   }
-  step cube_z(cid: i32) -> i32 {
-    let f = face_of(cid);
-    let a = u_of(cid) * 64 - 96;
-    let b = v_of(cid) * 64 - 96;
-    if f == 0 { a } else {
-      if f == 1 { 128 } else {
-        if f == 2 { 0 - a } else {
-          if f == 3 { -128 } else { if f == 4 { b } else { 0 - b } }
-        }
-      }
+  step direction_q12(x: i32,y: i32,z: i32) -> fiber8<i32> {
+    if x< -256 || x>256 || y< -256 || y>256 || z< -256 || z>256 ||
+        (x==0 && y==0 && z==0) {
+      pack8_i32(0,0,0,0,0,0,0,0)
+    } else {
+      // Exact integer rescale before taking the root. Even the
+      // smallest admitted direction uses at least half the input
+      // envelope without changing its angle; no fragile tiny divisor.
+      let scale=256/max(abs(x),max(abs(y),abs(z)));
+      let u=x*scale; let v=y*scale; let w=z*scale;
+      let d=isqrt((u*u+v*v+w*w)<<12);
+      pack8_i32(normal_component_q12(u,d),normal_component_q12(v,d),
+        normal_component_q12(w,d),d,0,0,0,0)
+    }
+  }
+  step face_normal_q12(f: i32,u: i32,v: i32) -> fiber8<i32> {
+    if f<0 || f>5 || u< -128 || u>128 || v< -128 || v>128 {
+      pack8_i32(0,0,0,0,0,0,0,0)
+    } else {
+      direction_q12(face_x(f,u,v),face_y(f,u,v),face_z(f,u,v))
+    }
+  }
+
+  // Geometric, unobscured projected irradiance fraction. A no-sample
+  // status (-1) must not be confused with night (0). No eclipse model,
+  // atmosphere, apparent angular radius or tide calibration is implied.
+  step face_incidence_q8(f: i32,u: i32,v: i32,sx: i32,sy: i32,sz: i32) -> i32 {
+    let n=face_normal_q12(f,u,v);
+    let beam=direction_q12(sx,sy,sz);
+    if lane8_i32(n,3)==0 || lane8_i32(beam,3)==0 { -1 } else {
+      let dot=lane8_i32(n,0)*lane8_i32(beam,0)+lane8_i32(n,1)*lane8_i32(beam,1)
+        +lane8_i32(n,2)*lane8_i32(beam,2);
+      clamp((dot+32768)>>16,0,256)
     }
   }
 

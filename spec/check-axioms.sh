@@ -797,6 +797,19 @@ required = {
     "WrelaVerify.OpticalRange.last_advance",
     "WrelaVerify.OpticalRange.div_e",
     "WrelaVerify.OpticalRange.lit_truncate",
+    "WrelaVerify.PlanetChart.edges",
+    "WrelaVerify.PlanetChart.corners_agree",
+    "WrelaVerify.PlanetChart.shared_polar_incidence",
+    "WrelaVerify.PlanetChart.area_density_orientation",
+    "WrelaVerify.PlanetChart.scale_window",
+    "WrelaVerify.PlanetChart.word_envelope",
+    "WrelaVerify.PlanetChart.rounded_component_bound",
+    "WrelaVerify.PlanetChart.rational_normal_bracket",
+    "WrelaVerify.PlanetChart.root_search_step",
+    "WrelaVerify.PlanetChart.root_packed_lanes",
+    "WrelaVerify.PlanetChart.integer_root_exact",
+    "WrelaVerify.PlanetChart.scaled_root_is_standard",
+    "WrelaVerify.PlanetChart.signed_round_is_odd",
     "WrelaVerify.Optics.read_append",
     "WrelaVerify.Optics.strip_exact",
     "WrelaVerify.Optics.read_length",
@@ -1128,8 +1141,8 @@ required = {
 missing = required.difference(seen_names)
 if missing:
     sys.exit(f"FAIL: missing critical contracts {sorted(missing)}")
-if seen != 1994 or unique_seen != 1994:
-    print(f"FAIL: expected exactly 1994 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
+if seen != 2007 or unique_seen != 2007:
+    print(f"FAIL: expected exactly 2007 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
     sys.exit(1)
 
 if bad:

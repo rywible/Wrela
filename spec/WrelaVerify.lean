@@ -26,6 +26,7 @@ import WrelaVerify.RayBounds
 import WrelaVerify.ObserveGuard
 import WrelaVerify.DeltaFlux
 import WrelaVerify.OpticalRoot
+import WrelaVerify.PlanetChart
 import WrelaVerify.StripExact
 import WrelaVerify.PacketLens
 import WrelaVerify.AdjointPlan
