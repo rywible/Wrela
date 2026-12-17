@@ -35,6 +35,24 @@ source step is missing. Set `WRELA_DELTANET_WGSL=1` to require real execution
 of both emitted shader variants on the detected adapter. A software adapter
 tests emitted semantics; it does not qualify hardware speed.
 
+## Current local proof and fresh source bridge
+
+`WrelaVerify.LiveDeltaCredit` checks pre-write read ordering, reset isolation
+in both directions, signed accumulator bounds, and the checked scalar rails.
+It also verifies the exact signed smooth-surrogate norm test, with a strict
+expanding key direction above the threshold when no rail cuts the row.
+Its separate interior floor-error result concerns a single cell with
+prediction, error and next-state rails inactive, not a derivative of
+the integer execution or an error bound for an entire episode.
+
+`WrelaDeltaCreditSmoke.lean`, run by `scripts/check-v2.sh`, reads the current
+standard source even if the proof object is cached. It structurally compares
+the six checked declarations to the same Lean model constants, ignoring
+spans and formatting. The smoke rejects same-name ByteLatentMind overrides
+and mutations to the shift, reset bit and decay, while a comment-only change
+passes. This is a source-drift check for the standard trainer, not a proof
+refining every backend instruction to the model.
+
 ## Open: associative input credit and checked sleep cost
 
 This source-authority change does **not** add a DeltaNet backward pass or make

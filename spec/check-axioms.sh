@@ -1088,6 +1088,22 @@ required = {
     "WrelaBackends.ParADCode.DenseWork.unroll_visit_count",
     "WrelaBackends.WordCode.strip_backup_fence",
     "WrelaBackends.WordCode.strip_backup_block_bytes",
+    "WrelaVerify.LiveDeltaCredit.live_scale_constants_agree",
+    "WrelaVerify.LiveDeltaCredit.wide_clip_then_live_clip",
+    "WrelaVerify.LiveDeltaCredit.write_correction_within_training_rail",
+    "WrelaVerify.LiveDeltaCredit.live_decay_safe_and_state_invariant",
+    "WrelaVerify.LiveDeltaCredit.raw_dot_prefix_fits_signed64",
+    "WrelaVerify.LiveDeltaCredit.checked_reset_mask_domain",
+    "WrelaVerify.LiveDeltaCredit.current_write_does_not_affect_read",
+    "WrelaVerify.LiveDeltaCredit.query_only_affects_this_read",
+    "WrelaVerify.LiveDeltaCredit.read_after_reset_ignores_arbitrary_older_epoch",
+    "WrelaVerify.LiveDeltaCredit.reset_stops_backward_credit",
+    "WrelaVerify.LiveDeltaCredit.reset_row_keeps_its_write_credit",
+    "WrelaVerify.LiveDeltaCredit.smooth_key_axis_nonexpansion_iff",
+    "WrelaVerify.LiveDeltaCredit.nominal_32_key_exceeds_interior_bound",
+    "WrelaVerify.LiveDeltaCredit.interior_floor_gap",
+    "WrelaVerify.LiveDeltaCredit.masked_rank_one_nonexpansive",
+    "WrelaVerify.LiveDeltaCredit.sharp_unmasked_expands_on_key",
     "WrelaVerify.ProofDesk.sum_exact",
     "WrelaVerify.ProofDesk.multiple_exact",
     "WrelaVerify.SolarAccounting.byte_step_width",
@@ -1103,8 +1119,8 @@ required = {
 missing = required.difference(seen_names)
 if missing:
     sys.exit(f"FAIL: missing critical contracts {sorted(missing)}")
-if seen != 1969 or unique_seen != 1969:
-    print(f"FAIL: expected exactly 1969 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
+if seen != 1985 or unique_seen != 1985:
+    print(f"FAIL: expected exactly 1985 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
     sys.exit(1)
 
 if bad:
