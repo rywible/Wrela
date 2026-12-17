@@ -1088,33 +1088,150 @@ private def sightFrame (src : ByteArray) (name width height : String) (words : L
   return reply (SightReport.report view p q (history.map Prod.fst))
 
 
+private def cameraCeilRoot (n : Nat) : Nat :=
+  let r := Nat.sqrt n
+  if r*r < n then r+1 else r
+
+-- Last convergent plus its bounded intermediate candidate. Compare actual
+-- rational errors, and keep the pitch proper for every nonvertical look.
+private def cameraProperFraction (num den cap : Nat) : Nat × Nat := Id.run do
+  let mut p := 0
+  let mut q := 1
+  let mut a := 1
+  let mut b := 0
+  let mut n := num
+  let mut d := den
+  for _ in [:64] do
+    if d == 0 then break
+    let k := n / d
+    let next := q + k*b
+    if cap < next then break
+    let rem := n % d
+    n := d
+    d := rem
+    let newA := p + k*a
+    p := a
+    q := b
+    a := newA
+    b := next
+  if b == 0 then return (0,1)
+  let k := (cap-q)/b
+  let u := p+k*a
+  let v := q+k*b
+  let valid := fun i j => 0 < j && i < j
+  let err := fun (i j : Nat) => (Int.ofNat (num*j) - Int.ofNat (den*i)).natAbs
+  if valid a b && (!valid u v || err a b * v ≤ err u v * b) then return (a,b)
+  if valid u v then return (u,v)
+  return (cap-1,cap)
+
+private def cameraForwardNumerator (a b c w : Int) : Int × Int × Int :=
+  (2*(a*c+w*b), 2*(b*c-w*a), w*w-a*a-b*b+c*c)
+
+/-- Use exact integer products of a world-Y yaw and a local-X pitch.
+    With q=(W*A,B*D,-B*A,W*D), the camera-right Y numerator cancels
+    identically; camera-up Y is (W²+B²)(D²-A²). A strictly proper
+    pitch keeps it positive off the two explicit vertical poles. -/
+private def alcoveLevelRotor (dx dy dz : Int) : Option (Int × Int × Int × Int) := Id.run do
+  let h2 := dx*dx + dz*dz
+  if h2 == 0 then
+    if dy == 0 then return none
+    return some (if dy > 0 then -1 else 1, 0, 0, 1)
+  -- Preserve the original canonical level words and cardinal tie.
+  if dx == 0 && dy == 0 then
+    return some (if dz < 0 then (0,1,0,0) else (0,0,0,512))
+  let scale := 1048576
+  let h := cameraCeilRoot (h2.toNat * scale*scale)
+  let len := cameraCeilRoot ((h2+dy*dy).toNat * scale*scale)
+  let ax := dx.natAbs * scale
+  let z := dz.natAbs * scale
+  let (yawB,yawW) := if dz < 0 then (h+z,ax) else (ax,h+z)
+  let peak := max yawB yawW
+  let pitchNum := dy.natAbs * scale
+  let pitchDen := len+h
+  let mut best : Option (Int × Nat × (Int × Int × Int × Int)) := none
+  let mut seen : List (Nat × Nat) := []
+  for i in [:96] do
+    let m := i+1
+    let rawB := (yawB*m+peak/2)/peak
+    let rawW := (yawW*m+peak/2)/peak
+    let g := Nat.gcd rawB rawW
+    let smallB := rawB / g
+    let smallW := rawW / g
+    if seen.contains (smallB,smallW) then continue
+    seen := (smallB,smallW) :: seen
+    let yawErr := (Int.ofNat (yawB*smallW)-Int.ofNat (yawW*smallB)).natAbs
+    let yawDen := peak * max smallB smallW
+    -- Preserve the heading about world up as well as the center ray.
+    if yawErr * 64 > yawDen then continue
+    let cap := Nat.sqrt (WrelaBackends.rotorLimit / (2*(smallB*smallB+smallW*smallW)))
+    if cap == 0 then continue
+    let (ap,wp) := cameraProperFraction pitchNum pitchDen cap
+    let B : Int := if dx < 0 then -(Int.ofNat smallB) else Int.ofNat smallB
+    let A : Int := if dy > 0 then -(Int.ofNat ap) else Int.ofNat ap
+    let W : Int := Int.ofNat smallW
+    let D : Int := Int.ofNat wp
+    let q := (W*A, B*D, -B*A, W*D)
+    let (x,y,z) := cameraForwardNumerator q.1 q.2.1 q.2.2.1 q.2.2.2
+    let n := (smallB*smallB+smallW*smallW)*(ap*ap+wp*wp)
+    let alignment := ((x*dx+y*dy+z*dz) * (Int.ofNat scale)) / Int.ofNat n
+    let yawResidual := yawErr*scale/yawDen
+    if best.all (fun (old,tie,_) => old < alignment ||
+        (old == alignment && yawResidual < tie)) then
+      best := some (alignment,yawResidual,q)
+  return best.map fun (_,_,rotor) => rotor
+
 /-- Convert the live host pose, not an arbitrary request camera. The chart
-    is the existing Northlight visitor speech chart (Euclidean division);
-    this changes units and constructs a deterministic shortest rotation
-    from +Z, including the antipodal tie. It accepts no roll override. -/
+    is the existing Northlight visitor speech chart (Euclidean division).
+    Construct a deterministic level camera using world up, with an explicit
+    vertical-pole convention and no caller-controlled roll. -/
 private def alcoveVisitorCamera (x y z dx dy dz : Int) : Option (List Int) := do
   guard (-20000 ≤ x && x ≤ 28000 && 0 ≤ y && y ≤ 16000 && -12000 ≤ z && z ≤ 32000)
   guard (dx.natAbs ≤ 16384 && dy.natAbs ≤ 16384 && dz.natAbs ≤ 16384)
-  let h2 := dx*dx + dy*dy
-  let n2 := h2 + dz*dz
-  guard (n2 > 0)
-  let root : Int := Int.ofNat (Nat.sqrt n2.toNat)
-  let len := if root*root < n2 then root+1 else root
-  let (a,b,w) :=
-    if dz < 0 then
-      if h2 == 0 then (0,1,0)
-      -- Rationalized shortest-arc quaternion: no cancellation near −Z.
-      else (-dy*(len-dz),dx*(len-dz),h2)
-    else (-dy,dx,len+dz)
-  let top := max a.natAbs (max b.natAbs w.natAbs)
-  let scale : Int := Int.ofNat (max 1 ((top+511)/512))
-  return [x/100+120, y/100, z/100+60, a/scale, b/scale, 0, w/scale]
+  let (a,b,c,w) ← alcoveLevelRotor dx dy dz
+  let norm := a*a+b*b+c*c+w*w
+  let upY := w*w-a*a+b*b-c*c
+  guard (0 < norm && norm.toNat ≤ WrelaBackends.rotorLimit && a*b+w*c == 0)
+  guard (if dx == 0 && dz == 0 then upY == 0 else 0 < upY)
+  let (fx,fy,fz) := cameraForwardNumerator a b c w
+  let dot := fx*dx + fy*dy + fz*dz
+  let cx := fy*dz-fz*dy
+  let cy := fz*dx-fx*dz
+  let cz := fx*dy-fy*dx
+  -- Exact admission: tangent of center-ray error is at most 1/16.
+  guard (0 < dot && 256*(cx*cx+cy*cy+cz*cz) ≤ dot*dot)
+  return [x/100+120, y/100, z/100+60, a,b,c,w]
 
 #guard alcoveVisitorCamera (-6199) 2400 (-1) 0 0 16384 == some [58,24,59,0,0,0,512]
 #guard alcoveVisitorCamera 0 0 0 0 0 (-16384) == some [120,0,60,0,1,0,0]
+#guard alcoveVisitorCamera 0 0 0 0 16384 0 == some [120,0,60,-1,0,0,1]
+#guard alcoveVisitorCamera 0 0 0 0 (-16384) 0 == some [120,0,60,1,0,0,1]
 #guard (alcoveVisitorCamera 0 0 0 0 0 0).isNone
 #guard (alcoveVisitorCamera (-20001) 0 0 0 0 1).isNone
 #guard (alcoveVisitorCamera 0 0 0 16385 0 0).isNone
+
+private def leveledAlcoveTest (dx dy dz : Int) : Bool :=
+  match alcoveVisitorCamera 0 8000 0 dx dy dz with
+  | some [120,80,60,a,b,c,w] =>
+    let q := WrelaBackends.eyePose 120 80 60 a b c w
+    let (_,rightY,_) := q.rotateDir 256 0 0
+    let (_,upY,_) := q.rotateDir 0 4096 0
+    rightY == 0 && upY > 0 && q.applyPoint 0 0 (-1024) == (120,80,60)
+  | _ => false
+
+private def alcoveCenterRay (dx dy dz : Int) : Option (Int × Int × Int) := do
+  let [x,y,z,a,b,c,w] ← alcoveVisitorCamera 0 8000 0 dx dy dz | none
+  return (WrelaBackends.eyePose x y z a b c w).rotateDir 0 0 4096
+
+#guard alcoveCenterRay 0 0 16384 == some (0,0,4096)
+#guard alcoveCenterRay 0 0 (-16384) == some (0,0,-4096)
+#guard alcoveCenterRay 0 16384 0 == some (0,4096,0)
+#guard alcoveCenterRay 0 (-16384) 0 == some (0,-4096,0)
+#guard alcoveCenterRay 16384 0 0 == some (4096,0,0)
+#guard leveledAlcoveTest 0 (-1800) (-16285)
+#guard leveledAlcoveTest 1450 (-3016) (-15370)
+#guard leveledAlcoveTest (-9352) 4411 (-6042)
+#guard leveledAlcoveTest 1 16384 1
+#guard leveledAlcoveTest (-1) (-16384) (-2)
 
 open WrelaIR in
 private def scanoutFrame (src : ByteArray) (opts : String)
