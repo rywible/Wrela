@@ -1,9 +1,14 @@
 //! Live, one-candidate dispatch. Paired dispatch belongs to diagnostics
 //! because the second tick may follow a still-unchecked mandatory stop.
-use super::{distinct_outputs, playback::Capture, replicas::Replicas, DirectBuild, OracleWorker};
+use super::{
+    DirectBuild, OracleClient, OracleWorker, distinct_outputs,
+    playback::Capture,
+    replicas::{Replicas, shadow},
+};
 use serde_json::json;
 use std::{collections::BTreeMap, fs::File, io::BufReader, path::Path, time::Instant};
-use wrela_host::fnv1a_64;
+use wrela_host::{CartridgeManifest, MemoryLayout, WrelaHost, fnv1a_64};
+use wrela_tune::oracle::Operation;
 use wrela_tune::world::{
     live::{Detector, Live, Plan},
     tape::Tape,
@@ -20,6 +25,7 @@ pub(super) struct Options<'a> {
     stops: Option<&'a Path>,
     controls: Option<&'a Path>,
     acknowledge: Option<u32>,
+    shadow_stride: Option<u32>,
 }
 
 impl<'a> Options<'a> {
@@ -34,6 +40,13 @@ impl<'a> Options<'a> {
             }
             "--at" if self.at.is_none() => self.at = Some(value.parse()?),
             "--until" if self.until.is_none() => self.until = Some(value.parse()?),
+            "--shadow-wasm-scalar" if self.shadow_stride.is_none() => {
+                let stride = value.parse::<u32>()?;
+                if !(1..=4096).contains(&stride) {
+                    return Err("shadow stride must be 1..4096".into());
+                }
+                self.shadow_stride = Some(stride);
+            }
             _ => return Err(format!("unexpected or duplicate option {flag}").into()),
         }
         Ok(())
@@ -61,6 +74,7 @@ impl<'a> Options<'a> {
 
     pub fn run(
         self,
+        client: &OracleClient,
         worker: &mut OracleWorker,
         build: &DirectBuild,
         entry: &[u8],
@@ -132,24 +146,49 @@ impl<'a> Options<'a> {
         };
         record(&mut capture, &live)?;
         let mut replicas = Replicas::load(build, live.world(), None, &mut None, None)?;
+        let (mut shadow, shadow_opening) = match self.shadow_stride {
+            None => (None, None),
+            Some(_) if live.attempts() == end => (
+                None, Some(json!({
+                    "status":"noFreshForwardWork", "executionAuthority":false, "deployed":false
+                })),
+            ),
+            Some(stride) => match scalar_shadow(client, build, linked, stride) {
+                Ok(scanner) => (Some(scanner), None),
+                Err(status) => (
+                    None,
+                    Some(json!({
+                        "status":status, "executionAuthority":false, "deployed":false
+                    })),
+                ),
+            },
+        };
         let mut checked = 0;
         let mut messages = 0usize;
         let mut bytes = 0usize;
         let started = Instant::now();
         while live.attempts() < end && live.stop().is_none() {
             let step = live.tick() + 1;
+            let ticket = shadow.as_mut().and_then(|s| s.reserve(u64::from(step)));
+            let mut sample = None;
             let receipt = live.advance_receipted(|batch, world| {
-                replicas
-                    .check(batch, world, step)
+                sample = replicas
+                    .check_sampled(batch, world, step, ticket.is_some())
                     .map_err(|e| e.to_string())?;
                 checked += 1;
                 messages += batch.len();
                 bytes += batch.iter().map(|e| e.bytes.len()).sum::<usize>();
                 Ok(())
             })?;
+            if let (Some(s), Some(sample)) = (shadow.as_mut(), sample.as_ref()) {
+                s.record_capture(sample);
+            }
             if let Some(receipt) = receipt {
                 if receipt.boundary() != u64::from(step) {
                     return Err("noncontiguous accepted transition".into());
+                }
+                if let (Some(s), Some(ticket), Some(sample)) = (shadow.as_mut(), ticket, sample) {
+                    s.submit(ticket, receipt, sample);
                 }
                 record(&mut capture, &live)?;
             }
@@ -192,9 +231,64 @@ impl<'a> Options<'a> {
             "dependencies":sources,"abi":build.abi.metadata,
             "wasm":build.wasm.metadata,"wgsl":build.wgsl.metadata
         });
+        if let Some(report) = shadow.map(shadow::Scanner::finish).or(shadow_opening) {
+            result["shadow"] = report;
+        }
         println!("{}", serde_json::to_string(&result)?);
         Ok(ok)
     }
+}
+
+fn scalar_shadow(
+    client: &OracleClient,
+    build: &DirectBuild,
+    linked: &[u8],
+    stride: u32,
+) -> Result<shadow::Scanner, &'static str> {
+    let start = Instant::now();
+    // Restrict optional compiler preparation before requesting an alternative.
+    // The scalar emitter is the existing checked Lean route, not a host rewrite.
+    if build.wasm.metadata["route"] != "wordRegions" {
+        return Err("unsupportedRoute");
+    }
+    let manifest = CartridgeManifest::parse(&build.abi.metadata).map_err(|_| "manifestRejected")?;
+    let l: MemoryLayout = manifest.layout().into();
+    let regions = build.wasm.metadata["regions"]
+        .as_array()
+        .ok_or("regionMetadataMissing")?;
+    let words = regions
+        .iter()
+        .try_fold(0u64, |sum, r| sum.checked_add(r["ops"].as_u64()?));
+    if l.total_bytes() > shadow::MAX_LAYOUT_BYTES
+        || regions.len() > 64
+        || words.is_none_or(|n| n > 20_000)
+        || linked.len() > shadow::MAX_ARTIFACT_BYTES
+        || build.wasm.artifact.len() > shadow::MAX_ARTIFACT_BYTES
+    {
+        return Err("speculationBound");
+    }
+    // A failed optional oracle exchange must not poison the authoritative continuation's worker.
+    let a = client
+        .spawn_worker()
+        .and_then(|mut probe| probe.request(Operation::Inspect, linked, "wasm-scalar"))
+        .map_err(|_| "shadowOracleUnavailable")?;
+    if !a.accepted
+        || a.metadata["audit"] != true
+        || a.metadata["baseline"] != "scalar"
+        || a.artifact.is_empty()
+        || a.artifact.len() > shadow::MAX_ARTIFACT_BYTES
+    {
+        return Err("candidateArtifactRejected");
+    }
+    if a.artifact == build.wasm.artifact {
+        return Err("identicalArtifacts");
+    }
+    let host = WrelaHost::with_layout(l).map_err(|_| "shadowHostUnavailable")?;
+    let instance = host
+        .instantiate_cartridge(&a.artifact, &a.metadata, manifest)
+        .map_err(|_| "candidateManifestOrModuleRejected")?;
+    shadow::Scanner::start(instance, stride, start.elapsed().as_micros())
+        .map_err(|_| "shadowWorkerUnavailable")
 }
 
 /// Compare one uninterrupted run to a reopened continuation. Persist the

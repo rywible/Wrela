@@ -494,6 +494,7 @@ fn run(args: &[String]) -> Result<bool, Box<dyn std::error::Error>> {
             }
         };
         return advance.run(
+            &client,
             &mut worker,
             &build,
             &entry_bytes,

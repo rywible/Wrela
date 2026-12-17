@@ -36,7 +36,7 @@ fn usage() {
         "usage: wrela <command> [options]\n\
          \n\
          commands:\n\
-         \x20 advance <file.Wrela> --verify hardware --tape INPUT.json [--until N] [--stops DETECTORS.json] [--archive PAUSE] [--from PAUSE --at N [--controls IDS.json] [--acknowledge ID]] [--trace-out COMMITS]\n\
+         \x20 advance <file.Wrela> --verify hardware --tape INPUT.json [--until N] [--shadow-wasm-scalar STRIDE] [--stops DETECTORS.json] [--archive PAUSE] [--from PAUSE --at N [--controls IDS.json] [--acknowledge ID]] [--trace-out COMMITS]\n\
          \x20 run <file.Wrela> [--ticks N] [--verify par|wasm|hardware|tiled] [--tape INPUT.json [--trace-out COMMITS]] [--out STATE] [--oracle BIN]\n\
          \x20 watch <file.Wrela> [--events] [--ticks N] [--verify par|wasm|hardware|tiled|ad|proof|sight] [--against OTHER.Wrela --witness X,Y,Z --shape NAME [--owner I --ticks N]] [--require-integer LAW] [--require-settlement] [--require-payment] [--oracle BIN]\n\
          \x20 watch <file.Wrela> [--events] --verify advance --tape INPUT.json --at N [--stops DETECTORS.json]\n\

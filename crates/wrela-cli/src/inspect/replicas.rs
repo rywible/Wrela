@@ -145,6 +145,16 @@ impl Replicas {
         world: &World<'_>,
         step: u32,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        self.check_sampled(messages, world, step, false).map(|_| ())
+    }
+
+    pub fn check_sampled(
+        &mut self,
+        messages: &[Event],
+        world: &World<'_>,
+        step: u32,
+        sample: bool,
+    ) -> Result<Option<shadow::Sample>, Box<dyn std::error::Error>> {
         let Self { cpu, gpu, tile, .. } = self;
         if !messages.is_empty() {
             let batch = || {
@@ -166,7 +176,8 @@ impl Replicas {
                 }
             }
         }
-        cpu.step_v2(u64::MAX)?;
+        let before = sample.then(|| cpu.linear_memory()[..cpu.layout().total_bytes()].to_vec());
+        let fuel = cpu.step_v2(u64::MAX)?;
         gpu.run(1);
         let compare = |target, segment, actual: &[u8], reference: &[u8]| {
             compare_segment(&world.manifest, target, step, segment, actual, reference)
@@ -203,7 +214,7 @@ impl Replicas {
                 check_frame("SRAM", false, session.read_frame()?)?;
             }
         }
-        Ok(())
+        Ok(before.map(|before| shadow::Sample::new(before, cpu, fuel)))
     }
 }
 
@@ -404,6 +415,550 @@ fn unsigned_delay_uses_each_entering_tick_on_both_sides_of_the_sign_bit() {
                 assert_eq!(gpu.bytes(), memory);
                 assert_eq!(sram.bytes(), memory);
             }
+        }
+    }
+}
+
+/// Test/inspection-only native replay. Its authority is an owned byte copy,
+/// never a Live handle or the original CPU/GPU replica. Aggregate counters
+/// stay in the explicitly requested diagnostic; no frames leave this module.
+pub(super) mod shadow {
+    use serde_json::{json, Value};
+    use std::{
+        sync::{
+            atomic::{AtomicU8, Ordering},
+            mpsc::{self, SyncSender, TrySendError},
+            Arc,
+        },
+        thread::{self, JoinHandle},
+        time::Instant,
+    };
+    use wrela_host::{MemoryLayout, WrelaInstance};
+    use wrela_tune::world::live::CommitReceipt;
+
+    pub const MAX_LAYOUT_BYTES: usize = 1024 * 1024;
+    pub const MAX_ARTIFACT_BYTES: usize = 2 * 1024 * 1024;
+    const STEP_FUEL: u64 = 2_000_000;
+    const SESSION_FUEL: u64 = 6_000_000;
+    const MAX_ATTEMPTS: u32 = 12;
+    const OPEN: u8 = 0;
+    const BUSY: u8 = 1;
+    const STOPPED: u8 = 2;
+
+    pub struct Sample {
+        before: Vec<u8>,
+        after: Vec<u8>,
+        incumbent_fuel: u64,
+    }
+
+    impl Sample {
+        pub fn new(before: Vec<u8>, incumbent: &WrelaInstance, incumbent_fuel: u64) -> Self {
+            let after = incumbent.linear_memory()[..before.len()].to_vec();
+            Self {
+                before,
+                after,
+                incumbent_fuel,
+            }
+        }
+
+        pub fn captured_bytes(&self) -> usize {
+            self.before.len() + self.after.len()
+        }
+    }
+
+    /// Exactly one captured/queued/running sample may exist at once. Losing
+    /// the matching commit receipt, or dropping locally, frees its slot.
+    pub struct Ticket {
+        slot: Arc<AtomicU8>,
+        boundary: u64,
+    }
+
+    impl Drop for Ticket {
+        fn drop(&mut self) {
+            let _ = self
+                .slot
+                .compare_exchange(BUSY, OPEN, Ordering::AcqRel, Ordering::Acquire);
+        }
+    }
+
+    struct Job {
+        ticket: Ticket,
+        boundary: u64,
+        sample: Sample,
+    }
+
+    #[derive(Default)]
+    struct Ledger {
+        attempted: u32,
+        matched: u32,
+        metered: u64,
+        trap_reserve: u64,
+        restored_bytes: u64,
+        incumbent: u128,
+        candidate: u64,
+        first_boundary: Option<u64>,
+        last_matched_boundary: Option<u64>,
+        first_rejection: Option<Value>,
+        stop: Option<&'static str>,
+    }
+
+    impl Ledger {
+        fn probe(&mut self, vm: &mut WrelaInstance, job: &Job) {
+            let Job {
+                boundary, sample, ..
+            } = job;
+            if self.attempted >= MAX_ATTEMPTS {
+                self.stop = Some("attemptLimit");
+                return;
+            }
+            let remaining = SESSION_FUEL - self.metered - self.trap_reserve;
+            if remaining < STEP_FUEL {
+                // Do not bias the pair by executing with a smaller cap late in the run.
+                self.stop = Some("remainingFuelBelowProbeReservation");
+                return;
+            }
+            self.attempted += 1;
+            self.first_boundary.get_or_insert(*boundary);
+            let l = vm.layout();
+            let mut reject = |reason, segment| {
+                self.first_rejection = Some(json!({
+                    "boundary":boundary, "reason":reason, "segment":segment
+                }));
+                self.stop = Some("candidateRejected");
+            };
+            if sample.after.len() != l.total_bytes() || sample.before.len() != l.total_bytes() {
+                reject("unexpectedFrameLength", None);
+                return;
+            }
+            if vm.restore_state_region(&sample.before).is_err() {
+                reject("restoreRejected", None);
+                return;
+            }
+            self.restored_bytes += sample.before.len() as u64;
+            let Ok(fuel) = vm.step_v2(STEP_FUEL) else {
+                // step_v2 gives no reliable residual count on failure. Bill the full reservation.
+                self.trap_reserve += STEP_FUEL;
+                reject("nativeStepRejected", None);
+                return;
+            };
+            self.metered += fuel;
+            let got = &vm.linear_memory()[..l.total_bytes()];
+            if let Some(seg) = first_divergent_segment(l, got, &sample.after) {
+                reject("differentSuccessor", Some(seg));
+                return;
+            }
+            self.matched += 1;
+            self.last_matched_boundary = Some(*boundary);
+            self.incumbent += u128::from(sample.incumbent_fuel);
+            self.candidate += fuel;
+            if self.attempted >= MAX_ATTEMPTS {
+                self.stop = Some("attemptLimit");
+            } else if SESSION_FUEL - self.metered - self.trap_reserve < STEP_FUEL {
+                self.stop = Some("remainingFuelBelowProbeReservation");
+            }
+        }
+    }
+
+    fn first_divergent_segment(
+        l: MemoryLayout,
+        got: &[u8],
+        expected: &[u8],
+    ) -> Option<&'static str> {
+        let ranges = [
+            ("state", l.state_offset(), l.input_offset()),
+            ("input", l.input_offset(), l.table_offset()),
+            ("table", l.table_offset(), l.output_offset()),
+            ("output", l.output_offset(), l.eval_offset()),
+            ("eval", l.eval_offset(), l.scratch_offset()),
+            ("scratch", l.scratch_offset(), l.total_bytes()),
+        ];
+        ranges
+            .into_iter()
+            .find_map(|(name, a, b)| (got[a..b] != expected[a..b]).then_some(name))
+    }
+
+    pub struct Scanner {
+        stride: u32,
+        slot: Arc<AtomicU8>,
+        tx: Option<SyncSender<Job>>,
+        worker: Option<JoinHandle<(Ledger, u128)>>,
+        offered: u64,
+        skipped_busy: u64,
+        skipped_closed: u64,
+        submitted: u64,
+        captured_bytes: u64,
+        setup_us: u128,
+    }
+
+    impl Scanner {
+        pub fn start(mut vm: WrelaInstance, stride: u32, setup_us: u128) -> std::io::Result<Self> {
+            if stride == 0 || vm.layout().total_bytes() > MAX_LAYOUT_BYTES {
+                return Err(std::io::Error::other("invalid shadow bounds"));
+            }
+            let slot = Arc::new(AtomicU8::new(OPEN));
+            let (tx, rx) = mpsc::sync_channel::<Job>(1);
+            let worker = thread::Builder::new()
+                .name("wrela-shadow".into())
+                .spawn(move || {
+                    let mut ledger = Ledger::default();
+                    let mut probe_us = 0;
+                    while let Ok(job) = rx.recv() {
+                        let start = Instant::now();
+                        ledger.probe(&mut vm, &job);
+                        probe_us += start.elapsed().as_micros();
+                        if ledger.stop.is_some() {
+                            job.ticket.slot.store(STOPPED, Ordering::Release);
+                            break;
+                        }
+                    }
+                    (ledger, probe_us)
+                })?;
+            Ok(Self {
+                stride,
+                slot,
+                tx: Some(tx),
+                worker: Some(worker),
+                offered: 0,
+                skipped_busy: 0,
+                skipped_closed: 0,
+                submitted: 0,
+                captured_bytes: 0,
+                setup_us,
+            })
+        }
+
+        pub fn reserve(&mut self, boundary: u64) -> Option<Ticket> {
+            if boundary == 0 || boundary % u64::from(self.stride) != 0 {
+                return None;
+            }
+            self.offered += 1;
+            match self
+                .slot
+                .compare_exchange(OPEN, BUSY, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => Some(Ticket {
+                    slot: self.slot.clone(),
+                    boundary,
+                }),
+                Err(BUSY) => {
+                    self.skipped_busy += 1;
+                    None
+                }
+                Err(_) => {
+                    self.skipped_closed += 1;
+                    None
+                }
+            }
+        }
+
+        pub fn record_capture(&mut self, sample: &Sample) {
+            self.captured_bytes += sample.captured_bytes() as u64;
+        }
+
+        pub fn submit(&mut self, ticket: Ticket, receipt: CommitReceipt<'_>, sample: Sample) {
+            let boundary = receipt.boundary();
+            if boundary != ticket.boundary || !Arc::ptr_eq(&self.slot, &ticket.slot) {
+                self.skipped_closed += 1;
+                return;
+            }
+            let job = Job {
+                ticket,
+                boundary,
+                sample,
+            };
+            if let Some(tx) = &self.tx {
+                match tx.try_send(job) {
+                    Ok(()) => self.submitted += 1,
+                    Err(TrySendError::Full(_)) => self.skipped_busy += 1,
+                    Err(TrySendError::Disconnected(_)) => {
+                        self.slot.store(STOPPED, Ordering::Release);
+                        self.skipped_closed += 1;
+                    }
+                }
+            }
+        }
+
+        fn close(&mut self) -> Option<(Ledger, u128)> {
+            self.tx.take();
+            self.worker.take()?.join().ok()
+        }
+
+        pub fn finish(mut self) -> Value {
+            let result = self.close();
+            let mut out = json!({
+                "scope":"sameSourceScalarNativeObservationOnly",
+                "executionAuthority":false, "deployed":false,
+                "stride":self.stride, "eligibleAttemptSlots":self.offered,
+                "skippedBusy":self.skipped_busy, "skippedClosed":self.skipped_closed,
+                "submittedCommittedSamples":self.submitted, "capturedBytes":self.captured_bytes,
+                "shadowSetupUs":self.setup_us, "attemptLimit":MAX_ATTEMPTS,
+                "guestFuelReservationPerAttempt":STEP_FUEL, "guestFuelSessionLimit":SESSION_FUEL,
+                "status":if result.is_some() {"finished"} else {"workerFailed"}
+            });
+            if let Some((l, probe_us)) = result {
+                out["attempts"] = l.attempted.into();
+                out["matched"] = l.matched.into();
+                out["observedCandidateGuestFuel"] = l.metered.into();
+                out["reservedChargeOnRejectedStep"] = l.trap_reserve.into();
+                out["totalProbingGuestFuelCharge"] = (l.metered + l.trap_reserve).into();
+                out["restoredBytes"] = l.restored_bytes.into();
+                out["shadowProbeUs"] = json!(probe_us);
+                out["matchedIncumbentGuestFuel"] = l.incumbent.to_string().into();
+                out["matchedCandidateGuestFuel"] = l.candidate.into();
+                out["firstAttemptedBoundary"] = l.first_boundary.into();
+                out["lastMatchedBoundary"] = l.last_matched_boundary.into();
+                out["firstRejectedProbe"] = l.first_rejection.into();
+                out["terminalReason"] = l.stop.into();
+            }
+            out
+        }
+    }
+
+    impl Drop for Scanner {
+        fn drop(&mut self) {
+            // A trap is fuel-bounded. Reap even on the main path's error,
+            // and never detach a worker containing a private frame.
+            let _ = self.close();
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::{path::Path, time::Duration};
+        use wrela_host::{CartridgeManifest, WrelaHost};
+        use wrela_tune::{
+            oracle::{Operation, OracleClient, OracleWorker},
+            world::{
+                live::{Live, Plan},
+                tape::Tape,
+            },
+        };
+
+        fn assert_frame(live: &Live<'_>, vm: &WrelaInstance) {
+            assert!(live.world().state() == vm.state(), "state");
+            assert!(live.world().input() == vm.input(), "input");
+            assert!(live.world().output() == vm.output(), "output");
+        }
+
+        fn pair(
+            sc: &mut Scanner,
+            live: &mut Live<'_>,
+            vm: &mut WrelaInstance,
+            tamper: bool,
+        ) -> bool {
+            let boundary = u64::from(live.tick()) + 1;
+            let Some(ticket) = sc.reserve(boundary) else {
+                return false;
+            };
+            // Busy means one slot, even if no worker has started the probe.
+            assert!(sc.reserve(boundary).is_none());
+            let mut sample = None;
+            let receipt = live
+                .advance_receipted(|events, w| {
+                    for e in events {
+                        assert!(vm.push_channel(&e.channel, &e.bytes)?);
+                    }
+                    let before = vm.linear_memory()[..vm.layout().total_bytes()].to_vec();
+                    let fuel = vm.step_v2(u64::MAX)?;
+                    assert!(
+                        w.state() == vm.state()
+                            && w.input() == vm.input()
+                            && w.output() == vm.output()
+                    );
+                    let mut frame = Sample::new(before, vm, fuel);
+                    if tamper {
+                        frame.after[vm.layout().scratch_offset()] ^= 1;
+                    }
+                    sample = Some(frame);
+                    Ok(())
+                })
+                .unwrap()
+                .unwrap();
+            let sample = sample.unwrap();
+            sc.record_capture(&sample);
+            sc.submit(ticket, receipt, sample);
+            let until = Instant::now() + Duration::from_secs(10);
+            while sc.slot.load(Ordering::Acquire) == BUSY {
+                assert!(
+                    Instant::now() < until,
+                    "shadow did not reap its finite probe"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+            true
+        }
+
+        fn linked(worker: &mut OracleWorker, path: &Path) -> Vec<u8> {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            let p = root.join(path);
+            let src = worker.link_file(&p, &std::fs::read(&p).unwrap()).unwrap();
+            assert!(src.accepted);
+            src.artifact
+        }
+
+        #[test]
+        fn actual_frontier_weather_controls_feed_only_fresh_shadow_receipts() {
+            let client = OracleClient::discover(None).unwrap();
+            let mut worker = client.spawn_worker().unwrap();
+            let mut unobserved = client.spawn_worker().unwrap();
+            let src = linked(
+                &mut worker,
+                Path::new("cartridges/showcase/FrontierWorld.Wrela"),
+            );
+            let abi = worker.request(Operation::Inspect, &src, "abi").unwrap();
+            let manifest = CartridgeManifest::parse(&abi.metadata).unwrap();
+            let old = worker.request(Operation::Inspect, &src, "wasm").unwrap();
+            let alt = worker
+                .request(Operation::Inspect, &src, "wasm-scalar")
+                .unwrap();
+            assert!(old.accepted && alt.accepted && old.artifact != alt.artifact);
+            let host = WrelaHost::with_layout(manifest.layout().into()).unwrap();
+            let bind = |a: &wrela_tune::oracle::OracleReply| {
+                host.instantiate_cartridge(
+                    &a.artifact,
+                    &a.metadata,
+                    CartridgeManifest::parse(&abi.metadata).unwrap(),
+                )
+                .unwrap()
+            };
+            let mut original = bind(&old);
+            let mut scout = Scanner::start(bind(&alt), 1, 0).unwrap();
+            let mut control = Scanner::start(bind(&old), 1, 0).unwrap();
+            let events: Vec<_> = [0x0027_2b01u32, 0x0f9b_1219, 0x1a3f_bb08]
+                .into_iter()
+                .enumerate()
+                .map(|(at, v)| json!({"at":at,"channel":"env_drive","bytes":v.to_le_bytes()}))
+                .collect();
+            let tape: Tape =
+                serde_json::from_value(json!({"version":1,"ticks":3,"events":events})).unwrap();
+            let plan = Plan {
+                linked: &src,
+                dependencies: &[],
+                tape: &tape,
+                detectors: &[],
+            };
+            let mut live = Live::start(&mut worker, plan).unwrap();
+            original.state_mut().copy_from_slice(live.world().state());
+            original.input_mut().copy_from_slice(live.world().input());
+            original.output_mut().copy_from_slice(live.world().output());
+            let mut without_probe = Live::start(&mut unobserved, plan).unwrap();
+            // A reserved, but rolled-back, boundary must not become a probe.
+            let ticket = scout.reserve(1).unwrap();
+            assert!(live
+                .advance_receipted(|_, _| Err("withhold this transition".into()))
+                .is_err());
+            assert_eq!(live.tick(), 0);
+            drop(ticket);
+            assert!(pair(&mut scout, &mut live, &mut original, false));
+            without_probe.advance_one(|_, _| Ok(())).unwrap();
+            assert_frame(&without_probe, &original);
+            for i in 1..3 {
+                assert!(
+                    scout.reserve(u64::from(i + 1)).is_none(),
+                    "rejected scalar should stop"
+                );
+                without_probe.advance_one(|_, _| Ok(())).unwrap();
+                assert!(pair(&mut control, &mut live, &mut original, i == 2));
+                assert_frame(&without_probe, &original);
+                assert_eq!(live.tick(), i + 1);
+            }
+            let s = scout.finish();
+            let c = control.finish();
+            assert_eq!(s["submittedCommittedSamples"], 1);
+            assert_eq!(s["firstAttemptedBoundary"], 1);
+            assert_eq!(s["deployed"], false);
+            assert_eq!(s["attempts"], 1);
+            assert_eq!(s["matched"], 0);
+            assert_eq!(
+                s["firstRejectedProbe"],
+                json!({
+                    "boundary":1, "reason":"differentSuccessor", "segment":"scratch"
+                })
+            );
+            let price = s["totalProbingGuestFuelCharge"].as_u64().unwrap();
+            assert!(price > 0 && price <= STEP_FUEL);
+            assert_eq!(c["matched"], 1);
+            assert_eq!(c["firstRejectedProbe"]["segment"], "scratch");
+            assert_eq!(c["firstRejectedProbe"]["boundary"], 3);
+            println!(
+                "Frontier scalar retained incumbent at boundary 1; charged {price} guest fuel"
+            );
+        }
+
+        #[test]
+        fn mill_shadow_repeats_after_real_restore_and_stops_at_its_own_limit() {
+            let client = OracleClient::discover(None).unwrap();
+            let mut worker = client.spawn_worker().unwrap();
+            let src = linked(
+                &mut worker,
+                Path::new("cartridges/showcase/MillFrontier.Wrela"),
+            );
+            let abi = worker.request(Operation::Inspect, &src, "abi").unwrap();
+            let old = worker.request(Operation::Inspect, &src, "wasm").unwrap();
+            let alt = worker
+                .request(Operation::Inspect, &src, "wasm-scalar")
+                .unwrap();
+            let bind = |a: &wrela_tune::oracle::OracleReply| {
+                let manifest = CartridgeManifest::parse(&abi.metadata).unwrap();
+                WrelaHost::with_layout(manifest.layout().into())
+                    .unwrap()
+                    .instantiate_cartridge(&a.artifact, &a.metadata, manifest)
+                    .unwrap()
+            };
+            let mut original = bind(&old);
+            let attempts_limit = MAX_ATTEMPTS + 3;
+            let mut events =
+                vec![json!({"at":0,"channel":"env_config","bytes":5u32.to_le_bytes()})];
+            for at in 0..attempts_limit {
+                let action = if at % 2 == 0 { 2u32 } else { 7u32 };
+                events.push(json!({"at":at,"channel":"actor_cmd","bytes":action.to_le_bytes()}));
+            }
+            let tape: Tape = serde_json::from_value(json!({
+                "version":1, "ticks":attempts_limit, "events":events
+            }))
+            .unwrap();
+            let plan = Plan {
+                linked: &src,
+                dependencies: &[],
+                tape: &tape,
+                detectors: &[],
+            };
+            let mut paused = Live::start(&mut worker, plan).unwrap();
+            paused.advance_one(|_, _| Ok(())).unwrap();
+            let mut archive = Vec::new();
+            paused.save(&mut archive).unwrap();
+            drop(paused);
+            let (mut live, _) =
+                Live::restore(&mut worker, plan, 1, &[], &mut archive.as_slice()).unwrap();
+            original.state_mut().copy_from_slice(live.world().state());
+            original.input_mut().copy_from_slice(live.world().input());
+            original.output_mut().copy_from_slice(live.world().output());
+            let mut scanner = Scanner::start(bind(&alt), 1, 0).unwrap();
+            let mut matched_paid_action = false;
+            while live.tick() < attempts_limit {
+                if pair(&mut scanner, &mut live, &mut original, false) {
+                    matched_paid_action |=
+                        live.world().read_field::<i32>("last_spent_mj", 0).unwrap() > 0;
+                } else {
+                    live.advance_one(|_, _| Ok(())).unwrap();
+                }
+            }
+            let s = scanner.finish();
+            assert!(matched_paid_action);
+            assert_eq!(s["firstAttemptedBoundary"], 2);
+            assert_eq!(s["attempts"], MAX_ATTEMPTS);
+            assert_eq!(s["matched"], MAX_ATTEMPTS);
+            assert_eq!(s["lastMatchedBoundary"], MAX_ATTEMPTS + 1);
+            assert_eq!(s["terminalReason"], "attemptLimit");
+            assert!(s["firstRejectedProbe"].is_null());
+            let fuel = s["totalProbingGuestFuelCharge"].as_u64().unwrap();
+            assert!(fuel > 0 && fuel <= SESSION_FUEL);
+            assert_eq!(live.tick(), attempts_limit);
+            println!(
+                "Mill scalar matched {MAX_ATTEMPTS} fresh boundaries after restore; incumbent {} candidate {fuel} guest fuel",
+                s["matchedIncumbentGuestFuel"].as_str().unwrap()
+            );
         }
     }
 }
