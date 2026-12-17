@@ -1,0 +1,218 @@
+// Online causal identification in a deliberately small contact calibration.
+// Only own proprioception and paid local instrument motion enter the blanket.
+// No clock, answer, global flow, socket labels, author actions or rewards.
+import "std/body_21.Wrela" as Body<Agent>;
+import "std/material_contacts.Wrela" as Contact;
+import "std/world_regions.Wrela" as Hydro;
+
+world IdentifyContacts {
+  index Agent = fin(1);
+  index Pad = fin(3);
+  clock fast = @1x;
+
+  field stock[Pad] : i32 = at(1, 1) @world;
+  field hand[Agent] : i32 = 0 @world;
+  field position[Agent] : i32 = 0 @world;
+  field supported_pad[Agent] : idx<Pad> = 0 @world;
+  field settled[Agent] : i32 = 0 @world;
+  field paid[Agent] : i32 = 0 @world;
+  field available[Agent] : i32 = 96 @world;
+  field body_heat[Agent] : i32 = 0 @world;
+  field granted[Agent] : i32 = 0 @world;
+
+  // The two external sockets have the same reach and appearance. Behind
+  // the aperture a one-quantum clearance can break the link to the wetted
+  // face while the same stone still fits on either seat. This is geometry,
+  // not an activation bit delivered to the controller.
+  field clearance[Pad] : i32 = at(2, 1) @world;
+  field head_supply[Pad] : i32 = 512 @world;
+  field upstream[Pad] : i32 = 56 @world;
+  field downstream[Pad] : i32 = 0 @world;
+  field step_feed[Pad] : i32 = 0 @world;
+  field step_discharge[Pad] : i32 = 0 @world;
+  field downstream_before[Pad] : i32 = 0 @world;
+
+  field own_position[Agent] : i32 = 0 @sensorium;
+  field own_grip[Agent] : i32 = 0 @sensorium;
+  // zero: no tactile observation; otherwise local diaphragm displacement +1.
+  field felt[Agent] : i32 = 0 @sensorium;
+  field first_direction[Agent] : i32 = -1 @mind;
+  field completed[Agent] : i32 = 0 @mind;
+  field experiment_state[Agent] : i32 = 0 @mind;
+  field open_reading[Agent] : i32 = 0 @mind;
+  field seated_reading[Agent] : i32 = 0 @mind;
+  field left_evidence[Agent] : i32 = 0 @mind;
+  field right_evidence[Agent] : i32 = 0 @mind;
+  field motor[Agent] : i32 = 0 @actuator;
+
+  step external_centres(p: i32) -> i32 { p * 16 }
+  step close_contact(x: i32, pad: i32) -> bool {
+    Body__near(to_fix16(external_centres(pad) - x * 16))
+  }
+  step walk_toward(x: i32, target: i32) -> i32 {
+    if x < target { 1 } else { if x > target { 5 } else { 0 } }
+  }
+  step within_supply() -> i32 { 56 }
+  step world_water() -> i32 { 1704 }
+  step world_energy() -> i32 { 96 }
+  step sensed_deflection(delta: i32) -> i32 { clamp(delta >> 2, 0, 31) + 1 }
+  step bracket(before: i32, seated: i32, after: i32) -> i32 {
+    // Both reversals must exceed one physical gauge division. Failure or
+    // drift is not rewarded, and a tie between sockets is left unidentified.
+    if before > 0 && seated > 0 && after > 0 {
+      max(0, min(before - seated, after - seated) - 1)
+    } else { 0 }
+  }
+
+  // Local readout before any motor action. No passive hydraulic signal.
+  dynamics proprioception @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      store own_position[a] = position[a];
+      store own_grip[a] = hand[a];
+    }
+  }
+
+  dynamics policy @fast blanket(a) (locality: 0, rewind: none) {
+    for a: Agent {
+      let x = own_position[a];
+      let held = own_grip[a] == 1;
+      let seen = felt[a];
+      let state = experiment_state[a];
+      let flags = completed[a];
+      let old_first = first_direction[a];
+      let first = if old_first >= 0 { old_first } else { if x <= 1 { 0 } else { 2 } };
+      let next_socket = if flags == 0 { first } else { 2 - first };
+      let at_socket = x == next_socket;
+      let good_open = state == 2 && held && at_socket && seen > 0;
+      let good_seated = state == 3 && !held && at_socket && seen > 0;
+      let good_freed = state == 4 && held && at_socket && seen > 0;
+      let score = if good_freed { bracket(open_reading[a], seated_reading[a], seen) } else { 0 };
+      let left = if good_freed && next_socket == 0 { score } else { left_evidence[a] };
+      let right = if good_freed && next_socket == 2 { score } else { right_evidence[a] };
+      let observed_two = flags == 1 && good_freed;
+      let choice = if left > 0 && right == 0 { 0 } else {
+        if right > 0 && left == 0 { 2 } else { -1 }
+      };
+      // These are event-gated experimental continuations, not time slots.
+      // A failed acquisition/seat/lift never advances the learned record.
+      let cmd = if state == 0 && !held {
+        if x == 1 { 9 } else { walk_toward(x, 1) }
+      } else { if state == 1 || (state == 0 && held) {
+        if at_socket { 9 } else { walk_toward(x, next_socket) }
+      } else { if good_open { 10 } else { if good_seated { 9 } else {
+        if state == 5 && choice >= 0 && held {
+          if x == choice { 10 } else { walk_toward(x, choice) }
+        } else { if state == 6 && x == choice && !held && seen > 0 { 9 } else { 0 } }
+      } } } };
+      let next_state = if state == 0 && held {
+        if at_socket { 2 } else { 1 }
+      } else { if state == 1 && at_socket && held { 2 } else {
+        if good_open { 3 } else { if good_seated { 4 } else {
+          if good_freed { if observed_two { 5 } else { 1 } } else {
+            if state == 5 && choice >= 0 && x == choice && held { 6 } else {
+              if state == 6 && x == choice && !held && seen > 0 { 7 } else { state }
+            }
+          }
+        } }
+      } };
+      store first_direction[a] = first;
+      store completed[a] = if good_freed { min(flags + 1, 2) } else { flags };
+      store experiment_state[a] = next_state;
+      store open_reading[a] = if good_open { seen } else { open_reading[a] };
+      store seated_reading[a] = if good_seated { seen } else { seated_reading[a] };
+      store left_evidence[a] = left;
+      store right_evidence[a] = right;
+      store motor[a] = cmd;
+    }
+  }
+
+  dynamics settle @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let action = Body__floor_guard(motor[a], 1, available[a]);
+      let cost = clamp(Body__tariff(action, 1), 0, available[a]);
+      let next = clamp(position[a] + (if cost > 0 { Body__thrust_u(action) } else { 0 }), 0, 2);
+      store settled[a] = action;
+      store position[a] = next;
+      store supported_pad[a] = index_at(supported_pad[a], next);
+      store paid[a] = cost;
+      store available[a] = available[a] - cost;
+      store body_heat[a] = body_heat[a] + cost;
+    }
+  }
+
+  dynamics stage_material @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let socket = supported_pad[a];
+      let x = position[a];
+      let contact = close_contact(x, to_i32(socket));
+      let command = settled[a];
+      let grip = Body__grasp_release(command, 1, 0, contact);
+      // One owner and one carried unit in this independent qualification.
+      store granted[a] = Contact__material_bid(paid[a] > 0, contact, command == 10,
+                                              grip, hand[a], stock[socket], 1);
+    }
+  }
+
+  dynamics site_transfer @fast (locality: 0, rewind: none) {
+    for p: Pad {
+      let change = fold(a: Agent, total = 0) {
+        if position[a] == to_i32(p) { total + granted[a] } else { total }
+      };
+      store stock[p] = stock[p] + change;
+    }
+  }
+
+  dynamics retain_custody @fast (locality: 0, rewind: none) {
+    for a: Agent { store hand[a] = hand[a] - granted[a]; }
+  }
+
+  dynamics stage_water @fast (locality: 0, rewind: none) {
+    for p: Pad {
+      let regulator = clamp(within_supply() - upstream[p], 0, head_supply[p]);
+      let head = upstream[p] + regulator;
+      let open_face = !Contact__bonded(stock[p], 1, 16 + clearance[p], 16);
+      store downstream_before[p] = downstream[p];
+      store step_feed[p] = if to_i32(p) == 1 { 0 } else { regulator };
+      store step_discharge[p] = if to_i32(p) == 1 { 0 } else {
+        Hydro__obstruction_discharge(head, if open_face { 0 } else { 1 })
+      };
+    }
+  }
+
+  dynamics account_water @fast (locality: 0, rewind: none) {
+    for p: Pad {
+      let feed = clamp(step_feed[p], 0, head_supply[p]);
+      store head_supply[p] = head_supply[p] - feed;
+      store upstream[p] = upstream[p] + feed;
+      let discharge = clamp(step_discharge[p], 0, upstream[p]);
+      store upstream[p] = upstream[p] - discharge;
+      store downstream[p] = downstream[p] + discharge;
+    }
+  }
+
+  dynamics deliver @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let p = supported_pad[a];
+      let own_touch = close_contact(position[a], to_i32(p));
+      let contact_command = settled[a] == 9 || settled[a] == 10;
+      let delta = downstream[p] - downstream_before[p];
+      // Local passive diaphragm moves in four-quantum increments. A
+      // grasp while holding material can feel it without changing stock.
+      store felt[a] = if own_touch && to_i32(p) != 1 && paid[a] > 0 && contact_command {
+        sensed_deflection(delta)
+      } else { 0 };
+    }
+  }
+
+  law inventories {
+    reduce(+, 0, for p: Pad => stock[p]) + reduce(+, 0, for a: Agent => hand[a]) == 1;
+  }
+
+  law body_energy {
+    reduce(+, 0, for a: Agent => available[a] + body_heat[a]) == world_energy();
+  }
+
+  law water_closed {
+    reduce(+, 0, for p: Pad => head_supply[p] + upstream[p] + downstream[p]) == world_water();
+  }
+}
