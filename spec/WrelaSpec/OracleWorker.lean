@@ -1181,8 +1181,9 @@ def framedWorker : IO UInt32 := do
     2. Runs `MindStability` diagnostics on both ASTs; only recognized configurations are checked.
     3. Enforces `BlanketScope` non-degradation (`Projection.certifyHistory`: never weakens isolation,
        and if `requireBlanket = true` requires BOTH worlds to certify `BlanketScope`!).
-    4. Compares only the final 64-bit state-segment hashes after `ticks` from initialization.
-       Neither byte equality nor trace equivalence follows from matching hashes.
+    4. Default: compare final 64-bit state-segment hashes. Exact-prefix mode also requires
+       byte equality of every memory segment from initialization through `ticks`.
+       Neither mode observes a running world or supplies external inputs.
     5. `GodelUniverse.godelSwitchDecide` compares tag inputs and checks `newMac < oldMac`
        on supplied counts. It does not authenticate a constitution or meter execution. -/
 structure GodelSwitchOutcome where
@@ -1198,6 +1199,7 @@ structure GodelSwitchOutcome where
   newBlanketOk : Bool
   oldStateHash : UInt64
   newStateHash : UInt64
+  exactPrefixOk : Option Bool := none
   reason : String
   deriving Repr
 
@@ -1208,14 +1210,33 @@ private def runDeclTicksHash (tp : WrelaLang.TypedDeclProg) (lay : WrelaLang.Soa
     m := (WrelaLang.evalDeclStep tp lay m).1
   return UInt64.ofBitVec (WrelaCore.stateHash m)
 
+/-- One deterministic trace from source initialization, with no delivered inputs.
+    Check all six memory segments at every boundary, including tick zero.
+    Replay does not inspect a running world's memory. -/
+private def runDeclExactPrefix (old new : WrelaLang.TypedDeclProg)
+    (oldLayout newLayout : WrelaLang.SoaLayout) (ticks : Nat) : Option UInt64 := Id.run do
+  let mut a := WrelaLang.initDeclMem old oldLayout
+  let mut b := WrelaLang.initDeclMem new newLayout
+  if a ≠ b then return none
+  for _ in [:ticks] do
+    a := (WrelaLang.evalDeclStep old oldLayout a).1
+    b := (WrelaLang.evalDeclStep new newLayout b).1
+    if a ≠ b then return none
+  return some (UInt64.ofBitVec (WrelaCore.stateHash a))
+
+private def exactPrefixLimit : Nat := 64
+
 def godelSwitchCheckSources (oldSrc newSrc : ByteArray)
     (expectedTag claimedTag : UInt64) (oldMac newMac ticks : Nat)
-    (requireBlanket : Bool := false) : GodelSwitchOutcome :=
+    (requireBlanket : Bool := false) (requireExactPrefix : Bool := false) : GodelSwitchOutcome :=
   let fail (reason : String) : GodelSwitchOutcome :=
     { accepted := false, expectedTag, claimedTag, oldMac, newMac, ticks,
       oldStabilityOk := false, newStabilityOk := false,
       oldBlanketOk := false, newBlanketOk := false,
       oldStateHash := 0, newStateHash := 0, reason }
+  if requireExactPrefix && (ticks == 0 || ticks > exactPrefixLimit) then
+    fail s!"exact prefix requires between 1 and {exactPrefixLimit} ticks"
+  else
   match WrelaVerify.ExecutionPlan.checkSource oldSrc, WrelaVerify.ExecutionPlan.checkSource newSrc with
   | .error d, _ => fail s!"old source check failed ({d.code}): {d.message}"
   | _, .error d => fail s!"new source check failed ({d.code}): {d.message}"
@@ -1232,26 +1253,33 @@ def godelSwitchCheckSources (oldSrc newSrc : ByteArray)
       let newCert := WrelaVerify.Projection.certifyHistory tpNew layNew
       let oldBlanketOk := if requireBlanket then oldCert else true
       let newBlanketOk := if requireBlanket then newCert else (!oldCert || newCert)
-      let oldHash := runDeclTicksHash tpOld layOld ticks
-      let newHash := runDeclTicksHash tpNew layNew ticks
+      let (oldHash, newHash, exactPrefixOk) :=
+        if requireExactPrefix then
+          match runDeclExactPrefix tpOld tpNew layOld layNew ticks with
+          | some h => (h, h, some true)
+          | none => (0, 0, some false)
+        else (runDeclTicksHash tpOld layOld ticks, runDeclTicksHash tpNew layNew ticks, none)
       let prop : WrelaVerify.GodelUniverse.SelfRewriteProposal :=
         { expectedTag, claimedTag, oldMac, newMac,
           oldStabilityOk := oldStabOk, newStabilityOk := newStabOk,
           oldBlanketOk, newBlanketOk,
           oldStateHash := oldHash, newStateHash := newHash }
-      let ok := WrelaVerify.GodelUniverse.godelSwitchDecide prop
+      let ok := exactPrefixOk.getD true && WrelaVerify.GodelUniverse.godelSwitchDecide prop
       let reason :=
-        if ok then "accepted: Tier-A endpoint state hashes match and supplied MAC count decreases"
+        if ok then
+          if requireExactPrefix then "accepted: exact initialized memory prefix matches and supplied MAC count decreases"
+          else "accepted: Tier-A endpoint state hashes match and supplied MAC count decreases"
         else if claimedTag != expectedTag then "rejected: constitution tag inputs differ"
         else if !oldStabOk then s!"rejected: old world failed MindStability ({oldStabErr.getD ""})"
         else if !newStabOk then s!"rejected: new world failed MindStability ({newStabErr.getD ""})"
         else if !oldBlanketOk || !newBlanketOk then "rejected: BlanketScope isolation weakened or uncertified"
+        else if exactPrefixOk == some false then "rejected: initialized memory prefix diverges"
         else if oldHash != newHash then s!"rejected: endpoint stateHash divergence ({oldHash.toNat} != {newHash.toNat})"
         else s!"rejected: supplied MAC count did not strictly improve ({newMac} >= {oldMac})"
       { accepted := ok, expectedTag, claimedTag, oldMac, newMac, ticks,
         oldStabilityOk := oldStabOk, newStabilityOk := newStabOk,
         oldBlanketOk, newBlanketOk,
-        oldStateHash := oldHash, newStateHash := newHash, reason }
+        oldStateHash := oldHash, newStateHash := newHash, exactPrefixOk, reason }
 
 private def parseHexOrDecU64 (s : String) : Option UInt64 :=
   if s.startsWith "0x" || s.startsWith "0X" then
@@ -1267,6 +1295,17 @@ private def parseHexOrDecU64 (s : String) : Option UInt64 :=
         d?.map fun d => acc * 16 + d.toUInt64) 0
   else
     (parseNat s).map UInt64.ofNat
+
+/-- A bounded tag with no modular wraparound. The legacy CLI parser keeps
+    its historical input and default behavior outside exact-prefix requests. -/
+private def parseExactPrefixTag (s : String) : Option UInt64 := do
+  if s.startsWith "0x" || s.startsWith "0X" then
+    if s.length ≤ 18 then parseHexOrDecU64 s else none
+  else
+    if s.length > 20 || !s.toList.all Char.isDigit then none
+    else
+      let n ← s.toNat?
+      if n < UInt64.size then some (UInt64.ofNat n) else none
 
 /-- Phase 45 Option B Tier-C pure-integer Azuma-Hoeffding gear-selection outcome (`#642` §2). -/
 structure GodelSwitchTierCOutcome where
@@ -1340,14 +1379,40 @@ def godelSwitchTierCCheckSources (baseSrc candSrc : ByteArray)
         baseStabilityOk := baseStabOk, candStabilityOk := candStabOk,
         baseBlanketOk, candBlanketOk, reason }
 
+/-- Strict requests may not silently default malformed or ambiguous flags. -/
+private def validExactPrefixArgs (args : List String) (seen : List String := []) : Bool :=
+  match args with
+  | [] => true
+  | flag :: rest =>
+    if seen.contains flag then false
+    else if flag == "--require-exact-prefix" || flag == "--require-blanket" then
+      validExactPrefixArgs rest (flag :: seen)
+    else
+      match rest with
+      | [] => false
+      | value :: tail =>
+        let ok :=
+          if value.isEmpty || value.startsWith "--" then false
+          else if flag == "--old" || flag == "--new" then true
+          else if flag == "--tag" || flag == "--claimed-tag" then
+            (parseExactPrefixTag value).isSome
+          else if flag == "--ticks" || flag == "--old-mac" || flag == "--new-mac" then
+            (parseNat value).isSome
+          else false
+        ok && validExactPrefixArgs tail (flag :: seen)
+
+/-- Exact-prefix replay rejects omitted, zero and oversized horizons. -/
+private def exactPrefixUsage : String :=
+  s!"godel-switch --require-exact-prefix --old F1 --new F2 --old-mac N --new-mac M --ticks 1..{exactPrefixLimit} [--tag HEX] [--claimed-tag HEX] [--require-blanket]"
+
 /-- Upper bound on what a positive decision establishes, independent of the verdict.
     A rejected source can stop before any comparison. The blanket flags report the
     configured policy, not necessarily two independent history certificates. -/
 private def godelEvidenceScope (expectedInput claimedInput : Option UInt64) (requireBlanket : Bool)
-    (details : List (String × Json)) : Json :=
+    (traceCompared : Bool) (details : List (String × Json)) : Json :=
   Json.mkObj ([
     ("deploymentAuthority", toJson false),
-    ("traceCompared", toJson false),
+    ("traceCompared", toJson traceCompared),
     ("tagCheck", toJson "equalityOnly"),
     ("stabilityCheck", toJson "staticSourceDiagnostics"),
     ("expectedTagSource", toJson (if expectedInput.isSome then "caller" else "canonicalDefault")),
@@ -1357,15 +1422,21 @@ private def godelEvidenceScope (expectedInput claimedInput : Option UInt64) (req
 
 /-- Live CLI entrypoint:
     Tier A: `wrela-oracle godel-switch --old F1 --new F2 --old-mac N --new-mac M [--tag HEX] [--claimed-tag HEX] [--ticks T] [--require-blanket]`
+    Exact prefix (Tier A only): additionally use `--require-exact-prefix` and specify `--ticks 1..64`.
     Tier C: `wrela-oracle godel-switch --tier-c --old F1 --new F2 --base-bpb-q12 A --cand-bpb-q12 B --samples N --range-q12 R [--log-inv-delta-q12 L] [--tag HEX] [--claimed-tag HEX] [--require-blanket]` -/
 def godelSwitchCmd (args : List String) : IO UInt32 := do
   let canonicalTag := WrelaVerify.GodelUniverse.canonicalConstitution.constitutionTag
-  let expectedInput := flagVal args "--tag" >>= parseHexOrDecU64
-  let claimedInput := flagVal args "--claimed-tag" >>= parseHexOrDecU64
+  let requireExactPrefix := hasFlag args "--require-exact-prefix"
+  let parseTag := if requireExactPrefix then parseExactPrefixTag else parseHexOrDecU64
+  let expectedInput := flagVal args "--tag" >>= parseTag
+  let claimedInput := flagVal args "--claimed-tag" >>= parseTag
   let expectedTag := expectedInput.getD canonicalTag
   let claimedTag := claimedInput.getD expectedTag
   let requireBlanket := hasFlag args "--require-blanket"
   let scope := godelEvidenceScope expectedInput claimedInput requireBlanket
+  if requireExactPrefix && (!validExactPrefixArgs args ||
+      !((flagVal args "--ticks" >>= parseNat).any (fun n => 0 < n && n ≤ exactPrefixLimit))) then
+    return ← usage exactPrefixUsage
   if hasFlag args "--tier-c" then
     match flagVal args "--old", flagVal args "--new",
           flagVal args "--base-bpb-q12" >>= parseNat,
@@ -1382,7 +1453,7 @@ def godelSwitchCmd (args : List String) : IO UInt32 := do
         let j := Json.mkObj [
           ("ok", toJson true),
           ("tier", toJson "C"),
-          ("evidenceScope", scope [
+          ("evidenceScope", scope false [
             ("comparison", toJson "integerHoeffdingMargin"),
             ("lossSampleRangeSource", toJson "callerSummary"),
             ("logInvDeltaSource", toJson (if logInput.isSome then "caller" else "default")),
@@ -1416,16 +1487,28 @@ def godelSwitchCmd (args : List String) : IO UInt32 := do
       let ticks := (flagVal args "--ticks" >>= parseNat).getD 4
       match ← readFileBytes oldPath, ← readFileBytes newPath with
       | some oldSrc, some newSrc =>
-        let res := godelSwitchCheckSources oldSrc newSrc expectedTag claimedTag oldMac newMac ticks requireBlanket
-        let j := Json.mkObj [
+        let res := godelSwitchCheckSources oldSrc newSrc expectedTag claimedTag oldMac newMac ticks
+          requireBlanket requireExactPrefix
+        let comparison :=
+          if requireExactPrefix then [
+            ("comparison", toJson "exactMemoryPrefix"),
+            ("coverage", toJson "initialAndEveryTickAllSegments"),
+            ("inputDelivery", toJson "none")
+          ] else [("comparison", toJson "endpointStateHash64")]
+        let result :=
+          if requireExactPrefix then [("exactPrefixOk", toJson res.exactPrefixOk)]
+          else [
+            ("oldStateHash", toJson ("0x" ++ hexU64 res.oldStateHash.toNat)),
+            ("newStateHash", toJson ("0x" ++ hexU64 res.newStateHash.toNat))
+          ]
+        let j := Json.mkObj ([
           ("ok", toJson true),
           ("tier", toJson "A"),
-          ("evidenceScope", scope [
-            ("comparison", toJson "endpointStateHash64"),
+          ("evidenceScope", scope res.exactPrefixOk.isSome (comparison ++ [
             ("initialState", toJson "sourceInitialization"),
             ("macSource", toJson "caller"),
             ("costMeasured", toJson false)
-          ]),
+          ])),
           ("accepted", toJson res.accepted),
           ("expectedTag", toJson ("0x" ++ hexU64 res.expectedTag.toNat)),
           ("claimedTag", toJson ("0x" ++ hexU64 res.claimedTag.toNat)),
@@ -1436,16 +1519,15 @@ def godelSwitchCmd (args : List String) : IO UInt32 := do
           ("newStabilityOk", toJson res.newStabilityOk),
           ("oldBlanketOk", toJson res.oldBlanketOk),
           ("newBlanketOk", toJson res.newBlanketOk),
-          ("oldStateHash", toJson ("0x" ++ hexU64 res.oldStateHash.toNat)),
-          ("newStateHash", toJson ("0x" ++ hexU64 res.newStateHash.toNat)),
           ("reason", toJson res.reason)
-        ]
+        ] ++ result)
         IO.println j.compress
         return (if res.accepted then 0 else 2)
       | _, _ =>
         IO.println "{\"ok\":false,\"tier\":\"A\",\"accepted\":false,\"stage\":\"io\"}"
         return 1
     | _, _, _, _ =>
-      usage "godel-switch [--tier-c ...] --old F1 --new F2 --old-mac N --new-mac M [--tag HEX] [--claimed-tag HEX] [--ticks T] [--require-blanket]"
+      usage (if requireExactPrefix then exactPrefixUsage else
+        "godel-switch [--tier-c ...] --old F1 --new F2 --old-mac N --new-mac M [--tag HEX] [--claimed-tag HEX] [--ticks T] [--require-blanket] [--require-exact-prefix]")
 
 end WrelaSpec

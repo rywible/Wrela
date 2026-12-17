@@ -95,7 +95,8 @@ def check(tier, accepted, *args):
     assert result.returncode == (0 if accepted else 2), row
     assert row['ok'] is True and row['tier'] == tier and row['accepted'] is accepted, row
     scope = row['evidenceScope']
-    assert scope['deploymentAuthority'] is False and scope['traceCompared'] is False, row
+    assert scope['deploymentAuthority'] is False, row
+    assert scope['traceCompared'] is ('--require-exact-prefix' in args), row
     assert scope['tagCheck'] == 'equalityOnly' and scope['stabilityCheck'] == 'staticSourceDiagnostics', row
     return row
 
@@ -122,6 +123,56 @@ assert scope == check('C', False, *c, '--cand-bpb-q12', '16300')['evidenceScope'
 assert scope['comparison'] == 'integerHoeffdingMargin' and scope['trialsReproduced'] is False
 assert scope['lossSampleRangeSource'] == 'callerSummary' and scope['logInvDeltaSource'] == 'default'
 assert scope['expectedTagSource'] == scope['claimedTagSource'] == 'caller'
+# Stronger mode never accepts a candidate that merely meets again at the endpoint.
+prefix = ['--require-exact-prefix', '--ticks', '2']
+def exact(accepted, *args):
+    row = check('A', accepted, *args, *prefix)
+    scope = row['evidenceScope']
+    assert scope['comparison'] == 'exactMemoryPrefix'
+    assert scope['coverage'] == 'initialAndEveryTickAllSegments' and scope['inputDelivery'] == 'none'
+    assert not scope['costMeasured'] and 'oldStateHash' not in row and 'newStateHash' not in row
+    return row['exactPrefixOk']
+
+assert exact(False, *a) is False
+# Genuine semantics-preserving source edit.
+new.write_text(old.read_text().replace('1 - x[i]', '(1 + 0) - x[i]'))
+assert exact(True, *a) is True
+# Both radix spellings accept UInt64.max, not a modulo or default value.
+for expected, claimed in [('18446744073709551615', '0xffffffffffffffff'),
+                           ('0XFFFFFFFFFFFFFFFF', '18446744073709551615')]:
+    row = check('A', True, *a, *prefix, '--tag', expected, '--claimed-tag', claimed)
+    assert row['expectedTag'] == row['claimedTag'] == '0xffffffffffffffff'
+    assert row['evidenceScope']['expectedTagSource'] == row['evidenceScope']['claimedTagSource'] == 'caller'
+assert exact(False, '--old-mac', '2', '--new-mac', '2') is True
+assert exact(False, *a, '--tag', '1', '--claimed-tag', '2') is True
+assert exact(False, *a, '--require-blanket') is True
+# Differing initialization is a divergent prefix even with equal post-tick memory.
+old.write_text(old.read_text().replace('1 - x[i]', '0'))
+new.write_text(old.read_text().replace('i32 = 0', 'i32 = 1'))
+check('A', True, *a, '--ticks', '2')
+assert exact(False, *a) is False
+
+# Equal state at every tick is not enough: output is observable too.
+for path, k in [(old, 1), (new, 2)]:
+    path.write_text(f"""world Emit {{
+      index I = fin(1); clock fast = @1x; field x[I] : i32 = 0;
+      channel signals[cap: 8] : i32 @output;
+      dynamics speak @fast (locality: 0, rewind: none) {{ push signals({k}); }}
+    }}""")
+for ticks in ('1', '2'):
+    check('A', True, *a, '--ticks', ticks)
+assert exact(False, *a) is False
+
+inputs = ['--old', str(old), '--new', str(new), *a, '--require-exact-prefix']
+for bad in ([], ['--ticks', '0'], ['--ticks', '65'], ['--ticks', 'junk'],
+            ['--ticks', '2', '--ticks', '1'], ['--ticks', '2', '--tier-c'],
+            ['--ticks', '2', '--tag', '0x10000000000000000'],
+            ['--ticks', '2', '--tag', '18446744073709551616'],
+            ['--ticks', '2', '--claimed-tag', '18446744073709551616'],
+            ['--ticks', '2', '--tag', '9_000'], ['--ticks', '2', '--claimed-tag', 'bad'],
+            ['--ticks', '2', '--require-exact-prefix'], ['--ticks', '2', '--unknown']):
+    result = subprocess.run([exe, 'godel-switch', *inputs, *bad], capture_output=True, timeout=15)
+    assert result.returncode == 2 and not result.stdout and b"usage:" in result.stderr, (bad, result)
 print('ok godel-switch evidence scope')
 PYEOF
 
