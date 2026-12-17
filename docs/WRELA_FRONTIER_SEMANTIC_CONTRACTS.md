@@ -77,6 +77,30 @@ from `spec/` with `lake env lean -j1 --run WrelaModuleWorldDefaultsSmoke.lean`.
 It compares an unparameterized baseline with the default ABI and complete
 state, and checks disjoint same-source instances and refusal cases.
 
+For a complete world that owns its name, use a **root configuration**
+instead of turning it into a reusable module. The authored world might be
+`root world Lab<const Width=4> { … }`. Direct execution chooses its
+defaults. To run a different tuple, a sibling file consists entirely of
+`root import "Lab.Wrela" as Lab<8>;`. The name must match the world.
+There is no alias prefix, namespace lift, second world, or implicit tuple
+completion. All ordinary imports belong inside the template body.
+
+The selector names a bare `.Wrela` file with an ASCII alphanumeric,
+underscore or hyphen stem. A filesystem link resolves it to a different
+regular file in the selector's canonical directory. A virtual byte graph
+can check only logical keys and contents. Neither a selector nor a template
+can serve as an importable module. As for other programs, retain the entry
+bytes, exact keyed dependency contents **and** canonical emitted program
+for replay. Two unused argument values can have identical emitted bytes.
+Do not resume a source-pinned archive solely on ABI or state compatibility.
+
+[EntryUnit](../spec/WrelaLang/EntryUnit.lean) proves that successful root
+closure uses the ordinary monomorphizer and leaves no import behind. This
+does not prove general equivalence of specializations or filesystem identity.
+Run `lake env lean -j1 --run WrelaRootEntryReview.lean` from `spec/` for
+default, alternative, scope, span, ABI and state checks, and `./test-cli.sh`
+for direct commands, framed linkage and refusal of relocated templates.
+
 The optional **emitter** shortcut recognizes just a pure scalar step whose
 whole body branches on equality of two nonnegative i32 literals. The full
 program and ordinary Wasm and WGSL still have to lower. For permitted dense

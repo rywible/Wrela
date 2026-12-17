@@ -252,6 +252,28 @@ impl LinkSnapshot {
     }
 }
 
+/// The oracle identifies a root selector's primary import. Its logical
+/// grammar stays there; the filesystem resolver checks actual co-location.
+fn check_root_template_path(
+    selector: &Path,
+    logical: &Path,
+    canonical: &Path,
+) -> Result<(), OracleError> {
+    if logical.file_name() != Some(logical.as_os_str())
+        || canonical.parent() != selector.parent()
+        || canonical == selector
+        || !std::fs::metadata(canonical)
+            .map_err(|e| OracleError::Io(e.to_string()))?
+            .is_file()
+    {
+        return Err(OracleError::Io(format!(
+            "root template {} must resolve to a different regular file in the selector's directory",
+            logical.display()
+        )));
+    }
+    Ok(())
+}
+
 impl OracleWorker {
     pub fn process_id(&self) -> u32 {
         self.child.id()
@@ -281,17 +303,31 @@ impl OracleWorker {
         mut observe: impl FnMut(&Path, Option<&[u8]>),
     ) -> Result<(OracleReply, LinkSnapshot), OracleError> {
         let err = |e: std::io::Error| OracleError::Io(e.to_string());
-        let base = path.canonicalize().map_err(err)?;
-        let base = base
+        let selector = path.canonicalize().map_err(err)?;
+        let base = selector
             .parent()
             .ok_or_else(|| OracleError::Io("missing source directory".into()))?;
         let mut modules = std::collections::BTreeMap::new();
         let mut paths = std::collections::BTreeMap::new();
+        let mut root_template: Option<String> = None;
+        let mut checked_template: Option<(PathBuf, PathBuf)> = None;
         loop {
             let options =
                 serde_json::to_string(&modules).map_err(|e| OracleError::Json(e.to_string()))?;
             let mut reply = self.request(Operation::Link, src, &options)?;
             let Some(names) = reply.metadata["missing"].as_array() else {
+                if reply.accepted && root_template.is_some() {
+                    let (requested, resolved) = checked_template
+                        .as_ref()
+                        .ok_or_else(|| OracleError::Json("root template was not resolved".into()))?;
+                    if path.canonicalize().map_err(err)? != selector
+                        || requested.canonicalize().map_err(err)? != *resolved
+                    {
+                        return Err(OracleError::Io(
+                            "root selector or template changed while linking".into(),
+                        ));
+                    }
+                }
                 if let Some(key) = reply.metadata["source"].as_str() {
                     let path: &PathBuf = paths.get(key).ok_or_else(|| {
                         OracleError::Json(format!("diagnostic for unlinked dependency {key}"))
@@ -308,7 +344,27 @@ impl OracleWorker {
                 };
                 return Ok((reply, snapshot));
             };
+            let hint = match reply.metadata.get("rootTemplate") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(value) => Some(value.as_str().ok_or_else(|| {
+                    OracleError::Json("invalid root template dependency".into())
+                })?),
+            };
             let before = modules.len();
+            if before == 0 {
+                if let Some(primary) = hint {
+                    if !names.iter().any(|name| name.as_str() == Some(primary)) {
+                        return Err(OracleError::Json(
+                            "root template is missing from the initial link request".into(),
+                        ));
+                    }
+                    root_template = Some(primary.to_owned());
+                }
+            } else if hint != root_template.as_deref() {
+                return Err(OracleError::Json(
+                    "root template changed between link requests".into(),
+                ));
+            }
             for name in names {
                 let key = name
                     .as_str()
@@ -321,7 +377,8 @@ impl OracleWorker {
                 {
                     return Err(OracleError::Io(format!("invalid module path {key}")));
                 }
-                let (dir, file) = if rel.starts_with("std") && !base.join(rel).is_file() {
+                let primary = root_template.as_deref() == Some(key);
+                let (dir, file) = if !primary && rel.starts_with("std") && !base.join(rel).is_file() {
                     observe(&base.join(rel), None);
                     (
                         base.parent().unwrap_or(base).join("std"),
@@ -334,13 +391,20 @@ impl OracleWorker {
                 let candidate = requested
                     .canonicalize()
                     .map_err(|e| OracleError::Io(format!("module {key}: {e}")))?;
-                if !candidate.starts_with(&dir) {
+                if primary {
+                    check_root_template_path(&selector, rel, &candidate)?;
+                } else if !candidate.starts_with(&dir) {
                     return Err(OracleError::Io(format!(
                         "module outside source directory: {key}"
                     )));
                 }
-                let source = std::fs::read_to_string(candidate).map_err(err)?;
+                let source = std::fs::read_to_string(&candidate).map_err(err)?;
                 observe(&requested, Some(source.as_bytes()));
+                if primary {
+                    // Keep the requested name observable: Watch compares its
+                    // canonical target as well as its bytes on every refresh.
+                    checked_template = Some((requested.clone(), candidate));
+                }
                 paths.insert(key.to_owned(), requested);
                 modules.insert(key.to_owned(), source);
             }

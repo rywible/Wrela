@@ -2,6 +2,7 @@
    from a built checkout. Kernel reduction checks the resulting edge list. -/
 import Lean
 import WrelaSpec.Audit
+import WrelaLang.EntryUnit
 
 namespace ArchitectureProbe
 open WrelaVerify.Architecture
@@ -38,7 +39,7 @@ private def cartridges : IO (List Source) := do
     let file := String.intercalate "/" (path.components.drop 2)
     let level := if file.startsWith "std/" then 0 else 1
     let bytes ← IO.FS.readBinFile path
-    let .ok (u,_) := WrelaLang.declSpanParseUnit file bytes | do
+    let .ok (u,_) := WrelaLang.parseEntryUnit file bytes | do
       let legacy := file.startsWith "bench/" ||
         ["std/dst.Wrela","std/math.Wrela","std/wrelac.Wrela"].contains file
       if !legacy || (String.fromUTF8! bytes).contains "import" then
@@ -46,7 +47,7 @@ private def cartridges : IO (List Source) := do
       rows := ⟨file,level,[]⟩ :: rows
       continue
     let mut deps := []
-    for imp in u.allImports do
+    for imp in u.requests do
       let localPath := String.intercalate "/" (path.components.drop 2).dropLast ++ "/" ++ imp.path
       if localPath != imp.path && (← (System.FilePath.mk "../cartridges" / localPath).pathExists)
           && (← (System.FilePath.mk "../cartridges" / imp.path).pathExists) then

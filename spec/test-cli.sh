@@ -403,7 +403,7 @@ def take(buf):
             return payload
     raise ValueError("bad frame length")
 
-def exchange(exe, requests):
+def exchange_raw(exe, requests):
     wire = bytearray()
     for tag, source, opts in requests:
         body = bytes([tag]) + field(source) + field(opts)
@@ -417,9 +417,16 @@ def exchange(exe, requests):
         status, = frame.read(1)
         info = json.loads(take(frame))
         artifact = take(frame)
-        assert frame.tell() == size and (status == 0) == info["ok"]
-        replies.append((info, artifact))
+        assert frame.tell() == size
+        replies.append((status, info, artifact))
     assert not out.read(1)
+    return replies
+
+def exchange(exe, requests):
+    replies = []
+    for status, info, artifact in exchange_raw(exe, requests):
+        assert (status == 0) == info["ok"]
+        replies.append((info, artifact))
     return replies
 PYEOF
 export PYTHONPATH="$TMP${PYTHONPATH:+:$PYTHONPATH}"
@@ -435,6 +442,67 @@ with subprocess.Popen([sys.argv[1], "framed-worker"], stdin=subprocess.PIPE) as 
     assert p.wait(timeout=5) == 0
 print("ok framed worker evaluation and quit")
 PYEOF
+
+
+# Unlike evaluation, a successful link identifies a closed artifact or a
+# missing input rather than carrying a boolean "ok" field.
+python3 - "$EXE" "$TMP" <<'PYEOF'
+from frames import exchange_raw
+import json, pathlib, struct, subprocess, sys
+exe, tmp = sys.argv[1], pathlib.Path(sys.argv[2])
+template = tmp / "Thermal.Wrela"
+selection = tmp / "Selector.Wrela"
+template.write_text("""root world Thermal<const Delta=2> {
+  index Cell = fin(1);
+  clock fast = @1x;
+  field x[Cell] : i32 = 5 @world;
+  dynamics heat @fast (locality: 0, rewind: none) {
+    for i: Cell { store x[i] = x[i] + Delta; }
+  }
+  probe total { reduce(+, 0, for i: Cell => x[i]); }
+}""")
+selection.write_text('root import "Thermal.Wrela" as Thermal<7>;')
+def link(src, deps):
+    return (11, src, json.dumps(deps).encode())
+values = {template.name:template.read_text()}
+missing, default, chosen, bad = exchange_raw(exe, [
+    link(selection.read_bytes(), {}),
+    link(template.read_bytes(), {}),
+    link(selection.read_bytes(), values),
+    link(b'root import "Thermal.Wrela" as Different<7>;', values)])
+assert missing == (0, {"missing":[template.name], "rootTemplate":template.name}, b""), missing
+assert bad[0] == 1 and bad[1]['code'] == 'E2003' and not bad[2], bad
+for response, expected in ((default, 7), (chosen, 12)):
+    assert response[0] == 0 and response[1] == {'closed':True} and response[2], response
+    ((status, info, _),) = exchange_raw(exe, [(10, response[2], struct.pack("<I", 1))])
+    assert status == 0 and info['ok'] and info['probes']['total'] == expected, info
+
+def run(cmd, name, mapping=None, accept=True):
+    args = [exe, cmd, '--source', str(name)]
+    if mapping is not None:
+        args += ['--dep', f'{template.name}={mapping}']
+    result = subprocess.run(args, stdout=subprocess.PIPE, timeout=15)
+    data = json.loads(result.stdout)
+    assert result.returncode == (0 if accept else 1) and data['ok'] == accept, (cmd, data)
+    if not accept:
+        assert data['stage'] == 'module' and data['diag']['code'] == 'E2003', data
+
+run('check-v2', template)
+moved = tmp / "moved"
+moved.mkdir()
+copy = moved / template.name
+copy.write_bytes(template.read_bytes())
+commands = ('check-module', 'manifest-v2', 'eval-v2', 'par-v2')
+for cmd in commands:
+    run(cmd, selection, template)
+    run(cmd, selection, copy, False)
+template.unlink()
+template.symlink_to(copy)
+for cmd in commands:
+    run(cmd, selection, template, False)
+print("ok configured root linkage, evaluated state and physical path custody")
+PYEOF
+
 
 # export-rules, export-rvsdg, and compile (--strict-prod + fallback)
 "$EXE" export-rules > "$TMP/rules.json" || fail "export-rules exit"

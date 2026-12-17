@@ -1084,16 +1084,17 @@ private def runV2 (w : CheckedV2) (data : ByteArray) (op : WrelaCore.OracleOp) :
     (result.state ++ result.input ++ result.output)
 
 private def linkWorld (src : ByteArray) (deps : String) (explain : Option String := none) : OracleFrame := Id.run do
-  let parsed := WrelaLang.declSpanParseUnit "<root>" src
+  let parsed := WrelaLang.parseEntryUnit "<root>" src
   if let .error d := parsed then return diagnostic d
-  let .ok (root, _) := parsed | return failure "parse"
+  let .ok (entry, _) := parsed | return failure "parse"
   let .ok inputs := (jsonOf deps).getObj? | return failure "dependencies"
-  let mut units := [root]
+  let root := entry.unit
+  let mut units := [entry]
   let mut base := src.size + 1
   let mut origins : List (String × Nat) := []
   for (name, contents) in inputs.toList do
     let .ok text := contents.getStr? | return failure "module"
-    let dep := WrelaLang.declSpanParseUnit name text.toUTF8 base
+    let dep := WrelaLang.parseEntryUnit name text.toUTF8 base
     if let .error d := dep then return diagnostic d (some (name,base))
     let .ok (unit, _) := dep | return failure "module"
     units := unit :: units
@@ -1101,18 +1102,21 @@ private def linkWorld (src : ByteArray) (deps : String) (explain : Option String
     base := base + text.utf8ByteSize + 1
   let mut missing := #[]
   for unit in units do
-    for imp in unit.allImports do
+    for imp in unit.requests do
       if !inputs.contains imp.path then missing := missing.push imp.path
-  if !missing.isEmpty then return reply (Json.mkObj [("missing", toJson missing)])
-  if root.world.isNone then
+  if !missing.isEmpty then
+    let key := entry.rootTemplate?.toList.map (fun name => ("rootTemplate",toJson name))
+    return reply (Json.mkObj (("missing", toJson missing) :: key))
+  let configured := units.any (·.explicit)
+  if !configured && root.world.isNone then
     if root.modules.isEmpty then return failure "missing world or module"
     if let some (code, err) := root.modules.findSome? WrelaVerify.MindStability.checkModuleDeclMindStabilityDiag then
       return diagnostic { code, span := ⟨0, 0⟩, message := err }
     return reply (Json.mkObj [("modules", toJson (root.modules.map (·.name)))])
-  if explain.isNone && inputs.isEmpty && root.modules.isEmpty then return reply (Json.mkObj [("closed", toJson true)]) src
+  if !configured && explain.isNone && inputs.isEmpty && root.modules.isEmpty then return reply (Json.mkObj [("closed", toJson true)]) src
   let report := fun (d : WrelaCore.Diag) =>
     diagnostic d (origins.find? fun (_,start) => start ≤ d.span.byteStart)
-  match WrelaLang.monomorphizeWorld { entryPath := root.path, units } with
+  match WrelaLang.closeEntry root.path units with
   | .error d => return report d
   | .ok p =>
     match WrelaLang.elabDeclProg p with

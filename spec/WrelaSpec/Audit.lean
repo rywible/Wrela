@@ -11,6 +11,7 @@
 -/
 import WrelaSpec
 import WrelaLang
+import WrelaLang.EntryUnit
 import WrelaIR
 import WrelaBackends
 import WrelaVerify
@@ -2201,3 +2202,4 @@ import WrelaBackends.Scanout
 #print axioms WrelaVerify.ResourceEnvelope.scout_fully_metered_obstruction
 #print axioms WrelaLang.compactStateDeps_contains
 #print axioms WrelaLang.compactStateDeps_shear
+#print axioms WrelaLang.closeEntry_closed

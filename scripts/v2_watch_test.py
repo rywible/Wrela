@@ -838,6 +838,55 @@ def body_edits(folder, mode, samples, change="body"):
         proc.wait(timeout=5)
 
 
+def template_watch(folder):
+    # Identical file contents, three resolutions. Only a physical sibling
+    # of the selector may supply the program that owns subsequent imports.
+    template = """root world Transfer<const Step=1> {
+      index Cell = fin(5);
+      index Edge = neighbors(Cell, radius: 1);
+      field heat[Cell] : i32 = 20;
+      clock fast = @1x;
+      dynamics flow @fast (locality: 1, rewind: landauer) {
+        for (u, v): Edge { flux heat[u -> v] = if u < v { Step } else { 0 }; }
+      }
+      law closed { reduce(+, 0, for c: Cell => heat[c]) == 100; }
+    }
+"""
+    (folder / "nested").mkdir()
+    targets = ["Home.Wrela", "nested/Home.Wrela", "Other.Wrela"]
+    for target in targets:
+        save(folder / target, template)
+    entry = folder / "Select.Wrela"
+    source = 'root import "Alias.Wrela" as Transfer<7>;\n'
+    save(entry, source)
+    alias = folder / "Alias.Wrela"
+    alias.symlink_to(targets[0])
+    proc = subprocess.Popen([CLI, "watch", entry, "--verify", "proof"], cwd=ROOT,
+                            stdout=subprocess.PIPE, bufsize=0)
+    try:
+        for generation, target in enumerate(targets, 1):
+            if generation != 1:
+                swap = folder / "swap"
+                swap.symlink_to(target)
+                os.replace(swap, alias)
+            require(select.select([proc.stdout], [], [], 5)[0], "missing template verdict")
+            event = json.loads(proc.stdout.readline())
+            require(event["generation"] == generation and event["entryHash"] == source_hash(source)
+                    and event["ok"] == (generation != 2), event)
+            if generation == 2:
+                require("root template" in event["error"] and "linkedHash" not in event, event)
+            else:
+                require([law["proved"] for law in event["result"]["laws"]] == [True], event)
+                if generation == 1:
+                    linked = event["linkedHash"]
+                else:
+                    require(event["linkedHash"] == linked, event)
+        print(json.dumps({"templateEdits": generation, "relocated": "rejected"}))
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+
 def proof_edits(folder):
     path = folder / "Proof.Wrela"
     save(path, TRANSFER)
@@ -969,4 +1018,5 @@ if __name__ == "__main__":
             invalidation(Path(tmpdir))
         if args.case in ("all", "proof"):
             proof_edits(Path(tmpdir))
+            template_watch(Path(tmpdir))
             paired_edits(Path(tmpdir), "proof", args.samples, "Cohort")

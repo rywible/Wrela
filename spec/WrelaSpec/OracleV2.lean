@@ -1,4 +1,5 @@
 import Lean.Data.Json
+import WrelaLang.EntryUnit
 import WrelaSpec.OracleDecl
 import WrelaVerify.ExecutionPlan
 import WrelaVerify.MindStability
@@ -57,7 +58,7 @@ def checkV2Cmd (args : List String) : IO UInt32 := do
   match flagVal args "--source" with
   | some srcPath =>
       let bs ← IO.FS.readBinFile srcPath
-      match WrelaLang.declSpanParse bs with
+      match WrelaLang.parseStandaloneEntry srcPath bs with
       | .error d =>
           IO.println ("{\"ok\":false,\"stage\":\"parse\",\"diag\":" ++ diagJsonCli d ++ "}")
           return 1
@@ -80,30 +81,54 @@ def checkV2Cmd (args : List String) : IO UInt32 := do
   | none =>
       usage "check-v2 --source F"
 
+/-- Unlike in-memory graphs, a file-backed selector resolves relative to the
+    directory of the authored entry. Preserve explicit module mappings while
+    refusing to relocate the selected world or rebase its nested imports. -/
+private def rootDepPath (entry : WrelaLang.EntryUnit) (key file : String) :
+    IO (Except String String) := do
+  if entry.rootTemplate? != some key then return .ok file
+  let reject := Except.error ((Lean.Json.mkObj [("ok", .bool false), ("stage", .str "module"),
+    ("diag", Lean.Json.mkObj [("code", .str "E2003"),
+      ("message", .str "root template must resolve to the named sibling of the selector")])]).compress)
+  try
+    let selector ← IO.FS.realPath entry.unit.path
+    let parent := selector.parent
+    let some dir := parent | return reject
+    let target ← IO.FS.realPath (dir / key)
+    if target.parent != parent || target == selector || target != (← IO.FS.realPath file) then return reject
+    if (← target.metadata).type != .file then return reject
+    return .ok target.toString
+  catch _ =>
+    return reject
+
 /-- Phase 34 multi-file module monomorphization + bidirectional elaboration command:
     `wrela-oracle check-module --source F [--dep PATH=FILE ...]` -/
 def checkModuleCmd (args : List String) : IO UInt32 := do
   match flagVal args "--source" with
   | some srcPath =>
       let rootBs ← IO.FS.readBinFile srcPath
-      match WrelaLang.declSpanParseUnit srcPath rootBs with
+      match WrelaLang.parseEntryUnit srcPath rootBs with
       | .error d =>
           IO.println ("{\"ok\":false,\"stage\":\"parse\",\"diag\":" ++ diagJsonCli d ++ "}")
           return 1
       | .ok (rootUnit, cov) =>
           let deps := collectDepFlags args
-          let mut units : List WrelaLang.SourceUnit := [rootUnit]
+          let mut units : List WrelaLang.EntryUnit := [rootUnit]
           for (depKey, depPath) in deps do
-            let depBs ← IO.FS.readBinFile depPath
-            match WrelaLang.declSpanParseUnit depKey depBs with
-            | .error d =>
-                IO.println ("{\"ok\":false,\"stage\":\"parse\",\"dep\":\"" ++ escapeJson depKey ++
-                  "\",\"diag\":" ++ diagJsonCli d ++ "}")
-                return 1
-            | .ok (depUnit, _) =>
-                units := units ++ [depUnit]
-          let graph : WrelaLang.ModuleGraph := { entryPath := srcPath, units := units }
-          match WrelaLang.monomorphizeWorld graph with
+            match ← rootDepPath rootUnit depKey depPath with
+            | .error err =>
+              IO.println err
+              return 1
+            | .ok path =>
+              let depBs ← IO.FS.readBinFile path
+              match WrelaLang.parseEntryUnit depKey depBs with
+              | .error d =>
+                  IO.println ("{\"ok\":false,\"stage\":\"parse\",\"dep\":\"" ++ escapeJson depKey ++
+                    "\",\"diag\":" ++ diagJsonCli d ++ "}")
+                  return 1
+              | .ok (depUnit, _) =>
+                  units := units ++ [depUnit]
+          match WrelaLang.closeEntry srcPath units with
           | .error d =>
               IO.println ("{\"ok\":false,\"stage\":\"module\",\"diag\":" ++ diagJsonCli d ++ "}")
               return 1
@@ -152,29 +177,31 @@ private def loadAndElabV2Cli (srcPath : String) (args : List String) :
   let deps := collectDepFlags args
   let progRes : Except String WrelaLang.DeclProg ←
     if deps.isEmpty then
-      match WrelaLang.declSpanParse rootBs with
+      match WrelaLang.parseStandaloneEntry srcPath rootBs with
       | .error d => pure (.error ("{\"ok\":false,\"stage\":\"parse\",\"diag\":" ++ diagJsonCli d ++ "}"))
       | .ok (p, _) => pure (.ok p)
     else
-      match WrelaLang.declSpanParseUnit srcPath rootBs with
+      match WrelaLang.parseEntryUnit srcPath rootBs with
       | .error d => pure (.error ("{\"ok\":false,\"stage\":\"parse\",\"diag\":" ++ diagJsonCli d ++ "}"))
       | .ok (rootUnit, _) => do
-          let mut units : List WrelaLang.SourceUnit := [rootUnit]
+          let mut units : List WrelaLang.EntryUnit := [rootUnit]
           let mut err? : Option String := none
           for (depKey, depPath) in deps do
             if err?.isNone then
-              let depBs ← IO.FS.readBinFile depPath
-              match WrelaLang.declSpanParseUnit depKey depBs with
-              | .error d =>
-                  err? := some ("{\"ok\":false,\"stage\":\"parse\",\"dep\":\"" ++ escapeJson depKey ++
-                    "\",\"diag\":" ++ diagJsonCli d ++ "}")
-              | .ok (depUnit, _) =>
-                  units := units ++ [depUnit]
+              match ← rootDepPath rootUnit depKey depPath with
+              | .error err => err? := some err
+              | .ok path =>
+                let depBs ← IO.FS.readBinFile path
+                match WrelaLang.parseEntryUnit depKey depBs with
+                | .error d =>
+                    err? := some ("{\"ok\":false,\"stage\":\"parse\",\"dep\":\"" ++ escapeJson depKey ++
+                      "\",\"diag\":" ++ diagJsonCli d ++ "}")
+                | .ok (depUnit, _) =>
+                    units := units ++ [depUnit]
           match err? with
           | some e => pure (.error e)
           | none =>
-              let graph : WrelaLang.ModuleGraph := { entryPath := srcPath, units := units }
-              match WrelaLang.monomorphizeWorld graph with
+              match WrelaLang.closeEntry srcPath units with
               | .error d => pure (.error ("{\"ok\":false,\"stage\":\"module\",\"diag\":" ++ diagJsonCli d ++ "}"))
               | .ok closedProg => pure (.ok closedProg)
   match progRes with
