@@ -17,6 +17,8 @@ import WrelaVerify.SourceLaws
 import WrelaVerify.FloorPayment
 import WrelaVerify.PrivateHistory
 import WrelaVerify.OnlineGain
+import WrelaVerify.MindStability
+import WrelaVerify.GodelUniverse
 import WrelaSpec.OracleOps
 import WrelaSpec.SightReport
 import WrelaCore.OracleOp
@@ -79,7 +81,10 @@ private def CheckedV2.ofTyped (src : ByteArray) (tp : WrelaLang.TypedDeclProg) :
     (Thunk.mk fun _ => plan.get.bind WrelaVerify.AdjointPlan.build), none⟩
 
 private def prepareV2 (src : ByteArray) : WrelaCore.CheckM CheckedV2 := do
-  return CheckedV2.ofTyped src (← WrelaVerify.ExecutionPlan.checkSource src)
+  let tp ← WrelaVerify.ExecutionPlan.checkSource src
+  if let some err := WrelaVerify.MindStability.checkDeclProgMindStability tp.raw then
+    WrelaCore.CheckM.fail "E9301" tp.span err
+  return CheckedV2.ofTyped src tp
 
 private def laneBlock (b : WrelaIR.LaneBlock) : Json :=
   let (kernel,k,scope) := match b.op with
@@ -772,6 +777,8 @@ private def linkWorld (src : ByteArray) (deps : String) (explain : Option String
   if !missing.isEmpty then return reply (Json.mkObj [("missing", toJson missing)])
   if root.world.isNone then
     if root.modules.isEmpty then return failure "missing world or module"
+    if let some err := root.modules.findSome? WrelaVerify.MindStability.checkModuleDeclMindStability then
+      return diagnostic { code := "E9301", span := ⟨0, 0⟩, message := err }
     return reply (Json.mkObj [("modules", toJson (root.modules.map (·.name)))])
   if explain.isNone && inputs.isEmpty && root.modules.isEmpty then return reply (Json.mkObj [("closed", toJson true)]) src
   let report := fun (d : WrelaCore.Diag) =>
@@ -782,6 +789,8 @@ private def linkWorld (src : ByteArray) (deps : String) (explain : Option String
     match WrelaLang.elabDeclProg p with
     | .error d => return report d
     | .ok tp =>
+      if let some err := WrelaVerify.MindStability.checkDeclProgMindStability p then
+        return report { code := "E9301", span := tp.span, message := err }
       if let some stage := explain then
         let metadata := (inspectSource (CheckedV2.ofTyped src tp) stage).2.1
         let some json := String.fromUTF8? metadata | return failure "explain"
@@ -1164,5 +1173,138 @@ def framedWorker : IO UInt32 := do
     output.write (WrelaCore.Codec.uint32.encode body.size.toUInt32 ++ body)
     output.flush
   return 0
+
+/-- Phase 45 Option B executable fail-closed `godel_switch` checker over two live `.Wrela`
+    sources (`oldSrc`, `newSrc`):
+    1. Elaborates BOTH sources through `WrelaVerify.ExecutionPlan.checkSource` (fail-closed on any
+       parse/type/blanket/locality error).
+    2. Enforces static Lyapunov + Q12 fan-in `MindStability` on BOTH ASTs.
+    3. Enforces `BlanketScope` non-degradation (`Projection.certifyHistory`: never weakens isolation,
+       and if `requireBlanket = true` requires BOTH worlds to certify `BlanketScope`!).
+    4. Runs BOTH worlds for `ticks` live steps via `WrelaLang.evalDeclStep` and verifies exact
+       `0-LSB` `WrelaCore.stateHash` parity.
+    5. Decides acceptance strictly through kernel-proved `WrelaVerify.GodelUniverse.godelSwitchDecide`
+       checking immutable constitution tag match (`claimedTag == expectedTag`) and strict compute
+       cost improvement (`newMac < oldMac`). -/
+structure GodelSwitchOutcome where
+  accepted : Bool
+  expectedTag : UInt64
+  claimedTag : UInt64
+  oldMac : Nat
+  newMac : Nat
+  ticks : Nat
+  oldStabilityOk : Bool
+  newStabilityOk : Bool
+  oldBlanketOk : Bool
+  newBlanketOk : Bool
+  oldStateHash : UInt64
+  newStateHash : UInt64
+  reason : String
+  deriving Repr
+
+private def runDeclTicksHash (tp : WrelaLang.TypedDeclProg) (lay : WrelaLang.SoaLayout)
+    (ticks : Nat) : UInt64 := Id.run do
+  let mut m := WrelaLang.initDeclMem tp lay
+  for _ in [:ticks] do
+    m := (WrelaLang.evalDeclStep tp lay m).1
+  return UInt64.ofBitVec (WrelaCore.stateHash m)
+
+def godelSwitchCheckSources (oldSrc newSrc : ByteArray)
+    (expectedTag claimedTag : UInt64) (oldMac newMac ticks : Nat)
+    (requireBlanket : Bool := false) : GodelSwitchOutcome :=
+  let fail (reason : String) : GodelSwitchOutcome :=
+    { accepted := false, expectedTag, claimedTag, oldMac, newMac, ticks,
+      oldStabilityOk := false, newStabilityOk := false,
+      oldBlanketOk := false, newBlanketOk := false,
+      oldStateHash := 0, newStateHash := 0, reason }
+  match WrelaVerify.ExecutionPlan.checkSource oldSrc, WrelaVerify.ExecutionPlan.checkSource newSrc with
+  | .error d, _ => fail s!"old source check failed ({d.code}): {d.message}"
+  | _, .error d => fail s!"new source check failed ({d.code}): {d.message}"
+  | .ok tpOld, .ok tpNew =>
+    match WrelaLang.buildSoaLayout tpOld, WrelaLang.buildSoaLayout tpNew with
+    | none, _ => fail "old source SoA layout failed"
+    | _, none => fail "new source SoA layout failed"
+    | some layOld, some layNew =>
+      let oldStabErr := WrelaVerify.MindStability.checkDeclProgMindStability tpOld.raw
+      let newStabErr := WrelaVerify.MindStability.checkDeclProgMindStability tpNew.raw
+      let oldStabOk := oldStabErr.isNone
+      let newStabOk := newStabErr.isNone
+      let oldCert := WrelaVerify.Projection.certifyHistory tpOld layOld
+      let newCert := WrelaVerify.Projection.certifyHistory tpNew layNew
+      let oldBlanketOk := if requireBlanket then oldCert else true
+      let newBlanketOk := if requireBlanket then newCert else (!oldCert || newCert)
+      let oldHash := runDeclTicksHash tpOld layOld ticks
+      let newHash := runDeclTicksHash tpNew layNew ticks
+      let prop : WrelaVerify.GodelUniverse.SelfRewriteProposal :=
+        { expectedTag, claimedTag, oldMac, newMac,
+          oldStabilityOk := oldStabOk, newStabilityOk := newStabOk,
+          oldBlanketOk, newBlanketOk,
+          oldStateHash := oldHash, newStateHash := newHash }
+      let ok := WrelaVerify.GodelUniverse.godelSwitchDecide prop
+      let reason :=
+        if ok then "accepted: verified Tier-A self-rewrite (0-LSB state parity, MindStability, BlanketScope, Constitution tag, MAC drop)"
+        else if claimedTag != expectedTag then "rejected: constitution tag mismatch (wireheading blocked)"
+        else if !oldStabOk then s!"rejected: old world failed MindStability ({oldStabErr.getD ""})"
+        else if !newStabOk then s!"rejected: new world failed MindStability ({newStabErr.getD ""})"
+        else if !oldBlanketOk || !newBlanketOk then "rejected: BlanketScope isolation weakened or uncertified"
+        else if oldHash != newHash then s!"rejected: 0-LSB stateHash divergence ({oldHash.toNat} != {newHash.toNat})"
+        else s!"rejected: computeCostMac did not strictly improve ({newMac} >= {oldMac})"
+      { accepted := ok, expectedTag, claimedTag, oldMac, newMac, ticks,
+        oldStabilityOk := oldStabOk, newStabilityOk := newStabOk,
+        oldBlanketOk, newBlanketOk,
+        oldStateHash := oldHash, newStateHash := newHash, reason }
+
+private def parseHexOrDecU64 (s : String) : Option UInt64 :=
+  if s.startsWith "0x" || s.startsWith "0X" then
+    let digits := (s.drop 2).toString.toList
+    if digits.isEmpty then none
+    else
+      digits.foldlM (fun acc c =>
+        let d? : Option Nat :=
+          if '0' ≤ c && c ≤ '9' then some (c.toNat - '0'.toNat)
+          else if 'a' ≤ c && c ≤ 'f' then some (10 + c.toNat - 'a'.toNat)
+          else if 'A' ≤ c && c ≤ 'F' then some (10 + c.toNat - 'A'.toNat)
+          else none
+        d?.map fun d => acc * 16 + d.toUInt64) 0
+  else
+    (parseNat s).map UInt64.ofNat
+
+/-- Live CLI entrypoint:
+    `wrela-oracle godel-switch --old F1 --new F2 --old-mac N --new-mac M [--tag HEX] [--claimed-tag HEX] [--ticks T] [--require-blanket]` -/
+def godelSwitchCmd (args : List String) : IO UInt32 := do
+  match flagVal args "--old", flagVal args "--new",
+        flagVal args "--old-mac" >>= parseNat, flagVal args "--new-mac" >>= parseNat with
+  | some oldPath, some newPath, some oldMac, some newMac =>
+    let canonicalTag := WrelaVerify.GodelUniverse.canonicalConstitution.constitutionTag
+    let expectedTag := (flagVal args "--tag" >>= parseHexOrDecU64).getD canonicalTag
+    let claimedTag := (flagVal args "--claimed-tag" >>= parseHexOrDecU64).getD expectedTag
+    let ticks := (flagVal args "--ticks" >>= parseNat).getD 4
+    let requireBlanket := hasFlag args "--require-blanket"
+    match ← readFileBytes oldPath, ← readFileBytes newPath with
+    | some oldSrc, some newSrc =>
+      let res := godelSwitchCheckSources oldSrc newSrc expectedTag claimedTag oldMac newMac ticks requireBlanket
+      let j := Json.mkObj [
+        ("ok", toJson true),
+        ("accepted", toJson res.accepted),
+        ("expectedTag", toJson ("0x" ++ hexU64 res.expectedTag.toNat)),
+        ("claimedTag", toJson ("0x" ++ hexU64 res.claimedTag.toNat)),
+        ("oldMac", toJson res.oldMac),
+        ("newMac", toJson res.newMac),
+        ("ticks", toJson res.ticks),
+        ("oldStabilityOk", toJson res.oldStabilityOk),
+        ("newStabilityOk", toJson res.newStabilityOk),
+        ("oldBlanketOk", toJson res.oldBlanketOk),
+        ("newBlanketOk", toJson res.newBlanketOk),
+        ("oldStateHash", toJson ("0x" ++ hexU64 res.oldStateHash.toNat)),
+        ("newStateHash", toJson ("0x" ++ hexU64 res.newStateHash.toNat)),
+        ("reason", toJson res.reason)
+      ]
+      IO.println j.compress
+      return (if res.accepted then 0 else 2)
+    | _, _ =>
+      IO.println "{\"ok\":false,\"accepted\":false,\"stage\":\"io\"}"
+      return 1
+  | _, _, _, _ =>
+    usage "godel-switch --old F1 --new F2 --old-mac N --new-mac M [--tag HEX] [--claimed-tag HEX] [--ticks T] [--require-blanket]"
 
 end WrelaSpec
