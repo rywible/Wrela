@@ -1075,6 +1075,8 @@ required = {
     "WrelaVerify.ReachSeam.launch_conserves",
     "WrelaVerify.ReachSeam.release_once",
     "WrelaVerify.ReachSeam.empty_slot_refines_direct",
+    "WrelaVerify.LocalAperture.contact_range_exact",
+    "WrelaVerify.LocalAperture.bounded_norm_word",
     "WrelaVerify.ProofDesk.sum_exact",
     "WrelaVerify.ProofDesk.multiple_exact",
     "WrelaVerify.SolarAccounting.byte_step_width",
@@ -1090,8 +1092,8 @@ required = {
 missing = required.difference(seen_names)
 if missing:
     sys.exit(f"FAIL: missing critical contracts {sorted(missing)}")
-if seen != 1956 or unique_seen != 1956:
-    print(f"FAIL: expected exactly 1956 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
+if seen != 1958 or unique_seen != 1958:
+    print(f"FAIL: expected exactly 1958 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
     sys.exit(1)
 
 if bad:

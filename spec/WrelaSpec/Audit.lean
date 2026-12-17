@@ -2126,3 +2126,7 @@ import WrelaBackends.Scanout
 #print axioms WrelaVerify.SolarAccounting.no_dark_charge
 #print axioms WrelaVerify.SolarAccounting.phase_bytes_exact
 #print axioms WrelaVerify.SolarAccounting.split_conserves
+
+-- Checked local optical aperture arithmetic.
+#print axioms WrelaVerify.LocalAperture.contact_range_exact
+#print axioms WrelaVerify.LocalAperture.bounded_norm_word

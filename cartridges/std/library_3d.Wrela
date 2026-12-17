@@ -55,6 +55,26 @@ module Library3D {
     }
   }
 
+  step shelf_aperture_cost_mj() -> i32 { 2 }
+
+  // Contact reader over a measured local chart (millimetres). Check each
+  // signed offset before abs/sum; even malformed large offsets cannot wrap.
+  // The scene owner supplies surface-relative coordinates and conservative
+  // line clearance. Non-catalog world writers bind stock to the touched site.
+  step paid_local_shelf_glyph(stored_glyph: i32, vol_id: i32, license_ok: bool,
+                             requested: bool, spent_mj: i32, dx: i32, dy: i32, dz: i32,
+                             reach_mm: i32, clear_path: bool) -> i32 {
+    let z = volume_zone(vol_id);
+    let in_domain = reach_mm >= 0 && reach_mm <= 1000000;
+    let r = clamp(reach_mm, 0, 1000000);
+    let components_fit = dx >= 0 - r && dx <= r && dy >= 0 - r && dy <= r && dz >= 0 - r && dz <= r;
+    let d1 = abs(clamp(dx, 0 - r, r)) + abs(clamp(dy, 0 - r, r)) + abs(clamp(dz, 0 - r, r));
+    if requested && spent_mj == shelf_aperture_cost_mj() && clear_path && license_ok &&
+        z >= 0 && z < sealed_zone_id() && in_domain && components_fit && d1 <= r {
+      stored_glyph
+    } else { 0 }
+  }
+
   // Classical treatises & Open Problems Shelf IDs (Zone 0 reference alcove):
   //   0 = Euclid Elements, 1 = Agricola De Re Metallica, 2 = Vitruvius De Architectura,
   //   3 = Open Problems Math Conjecture Scroll, 4 = Open Problems Circuit Optimization Scroll.

@@ -104,6 +104,7 @@ world MillFrontier {
   field obs_mill_rpm_q8[Agent] : i32 = 256 @sensorium;
   field obs_flour_g[Agent] : i32 = 0 @sensorium;
   field obs_scroll_word[Agent] : i32 = 0 @sensorium;
+  // Valid means committed nonzero ink received, not merely that an aperture was paid.
   field obs_scroll_valid[Agent] : i32 = 0 @sensorium;
   field obs_action_executed[Agent] : i32 = 0 @sensorium;
   field obs_energy_spent_mj[Agent] : i32 = 0 @sensorium;
@@ -197,7 +198,7 @@ world MillFrontier {
           if is_inspect { 3 } else {
             if is_tog0 && d_act0 <= 500 { 6 } else {
               if is_tog1 && d_act1 <= 500 { 6 } else {
-                if is_read && d_shelf <= 500 { 2 } else {
+                if is_read && d_shelf <= 500 { Lib3D__shelf_aperture_cost_mj() } else {
                   if is_write && d_shelf <= 500 { 5 } else { 0 }
                 }
               }
@@ -428,11 +429,17 @@ world MillFrontier {
       let mk2 = if at_st { Mill__station_marker(seed, n_st, 2) } else { 0 };
       let mk3 = if at_st { Mill__station_marker(seed, n_st, 3) } else { 0 };
 
-      // Physical WaveScroll / ShelfBrick read strictly gated by Lib3D__shelf_brick_read_8d
-      // (open Zone 0 volume 0, license_ok=1, eval_unlocked=0, optical_zoom=1 on ReadScroll, cheb <= 4).
-      let s_valid = rd_req && exec_ok && at_st && n_st == 3;
-      let emitted_scroll = Lib3D__shelf_brick_read_8d(
-        scroll_word[st], 0, 1, 0, if s_valid { 1 } else { 0 }, 0, 0, 0, 0);
+      // Single in-world notice, bound to the same site and procedural shelf
+      // station used to charge the action and commit ink. The authored ridge
+      // is the barrier between stations: both endpoints must be on its
+      // downstream side. This is contact-chart sampling, not a renderer hit.
+      let sx = Mill__shelf_x(seed);
+      let sz = Mill__shelf_z(seed);
+      let ridge = Mill__ridge_z(seed);
+      let clear_contact = pz < ridge && sz < ridge;
+      let emitted_scroll = Lib3D__paid_local_shelf_glyph(
+        scroll_word[st], 0, true, rd_req && exec_ok && n_st == 3, last_spent_mj[a],
+        px - sx, 0, pz - sz, 500, clear_contact);
 
       store obs_packet[a] = pack24(
         lo16(opt0), lo16(opt1), lo16(opt2), lo16(opt3),
@@ -450,7 +457,7 @@ world MillFrontier {
       store obs_mill_rpm_q8[a] = if near_m { rpm } else { 0 };
       store obs_flour_g[a] = if near_m { flour_milled_g[st] } else { 0 };
       store obs_scroll_word[a] = emitted_scroll;
-      store obs_scroll_valid[a] = if s_valid { 1 } else { 0 };
+      store obs_scroll_valid[a] = if emitted_scroll != 0 { 1 } else { 0 };
       store obs_action_executed[a] = if exec_ok { 1 } else { 0 };
       store obs_energy_spent_mj[a] = last_spent_mj[a];
     }

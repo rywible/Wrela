@@ -512,7 +512,9 @@ fn wrela_mill_32_of_32_zero_pre_probe_leak_upstream_probe_and_reversible_repairs
                 let scroll_val = 0x5A00_0000 | i32::from(seed);
                 step_both(CMD_INSCRIBE_SCROLL, scroll_val, &mut vm_g, &mut vm_s);
                 assert_eq!(vm_g.read_field::<i32>("obs_action_executed", 0).unwrap(), 1);
-                step_both(CMD_READ_SCROLL, 0, &mut vm_g, &mut vm_s);
+                // The read payload is not the content: only the prior physical write is visible.
+                step_both(CMD_READ_SCROLL, scroll_val ^ 0x6E22, &mut vm_g, &mut vm_s);
+                assert_eq!(vm_g.read_field::<i32>("obs_energy_spent_mj", 0).unwrap(), 2);
                 assert_eq!(vm_g.read_field::<i32>("obs_scroll_valid", 0).unwrap(), 1);
                 assert_eq!(vm_g.read_field::<i32>("obs_scroll_word", 0).unwrap(), scroll_val);
             }
