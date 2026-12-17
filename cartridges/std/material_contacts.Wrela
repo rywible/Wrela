@@ -1,0 +1,20 @@
+// Integer contracts for local occupancy and passive force transfer.
+// A part is placed by a paid body. Coordinates and capacity come from
+// the world, never from the motor request.
+module MaterialContacts {
+  step pickup(grip: i32, hand: i32, stock: i32) -> i32 {
+    if grip > 0 && hand == 0 && stock > 0 { 1 } else { 0 }
+  }
+
+  step place(released: bool, hand: i32, stock: i32, capacity: i32) -> i32 {
+    if released && hand > 0 && stock < capacity { 1 } else { 0 }
+  }
+
+  step bonded(left: i32, right: i32, spacing: i32, reach: i32) -> bool {
+    left > 0 && right > 0 && spacing > 0 && spacing <= reach
+  }
+
+  step transmitted(impulse: i32, debit: i32, link: bool) -> i32 {
+    if link { min(max(0, impulse), max(0, debit)) } else { 0 }
+  }
+}

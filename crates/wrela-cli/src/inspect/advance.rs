@@ -138,7 +138,7 @@ impl<'a> Options<'a> {
         let started = Instant::now();
         while live.attempts() < end && live.stop().is_none() {
             let step = live.tick() + 1;
-            live.advance_one(|batch, world| {
+            let receipt = live.advance_receipted(|batch, world| {
                 replicas
                     .check(batch, world, step)
                     .map_err(|e| e.to_string())?;
@@ -147,7 +147,10 @@ impl<'a> Options<'a> {
                 bytes += batch.iter().map(|e| e.bytes.len()).sum::<usize>();
                 Ok(())
             })?;
-            if live.tick() == step {
+            if let Some(receipt) = receipt {
+                if receipt.boundary() != u64::from(step) {
+                    return Err("noncontiguous accepted transition".into());
+                }
                 record(&mut capture, &live)?;
             }
         }

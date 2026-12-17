@@ -85,6 +85,30 @@ pub struct Live<'a> {
     monitor: Monitor,
 }
 
+/// Observation of a single accepted forward transition in this live
+/// continuation. It is not serialized, has no motor or private values, and
+/// cannot authorize a command or an effect in another continuation.
+#[must_use]
+pub struct CommitReceipt<'a> {
+    boundary: u64,
+    // A receipt cannot outlive this particular immutable post-commit borrow.
+    _current: std::marker::PhantomData<&'a ()>,
+}
+
+impl CommitReceipt<'_> {
+    pub fn boundary(&self) -> u64 {
+        self.boundary
+    }
+}
+
+fn licensed_successor(elapsed: u64, tape_end: u32) -> Result<u64, String> {
+    let next = elapsed.checked_add(1).ok_or("logical commit overflow")?;
+    if next > u64::from(tape_end) {
+        return Err("end of licensed tape".into());
+    }
+    Ok(next)
+}
+
 impl<'a> Live<'a> {
     pub fn start(worker: &'a mut OracleWorker, plan: Plan<'a>) -> Result<Self, String> {
         plan.tape.validate(None, "hardware")?;
@@ -154,6 +178,28 @@ impl<'a> Live<'a> {
         check
     }
 
+    /// Return at most one receipt, after the ordinary candidate verifier and
+    /// all acceptance checks have run. Restore uses `advance_one`, so validating
+    /// archived history never produces a fresh receipt for it.
+    pub fn advance_receipted(
+        &mut self,
+        verify: impl FnOnce(&[Event], &World<'_>) -> Result<(), String>,
+    ) -> Result<Option<CommitReceipt<'_>>, String> {
+        let before = self.world.elapsed;
+        let expected = licensed_successor(before, self.plan.tape.ticks)?;
+        self.advance_one(verify)?;
+        if self.world.elapsed == before {
+            return Ok(None);
+        }
+        if self.world.elapsed != expected {
+            return Err("not one accepted forward transition".into());
+        }
+        Ok(Some(CommitReceipt {
+            boundary: expected,
+            _current: std::marker::PhantomData,
+        }))
+    }
+
     fn candidate(
         &mut self,
         at: u32,
@@ -204,6 +250,15 @@ impl<'a> Live<'a> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn receipt_boundaries_use_unwrapped_elapsed_and_licensed_horizon() {
+        let last = u64::from(u32::MAX);
+        assert_eq!(licensed_successor(last - 1, u32::MAX), Ok(last));
+        assert!(licensed_successor(last, u32::MAX).is_err());
+        assert!(licensed_successor(last + 1, u32::MAX).is_err());
+        assert!(licensed_successor(u64::MAX, u32::MAX).is_err());
+    }
 
     #[test]
     fn crossing_depends_on_incoming_run_and_requires_rearming() {

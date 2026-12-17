@@ -1,0 +1,155 @@
+// Qualification only. The scoped motor schedule below is authored test
+// stimulus, not a learned controller or an invention result.
+// There are no host command channels. Both arms start with loose stock,
+// an empty assembly and identical movement, grip, release and press work.
+// A one-unit geometric gap makes the right contact unreachable to its
+// neighbor but remains inside the gripper's placement tolerance.
+import "std/body_21.Wrela" as Body<Agent>;
+import "std/material_contacts.Wrela" as Contact;
+
+world ContactTopologyQualification {
+  index Agent = fin(1);
+  index Pad = fin(4);
+  index Balance = fin(1);
+  clock fast = @1x;
+
+  field loose[Pad] : i32 = at(0, 2) @world;
+  field hand[Agent] : i32 = 0 @world;
+  field x[Agent] : i32 = 0 @world;
+  field hand_pad[Agent] : idx<Pad> = 0 @world;
+  field phase[Balance] : i32 = 0 @world;
+  field observation_phase[Agent] : i32 = 0 @sensorium;
+  field observed_hand[Agent] : i32 = 0 @sensorium;
+  field observed_mount[Agent] : i32 = 0 @sensorium;
+  field motor[Agent] : i32 = 0 @actuator;
+
+  field available[Agent] : i32 = 256 @world;
+  field body_heat[Agent] : i32 = 0 @world;
+  field sink_work[Balance] : i32 = 0 @world;
+  field staged_recv[Pad] : i32 = 0 @world;
+  field staged_send[Pad] : i32 = 0 @world;
+  field staged_cmd[Agent] : i32 = 0 @world;
+  field staged_debit[Agent] : i32 = 0 @world;
+  field staged_work[Agent] : i32 = 0 @world;
+  field placed_here[Agent] : i32 = 0 @world;
+
+  step right_gap() -> i32 { 0 }
+  step pad_pos(p: i32) -> i32 { 16 * p + (if p == 2 { right_gap() } else { 0 }) }
+
+  // Authored fixture only; regular physics does not name these phases.
+  dynamics qualification @fast blanket(a) (locality: 0, rewind: none) {
+    for a: Agent {
+      let t = observation_phase[a];
+      let holding = observed_hand[a] > 0;
+      let cmd = if (t == 0 || t == 4) && !holding { 9 } else {
+        if (t == 2 || t == 7) && holding { 10 } else {
+          if t == 9 && observed_mount[a] > 0 { 11 } else {
+            if t == 1 || t == 5 || t == 6 { 1 } else {
+              if t == 3 || t == 8 { 5 } else { 0 }
+            }
+          }
+        }
+      };
+      store motor[a] = cmd;
+    }
+  }
+
+  // The owner word is read only in the same checked transition after its
+  // writing loop. No read of an old/restored motor value can trigger work.
+  dynamics measure_body @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let cmd = motor[a];
+      let bill = Body__tariff(cmd, 1);
+      let paid = cmd >= 0 && cmd <= 20 && available[a] >= bill;
+      let effective = if paid { cmd } else { 0 };
+      let next_x = clamp(x[a] + Body__thrust_u(effective), 0, 3);
+      store x[a] = next_x;
+      store hand_pad[a] = index_at(hand_pad[a], next_x);
+      store staged_cmd[a] = effective;
+      store staged_debit[a] = if paid { bill } else { 0 };
+    }
+  }
+
+  dynamics stage_material @fast (locality: 0, rewind: none) {
+    for p: Pad {
+      let i = to_i32(p);
+      let give = fold(a: Agent, q = 0) {
+        let touching = Body__near(to_fix16(pad_pos(i) - x[a] * 16));
+        let grip = Body__grasp_release(staged_cmd[a], 1, 0, touching);
+        if x[a] == i { Contact__pickup(grip, hand[a], loose[p]) } else { q }
+      };
+      let take = fold(a: Agent, q = 0) {
+        let touching = Body__near(to_fix16(pad_pos(i) - x[a] * 16));
+        if x[a] == i {
+          Contact__place(touching && staged_cmd[a] == 10, hand[a], loose[p], 1)
+        } else { q }
+      };
+      store staged_recv[p] = take;
+      store staged_send[p] = give;
+    }
+  }
+
+  dynamics move_material @fast (locality: 0, rewind: none) {
+    for p: Pad {
+      store loose[p] = loose[p] + staged_recv[p] - staged_send[p];
+    }
+  }
+
+  dynamics move_hand @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let p = hand_pad[a];
+      store hand[a] = hand[a] + staged_send[p] - staged_recv[p];
+      store placed_here[a] = staged_recv[p];
+    }
+  }
+
+  // No counter, program word, or button-mapped "machine". Work crosses a
+  // contact only if both actual parts exist and their geometry meets.
+  dynamics stage_work @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      let p = hand_pad[a];
+      let i = to_i32(p);
+      let r = index_at(p, min(i + 1, 3));
+      let touch = Body__near(to_fix16(pad_pos(i) - x[a] * 16));
+      let force = Body__contact(staged_cmd[a], touch, 1);
+      let link = Contact__bonded(loose[p], loose[r], pad_pos(to_i32(r)) - pad_pos(i), 16);
+      store staged_work[a] = Contact__transmitted(force, staged_debit[a], link);
+    }
+  }
+
+  dynamics account_body @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      store available[a] = available[a] - staged_debit[a];
+      store body_heat[a] = body_heat[a] + staged_debit[a] - staged_work[a];
+    }
+  }
+
+  dynamics account_load @fast (locality: 0, rewind: none) {
+    for b: Balance {
+      let work = fold(a: Agent, total = 0) { total + staged_work[a] };
+      store sink_work[b] = sink_work[b] + work;
+      store phase[b] = phase[b] + 1;
+    }
+  }
+
+  dynamics observe_contact @fast (locality: 0, rewind: none) {
+    for a: Agent {
+      store observation_phase[a] = fold(j: Balance, sumPhase = 0) { sumPhase + phase[j] };
+      store observed_hand[a] = hand[a];
+      let p = hand_pad[a];
+      let touch = Body__near(to_fix16(pad_pos(to_i32(p)) - x[a] * 16));
+      store observed_mount[a] = if touch { loose[p] } else { 0 };
+    }
+  }
+
+  law mass_closed {
+    reduce(+, 0, for p: Pad => loose[p]) + reduce(+, 0, for a: Agent => hand[a]) == 2;
+  }
+  law energy_closed {
+    reduce(+, 0, for a: Agent => available[a] + body_heat[a]) +
+      reduce(+, 0, for b: Balance => sink_work[b]) == 256;
+  }
+  probe load_work { reduce(+, 0, for b: Balance => sink_work[b]); }
+  probe held_units { reduce(+, 0, for a: Agent => hand[a]); }
+  probe installed_units { reduce(+, 0, for p: Pad => if to_i32(p) > 0 { loose[p] } else { 0 }); }
+}
