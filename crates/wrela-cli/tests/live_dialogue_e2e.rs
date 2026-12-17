@@ -152,7 +152,11 @@ fn northlight_living_and_byte_latent_mind_http_metal_0lsb_e2e() {
     let tc: TalkResponse = serde_json::from_str(&raw_qc).unwrap();
     let tg: TalkResponse = serde_json::from_str(&raw_qg).unwrap();
     assert_eq!(tg.resident_outcomes[0].response_transcript, tc.resident_outcomes[0].response_transcript);
-    assert!(!tg.resident_outcomes[0].response_transcript.is_empty());
+    assert!(
+        !tg.resident_outcomes[0].response_transcript.starts_with("wrela:h="),
+        "must NOT emit temporary placeholder reply: {:?}",
+        tg.resident_outcomes[0].response_transcript
+    );
     assert_eq!(
         tg.resident_outcomes[2].response_transcript, "",
         "Stone-Wall occluded Alcove resident must remain strictly silent"
@@ -160,27 +164,47 @@ fn northlight_living_and_byte_latent_mind_http_metal_0lsb_e2e() {
 
     let (_, va_raw) = http_json_request(srv_gpu.local_addr(), "GET", "/api/village", None).unwrap();
     let va: VillageInfoDto = serde_json::from_str(&va_raw).unwrap();
+    assert_eq!(va.checkpoints[0].byte_latent.byte_params, 1_451_904);
     assert_eq!(
         va.checkpoints[0].state_hash_hex, vb.checkpoints[0].state_hash_hex,
-        "read-only '?' query must leave ByteLatentMindWorld state 0-LSB immutable"
+        "read-only '?' query must leave WMIND04 state 0-LSB immutable"
     );
 
-    // Awake talk + sleep consolidate 4-clock ByteLatentMindWorld bit-identically GPU == CPU!
+    // Awake talk + sleep consolidate lived ring buffer via Lean-compiled `.Wrela` GPU == CPU!
+    // Behind-wall Alcove (2) receives 0 lived episodes & stays 0-LSB untouched!
     for addr in [srv_cpu.local_addr(), srv_gpu.local_addr()] {
         let (st_t, _) = http_json_request(
             addr,
             "POST",
             "/api/talk",
-            Some(r#"{"text":"cedar stone river"}"#),
+            Some(r#"{"text":"water flows downhill through stone channels"}"#),
         )
         .unwrap();
         assert_eq!(st_t, 200);
         let (st_s, raw_s) =
-            http_json_request(addr, "POST", "/api/sleep", Some(r#"{"ticks":8}"#)).unwrap();
+            http_json_request(addr, "POST", "/api/sleep", Some(r#"{"ticks":2}"#)).unwrap();
         assert_eq!(st_s, 200);
         let slp: SleepResponse = serde_json::from_str(&raw_s).unwrap();
-        assert_eq!(slp.reports[0].episodes_replayed, 8);
+        assert_eq!(slp.reports[0].episodes_replayed, 1);
+        assert_eq!(slp.reports[0].associations_consolidated, 2);
+        assert_eq!(slp.reports[2].episodes_replayed, 0, "occluded Alcove must replay 0 episodes");
     }
+    let (_, vc_post_raw) = http_json_request(srv_cpu.local_addr(), "GET", "/api/village", None).unwrap();
+    let (_, vg_post_raw) = http_json_request(srv_gpu.local_addr(), "GET", "/api/village", None).unwrap();
+    let vc_post: VillageInfoDto = serde_json::from_str(&vc_post_raw).unwrap();
+    let vg_post: VillageInfoDto = serde_json::from_str(&vg_post_raw).unwrap();
+    assert_eq!(
+        vg_post.checkpoints[0].state_hash_hex, vc_post.checkpoints[0].state_hash_hex,
+        "WMIND04 compiled sleep must stay 0-LSB identical GPU == Wasmtime"
+    );
+    assert_ne!(
+        vg_post.checkpoints[0].state_hash_hex, vb.checkpoints[0].state_hash_hex,
+        "open-blanket resident WMIND04 must genuinely consolidate during /api/sleep"
+    );
+    assert_eq!(
+        vg_post.checkpoints[2].state_hash_hex, vb.checkpoints[2].state_hash_hex,
+        "Stone-Wall occluded Alcove WMIND04 must remain 0-LSB untouched"
+    );
 
     // 5. Full outdoor Fold Valley + ChunkPager causal chain (0-LSB GPU == CPU):
     let w1 = post_valley_both(r#"{"action":"walk","resident_id":0,"target_x":3,"target_z":3}"#);
@@ -275,22 +299,27 @@ fn northlight_living_and_byte_latent_mind_http_metal_0lsb_e2e() {
         ctrl_step += 1;
     }
 
-    // 7. Pure binary WNLD01 checkpoint save/load + 1-bit CRC32 tamper fail-closed + SSE stream!
+    // 7. Pure binary WMIND04 checkpoint save/load + 1-bit CRC32 tamper fail-closed + SSE stream!
     let (st_sv, _) =
         http_json_request(srv_gpu.local_addr(), "POST", "/api/checkpoint/save", Some("{}")).unwrap();
     assert_eq!(st_sv, 200);
+    let ckpt_path = tmp_dir.join("resident_0_hearth.wmind");
+    assert_eq!(
+        &std::fs::read(&ckpt_path).unwrap()[0..8],
+        b"WMIND04\0",
+        "saved dialogue resident checkpoint must be canonical WMIND04"
+    );
     let (st_ld, _) =
         http_json_request(srv_gpu.local_addr(), "POST", "/api/checkpoint/load", Some("{}")).unwrap();
     assert_eq!(st_ld, 200);
 
-    let ckpt_path = tmp_dir.join("northlight_session.wnld");
     let mut tampered = std::fs::read(&ckpt_path).unwrap();
     let mid = tampered.len() / 2;
     tampered[mid] ^= 0x01;
     std::fs::write(&ckpt_path, &tampered).unwrap();
     let (st_bad, raw_bad) =
         http_json_request(srv_gpu.local_addr(), "POST", "/api/checkpoint/load", Some("{}")).unwrap();
-    assert_eq!(st_bad, 400, "1-bit tampered WNLD01 checkpoint must fail closed: {raw_bad}");
+    assert_eq!(st_bad, 400, "1-bit tampered WMIND04 checkpoint must fail closed: {raw_bad}");
     assert!(raw_bad.to_ascii_lowercase().contains("crc"));
 
     let (st_sse, sse_body) =

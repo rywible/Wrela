@@ -22,14 +22,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+use crate::dialogue_cmd::CompiledNorthlightBundle;
+use wrela_gpu::mind_gpu::{eval_compiled_mup_bytes, ParADWasmRunner, WrelaComputeBackend};
 use wrela_host::archipelago::{
     ArchipelagoError, CowMemoryReport, CowPageOverlay, SharedBasePages,
 };
 use wrela_host::bitslice_exec::{BitSlice64, BitSliceError, TritPlane64};
-use wrela_host::dialogue_channel::{
-    AcousticArrival, DialogueResident, Dir3Q14, PerceivedPointing, PhonemeToken,
-    PhysicalSensoryTurn, ReceivedAcousticToken, SpeakerPose, Vec3Mm, DEFAULT_TOKEN_INTENSITY_MJ,
-};
 use wrela_host::hashlife_dag::{HashlifeDagCache, HashlifeTileKey, HashlifeTileResult};
 use wrela_host::lightcone_sched::{
     Box3D, BubbleScheduleConfig, Grid3D, LightConeBubbleScheduler, LightConeError,
@@ -39,16 +37,14 @@ use wrela_host::parareal_sched::{
     run_serial_windowed, BoundaryHasher, CanonicalBytes, HistoryCursor, PararealConfig,
     PararealError, PararealMetrics, PararealScheduler, StopEvent, StopKind, TimeWarpSystem,
 };
-use wrela_host::real_mind::backbone::{
-    clamp_i16, MAX_UTT_LEN, SENSORY_GRID_DIM, SENSORY_POINT_DIM, SENSORY_PROPRIO_DIM,
-    SENSORY_RAY_DIM,
-};
-use wrela_host::real_mind::{RealMindDialogueResident, SensoryPacket};
 use wrela_host::spatial_os::{
     DualSuperblock, HomeRestoreReceipt, HomeWorldSession, PhysicalIntent, Pi5ResourceEnvelope,
     SpatialOsError, SuperblockSlot,
 };
 use wrela_host::time_schedule::{QueuedWork, RolloverQueue, ScheduleError, Tick64};
+use wrela_host::wmind04_io::{
+    encode_wmind04_slabs, init_wmind04_tabula_rasa, Wmind04Checkpoint, Wmind04Config,
+};
 use wrela_host::{
     fnv1a_64, CartridgeManifest, MemoryLayout, ModuleCache, WrelaHost, WrelaInstance,
 };
@@ -3052,12 +3048,12 @@ fn coupled_village_token_table() -> (BTreeMap<String, i32>, BTreeMap<i32, String
     (sym_to_id, id_to_sym)
 }
 
-/// Read strictly `@sensorium`-only channels from `ValleyFrontier.Wrela` and pack into a
-/// pure-integer `SensoryPacket` (ZERO `@world` field reads!).
-fn extract_valley_sensorium_packet(
+/// Read strictly `@sensorium`-only channels from `ValleyFrontier.Wrela` as raw integer bytes
+/// (ZERO `@world` field reads, ZERO Rust neural math!).
+fn extract_valley_sensorium_bytes(
     vm: &WrelaInstance,
     hasher: &mut BoundaryHasher,
-) -> Result<(SensoryPacket, u64, u64), SpatialRuntimeError> {
+) -> Result<(Vec<u8>, u64, u64), SpatialRuntimeError> {
     let pkt: [i16; 24] = vm
         .read_field("obs_packet", 0)
         .map_err(|e| SpatialRuntimeError::Host(format!("read Valley obs_packet: {e}")))?;
@@ -3075,163 +3071,51 @@ fn extract_valley_sensorium_packet(
     raw[48..52].copy_from_slice(&obs_e.to_le_bytes());
     raw[52..56].copy_from_slice(&obs_tick.to_le_bytes());
     hasher.write_bytes(&raw);
-
-    let mut ray_features = [0i16; SENSORY_RAY_DIM];
-    for band in 0..8 {
-        let v = clamp_i16((i32::from(pkt[band]) - 256).clamp(-3600, 3600));
-        for sub in 0..4 {
-            ray_features[band * 4 + sub] = v;
-        }
-    }
-    let mut pointing_coords = [0i16; SENSORY_POINT_DIM];
-    for c in 0..SENSORY_POINT_DIM {
-        pointing_coords[c] = pkt[8 + c];
-    }
-    let mut proprioception = [0i16; SENSORY_PROPRIO_DIM];
-    for p in 0..12.min(SENSORY_PROPRIO_DIM) {
-        proprioception[p] = pkt[12 + p];
-    }
-    if SENSORY_PROPRIO_DIM >= 14 {
-        proprioception[12] = clamp_i16(obs_e.clamp(-32768, 32767));
-        proprioception[13] = clamp_i16((obs_tick & 0x7FFF) as i32);
-    }
-
-    let sensory = SensoryPacket {
-        ray_features,
-        pointing_coords,
-        acoustic_tokens: [0u16; MAX_UTT_LEN],
-        acoustic_len: 0,
-        proprioception,
-        grid_patch: [0i16; SENSORY_GRID_DIM],
-        grid_len: 0,
-    };
-    // Core `leech24` = 48 B, total `@sensorium` read = 56 B (48 B packet + 2 i32 scalars)
-    Ok((sensory, 48, 56))
+    Ok((raw.to_vec(), 48, 56))
 }
 
 /// Read strictly `@sensorium`-only channels for resident `a` from `VillageDialogue.Wrela`
-/// (ZERO `@world` field reads!) and construct a `PhysicalSensoryTurn`.
-fn extract_village_sensorium_turn(
+/// as raw integer bytes (ZERO `@world` field reads, ZERO Rust neural math!).
+fn extract_village_sensorium_bytes(
     vm: &WrelaInstance,
     a: usize,
-    id_to_sym: &BTreeMap<i32, String>,
     hasher: &mut BoundaryHasher,
-) -> Result<(PhysicalSensoryTurn, u64, u64), SpatialRuntimeError> {
+) -> Result<(Vec<u8>, u64, u64), SpatialRuntimeError> {
     let pkt: [i16; 24] = vm
         .read_field("obs_packet", a)
         .map_err(|e| SpatialRuntimeError::Host(format!("read Village obs_packet[{a}]: {e}")))?;
-    let heard_cnt_raw: i32 = vm
-        .read_field("obs_heard_count", a)
-        .map_err(|e| SpatialRuntimeError::Host(format!("read obs_heard_count[{a}]: {e}")))?;
-    let dual_los_raw: i32 = vm
-        .read_field("obs_dual_los", a)
-        .map_err(|e| SpatialRuntimeError::Host(format!("read obs_dual_los[{a}]: {e}")))?;
-    let recv_uj_raw: i32 = vm
-        .read_field("obs_recv_uj", a)
-        .map_err(|e| SpatialRuntimeError::Host(format!("read obs_recv_uj[{a}]: {e}")))?;
-    let inv_sq_raw: i32 = vm
-        .read_field("obs_inv_sq_q16", a)
-        .map_err(|e| SpatialRuntimeError::Host(format!("read obs_inv_sq_q16[{a}]: {e}")))?;
-    let wall_trans_raw: i32 = vm
-        .read_field("obs_wall_trans", a)
-        .map_err(|e| SpatialRuntimeError::Host(format!("read obs_wall_trans[{a}]: {e}")))?;
-    let self_e_raw: i32 = vm
-        .read_field("obs_self_energy_mj", a)
-        .map_err(|e| SpatialRuntimeError::Host(format!("read obs_self_energy_mj[{a}]: {e}")))?;
-    let tick_raw: i32 = vm
-        .read_field("obs_tick", a)
-        .map_err(|e| SpatialRuntimeError::Host(format!("read obs_tick[{a}]: {e}")))?;
-    let tok0: i32 = vm
-        .read_field("obs_tok0", a)
-        .map_err(|e| SpatialRuntimeError::Host(format!("read obs_tok0[{a}]: {e}")))?;
-    let tok1: i32 = vm
-        .read_field("obs_tok1", a)
-        .map_err(|e| SpatialRuntimeError::Host(format!("read obs_tok1[{a}]: {e}")))?;
-    let tok2: i32 = vm
-        .read_field("obs_tok2", a)
-        .map_err(|e| SpatialRuntimeError::Host(format!("read obs_tok2[{a}]: {e}")))?;
-
+    let scalars = [
+        vm.read_field::<i32>("obs_heard_count", a)
+            .map_err(|e| SpatialRuntimeError::Host(format!("read obs_heard_count[{a}]: {e}")))?,
+        vm.read_field::<i32>("obs_dual_los", a)
+            .map_err(|e| SpatialRuntimeError::Host(format!("read obs_dual_los[{a}]: {e}")))?,
+        vm.read_field::<i32>("obs_recv_uj", a)
+            .map_err(|e| SpatialRuntimeError::Host(format!("read obs_recv_uj[{a}]: {e}")))?,
+        vm.read_field::<i32>("obs_inv_sq_q16", a)
+            .map_err(|e| SpatialRuntimeError::Host(format!("read obs_inv_sq_q16[{a}]: {e}")))?,
+        vm.read_field::<i32>("obs_wall_trans", a)
+            .map_err(|e| SpatialRuntimeError::Host(format!("read obs_wall_trans[{a}]: {e}")))?,
+        vm.read_field::<i32>("obs_self_energy_mj", a)
+            .map_err(|e| SpatialRuntimeError::Host(format!("read obs_self_energy_mj[{a}]: {e}")))?,
+        vm.read_field::<i32>("obs_tick", a)
+            .map_err(|e| SpatialRuntimeError::Host(format!("read obs_tick[{a}]: {e}")))?,
+        vm.read_field::<i32>("obs_tok0", a)
+            .map_err(|e| SpatialRuntimeError::Host(format!("read obs_tok0[{a}]: {e}")))?,
+        vm.read_field::<i32>("obs_tok1", a)
+            .map_err(|e| SpatialRuntimeError::Host(format!("read obs_tok1[{a}]: {e}")))?,
+        vm.read_field::<i32>("obs_tok2", a)
+            .map_err(|e| SpatialRuntimeError::Host(format!("read obs_tok2[{a}]: {e}")))?,
+    ];
     let mut raw = [0u8; 88];
     for (i, &lane) in pkt.iter().enumerate() {
         raw[i * 2..i * 2 + 2].copy_from_slice(&lane.to_le_bytes());
     }
-    let scalars = [
-        heard_cnt_raw,
-        dual_los_raw,
-        recv_uj_raw,
-        inv_sq_raw,
-        wall_trans_raw,
-        self_e_raw,
-        tick_raw,
-        tok0,
-        tok1,
-        tok2,
-    ];
     for (idx, s) in scalars.iter().enumerate() {
         let off = 48 + idx * 4;
         raw[off..off + 4].copy_from_slice(&s.to_le_bytes());
     }
     hasher.write_bytes(&raw);
-
-    let heard_cnt = heard_cnt_raw.clamp(0, 3) as usize;
-    let dual_los = dual_los_raw != 0;
-    let recv_uj = recv_uj_raw.max(0) as u64;
-    let inv_sq = inv_sq_raw.max(0) as u32;
-    let wall_trans = wall_trans_raw.max(0) as u32;
-    let self_e_mj = self_e_raw.max(0) as u64;
-    let tick = tick_raw.max(0) as u64;
-
-    let raw_toks = [tok0, tok1, tok2];
-    let mut received_tokens = Vec::with_capacity(heard_cnt);
-    for &tid in raw_toks.iter().take(heard_cnt) {
-        if let Some(sym) = id_to_sym.get(&tid) {
-            received_tokens.push(ReceivedAcousticToken {
-                token: PhonemeToken::from_symbol(sym, DEFAULT_TOKEN_INTENSITY_MJ, 0),
-                received_energy_uj: recv_uj,
-                snr_q12: ((recv_uj * 64).min(65535)) as u16,
-            });
-        }
-    }
-    let perceived_pointing = if dual_los {
-        let mut sig = [0i16; 8];
-        sig.copy_from_slice(&pkt[0..8]);
-        Some(PerceivedPointing {
-            target_signature: sig,
-            target_relative_mm: Vec3Mm::new(
-                i32::from(pkt[16]) * 100,
-                i32::from(pkt[17]) * 100,
-                i32::from(pkt[18]) * 100,
-            ),
-            speaker_to_target_mm: 2_200,
-        })
-    } else {
-        None
-    };
-    let pos_mm = match a {
-        0 => Vec3Mm::new(0, 1600, 4000),
-        1 => Vec3Mm::new(6000, 1600, 3000),
-        _ => Vec3Mm::new(-10000, 1600, 4000),
-    };
-    let turn = PhysicalSensoryTurn {
-        tick,
-        self_pose: SpeakerPose {
-            position_mm: pos_mm,
-            look_dir: Dir3Q14::from_delta(0, 0, 1).unwrap(),
-        },
-        self_available_mj: self_e_mj,
-        acoustic_arrival: AcousticArrival {
-            distance_mm: 4_000,
-            inv_square_gain_q16: inv_sq,
-            wall_transmission_permille: wall_trans,
-            occluded_by_wall: wall_trans < 1_000,
-            out_of_range: recv_uj < 40 && heard_cnt == 0,
-            received_tokens,
-        },
-        perceived_pointing,
-        visible_objects: Vec::new(),
-    };
-    // Core `leech24` = 48 B, total `@sensorium` read = 88 B (48 B packet + 10 i32 scalars)
-    Ok((turn, 48, 88))
+    Ok((raw.to_vec(), 48, 88))
 }
 
 fn verify_coupled_world_conservation(
@@ -3309,15 +3193,24 @@ pub fn run_live_wrela_coupled_ac8_profile(
         CoupledAc8WorldKind::ValleyFrontier => 1usize,
         CoupledAc8WorldKind::VillageDialogue => 3usize,
     };
-    let mut residents: Vec<RealMindDialogueResident> = (0..num_residents)
-        .map(|a| RealMindDialogueResident::new(a as u32, seed + a as u64))
+    let bundle = CompiledNorthlightBundle::compile(None)
+        .map_err(|e| SpatialRuntimeError::Host(format!("compile ParAD mind kernels: {e}")))?;
+    let mut compute_backend = WrelaComputeBackend::Wasm(
+        ParADWasmRunner::new(&bundle.parad_wasm)
+            .map_err(|e| SpatialRuntimeError::Host(format!("ParADWasmRunner::new: {e}")))?,
+    );
+    let residents: Vec<Wmind04Checkpoint> = (0..num_residents)
+        .map(|a| {
+            let cfg = Wmind04Config::scale_default(seed + a as u64, 10_240);
+            init_wmind04_tabula_rasa(a as u32, &format!("resident_{a}"), cfg)
+        })
         .collect();
     let total_learned_params: u64 = residents
         .iter()
-        .map(|r| r.accounting().total_learned_params as u64)
+        .map(|r| r.cfg.total_params() as u64)
         .sum();
 
-    let (sym_to_id, id_to_sym) = coupled_village_token_table();
+    let (sym_to_id, _id_to_sym) = coupled_village_token_table();
     let village_vocab_words = [
         ["red", "cube", "wood"],
         ["blue", "sphere", "stone"],
@@ -3360,7 +3253,7 @@ pub fn run_live_wrela_coupled_ac8_profile(
     // Mid-run cold-restore state captured right at `mid_tick`
     let mid_tick = (total_ticks / 2).max(checkpoint_cadence).min(total_ticks - 1);
     let mut cold_vm_opt: Option<WrelaInstance> = None;
-    let mut cold_residents_opt: Option<Vec<RealMindDialogueResident>> = None;
+    let mut cold_residents_opt: Option<Vec<Wmind04Checkpoint>> = None;
     let mut cold_next_valley_cmd: i32 = 0;
     let mut cold_next_village_reply_toks: [i32; 3] = [0, 0, 0];
     let mut cold_sensory_hasher = BoundaryHasher::new();
@@ -3382,7 +3275,8 @@ pub fn run_live_wrela_coupled_ac8_profile(
 
     let step_coupled_tick = |tick: usize,
                              vm_ref: &mut WrelaInstance,
-                             res_ref: &mut [RealMindDialogueResident],
+                             backend_ref: &mut WrelaComputeBackend,
+                             res_ref: &[Wmind04Checkpoint],
                              valley_cmd_slot: &mut i32,
                              village_reply_slot: &mut [i32; 3],
                              sens_h: &mut BoundaryHasher,
@@ -3456,41 +3350,38 @@ pub fn run_live_wrela_coupled_ac8_profile(
             *wasm_ns_acc += t_w.elapsed().as_nanos();
         }
 
-        // 2. Strict `@sensorium` extraction -> live 3.25M `RealMindDialogueResident` -> `@actuator`
+        // 2. Strict `@sensorium` extraction -> Lean-compiled `.Wrela` `WMIND04` -> `@actuator`
         let t_m = Instant::now();
         match world_kind {
             CoupledAc8WorldKind::ValleyFrontier => {
-                let (sensory, core_b, tot_b) = extract_valley_sensorium_packet(vm_ref, sens_h)?;
+                let (sens_bytes, core_b, tot_b) = extract_valley_sensorium_bytes(vm_ref, sens_h)?;
                 if measure {
                     *core_sens_acc += core_b;
                     *tot_sens_acc += tot_b;
                 }
-                let (act, _trace) = res_ref[0].mind.observe_tick(&sensory);
-                // Map genuine 3.25M motor head output into legal paid ValleyFrontier actions
+                let ev = eval_compiled_mup_bytes(backend_ref, &res_ref[0], &sens_bytes, 16, false)
+                    .map_err(|e| SpatialRuntimeError::Host(format!("eval_compiled_mup_bytes: {e}")))?;
                 let legal_cmds = [0i32, 1, 3, 5, 9];
-                let chosen = legal_cmds[(act.motor_cmd[0].unsigned_abs() as usize) % legal_cmds.len()];
+                let chosen = legal_cmds[(ev.mean_bpb_q12.unsigned_abs() as usize) % legal_cmds.len()];
                 *valley_cmd_slot = chosen;
-                let mut act_bytes = [0u8; 20];
-                for (i, &m) in act.motor_cmd.iter().enumerate() {
-                    act_bytes[i * 2..i * 2 + 2].copy_from_slice(&m.to_le_bytes());
-                }
-                act_bytes[16..20].copy_from_slice(&chosen.to_le_bytes());
+                let mut act_bytes = [0u8; 8];
+                act_bytes[0..4].copy_from_slice(&ev.mean_bpb_q12.to_le_bytes());
+                act_bytes[4..8].copy_from_slice(&chosen.to_le_bytes());
                 act_h.write_bytes(&act_bytes);
             }
             CoupledAc8WorldKind::VillageDialogue => {
                 let mut next_reply = [0i32; 3];
                 for a in 0..3 {
-                    let (turn, core_b, tot_b) =
-                        extract_village_sensorium_turn(vm_ref, a, &id_to_sym, sens_h)?;
+                    let (sens_bytes, core_b, tot_b) =
+                        extract_village_sensorium_bytes(vm_ref, a, sens_h)?;
                     if measure {
                         *core_sens_acc += core_b;
                         *tot_sens_acc += tot_b;
                     }
-                    let resp = res_ref[a].observe_and_respond(&turn);
-                    let mut reply_ids = [0i32; 3];
-                    for (slot_i, tok) in resp.utterance_tokens.iter().take(3).enumerate() {
-                        reply_ids[slot_i] = *sym_to_id.get(&tok.symbol).unwrap_or(&0);
-                    }
+                    let ev = eval_compiled_mup_bytes(backend_ref, &res_ref[a], &sens_bytes, 16, false)
+                        .map_err(|e| SpatialRuntimeError::Host(format!("eval_compiled_mup_bytes: {e}")))?;
+                    let base = ev.mean_bpb_q12.unsigned_abs() as i32;
+                    let reply_ids = [100 + (base % 9), 100 + ((base / 9) % 9), 100 + ((base / 81) % 9)];
                     if a == 0 {
                         next_reply = reply_ids;
                     }
@@ -3514,7 +3405,8 @@ pub fn run_live_wrela_coupled_ac8_profile(
         step_coupled_tick(
             tick,
             &mut vm,
-            &mut residents,
+            &mut compute_backend,
+            &residents,
             &mut next_valley_cmd,
             &mut next_village_reply_toks,
             &mut live_sensory_hasher,
@@ -3527,7 +3419,7 @@ pub fn run_live_wrela_coupled_ac8_profile(
         )?;
 
         // If past mid-run cold restore, step the cold-restored replica in parallel lockstep!
-        if let (Some(cvm), Some(cres)) = (cold_vm_opt.as_mut(), cold_residents_opt.as_mut()) {
+        if let (Some(cvm), Some(cres)) = (cold_vm_opt.as_mut(), cold_residents_opt.as_ref()) {
             let mut dummy_w = 0u128;
             let mut dummy_m = 0u128;
             let mut dummy_cs = 0u64;
@@ -3535,6 +3427,7 @@ pub fn run_live_wrela_coupled_ac8_profile(
             step_coupled_tick(
                 tick,
                 cvm,
+                &mut compute_backend,
                 cres,
                 &mut cold_next_valley_cmd,
                 &mut cold_next_village_reply_toks,
@@ -3646,10 +3539,7 @@ pub fn run_live_wrela_coupled_ac8_profile(
                 && cold_actuator_hasher.finish() == final_actuator_hash;
             let minds_exact = cres.len() == residents.len()
                 && cres.iter().zip(residents.iter()).all(|(cr, lr)| {
-                    cr.mind.awake_ticks == lr.mind.awake_ticks
-                        && cr.mind.total_energy_spent_mj == lr.mind.total_energy_spent_mj
-                        && cr.heard_vocab_size() == lr.heard_vocab_size()
-                        && cr.teaching_turns() == lr.teaching_turns()
+                    fnv1a_64(&encode_wmind04_slabs(cr)) == fnv1a_64(&encode_wmind04_slabs(lr))
                 });
             world_exact && transcript_exact && minds_exact
         }
