@@ -539,6 +539,118 @@ fn northlight_living_prove_ten_laws_isolation_six_path_and_negative_mutants() {
     );
 }
 
+
+#[test]
+fn northlight_alcove_observes_the_committed_world_without_scene_transfer() {
+    use wrela_host::{HostConfig, ReturnVal, fnv1a_64};
+    use wrela_tune::oracle::OracleReply;
+
+    let mut worker = worker();
+    let world = worker
+        .link_file(&northlight_living_path(), NORTHLIGHT_LIVING_WORLD.as_bytes())
+        .unwrap();
+    assert!(world.accepted, "{}", world.metadata);
+    let abi = worker.request(Operation::Inspect, &world.artifact, "abi").unwrap();
+    let wasm = worker.request(Operation::Inspect, &world.artifact, "wasm").unwrap();
+    assert!(abi.accepted && wasm.accepted, "{} / {}", abi.metadata, wasm.metadata);
+    let init = World::load_checked(&mut worker, &world.artifact)
+        .unwrap()
+        .state()
+        .to_vec();
+    let mut variants = Vec::new();
+    for wall in [false, true] {
+        let manifest = CartridgeManifest::parse(&abi.metadata).unwrap();
+        let mut vm = WrelaHost::with_layout(manifest.layout().into())
+            .unwrap()
+            .instantiate_cartridge(&wasm.artifact, &wasm.metadata, manifest)
+            .unwrap();
+        vm.state_mut().copy_from_slice(&init);
+        step_northlight(&mut vm, None, pack_valley_cfg(wall, false, None), [0; 3], 0, 0, 0);
+        assert_eq!(vm.read_field::<i32>("wall_present", 0).unwrap(), i32::from(wall));
+        variants.push(vm.state().to_vec());
+    }
+    assert_ne!(variants[0], variants[1]);
+
+    // Use the same resolved cartridge for each view and pass every committed
+    // state byte directly. No alternate film-world fields are populated.
+    let frame = |worker: &mut OracleWorker, state: &[u8], mode: &str, eye: [i32; 7]| -> OracleReply {
+        let mut payload = world.artifact.clone();
+        payload.extend_from_slice(state);
+        let pose = eye.into_iter().map(|n| n.to_string()).collect::<Vec<_>>().join("\n");
+        worker
+            .request(
+                Operation::Scanout,
+                &payload,
+                &format!("snapshot-v1\n{}\nnorthlight_walled\n9\n9\n{mode}\n{pose}", world.artifact.len()),
+            )
+            .unwrap()
+    };
+    for (sign, eye) in [
+        ("toward", [0, 24, 0, 0, 64, 0, 64]),
+        ("away", [0, 24, 0, 0, -64, 0, 64]),
+        ("side", [0, 42, 10, 0, 27, 0, 65]),
+        ("shadow", [95, 24, 0, 26, 0, 0, 64]),
+    ] {
+        let mut images = Vec::new();
+        for state in &variants {
+            let reference = frame(&mut worker, state, "reference-view", eye);
+            let gpu = frame(&mut worker, state, "wgsl-view", eye);
+            let cpu = frame(&mut worker, state, "wasm-view", eye);
+            for artifact in [&reference, &gpu, &cpu] {
+                assert!(artifact.accepted, "{sign}: {}", artifact.metadata);
+                assert_eq!(artifact.metadata["authoredFilm"], true);
+                assert_eq!(artifact.metadata["filmPlanChecked"], true);
+                assert_eq!(artifact.metadata["filmEntry"], "northlight_walled_pixel");
+                assert_eq!(artifact.metadata["filmStateHash"], fnv1a_64(state));
+            }
+            assert_eq!(reference.metadata["parIRExecuted"], true);
+            wrela_gpu::validate_wgsl_zero_float(std::str::from_utf8(&gpu.artifact).unwrap()).unwrap();
+            assert_eq!(cpu.metadata["binaryRoundtrip"], true);
+            let pages = cpu.metadata["memoryPages"].as_u64().unwrap() as usize;
+            let offset = cpu.metadata["filmStateOffset"].as_u64().unwrap() as usize;
+            let host = WrelaHost::new(HostConfig { max_memory_bytes: pages * 65_536, ..HostConfig::default() }).unwrap();
+            let mut observer = host.compile(&cpu.artifact).unwrap().instantiate().unwrap();
+            observer.linear_memory_mut()[offset..].copy_from_slice(state);
+            let mut image = Vec::new();
+            for y in 0..9 {
+                let code = observer.call_args("observe", &[ReturnVal::I32(y)], 576_000_000).unwrap();
+                assert_eq!(code.return_val, Some(ReturnVal::I32(0)));
+                for pixel in observer.linear_memory()[..36].chunks_exact(4) {
+                    assert_eq!(pixel[3], 255);
+                    image.extend_from_slice(&pixel[..3]);
+                }
+            }
+            assert_eq!(image.len(), 243);
+            assert_eq!(image, reference.artifact, "{sign}: emitter vs reference pixel mismatch");
+            assert_eq!(&observer.linear_memory()[offset..], state, "observation wrote world state");
+            images.push(image);
+        }
+        // Reversing the camera is an independent negative control: the
+        // identical structural shell must occlude all state-change effects.
+        assert_eq!(images[0] == images[1], sign == "away", "{sign}: wrong visibility scope");
+        if sign == "shadow" {
+            // The center ray can still see the same floor; the partition
+            // intercepts its directional illumination rather than painting it.
+            let red = (4 * 9 + 4) * 3;
+            assert!(images[0][red] > images[1][red], "expected physical floor shadow");
+        }
+    }
+
+    // Mutate the film's only public load to a private resident column.
+    // The observer must fail at the intended isolation boundary.
+    let mutant = NORTHLIGHT_LIVING_WORLD
+        .replace("basin: idx<Basin>) -> i32 {\n    let u", "basin: idx<Basin>, agent: idx<Agent>) -> i32 {\n    let u")
+        .replace("let closed = wall_present[basin] != 0;", "let closed = mind_ssm_state[agent] != 0;");
+    assert_ne!(mutant, NORTHLIGHT_LIVING_WORLD);
+    let rejected = worker.link_file(&northlight_living_path(), mutant.as_bytes()).unwrap();
+    let result = if rejected.accepted {
+        worker.request(Operation::Inspect, &rejected.artifact, "abi").unwrap()
+    } else {
+        rejected
+    };
+    assert!(!result.accepted && result.metadata.to_string().contains("E3005"), "{}", result.metadata);
+}
+
 #[test]
 fn northlight_living_end_to_end_causal_chain_chop_charcoal_mine_smelt_steel_weir_and_controls() {
     let mut w = worker();

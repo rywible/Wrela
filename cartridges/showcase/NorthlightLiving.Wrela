@@ -29,6 +29,7 @@ import "std/games_3d.Wrela" as Games3D;
 import "std/socratic_tutor.Wrela" as Socratic;
 import "std/pred_lang.Wrela" as Lang;
 import "std/moral_v2.Wrela" as Moral;
+import "std/cinema_film.Wrela" as Cinema;
 
 world NorthlightLiving {
   index Basin = fin(1);
@@ -361,6 +362,103 @@ world NorthlightLiving {
     let alcove_stone = box(6, 160, 65) @ move(60, 80, 25);
     let south_alcove = box(65, 160, 6) @ move(0, 80, 60);
     eval(north_rim | south_rim | west_rim | east_rim | alcove_stone | south_alcove, p);
+  }
+
+  step alcove_ray_component_q8(component: i32, length: i32) -> i32 {
+    let mag = (abs(component) * 256) / length;
+    if component < 0 { 0 - mag } else { mag }
+  }
+
+  step alcove_ray(closed: bool, ox: i32, oy: i32, oz: i32, dx: i32, dy: i32, dz: i32) -> i32 {
+    if closed {
+      to_i32(sdf_raymarch(northlight_walled,
+        vec3(to_fix16(ox), to_fix16(oy), to_fix16(oz)),
+        vec3(clamp(to_fix16(dx), -256, 256), clamp(to_fix16(dy), -256, 256),
+             clamp(to_fix16(dz), -256, 256)), 32))
+    } else {
+      to_i32(sdf_raymarch(northlight_open,
+        vec3(to_fix16(ox), to_fix16(oy), to_fix16(oz)),
+        vec3(clamp(to_fix16(dx), -256, 256), clamp(to_fix16(dy), -256, 256),
+             clamp(to_fix16(dz), -256, 256)), 32))
+    }
+  }
+
+  step alcove_inside(closed: bool, x: i32, y: i32, z: i32) -> i32 {
+    let h = if closed {
+      to_i32(sdf_raymarch(northlight_walled, vec3(to_fix16(x), to_fix16(y), to_fix16(z)), vec3(0, 0, 0), 1))
+    } else {
+      to_i32(sdf_raymarch(northlight_open, vec3(to_fix16(x), to_fix16(y), to_fix16(z)), vec3(0, 0, 0), 1))
+    };
+    if h >= 0 { 1 } else { 0 }
+  }
+
+  step alcove_sample_light(closed: bool, x: i32, y: i32, z: i32,
+      nx: i32, ny: i32, nz: i32, dx: i32, dy: i32, dz: i32) -> i32 {
+    let cosine = max(0, (nx * dx + ny * dy + nz * dz) >> 8);
+    let visible = alcove_ray(closed, x + (nx >> 7), y + (ny >> 7), z + (nz >> 7), dx, dy, dz) < 0;
+    if visible { cosine } else { 0 }
+  }
+
+  // Human optical slice of the Living collision geometry. This uses the
+  // existing movement datum as the floor and a fixed exterior illuminant
+  // with actual wall occlusion. It omits distant terrain and secondary light.
+  step @snapshot northlight_walled_pixel(ox: i32, oy: i32, oz: i32,
+      a: i32, b: i32, c: i32, qw: i32, x: i32, y: i32, w: i32, h: i32,
+      basin: idx<Basin>) -> i32 {
+    let u = ((x + x + 1 - w) * 384) / max(1, w);
+    let v = ((h - 1 - y - y) * 384) / max(1, h);
+    let rotor_sq = a * a + b * b + c * c + qw * qw;
+    let n = max(1, rotor_sq);
+    // Bounded camera coordinates let us use exact quaternion row
+    // numerators without erasing small rotors in an early right shift.
+    let rx = ((qw * qw + a * a - b * b - c * c) * u
+      + 2 * (a * b - qw * c) * v + 768 * (a * c + qw * b)) / n;
+    let ry = (2 * (a * b + qw * c) * u
+      + (qw * qw - a * a + b * b - c * c) * v + 768 * (b * c - qw * a)) / n;
+    let rz = (2 * (a * c - qw * b) * u
+      + 2 * (b * c + qw * a) * v + 384 * (qw * qw - a * a - b * b + c * c)) / n;
+    let square = rx * rx + ry * ry + rz * rz;
+    let norm = Cinema__norm_len_q12(rx, ry, rz);
+    let len = if norm * norm < square { norm + 1 } else { norm };
+    let dx = alcove_ray_component_q8(rx, len);
+    let dy = alcove_ray_component_q8(ry, len);
+    let dz = alcove_ray_component_q8(rz, len);
+
+    let closed = wall_present[basin] != 0;
+    let solid_t = alcove_ray(closed, ox, oy, oz, dx, dy, dz);
+    let down = max(1, 0 - dy);
+    let ground_t = if oy >= 0 && dy < 0 { (oy * 256 + down - 1) / down } else { -1 };
+    let floor = ground_t >= 0 && ground_t <= 16384 && (solid_t < 0 || ground_t < solid_t);
+    let hit = if floor { ground_t } else { solid_t };
+    if rotor_sq == 0 || hit < 0 { 0 } else {
+      let hx = ox + ((dx * hit) >> 8);
+      let hy = if floor { 0 } else { oy + ((dy * hit) >> 8) };
+      let hz = oz + ((dz * hit) >> 8);
+      // Determine material at the actual intersection. Near ties between
+      // independently rounded march distances cannot flicker the material.
+      let partition = closed && !floor && alcove_inside(false, hx, hy, hz) == 0;
+      let albedo = if floor || partition {
+        let su = if floor { hx } else { hx + hz };
+        let sv = if floor { hz } else { hy };
+        Cinema__study_slate_mortar_v10(110, 110, 110, 136, 224,
+          (su * 256) / 10, (sv * 256) / 10) & 16777215
+      } else { Cinema__pack_rgb(196, 188, 174) };
+      let xg = if floor { 0 } else { alcove_inside(closed, hx - 2, hy, hz) - alcove_inside(closed, hx + 2, hy, hz) };
+      let yg = if floor { 1 } else { alcove_inside(closed, hx, hy - 2, hz) - alcove_inside(closed, hx, hy + 2, hz) };
+      let zg = if floor { 0 } else { alcove_inside(closed, hx, hy, hz - 2) - alcove_inside(closed, hx, hy, hz + 2) };
+      let n2 = xg * xg + yg * yg + zg * zg;
+      let unit = if n2 == 1 { 256 } else { if n2 == 2 { 181 } else { 147 } };
+      let nx = xg * unit;
+      let ny = yg * unit;
+      let nz = zg * unit;
+      let key = alcove_sample_light(closed, hx, hy, hz, nx, ny, nz, -98, 236, 0);
+      let top = alcove_sample_light(closed, hx, hy, hz, nx, ny, nz, 0, 256, 0);
+      let r = 72 + ((key * 152 + top * 96) >> 8);
+      let g = 76 + ((key * 132 + top * 108) >> 8);
+      let bl = 84 + ((key * 101 + top * 136) >> 8);
+      let lit = Cinema__hdr_scale(Cinema__rgb_to_hdr(albedo), r, g, bl);
+      Cinema__cinema_finish_rgb(lit, (u * 2) / 3, (v * 2) / 3, 0)
+    }
   }
 
   // Northlight Q8 world-coordinate anchors (256 Q8 = 1.0 m, 1 cell = 4.0 m = 1024 Q8):
