@@ -399,18 +399,22 @@ world NorthlightLiving {
     if component < 0 { 0 - mag } else { mag }
   }
 
+  // Signed absorbing selector: exactly the old two authored shape
+  // expressions, with the unselected march skipped on eager backends.
   step alcove_ray(closed: bool, ox: i32, oy: i32, oz: i32, dx: i32, dy: i32, dz: i32) -> i32 {
-    if closed {
-      to_i32(sdf_raymarch(northlight_walled,
-        vec3(to_fix16(ox), to_fix16(oy), to_fix16(oz)),
-        vec3(clamp(to_fix16(dx), -256, 256), clamp(to_fix16(dy), -256, 256),
-             clamp(to_fix16(dz), -256, 256)), 32))
-    } else {
-      to_i32(sdf_raymarch(northlight_open,
-        vec3(to_fix16(ox), to_fix16(oy), to_fix16(oz)),
-        vec3(clamp(to_fix16(dx), -256, 256), clamp(to_fix16(dy), -256, 256),
-             clamp(to_fix16(dz), -256, 256)), 32))
-    }
+    let start_wall = if closed { 0 } else { -1 };
+    let start_open = if closed { -1 } else { 0 };
+    let wall = repeat(max: 1, query = start_wall) {
+      if query >= 0 { to_i32(sdf_raymarch(northlight_walled,
+          vec3(to_fix16(ox),to_fix16(oy),to_fix16(oz)),
+          vec3(clamp(to_fix16(dx),-256,256),clamp(to_fix16(dy),-256,256),clamp(to_fix16(dz),-256,256)),32)) } else { query }
+    };
+    let open = repeat(max: 1, query = start_open) {
+      if query >= 0 { to_i32(sdf_raymarch(northlight_open,
+          vec3(to_fix16(ox),to_fix16(oy),to_fix16(oz)),
+          vec3(clamp(to_fix16(dx),-256,256),clamp(to_fix16(dy),-256,256),clamp(to_fix16(dz),-256,256)),32)) } else { query }
+    };
+    if closed { wall } else { open }
   }
 
   // Same authored floor/shell choice for view and occupied-surface aperture.

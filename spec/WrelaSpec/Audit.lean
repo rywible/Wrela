@@ -2188,3 +2188,7 @@ import WrelaBackends.Scanout
 #print axioms WrelaVerify.DeltaReadCredit.lattice_finite_difference
 #print axioms WrelaVerify.DeltaReadCredit.finite_difference_rounding_residual
 #print axioms WrelaVerify.DeltaReadCredit.gated_widened_query_pairing
+#print axioms WrelaVerify.OpticalRange.optical_select_exact
+#print axioms WrelaVerify.OpticalRange.optical_coating_exact
+#print axioms WrelaVerify.OpticalRange.prism_key_layout
+#print axioms WrelaVerify.OpticalRange.guarded_prisms_exact

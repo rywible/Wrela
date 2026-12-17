@@ -398,6 +398,12 @@ private def checkAlcoveReflections (p : TypedDeclProg) (l : SoaLayout) : IO Unit
   let water := readField l grazing "cell_water" 26
   let dryGrazing := writeColU32 l grazing "field.cell_water" 26 0
   let pose := WrelaBackends.eyePose 80 24 80 254 0 0 917
+  -- Removing water also changes the primary coating. Instead, vary only
+  -- the return value of the reflected path in a matched evaluator control;
+  -- a bypassed reflection would then return identical film words.
+  let dark := {bounce with body := .lit bounce.span .i32 bounce.body.clk bounce.body.scope 0}
+  let black := {p with steps := p.steps.map fun st => if st.name == bounce.name then dark else st}
+  let mut receivesBounce := false
   let mut affected := false
   for n in [159,160] do
     let params : List Int := [254,0,0,917,n,n,320,320]
@@ -411,6 +417,11 @@ private def checkAlcoveReflections (p : TypedDeclProg) (l : SoaLayout) : IO Unit
       "a supposed positive reflection control hit a dry cell, a wall, or a rig"
     affected := affected || filmWord p l grazing film pose 320 320 n.toNat n.toNat !=
       filmWord p l dryGrazing film pose 320 320 n.toNat n.toNat
+    let control := fun model m => filmWord model l m film pose 320 320 n.toNat n.toNat
+    demand (control p dryGrazing == control black dryGrazing)
+      "a reflected path contributed to a zero-weight ray"
+    receivesBounce := receivesBounce || control p grazing != control black grazing
+  demand receivesBounce "grazing wet film bypassed its reflected path"
   demand affected "the actual grazing film ignored committed water"
   IO.println "Northlight wet optics: wet/dry neighbours, real reflected partition, and a reached 320-wide grazing view with nonzero checked reflection."
 
