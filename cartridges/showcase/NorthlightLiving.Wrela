@@ -83,6 +83,13 @@ world NorthlightLiving {
   channel visitor_speech_x_mm_v1[cap: 8] : i32 @input;
   channel visitor_speech_y_mm_v1[cap: 8] : i32 @input;
   channel visitor_speech_z_mm_v1[cap: 8] : i32 @input;
+  // Ordinary visitor motion: 0 idle, 1 absolute destination, 2 local delta.
+  // Every coordinate is signed mm + 32769. Pop=0 means missing, not mm=0.
+  // No host origin, body identity, setup/reposition mode, or control token.
+  channel visitor_motion_v1[cap: 8] : i32 @input;
+  channel visitor_motion_x_mm_v1[cap: 8] : i32 @input;
+  channel visitor_motion_y_mm_v1[cap: 8] : i32 @input;
+  channel visitor_motion_z_mm_v1[cap: 8] : i32 @input;
 
   // --- Basin Links, Config & Anchors (@world, hidden from blanket(a)) ---
   field agent_basin[Agent] : idx<Basin> = 0 @world;
@@ -167,6 +174,19 @@ world NorthlightLiving {
   field visitor_heard_byte_v1[Basin] : i32 = 0 @world;
   field visitor_heard_uj_v1[Basin] : i32 = 0 @world;
   field visitor_reply_paid_v1[Basin] : i32 = 0 @world;
+
+  // Canonical point-pose and fresh last-frame motion disposition.
+  // 0: idle; 1: admitted (including a valid stationary proposal); -1:
+  // requested or torn input rejected. This is NOT an energy/gesture receipt.
+  field visitor_pose_x_mm_v1[Basin] : i32 = 0 @world;
+  field visitor_pose_y_mm_v1[Basin] : i32 = 8000 @world;
+  field visitor_pose_z_mm_v1[Basin] : i32 = 0 @world;
+  field visitor_motion_receipt_v1[Basin] : i32 = 0 @world;
+  field visitor_motion_mode_latched_v1[Basin] : i32 = 0 @world;
+  field visitor_motion_x_latched_v1[Basin] : i32 = 0 @world;
+  field visitor_motion_y_latched_v1[Basin] : i32 = 0 @world;
+  field visitor_motion_z_latched_v1[Basin] : i32 = 0 @world;
+  field visitor_motion_busy_latched_v1[Basin] : i32 = 0 @world;
 
   // Conserved Fold Valley River-Reach Water Ledger (`water_closed == 320`):
   //   reach_water_0 -> cell (2,3) idx 26 (upstream pool above weir!)
@@ -488,6 +508,98 @@ world NorthlightLiving {
     if h >= 0 { 1 } else { 0 }
   }
 
+  // Point-pose sweep on the same integer-dm shell/floor as the observer.
+  // The bounds are a chart/certificate envelope, not a speed or energy policy.
+  step northlight_pose_in_chart_dm(x: i32, y: i32, z: i32) -> bool {
+    x >= -80 && x <= 400 && y > 0 && y <= 160 && z >= -60 && z <= 380
+  }
+
+  // For each sub-interval of one lattice unit or less per axis, check all
+  // integer points of its outward-rounded enclosure (at most 3^3). The
+  // shared shell is currently a union of axis-aligned dm-lattice boxes:
+  // intersection with an outward-rounded box then contains an integer point.
+  // A supercover can conservatively reject a grazing command. No renderer
+  // miss, march exhaustion, or host-provided wall identity counts as clear.
+  step northlight_sweep_box_clear(closed: bool, lx: i32, ly: i32, lz: i32,
+      hx: i32, hy: i32, hz: i32) -> bool {
+    let wx = hx - lx + 1;
+    let wy = hy - ly + 1;
+    let wz = hz - lz + 1;
+    let count = wx * wy * wz;
+    let tested = repeat(max: 27, i = 0) {
+      if i < 0 || i == count { i } else {
+        let row = i / wx;
+        let z = lz + row / wy;
+        let y = ly + row % wy;
+        let x = lx + i % wx;
+        if y > 0 && alcove_inside(closed, x, y, z) == 0 { i + 1 } else { -1 }
+      }
+    };
+    tested == count
+  }
+
+  step northlight_segment_clear_dm(closed: bool, ox: i32, oy: i32, oz: i32,
+      nx: i32, ny: i32, nz: i32) -> bool {
+    if !northlight_pose_in_chart_dm(ox, oy, oz) || !northlight_pose_in_chart_dm(nx, ny, nz) {
+      false
+    } else {
+      let dx = nx - ox;
+      let dy = ny - oy;
+      let dz = nz - oz;
+      let span = max(abs(dx), max(abs(dy), abs(dz)));
+      if span > 64 { false } else {
+        let n = if span <= 1 { 1 } else {
+          if span <= 2 { 2 } else { if span <= 4 { 4 } else { if span <= 8 { 8 } else {
+            if span <= 16 { 16 } else { if span <= 32 { 32 } else { 64 } }
+          } } }
+        };
+        let stride = 64 / n;
+        let sx = dx * stride;
+        let sy = dy * stride;
+        let sz = dz * stride;
+        let tested = repeat(max: 64, i = 0) {
+          if i < 0 || i == n { i } else {
+            let ax = ox * 64 + i * sx;
+            let ay = oy * 64 + i * sy;
+            let az = oz * 64 + i * sz;
+            let bx = ax + sx;
+            let by = ay + sy;
+            let bz = az + sz;
+            // Signed floor/ceiling, including negative chart coordinates.
+            if northlight_sweep_box_clear(closed,
+                min(ax, bx) >> 6, min(ay, by) >> 6, min(az, bz) >> 6,
+                (max(ax, bx) + 63) >> 6, (max(ay, by) + 63) >> 6, (max(az, bz) + 63) >> 6) {
+              i + 1
+            } else { -1 }
+          }
+        };
+        tested == n
+      }
+    }
+  }
+
+  // Matches the observer's Euclidean millimetre-to-dm transform. Bias before
+  // division to avoid a negative truncation on any machine. Admission is
+  // for the identical chart pose used by optics, not sub-dm hull contact.
+  step northlight_visitor_pose_dm(x: i32, y: i32, z: i32) -> fiber8<i32> {
+    let valid = x >= -20000 && x <= 28000 && y >= 0 && y <= 16000 && z >= -12000 && z <= 32000;
+    let u = (clamp(x, -20000, 28000) + 20000) / 100 - 80;
+    let v = clamp(y, 0, 16000) / 100;
+    let w = (clamp(z, -12000, 32000) + 12000) / 100 - 60;
+    pack8_i32(u, v, w, if valid { 1 } else { 0 }, 0, 0, 0, 0)
+  }
+
+  // Both arguments here are chart inputs, not proof of visitor authority.
+  // The live caller must take origin and wall bits from its committed state.
+  step northlight_visitor_path_mm(closed: bool, ox: i32, oy: i32, oz: i32,
+      nx: i32, ny: i32, nz: i32) -> bool {
+    let a = northlight_visitor_pose_dm(ox, oy, oz);
+    let b = northlight_visitor_pose_dm(nx, ny, nz);
+    lane8_i32(a, 3) == 1 && lane8_i32(b, 3) == 1 &&
+      northlight_segment_clear_dm(closed, lane8_i32(a, 0), lane8_i32(a, 1), lane8_i32(a, 2),
+        lane8_i32(b, 0), lane8_i32(b, 1), lane8_i32(b, 2))
+  }
+
   step alcove_sample_light(closed: bool, x: i32, y: i32, z: i32,
       nx: i32, ny: i32, nz: i32, dx: i32, dy: i32, dz: i32) -> i32 {
     let cosine = max(0, (nx * dx + ny * dy + nz * dz) >> 8);
@@ -776,7 +888,7 @@ world NorthlightLiving {
   field weir_applied_rock_v1[Site] : i32 = 0 @world;
   field obs_weir_placed_v1[Agent] : i32 = 0 @sensorium;
 
-  // 1a. Pure input consumer: latch all 7 channels into Basin.
+  // 1a. Pure input consumer: latch the complete world frame into Basin.
   dynamics ingest_inputs @fast (locality: 0, rewind: none) {
     pop cfg = valley_cfg;
     pop c0 = agent_cmd0;
@@ -789,6 +901,10 @@ world NorthlightLiving {
     pop vx = visitor_speech_x_mm_v1;
     pop vy = visitor_speech_y_mm_v1;
     pop vz = visitor_speech_z_mm_v1;
+    pop motion_mode = visitor_motion_v1;
+    pop mx = visitor_motion_x_mm_v1;
+    pop my = visitor_motion_y_mm_v1;
+    pop mz = visitor_motion_z_mm_v1;
     for b: Basin {
       store cfg_latched[b] = cfg;
       store Teleop__lane0[b] = c0;
@@ -797,14 +913,22 @@ world NorthlightLiving {
       store payload_latched[b] = pay;
       store chess_cmd_latched[b] = ccmd;
       store library_cmd_latched[b] = lcmd;
-      let in_chart = vx >= -20000 && vx <= 28000 &&
-        vy >= 0 && vy <= 16000 && vz >= -12000 && vz <= 32000;
-      store visitor_listening_v1[b] = if in_chart && word == -1 { 1 } else { 0 };
-      store visitor_speech_word_v1[b] = if in_chart && word >= 1 && word <= 256 { word } else { 0 };
-      // Inverse of cell_world_{x,z}_q8 into local decimetres, within one dm.
-      store visitor_speech_x_dm_v1[b] = clamp(vx, -20000, 28000) / 100 + 120;
-      store visitor_speech_y_dm_v1[b] = clamp(vy, 0, 16000) / 100;
-      store visitor_speech_z_dm_v1[b] = clamp(vz, -12000, 32000) / 100 + 60;
+      let pose = northlight_visitor_pose_dm(vx, vy, vz);
+      let motion_idle = motion_mode == 0 && mx == 0 && my == 0 && mz == 0;
+      let audible_pose = motion_idle && lane8_i32(pose, 3) == 1;
+      store visitor_listening_v1[b] = if audible_pose && word == -1 { 1 } else { 0 };
+      store visitor_speech_word_v1[b] = if audible_pose && word >= 1 && word <= 256 { word } else { 0 };
+      // The fixture audio origin and the camera now agree even between
+      // negative metre/mm boundaries. Live I/O supplies the committed pose.
+      store visitor_speech_x_dm_v1[b] = lane8_i32(pose, 0);
+      store visitor_speech_y_dm_v1[b] = lane8_i32(pose, 1);
+      store visitor_speech_z_dm_v1[b] = lane8_i32(pose, 2);
+      store visitor_motion_mode_latched_v1[b] = motion_mode;
+      store visitor_motion_x_latched_v1[b] = mx;
+      store visitor_motion_y_latched_v1[b] = my;
+      store visitor_motion_z_latched_v1[b] = mz;
+      let visitor_chess = ((ccmd >> 14) & 3) == 0 && (ccmd & 3) != 0;
+      store visitor_motion_busy_latched_v1[b] = if word != 0 || visitor_chess || lcmd != 0 { 1 } else { 0 };
     }
   }
 
@@ -935,6 +1059,33 @@ world NorthlightLiving {
       let rad = clamp(pending_h_rad[b], 0, human_heat_mj[b]);
       store human_heat_mj[b] = human_heat_mj[b] - rad;
       store human_acoustic_mj[b] = human_acoustic_mj[b] + rad;
+    }
+  }
+
+  // Movement uses committed origin and this frame's authored wall. The
+  // complete scalar pin set must be present, and no visitor speech/listen
+  // or other visitor act may share the request. Rejection never repositions.
+  dynamics settle_visitor_motion @fast (locality: 0, rewind: none) {
+    for b: Basin {
+      let mode = visitor_motion_mode_latched_v1[b];
+      let x = visitor_motion_x_latched_v1[b];
+      let y = visitor_motion_y_latched_v1[b];
+      let z = visitor_motion_z_latched_v1[b];
+      let idle = mode == 0 && x == 0 && y == 0 && z == 0;
+      let pins = (mode == 1 || mode == 2) &&
+        x >= 1 && x <= 65536 && y >= 1 && y <= 65536 && z >= 1 && z <= 65536;
+      let ox = visitor_pose_x_mm_v1[b];
+      let oy = visitor_pose_y_mm_v1[b];
+      let oz = visitor_pose_z_mm_v1[b];
+      let nx = if pins { x - 32769 + if mode == 2 { ox } else { 0 } } else { ox };
+      let ny = if pins { y - 32769 + if mode == 2 { oy } else { 0 } } else { oy };
+      let nz = if pins { z - 32769 + if mode == 2 { oz } else { 0 } } else { oz };
+      let accepted = pins && visitor_motion_busy_latched_v1[b] == 0 &&
+        northlight_visitor_path_mm(wall_present[b] != 0, ox, oy, oz, nx, ny, nz);
+      store visitor_pose_x_mm_v1[b] = if accepted { nx } else { ox };
+      store visitor_pose_y_mm_v1[b] = if accepted { ny } else { oy };
+      store visitor_pose_z_mm_v1[b] = if accepted { nz } else { oz };
+      store visitor_motion_receipt_v1[b] = if idle { 0 } else { if accepted { 1 } else { -1 } };
     }
   }
 

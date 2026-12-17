@@ -546,6 +546,180 @@ fn northlight_living_prove_ten_laws_isolation_six_path_and_negative_mutants() {
 }
 
 
+// Use the actual Northlight helpers under real committed wall state. This
+// test adds a temporary result column; no motion/sensor route is authorized.
+#[test]
+fn northlight_visitor_motion_checks_the_swept_shared_shell() {
+    let cases = [
+        ("open diagonal", [0, 8000, -2000], [1800, 8300, -1170], true, true),
+        ("x partition", [-8000, 8000, -3500], [-4000, 8000, -3500], true, false),
+        ("x partition reverse", [-4000, 8000, -3500], [-8000, 8000, -3500], true, false),
+        ("z partition", [-12000, 8000, -2000], [-12000, 8000, 2000], true, false),
+        ("z partition reverse", [-12000, 8000, 2000], [-12000, 8000, -2000], true, false),
+        ("diagonal into the two arms", [-8000, 8000, -2000], [-4000, 8000, 2000], true, false),
+        ("west rim", [-16000, 8000, 6000], [-19000, 8000, 6000], false, false),
+        ("east rim", [20000, 8000, 6000], [25000, 8000, 6000], false, false),
+        ("north rim", [0, 8000, -12000], [0, 8000, -8000], false, false),
+        ("south rim", [0, 8000, 24000], [0, 8000, 30000], false, false),
+        ("in-solid start", [-6000, 8000, -3500], [-4000, 8000, -3500], true, false),
+        ("ground touch", [0, 8000, -2000], [0, 0, -2000], false, false),
+        ("negative-mm rounding touches wall", [-6601, 8000, -3500], [-6600, 8000, -3500], true, false),
+        ("same free chart pose", [-6601, 8000, -3500], [-6700, 8000, -3500], true, true),
+        ("inclusive work bound", [0, 8000, 4000], [6400, 8000, 4000], true, true),
+        ("one past work bound", [0, 8000, 4000], [6500, 8000, 4000], false, false),
+        ("oversize mm", [0, 8000, 0], [i32::MAX, 8000, 0], false, false),
+        ("invalid start", [0, -1, 0], [0, 8000, 0], false, false),
+    ];
+    let mut source = NORTHLIGHT_LIVING_WORLD.trim_end().strip_suffix('}').unwrap().to_owned();
+    source.push_str(r#"
+      channel motion_ox[cap: 8] : i32 @input;
+      channel motion_oy[cap: 8] : i32 @input;
+      channel motion_oz[cap: 8] : i32 @input;
+      channel motion_nx[cap: 8] : i32 @input;
+      channel motion_ny[cap: 8] : i32 @input;
+      channel motion_nz[cap: 8] : i32 @input;
+      field motion_clear[Basin] : i32 = -1 @world;
+      dynamics test_visitor_motion @fast (locality: 0, rewind: none) {
+        pop ox = motion_ox;
+        pop oy = motion_oy;
+        pop oz = motion_oz;
+        pop nx = motion_nx;
+        pop ny = motion_ny;
+        pop nz = motion_nz;
+        for b: Basin {
+          let allowed = northlight_visitor_path_mm(wall_present[b] != 0, ox, oy, oz, nx, ny, nz);
+          store motion_clear[b] = if allowed { 1 } else { 0 };
+        }
+      }
+    }
+    "#);
+
+    let mut oracle = worker();
+    let linked = oracle.link_file(&northlight_living_path(), source.as_bytes()).unwrap();
+    assert!(linked.accepted, "{}", linked.metadata);
+    let abi = oracle.request(Operation::Inspect, &linked.artifact, "abi").unwrap();
+    let wasm = oracle.request(Operation::Inspect, &linked.artifact, "wasm").unwrap();
+    assert!(abi.accepted && wasm.accepted, "{} / {}", abi.metadata, wasm.metadata);
+    let mut reference = World::load_checked(&mut oracle, &linked.artifact).unwrap();
+    let manifest = CartridgeManifest::parse(&abi.metadata).unwrap();
+    let mut vm = WrelaHost::with_layout(manifest.layout().into()).unwrap()
+        .instantiate_cartridge(&wasm.artifact, &wasm.metadata, manifest).unwrap();
+    vm.state_mut().copy_from_slice(reference.state());
+    vm.input_mut().copy_from_slice(reference.input());
+    vm.output_mut().copy_from_slice(reference.output());
+    // Run open then closed then reopened from the same timeline so a lucky
+    // stale result cannot pass. Replay the complete frame on checked routes.
+    for closed in [false, true, false] {
+        let cfg = pack_valley_cfg(closed, false, None).to_le_bytes();
+        for (label, a, b, when_open, when_closed) in cases {
+            let fields = ["motion_ox", "motion_oy", "motion_oz", "motion_nx", "motion_ny", "motion_nz"];
+            for (name, word) in [("valley_cfg", cfg)].into_iter()
+                .chain(fields.into_iter().zip(a.into_iter().chain(b).map(i32::to_le_bytes)))
+            {
+                assert!(vm.push_channel(name, &word).unwrap());
+                assert!(reference.push_channel(name, &word).unwrap());
+            }
+            assert_eq!(reference.cross_check(1).unwrap()["lawViolation"], false, "{label}; closed={closed}");
+            vm.step_v2(200_000_000).unwrap();
+            assert_eq!(vm.state(), reference.state());
+            assert_eq!(vm.input(), reference.input());
+            assert_eq!(vm.output(), reference.output());
+            assert_all_ten_conservation_laws(&vm);
+            assert_eq!(vm.read_field::<i32>("motion_clear", 0).unwrap(),
+                i32::from(if closed { when_closed } else { when_open }), "{label}; closed={closed}");
+        }
+    }
+}
+
+#[test]
+fn northlight_visitor_motion_commits_only_checked_current_frame() {
+    let mut oracle = worker();
+    let linked = oracle.link_file(&northlight_living_path(), NORTHLIGHT_LIVING_WORLD.as_bytes()).unwrap();
+    assert!(linked.accepted, "{}", linked.metadata);
+    let abi = oracle.request(Operation::Inspect, &linked.artifact, "abi").unwrap();
+    let wasm = oracle.request(Operation::Inspect, &linked.artifact, "wasm").unwrap();
+    assert!(abi.accepted && wasm.accepted, "{} / {}", abi.metadata, wasm.metadata);
+    let mut reference = World::load_checked(&mut oracle, &linked.artifact).unwrap();
+    let manifest = CartridgeManifest::parse(&abi.metadata).unwrap();
+    let mut vm = WrelaHost::with_layout(manifest.layout().into()).unwrap()
+        .instantiate_cartridge(&wasm.artifact, &wasm.metadata, manifest).unwrap();
+    vm.state_mut().copy_from_slice(reference.state());
+    vm.input_mut().copy_from_slice(reference.input());
+    vm.output_mut().copy_from_slice(reference.output());
+
+    let pose = |vm: &WrelaInstance| {
+        ["visitor_pose_x_mm_v1", "visitor_pose_y_mm_v1", "visitor_pose_z_mm_v1"]
+            .map(|name| vm.read_field::<i32>(name, 0).unwrap())
+    };
+    let request = |closed, mode, pins: [Option<i32>; 3], acoustic: (i32, [i32; 3])| {
+        let mut pins_out = vec![("valley_cfg", pack_valley_cfg(closed, false, None))];
+        if mode != 0 {
+            pins_out.push(("visitor_motion_v1", mode));
+        }
+        for (pin, mm) in ["visitor_motion_x_mm_v1", "visitor_motion_y_mm_v1", "visitor_motion_z_mm_v1"]
+            .into_iter().zip(pins)
+        {
+            if let Some(mm) = mm {
+                pins_out.push((pin, mm + 32769));
+            }
+        }
+        // Explicit acoustic fixture pins; this test cannot invent a stored
+        // origin. For the real reachability witness below use the new pose.
+        if acoustic.0 != 0 {
+            pins_out.push(("visitor_speech_v1", acoustic.0));
+            pins_out.extend(["visitor_speech_x_mm_v1", "visitor_speech_y_mm_v1", "visitor_speech_z_mm_v1"]
+                .into_iter().zip(acoustic.1));
+        }
+        pins_out
+    };
+    let mut frame = |closed, mode, pins, acoustic, expected, actual_pose, visitor_mj| {
+        for (name, word) in request(closed, mode, pins, acoustic) {
+            assert!(vm.push_channel(name, &word.to_le_bytes()).unwrap());
+            assert!(reference.push_channel(name, &word.to_le_bytes()).unwrap());
+        }
+        assert_eq!(reference.cross_check(1).unwrap()["lawViolation"], false);
+        vm.step_v2(200_000_000).unwrap();
+        assert_eq!(vm.state(), reference.state());
+        assert_eq!(vm.input(), reference.input());
+        assert_eq!(vm.output(), reference.output());
+        assert_all_ten_conservation_laws(&vm);
+        assert_eq!(pose(&vm), actual_pose);
+        assert_eq!(vm.read_field::<i32>("visitor_motion_receipt_v1", 0).unwrap(), expected);
+        assert_eq!(vm.read_field::<i32>("human_energy_mj", 0).unwrap(), visitor_mj);
+        (
+            ["visitor_speech_x_dm_v1", "visitor_speech_y_dm_v1", "visitor_speech_z_dm_v1"]
+                .map(|name| vm.read_field::<i32>(name, 0).unwrap()),
+            vm.read_field::<i32>("obs_visitor_byte_v1", 2).unwrap(),
+        )
+    };
+    let no_audio = (0, [0; 3]);
+    let idle = [None; 3];
+    let words = |xyz: [i32; 3]| xyz.map(Some);
+    let home = [0, 8000, 0];
+    frame(true, 0, idle, no_audio, 0, home, 20_000);
+    frame(true, 2, words([0, 0, 0]), no_audio, 1, home, 20_000);
+    frame(true, 2, [Some(-100), None, Some(10)], no_audio, -1, home, 20_000);
+    frame(true, 0, [None, Some(8000), None], no_audio, -1, home, 20_000);
+    frame(true, 3, words([0, 0, 0]), no_audio, -1, home, 20_000);
+    frame(true, 1, words([0, 0, 0]), no_audio, -1, home, 20_000);
+    frame(true, 2, words([-6400, 0, 0]), no_audio, -1, home, 20_000);
+    frame(true, 2, words([100, 0, 0]), (66, home), -1, home, 20_000);
+    frame(true, 2, words([100, 0, 0]), (-1, home), -1, home, 20_000);
+    frame(true, 0, idle, no_audio, 0, home, 20_000);
+
+    // Move through an actually open chart along three finite segments.
+    let alcove = [-12000, 8000, -2000];
+    frame(false, 2, words([0, 0, -2000]), no_audio, 1, [0, 8000, -2000], 20_000);
+    frame(false, 2, words([-6000, 0, 0]), no_audio, 1, [-6000, 8000, -2000], 20_000);
+    frame(false, 1, words(alcove), no_audio, 1, alcove, 20_000);
+    frame(true, 2, words([0, 0, 4000]), no_audio, -1, alcove, 20_000);
+    assert_eq!(frame(true, 0, idle, (66, alcove), 0, alcove, 19_992), ([0, 80, 40], 66));
+    // Negative signed coordinates use camera's Euclidean convention, not
+    // truncation toward zero. At x=-6199 and z=-1, x and z are 58 and 59 dm.
+    let (projected, _) = frame(false, 0, idle, (-1, [-6199, 2400, -1]), 0, alcove, 19_992);
+    assert_eq!(projected, [58, 24, 59]);
+}
+
 #[test]
 fn northlight_alcove_observes_the_committed_world_without_scene_transfer() {
     use wrela_host::{HostConfig, ReturnVal, fnv1a_64};

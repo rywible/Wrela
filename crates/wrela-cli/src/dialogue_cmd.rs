@@ -442,7 +442,7 @@ impl NorthlightWrelaBackend {
             gpu_steps_verified_0lsb: 0,
             wall_present: true,
             soundproof_wall: false,
-            human_pos_mm: [0, 8_000, 0],
+            human_pos_mm: [0; 3], // Filled from the checked initialization frame below.
             human_look_q14: [0, 0, DIR_Q14_ONE],
             last_chess_move_notation: None,
             checkpoint_dir,
@@ -459,6 +459,7 @@ impl NorthlightWrelaBackend {
         };
         // Tick 0 initializes the 32 carved Study chess pieces inside NorthlightLiving.Wrela.
         me.step_world([0, 0, 0], 0, 0, 0, 0)?;
+        me.human_pos_mm = me.committed_visitor_position()?;
         Ok(me)
     }
 
@@ -519,19 +520,47 @@ impl NorthlightWrelaBackend {
         extra_cfg: i32,
         speech_word: i32,
     ) -> Result<(), String> {
+        self.world_transaction(|world| {
+            world.try_world_frame(agent_cmds, payload, chess_cmd, library_cmd, extra_cfg, speech_word)
+        })
+    }
+
+    fn committed_visitor_position(&self) -> Result<[i32; 3], String> {
+        Ok([
+            self.world_vm.read_field("visitor_pose_x_mm_v1", 0)?,
+            self.world_vm.read_field("visitor_pose_y_mm_v1", 0)?,
+            self.world_vm.read_field("visitor_pose_z_mm_v1", 0)?,
+        ])
+    }
+
+    fn world_transaction<T, E>(&mut self, run: impl FnOnce(&mut Self) -> Result<T, E>) -> Result<T, E> {
         // Commit one world frame atomically. An enqueue rejection, Wasm trap,
         // device failure, mismatch or ledger error cannot leave a receipt or
         // half frame available to the next request.
         let previous_state = self.world_vm.state().to_vec();
         let previous_input = self.world_vm.input().to_vec();
         let previous_output = self.world_vm.output().to_vec();
-        let result = self.try_world_frame(agent_cmds, payload, chess_cmd, library_cmd, extra_cfg, speech_word);
+        let previous_verified = self.gpu_steps_verified_0lsb;
+        let result = run(self);
         if result.is_err() {
+            // The GPU receives all three authoritative buffers before every dispatch.
+            self.gpu_steps_verified_0lsb = previous_verified;
             self.world_vm.state_mut().copy_from_slice(&previous_state);
             self.world_vm.input_mut().copy_from_slice(&previous_input);
             self.world_vm.output_mut().copy_from_slice(&previous_output);
         }
         result
+    }
+
+    fn enqueue_words(&mut self, inputs: &[(&str, i32)]) -> Result<(), String> {
+        for &(channel, word) in inputs {
+            if !self.world_vm.push_channel(channel, &word.to_le_bytes())
+                .map_err(|err| format!("push {channel}: {err}"))?
+            {
+                return Err(format!("input channel {channel} full"));
+            }
+        }
+        Ok(())
     }
 
     fn try_world_frame(
@@ -544,7 +573,7 @@ impl NorthlightWrelaBackend {
         speech_word: i32,
     ) -> Result<(), String> {
         let cfg = self.pack_valley_cfg(extra_cfg);
-        let [x, y, z] = self.human_pos_mm;
+        let [x, y, z] = self.committed_visitor_position()?;
         let inputs = [
             ("valley_cfg", cfg),
             ("agent_cmd0", agent_cmds[0]),
@@ -558,13 +587,7 @@ impl NorthlightWrelaBackend {
             ("visitor_speech_y_mm_v1", y),
             ("visitor_speech_z_mm_v1", z),
         ];
-        for (channel, word) in inputs {
-            if !self.world_vm.push_channel(channel, &word.to_le_bytes())
-                .map_err(|err| format!("push {channel}: {err}"))?
-            {
-                return Err(format!("input channel {channel} full"));
-            }
-        }
+        self.enqueue_words(&inputs)?;
 
         if let Some(gpu) = self.world_gpu.as_mut() {
             gpu.write_frame(
@@ -1060,23 +1083,34 @@ impl DialogueSessionBackend for NorthlightWrelaBackend {
     }
 
     fn move_human(&mut self, req: MoveRequest) -> Result<MoveResponse, ApiError> {
-        let next_pos = if let Some(p) = req.position_mm {
-            p
-        } else if let Some(d) = req.delta_mm {
-            [
-                self.human_pos_mm[0].saturating_add(d[0]),
-                self.human_pos_mm[1].saturating_add(d[1]),
-                self.human_pos_mm[2].saturating_add(d[2]),
-            ]
-        } else {
-            self.human_pos_mm
+        let (mode, coordinates) = match (req.position_mm, req.delta_mm) {
+            (Some(p), None) => (1, p),
+            (None, Some(d)) => (2, d),
+            _ => return Err(ApiError::BadRequest(
+                "supply exactly one of position_mm or delta_mm".into(),
+            )),
         };
-        if self.wall_present && (-6_100..=-4_900).contains(&next_pos[0]) {
-            return Err(ApiError::Collision(
-                "blocked by Study/Alcove stone partition".to_string(),
-            ));
-        }
-        self.human_pos_mm = next_pos;
+        // v1 uses zero as the empty-channel sentinel, not the coordinate zero.
+        // Encode only; all accumulation, chart checks and collision are checked Wrela.
+        let encode = |word| i16::try_from(word)
+            .map(|v| i32::from(v) + 32_769)
+            .map_err(|_| ApiError::BadRequest("move exceeds signed 16-bit mm encoding".into()));
+        let [x, y, z] = coordinates;
+        let inputs = [
+            ("visitor_motion_v1", mode),
+            ("visitor_motion_x_mm_v1", encode(x)?),
+            ("visitor_motion_y_mm_v1", encode(y)?),
+            ("visitor_motion_z_mm_v1", encode(z)?),
+        ];
+        self.human_pos_mm = self.world_transaction(|world| {
+            world.enqueue_words(&inputs).map_err(ApiError::BadRequest)?;
+            world.try_world_frame([0; 3], 0, 0, 0, 0, 0).map_err(ApiError::BadRequest)?;
+            match world.world_receipt("visitor_motion_receipt_v1", 0)? {
+                1 => world.committed_visitor_position().map_err(ApiError::BadRequest),
+                -1 => Err(ApiError::Collision("visitor path rejected by Northlight".into())),
+                _ => Err(ApiError::BadRequest("missing checked visitor motion receipt".into())),
+            }
+        })?;
         Ok(MoveResponse {
             ok: true,
             tick: self.current_tick(),
@@ -2151,6 +2185,58 @@ fn unobserved_point_is_not_a_visibility_receipt_or_event() {
 }
 
 #[test]
+fn visitor_motion_publishes_only_committed_poses_and_forwards_them_to_speech() {
+    let bundle = CompiledNorthlightBundle::compile(None).unwrap();
+    let mut w = NorthlightWrelaBackend::new(&bundle, false, None).unwrap();
+    let snapshot = |b: &NorthlightWrelaBackend| (
+        b.world_vm.state().to_vec(), b.world_vm.input().to_vec(), b.world_vm.output().to_vec(),
+        b.get_state().human_position_mm, b.gpu_steps_verified_0lsb,
+    );
+    let absolute = |p| MoveRequest { position_mm: Some(p), delta_mm: None };
+    let relative = |d| MoveRequest { position_mm: None, delta_mm: Some(d) };
+    let before = snapshot(&w);
+    let start = w.current_tick();
+    for req in [
+        MoveRequest::default(),
+        MoveRequest { delta_mm: Some([0; 3]), ..absolute([0, 8000, 0]) },
+        relative([i32::MAX, 0, 0]),
+    ] {
+        assert!(matches!(w.move_human(req), Err(ApiError::BadRequest(_))));
+    }
+    for req in [
+        absolute([-5500, 8000, 0]), // inside the partition
+        relative([-6400, 0, 0]), // clear destination behind the partition
+        relative([6500, 0, 0]), // above the checked work envelope
+        absolute([0, 0, 0]), // floor
+    ] {
+        assert!(matches!(w.move_human(req), Err(ApiError::Collision(_))));
+        assert_eq!(snapshot(&w), before);
+    }
+    let saved = w.world_vm.input().to_vec();
+    for _ in 0..8 {
+        assert!(w.world_vm.push_channel("visitor_motion_z_mm_v1", &1_i32.to_le_bytes()).unwrap());
+    }
+    let full = snapshot(&w);
+    assert!(matches!(w.move_human(relative([1, 0, 0])), Err(ApiError::BadRequest(_))));
+    assert_eq!(snapshot(&w), full);
+    w.world_vm.input_mut().copy_from_slice(&saved);
+    let next = w.move_human(absolute([-99, 7000, -1])).unwrap();
+    assert_eq!((next.tick, next.position_mm), (start + 1, [-99, 7000, -1]));
+    let moved = w.move_human(relative([-100, -100, 0])).unwrap();
+    assert_eq!((moved.tick, moved.position_mm), (start + 2, [-199, 6900, -1]));
+    assert_eq!(w.committed_visitor_position().unwrap(), moved.position_mm);
+    assert_eq!(w.get_state().human_position_mm, moved.position_mm);
+    let energy = w.world_receipt("human_energy_mj", 0).unwrap();
+    w.step_world_with_visitor([0; 3], 0, 0, 0, 0, 66).unwrap();
+    assert_eq!(w.world_receipt("visitor_motion_receipt_v1", 0).unwrap(), 0);
+    assert_eq!(w.world_receipt("human_energy_mj", 0).unwrap(), energy - 8);
+    assert_eq!(w.world_receipt("visitor_speech_x_dm_v1", 0).unwrap(), 118);
+    assert_eq!(w.world_receipt("visitor_speech_y_dm_v1", 0).unwrap(), 69);
+    assert_eq!(w.world_receipt("visitor_speech_z_dm_v1", 0).unwrap(), 59);
+    assert_eq!(w.world_receipt("obs_visitor_byte_v1", 0).unwrap(), 66);
+}
+
+#[test]
 fn northlight_shelf_commands_require_explicit_payload_and_paid_owner() {
     let bundle = CompiledNorthlightBundle::compile(None).unwrap();
     let mut world = NorthlightWrelaBackend::new(&bundle, false, None).unwrap();
@@ -2276,7 +2362,9 @@ fn northlight_rejects_full_speech_input_without_partial_frame() {
     assert_eq!(audible.jointly_heard_bytes, [0, b'B']);
     assert_eq!(audible.cost_mj, 16);
 
-    backend.human_pos_mm = [28000, 8000, 32000];
+    for _ in 0..4 {
+        backend.move_human(MoveRequest { position_mm: None, delta_mm: Some([5000, 0, 6000]) }).unwrap();
+    }
     let private = backend.speak_resident(0, Some(1), b"C").unwrap();
     assert_eq!(private.peer_bytes, b"C");
     assert!(private.visitor_bytes.is_empty());
@@ -3169,7 +3257,14 @@ fn live_alcove_follows_the_session_pose_without_mutating_its_frame() {
     let mut backend = NorthlightWrelaBackend::new(&bundle, false, None).expect("Northlight");
     backend.enable_alcove_observer(None).expect("local read-only observer");
     let position = [-12000, 2400, -6000]; // Acoustic chart maps this to (0,24,0).
-    backend.move_human(MoveRequest { position_mm: Some(position), delta_mm: None }).unwrap();
+    // Explicit scene setup: enter the open room via two checked moves, then
+    // close it. A normal client cannot teleport through this partition.
+    backend.wall_present = false;
+    for p in [[-6000, 5200, -3000], position] {
+        backend.move_human(MoveRequest { position_mm: Some(p), delta_mm: None }).unwrap();
+    }
+    backend.wall_present = true;
+    backend.step_world([0; 3], 0, 0, 0, 0).unwrap();
     let before = (backend.world_vm.state().to_vec(), backend.world_vm.input().to_vec(),
                   backend.world_vm.output().to_vec());
     let mut images = Vec::new();
