@@ -348,6 +348,29 @@ private def checkPreviewIsolation (graph : ModuleGraph) (source : String) : IO U
   | .ok _ => throw (IO.userError "blanket accepted the raw host preview bypass mutant")
   | .error d => demand (d.code == "E3005") s!"wrong preview bypass rejection: {d.code} {d.message}"
 
+-- The wire key has no collisions between admitted site/ordinal pairs
+-- and zero remains available for the no-material result.
+private theorem weirHandleInjective (a b i j : Int) (ia : 1 ≤ i) (ib : i ≤ 8)
+    (ja : 1 ≤ j) (jb : j ≤ 8) (eq : (a+1)*16+i = (b+1)*16+j) :
+    a = b ∧ i = j := by omega
+
+private def readSnapshotWord (p : TypedDeclProg) (l : SoaLayout) (m : Mem)
+    (name : String) (args : List Int) : IO Int := do
+  let some entry := p.steps.find? (·.name == name) | throw (IO.userError name)
+  demand (entry.snapshot && entry.params.length == args.length && entry.retTy == .i32)
+    s!"bad material snapshot signature: {name}"
+  let types := p.raw.items.filterMap (fun | .typeDecl t => some t | _ => none)
+  let ctx : EvalCtx := {
+    prog := p
+    types := types
+    lay := l
+    mPrev := m
+    locals := (entry.params.map Prod.fst).zip (args.map DeclVal.intV)
+  }
+  let (value, after) := evalTypedExpr 512 ctx m entry.body
+  demand (sameFrame m after) s!"material read changed the snapshot: {name}"
+  pure value.asInt
+
 -- The raw receipt and the film share the checked camera projection and
 -- nearest-hit query. This exercises real paid material/transport, not a
 -- host-followed probe or a newly painted shape.
@@ -372,6 +395,23 @@ private def checkGroundJoin (p : TypedDeclProg) (l : SoaLayout) (rs : List WordR
       readField l placed "rock" 1 + 1 == readField l control "rock" 1 &&
       readField l placed "res_energy_mj" 0 + 5 == readField l walked "res_energy_mj" 0)
     "weir intervention did not spend paid, conserved material"
+  let retained := fun m site i => readSnapshotWord p l m "northlight_retained_weir_piece" [site,i]
+  let accepted := fun m site => readSnapshotWord p l m "northlight_accepted_weir_piece" [site]
+  let first ← accepted placed 1
+  demand (first == 33 && (← retained placed 1 1) == first &&
+      (← accepted control 1) == 0 && (← retained control 1 1) == 0 &&
+      (← accepted placed 0) == 0 && (← retained placed 1 0) == 0 &&
+      (← retained placed 1 2) == 0 && (← retained placed 1 9) == 0)
+    "paid placement did not establish a unique bounded retained-material handle"
+  let second ← tick placed 13
+  let later ← tick second 0
+  demand ((← accepted second 1) == 34 && (← retained second 1 1) == first &&
+      (← retained second 1 2) == 34 && (← accepted later 1) == 0 &&
+      (← retained later 1 1) == first && (← retained later 1 2) == 34)
+    "retained handle changed after another material commit or receipt expiry"
+  let impossible := writeColU32 l placed "field.weir_stone" 1 9
+  demand ((← retained impossible 1 1) == 0)
+    "out-of-domain retained counts licensed a material handle"
   let some query := p.steps.find? (·.name == "northlight_ground_receipt")
     | throw (IO.userError "ground integration receipt missing")
   let wxMm := 1000 * (readField l walked "obs_world_x_q8" 0 : Int) / 256
@@ -418,7 +458,7 @@ private def checkGroundJoin (p : TypedDeclProg) (l : SoaLayout) (rs : List WordR
   let compiled ← checked "checked dynamic read-only ground query"
     (WrelaBackends.FilmModular.compile pipe query target (some 9))
   demand (compiled.isSome) "committed chart lookup failed to lower on the checked film path"
-  IO.println "Northlight ground join: exact live chart, paid stone and delayed seam readback, opaque and finite-margin controls"
+  IO.println "Northlight ground join: exact live chart, paid stone handles and delayed seam readback, opaque and finite-margin controls"
 
 def main : IO Unit := do
   checkNestedIndex

@@ -667,6 +667,28 @@ world NorthlightLiving {
     }
   }
 
+  // Stable material handle in this cartridge/branch: the site's ordinal
+  // rock, not a registered shape, volume, or coordinate. The site
+  // starts with eight rocks, and the only transfer appends one from rock
+  // to weir_stone. No repartitioning, compaction, or piece deletion exists
+  // here. Invalid or uncommitted ordinals grant nothing.
+  step @snapshot northlight_retained_weir_piece(site: idx<Site>, ordinal: i32) -> i32 {
+    let retained = weir_stone[site];
+    let home = to_i32(site);
+    if home >= 0 && home < 16 && retained <= 8 && ordinal >= 1 && ordinal <= retained {
+      (home + 1) * 16 + ordinal
+    } else { 0 }
+  }
+
+  // Identify only the actually credited piece at this committed tick.
+  // A paid attempt alone, another site's actor, or a repeated observation
+  // cannot allocate a new object or give it commissioned dimensions.
+  step @snapshot northlight_accepted_weir_piece(site: idx<Site>) -> i32 {
+    if weir_applied_rock_v1[site] == 1 && weir_applied_actor_v1[site] > 0 {
+      northlight_retained_weir_piece(site, weir_stone[site])
+    } else { 0 }
+  }
+
   // Map outdoor cell (cx in 2..5, cz in 3..6) -> Site index 0..15, else -1 (Study/non-site).
   step cell_to_site_id(cx: i32, cz: i32) -> i32 {
     if cx >= 2 && cx <= 5 && cz >= 3 && cz <= 6 {
