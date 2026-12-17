@@ -143,6 +143,13 @@ module world Watershed {
   // Northlight survey, coordinates in Q8 metres relative to the desk.
   // The ray tracer and walker use this footprint too. At this resolution
   // a stake beneath the opaque slab receives no direct sunlight.
+  // Survey calibration belongs to the measured basin. The room/cameras
+  // use desk-relative Q8 metres; watershed column increases with desk X,
+  // row increases opposite desk Z. These transforms do not clamp or warp.
+  step survey_x(x:i32)->i32 { x + 28109 }
+  step survey_z(z:i32)->i32 { 61952 - z }
+  step survey_desk_x(gx:i32)->i32 { gx - 28109 }
+  step survey_desk_z(gz:i32)->i32 { survey_z(gz) }
   step office(x:i32,z:i32)->bool { abs(x)<=908 && z>=-584 && z<1056 }
   step terrace(x:i32,z:i32)->bool { abs(x)<=986 && z>=1056 && z<=1620 }
   step covered(x:i32,z:i32)->bool { office(x,z) || terrace(x,z) }
@@ -457,8 +464,8 @@ module world Watershed {
       store photo_grad[c] = (gx + 16) | ((gz + 16) << 8);
       let c_shade = Plants__conifer_crown_shade(fir[c], adj_fir);
       let over = clamp(((leaf_area[c]*3 + shade_n + shade_w) >> 2) + c_shade, 0, 238);
-      let column = ((i&63)<<10)-28109;
-      let row = 61952-((i>>6)<<10);
+      let column = survey_desk_x((i&63)<<10);
+      let row = survey_desk_z((i>>6)<<10);
       let sunlight = clamp(256 - (vapour[c] >> 1) - (ice[c] >> 1), 0, 256);
       let sun = if covered(column,row) { 0 } else { (sunlight*Sun__strength(epoch[c]))>>8 };
       store solar[c] = sun;

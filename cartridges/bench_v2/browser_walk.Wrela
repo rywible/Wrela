@@ -308,7 +308,7 @@ world BrowserWalk {
       let x=(Flux__axis(i)<<10)-1536;
       let y=Flux__axis(i>>1)<<10;
       let z=(Flux__axis(i>>2)<<10)-1024;
-      let j=index_at(grove_origin[c],chart_site(x+28109,61952-z));
+      let j=index_at(grove_origin[c],chart_site(Valley__survey_x(x),Valley__survey_z(z)));
       let bed=surface_height[j];
       let below=y<bed;
       let canopy=y<bed+((Valley__tree_cm[j]*655)>>8);
@@ -470,7 +470,7 @@ world BrowserWalk {
         vec3(clamp(xs,-256,256),0,0),96);
       let moving_x = clamp(View__x[a] + View__slide(View__dx[a],tx),-26957,30100);
       let raw_x=if seated { View__x[a]-clamp(View__x[a],-9,9) } else { moving_x };
-      let xcell = index_at(survey[a],chart_site(raw_x+28109,61952-feet));
+      let xcell = index_at(survey[a],chart_site(Valley__survey_x(raw_x),Valley__survey_z(feet)));
       let xwood = held_at(for stake: Valley__Cell => hold(Valley__tree_cm[stake]),xcell);
       let xstem = clamp(xwood>>4,6,68) + 48;
       let xtrunk = xwood>0 && abs(((raw_x+28621)&1023)-512)<xstem &&
@@ -481,7 +481,7 @@ world BrowserWalk {
         vec3(0,0,clamp(zs,-256,256)),96);
       let moving_z = clamp(feet + View__slide(View__dz[a],tz),-2310,gallery_eye_limit());
       let raw_z=if seated { feet-clamp(feet,-9,9) } else { moving_z };
-      let zcell = index_at(survey[a],chart_site(x+28109,61952-raw_z));
+      let zcell = index_at(survey[a],chart_site(Valley__survey_x(x),Valley__survey_z(raw_z)));
       let zwood = held_at(for stake: Valley__Cell => hold(Valley__tree_cm[stake]),zcell);
       let zstem = clamp(zwood>>4,6,68) + 48;
       let ztrunk = zwood>0 && abs(((x+28621)&1023)-512)<zstem &&
@@ -491,8 +491,8 @@ world BrowserWalk {
       store View__z[a] = z+eye;
       store lean[a]=eye;
       store lift[a]=rise;
-      let gx=x+28109;
-      let gz=61952-z;
+      let gx=Valley__survey_x(x);
+      let gz=Valley__survey_z(z);
       let coord=chart_patch(gx,gz);
       let p=index_at(survey[a],coord);
       let q=index_at(survey[a],coord+1);
@@ -1396,8 +1396,8 @@ world BrowserWalk {
   }
 
   step @snapshot reach(anchor:idx<Valley__Cell>, x:i32, y:i32, z:i32, t:i32, sx:i32, sz:i32) -> i32 {
-    let gx = x+28109;
-    let gz = 61952-z;
+    let gx = Valley__survey_x(x);
+    let gz = Valley__survey_z(z);
     let u = Hydro__chart_nearest(gx, 64);
     let v = Hydro__chart_nearest(gz, 64);
     let j = index_at(anchor,u+v*64);
@@ -1833,8 +1833,8 @@ world BrowserWalk {
   // Compact reflection & shadow landscape marcher (exact terrain heightfield + Palubicki
   // tree trunks & crowns with part tag 0=terrain, 2=bark, 3=canopy; zero grass-blade/cobble bloat).
   step @snapshot refl_reach(anchor:idx<Valley__Cell>, x:i32, y:i32, z:i32, t:i32, sx:i32, sz:i32) -> i32 {
-    let gx = x + 28109;
-    let gz = 61952 - z;
+    let gx = Valley__survey_x(x);
+    let gz = Valley__survey_z(z);
     let u = Hydro__chart_nearest(gx, 64);
     let v = Hydro__chart_nearest(gz, 64);
     let j = index_at(anchor, u + v * 64);
@@ -2033,8 +2033,8 @@ world BrowserWalk {
   // smooth bilinear hydrology/water-quality interpolation, and continuous depth->0 shoreline meniscus!
   step @snapshot water_return_hdr(anchor:idx<Valley__Cell>,rind:idx<Bark__Texel>,earth:idx<Soil__Texel>,stone:idx<Rock__Texel>,
                       x:i32,y:i32,z:i32,dx:i32,dy:i32,dz:i32,dist:i32,stamp:i32)->i32 {
-    let gx=x+28109;
-    let gz=61952-z;
+    let gx=Valley__survey_x(x);
+    let gz=Valley__survey_z(z);
     let j=index_at(anchor,chart_site(gx,gz));
     // Bilinear cell corners at shared bed+water-consistent (wx, wz) (ZERO 4m rectangular seams!)
     let w_wx=shore_wx(gx, gz);
@@ -2180,8 +2180,8 @@ world BrowserWalk {
       // 2 stratified physical march samples along the ray across the valley trough
       let s1=dist>>2;
       let s2=(dist*3)>>2;
-      let p1x=28109+ox+((hx*s1)>>12); let p1y=oy+((hy*s1)>>12); let p1z=61952-oz-((hz*s1)>>12);
-      let p2x=28109+ox+((hx*s2)>>12); let p2y=oy+((hy*s2)>>12); let p2z=61952-oz-((hz*s2)>>12);
+      let p1x=Valley__survey_x(ox+((hx*s1)>>12)); let p1y=oy+((hy*s1)>>12); let p1z=Valley__survey_z(oz+((hz*s1)>>12));
+      let p2x=Valley__survey_x(ox+((hx*s2)>>12)); let p2y=oy+((hy*s2)>>12); let p2z=Valley__survey_z(oz+((hz*s2)>>12));
       let j1=index_at(anchor,chart_site(p1x,p1z));
       let j2=index_at(anchor,chart_site(p2x,p2z));
       // River evaporation + committed vapour hug low altitudes above terrain relief
@@ -2337,7 +2337,7 @@ world BrowserWalk {
         else { if on_desk { walnut(px,py,pz,dx,dy,dz,dir) } else { room(px,py,pz,dx,dy,dz,dir) } };
     let terrain_color=repeat(max: 1, gate=if out { 0 } else { -1 }) {
       if gate>=0 {
-        refl_albedo(anchor,28109+px,py,61952-pz,part)
+        refl_albedo(anchor,Valley__survey_x(px),py,Valley__survey_z(pz),part)
       } else { gate }
     };
     let surface=if out { terrain_color } else { inside };
@@ -2798,8 +2798,8 @@ world BrowserWalk {
                     x:i32,y:i32,z:i32,dx:i32,dy:i32,dz:i32,
                     surface:i32,valley:bool,part:i32,shade:i32,dir:i32,power:i32,range:i32)->i32 {
     if shade < 0 { -1 } else {
-      let gx=x+28109;
-      let gz=61952-z;
+      let gx=Valley__survey_x(x);
+      let gz=Valley__survey_z(z);
       let j=index_at(anchor,chart_site(gx,gz));
       let alt=altitude(dir);
       let lx=east_component(dir);
@@ -3012,7 +3012,7 @@ world BrowserWalk {
   }
 
   step @snapshot sky_sample(origin:idx<Valley__Cell>,ox:i32,oz:i32,dy:i32,dx:i32,dz:i32,dir:i32)->i32 {
-    let j0 = index_at(origin, chart_site(28109+ox,61952-oz));
+    let j0 = index_at(origin, chart_site(Valley__survey_x(ox),Valley__survey_z(oz)));
     sky_hdr(dy, dx, dz, dir, Valley__vapour[j0], Valley__rain[j0])
   }
 
@@ -3075,7 +3075,7 @@ world BrowserWalk {
     let traverse_err = terrain && outside >= 0;
 
     let terrain_albedo = repeat(max: 1, gate = if terrain && outside < -1 && !liquid { 0 } else { -1 }) {
-      if gate>=0 { irradiance(origin,rind,earth,stone,28109+tx,ty,61952-tz,dx,dy,dz,part,range) }
+      if gate>=0 { irradiance(origin,rind,earth,stone,Valley__survey_x(tx),ty,Valley__survey_z(tz),dx,dy,dz,part,range) }
       else { gate }
     };
     let water_hdr = repeat(max: 1, gate = if liquid { 0 } else { -1 }) {
