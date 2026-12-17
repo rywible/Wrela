@@ -1109,16 +1109,14 @@ theorem mup_hidden_cauchy_schwarz_width_invariant {d : Nat}
   rw [hcancel] at hdivB
   exact hdivB
 
-/-- 18. **Exact Bounded-Logit => Bounded Cross-Entropy Theorem (`#639` §2)**:
-    When every byte logit `z : Fin 256 → Int` stays within `[-Z_MAX, Z_MAX]`, for ANY target byte `y`:
-    (a) Every logit gap is bounded by `z b - z y ≤ 2 * Z_MAX`,
-    (b) For ANY positive integer softmax weights `w : Fin 256 → Nat` with `∀ b, w b ≤ K * w y`,
-        the exact partition function satisfies `∑_{b=0}^{255} w b ≤ 256 * K * w y`,
-    (c) The Q12 cross-entropy upper envelope `ceUpperBoundQ12 Z_MAX := 8 * 4096 + 2 * Z_MAX`
-        at `Z_MAX = 4352` gives `41,472` (`10.125 bpb`), mathematically ruling out Blackwell's
-        `12.90–14.26 bpb` (`52,819–58,422`) runaway for ALL `t : Nat` and ALL widths! -/
+/-- Reference Q12 expression used in the mind-action budget. This is not an
+    upper bound for the current quantized byte loss without a separate refinement
+    proof tying the logit scale, exponent table, and probability rounding to it. -/
 def ceUpperBoundQ12 (zMax : Int) : Int := 8 * 4096 + 2 * zMax
 
+/-- Bounded logits give a pairwise gap bound. A *separate* weight-ratio premise
+    bounds the partition sum. The numerical facts about `ceUpperBoundQ12` do
+    not identify it with, or bound, any emitted loss. -/
 theorem bounded_logit_implies_bounded_ce (Z_MAX : Int) (z : Fin 256 → Int)
     (hz : ∀ b : Fin 256, -Z_MAX ≤ z b ∧ z b ≤ Z_MAX) (y : Fin 256)
     (w : Fin 256 → Nat) (K : Nat) (hw : ∀ b : Fin 256, w b ≤ K * w y) :
@@ -1143,6 +1141,44 @@ theorem bounded_logit_implies_bounded_ce (Z_MAX : Int) (z : Fin 256 → Int)
   have hsum := hfold (List.finRange 256) 0
   rw [List.length_finRange, Nat.zero_add] at hsum
   exact ⟨hgap, hsum, by decide, by decide⟩
+
+private theorem byte_weight_sum_le (weights : List Nat)
+    (h : ∀ w ∈ weights, w ≤ 32768) : weights.sum ≤ weights.length * 32768 := by
+  induction weights with
+  | nil => simp
+  | cons w ws ih =>
+    have hw := h w (List.mem_cons_self ..)
+    have hws := ih (fun x hx => h x (List.mem_cons_of_mem _ hx))
+    simp only [List.sum_cons, List.length_cons]
+    omega
+
+/-- For a 256-class Q15 normalization, bound the exact denominator, numerator,
+    and resulting floor quotient. The weight bounds are inputs to this lemma,
+    not a claim about which weights are produced by the emitted exponent table.
+    The stated bounds fit in unsigned 32-bit arithmetic. -/
+theorem byte_q15_normalization_bounds (target : Nat) (others : List Nat)
+    (hTargetLo : 3914 ≤ target) (hTargetHi : target ≤ 32768)
+    (hClasses : others.length = 255)
+    (hOthers : ∀ w ∈ others, w ≤ 32768) :
+    let total := target + others.sum
+    0 < total ∧ total ≤ 8388608 ∧
+      target * 32768 ≤ 1073741824 ∧
+      15 ≤ target * 32768 / total ∧ target * 32768 / total ≤ 32768 := by
+  have hRest := byte_weight_sum_le others hOthers
+  rw [hClasses] at hRest
+  have hTotal : 0 < target + others.sum := by omega
+  refine ⟨hTotal, by omega, by omega, ?_, ?_⟩
+  · apply (Nat.le_div_iff_mul_le hTotal).2
+    omega
+  · have hFloor := (Nat.div_lt_iff_lt_mul hTotal).2
+      (show target * 32768 < 32769 * (target + others.sum) by omega)
+    omega
+
+/-- The lower bound of 15 is attained by the lightest allowed target and
+    255 maximum-weight competitors. This witness concerns normalization only. -/
+theorem byte_q15_normalization_lower_bound_sharp :
+    3914 * 32768 / (3914 + (List.replicate 255 (32768 : Nat)).sum) = 15 := by
+  rw [List.sum_replicate_nat]
 
 /-! ### Exact Integer μP Error-Feedback Accumulator (Anti-Vacuous Lower Wall at Width `d_in = 2048`!) -/
 
