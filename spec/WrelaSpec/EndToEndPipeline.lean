@@ -78,6 +78,17 @@ def appendSimdFuncs (mod : AuditModule) (extras : List (String × List AuditInst
       funcBodies := mod.funcBodies ++ extras.map Prod.snd
       exports := mod.exports ++ (extras.zipIdx).map (fun ((nm, _), k) => (nm, baseIdx + k)) }
 
+/-- Build the candidate SIMD exports before validating the extended module. -/
+def simdLoopExports (simdL : MemoryLayout) (loops : List SoaVecLoop) :
+    List (String × List AuditInstr) :=
+  (loops.zipIdx).filterMap fun (lp, idx) =>
+    match emitSimdAuditPair simdL lp with
+    | some (_, smMod) =>
+        match smMod.funcBodies[0]? with
+        | some body => some ("__wrela_simd_" ++ toString idx, body)
+        | none => none
+    | none => none
+
 /-- Build unified `v128` SIMD loop bodies for eligible SoA loops in `elidedP` and embed them
     directly into the single compiled `wasmBytes` binary. Fails closed to `(outWasm, 0)` if no
     eligible loops exist or if binary audit rejects the extended module. -/
@@ -89,14 +100,7 @@ def embedSimdLoopsInWasm (outWasm : ByteArray) (elidedP : DeclProg) (enableSimd 
     | some mod, some (simdL, loops) =>
         if !origModExtensible mod then (outWasm, 0)
         else
-          let extras : List (String × List AuditInstr) :=
-            (loops.zipIdx).filterMap fun (lp, idx) =>
-              match emitSimdAuditPair simdL lp with
-              | some (_, smMod) =>
-                  match smMod.funcBodies[0]? with
-                  | some body => some ("__wrela_simd_" ++ toString idx, body)
-                  | none => none
-              | none => none
+          let extras := simdLoopExports simdL loops
           if extras.isEmpty then (outWasm, 0)
           else
             let mod' := appendSimdFuncs mod extras
@@ -177,6 +181,11 @@ def applyProvedLawCerts (origP : DeclProg) :
         | some (finalP, provedRest) => some (finalP, (lawName, cert) :: provedRest)
       else none
 
+/-- A supplied tile certificate must match the world domain and successfully compile. -/
+def polyTileAdmissible (p : DeclProg) (layout : MemoryLayout) : Option PolyTileCert → Bool
+  | none => true
+  | some ptc => declProgSupportsPolyTile p ptc && (compilePolyTiledWgslShader layout ptc).isSome
+
 /-- **Unified Top-Level Certified `.Wrela 2.0` Compiler (`compileWrelaEndToEnd`)**:
     Pure total composition from raw ASCII bytes:
     `asciiBytes → declLex → declParse → checkDeclProg → layoutOfDecl → applyProvedLawCerts →
@@ -203,12 +212,7 @@ def compileWrelaEndToEnd (asciiBytes : ByteArray) (sched : EndToEndSchedule) :
                     match compileDeclProd elidedP sched.trace sched.strictProd sched.hotKernels with
                     | none => none
                     | some out =>
-                        let polyOk : Bool :=
-                          match sched.polyTileCert? with
-                          | none => true
-                          | some ptc =>
-                              declProgSupportsPolyTile elidedP ptc &&
-                              (compilePolyTiledWgslShader out.layout ptc).isSome
+                        let polyOk := polyTileAdmissible elidedP out.layout sched.polyTileCert?
                         if !polyOk then none
                         else
                           let (finalWasm, simdCnt) := embedSimdLoopsInWasm out.wasm elidedP sched.enableSimd

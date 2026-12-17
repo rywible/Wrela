@@ -59,5 +59,6 @@ import WrelaSpec.DeclSimd
 import WrelaSpec.DeclVerify
 import WrelaSpec.DeclAD
 import WrelaSpec.EndToEndSound
+import WrelaSpec.EndToEndWitness
 import WrelaSpec.AntiVacuity
 import WrelaSpec.Cli
