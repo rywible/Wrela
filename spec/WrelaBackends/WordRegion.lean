@@ -106,8 +106,47 @@ theorem strip_access {frontier bytes j lane : Nat} (fits : stripFits frontier by
   simp only [stripFits,decide_eq_true_eq] at fits
   omega
 
-private def strip (base scratch bytes start : Nat) (r : WordRegion)
-    (tail : List WasmInstrV2) : Option (List WasmInstrV2) := do
+/-- Spill and backup address the same complete 16-byte strips. Backup
+    indices follow every previously allocated scalar and vector register. -/
+def stripBackupFits (frontier bytes backup : Nat) : Bool :=
+  stripFits frontier bytes && decide (backup + frontier < 50000)
+
+theorem strip_backup_fence {frontier bytes backup j k : Nat}
+    (fits : stripBackupFits frontier bytes backup = true)
+    (hj : j < frontier) (hk : k < frontier) (hne : j ≠ k) :
+    16*j + 16 ≤ bytes ∧ 16*k + 16 ≤ bytes ∧
+    (ByteSpan.mk .scratch (16*j) 16).disjoint (.mk .scratch (16*k) 16) = true ∧
+    backup ≤ backup + j ∧ backup + j < 50000 ∧ backup + k < 50000 ∧ backup + j ≠ backup + k := by
+  simp only [stripBackupFits, Bool.and_eq_true, decide_eq_true_eq] at fits
+  exact ⟨(strip_access (lane := 0) fits.1 hj).2, (strip_access (lane := 0) fits.1 hk).2,
+    ByteSpan.disjoint_of_range (by dsimp; omega), by omega, by omega, by omega, by omega⟩
+
+/-- The actual AuditWasm v128 load/store codec restores an arbitrary saved
+    block verbatim, even if the temporary spill replaced all 16 bytes. -/
+theorem strip_backup_block_bytes (l : MemoryLayout) (saved spilled : Mem) (addr : Nat)
+    {old : List UInt8} (read : saved.readSpan (wasmAddrToSpan l addr 16) = some old)
+    (width : old.length = 16) :
+    let (lo,hi) := wasmMemReadV128 l saved addr
+    wasmMemWriteV128 l spilled addr lo hi =
+      (spilled.writeSpan (wasmAddrToSpan l addr 16) old).getD spilled := by
+  have exactHalf (xs : List UInt8) (n : xs.length = 8) :
+    encodeLEBytes 8 (BitVec.ofNat 64 (decodeLEBytes xs)).toNat = xs := by
+    have bytes := encodeLEBytes_decodeLEBytes xs
+    rw [n] at bytes
+    have round := decodeLEBytes_encodeLEBytes 8 (decodeLEBytes xs)
+    rw [bytes] at round
+    rw [BitVec.toNat_ofNat, show (2^64 : Nat) = 256^8 from rfl, ← round, bytes]
+  unfold wasmMemReadV128 wasmMemWriteV128
+  rw [read]
+  dsimp only
+  rw [exactHalf _ (by simp [width]), exactHalf _ (by simp [width]), List.take_append_drop]
+  cases spilled.writeSpan (wasmAddrToSpan l addr 16) old <;> rfl
+
+#guard stripBackupFits 3 48 49996 && !stripBackupFits 3 48 49997 &&
+  !stripBackupFits 3 47 100
+
+private def strip (base scratch bytes start backup : Nat) (r : WordRegion)
+    (tail : List WasmInstrV2) : Option (List WasmInstrV2 × Nat) := do
   guard (r.card ≥ 4 && r.edges == 0 && r.effect.guardReg.isNone && r.effect.stores.isEmpty &&
     r.effect.ports.isEmpty && r.effect.stream.isNone && r.ops.all (fun
       | .literal .. | .load .. | .binary .. | .choose .. => true | _ => false))
@@ -127,15 +166,21 @@ private def strip (base scratch bytes start : Nat) (r : WordRegion)
       vector := code ++ [.localSet (start+i)] ++ vector
     | none => frontier := i :: frontier
   -- Simultaneously live cross-cut registers determine the spill area.
-  -- It is private scratch, disjoint from state, reused by every group.
-  guard (!r.copyBack && n ≥ 2 && !frontier.isEmpty && stripFits frontier.length bytes)
+  -- Private spill blocks are disjoint, but prior contents are part of the
+  -- exact backend frame. Preserve them once per region, not per lane group.
+  guard (!r.copyBack && n ≥ 2 && !frontier.isEmpty && stripBackupFits frontier.length bytes backup)
   let mut scalar := []
   let mut live := frontier
   for (op,i) in r.ops.zipIdx.reverse do
     if live.contains i then
       live := WordRegion.operands op ++ live
       scalar := wasmOp base 0 op ++ [.localSet (2+i)] ++ scalar
-  let spill := frontier.zipIdx.flatMap fun (i,j) =>
+  let slots := frontier.zipIdx
+  let save := slots.flatMap fun (_,j) =>
+    [WasmInstrV2.i32Const 0,.v128Load 2 (scratch+16*j),.localSet (backup+j)]
+  let restore := slots.flatMap fun (_,j) =>
+    [WasmInstrV2.i32Const 0,.localGet (backup+j),.v128Store 2 (scratch+16*j)]
+  let spill := slots.flatMap fun (i,j) =>
     [WasmInstrV2.localGet 1,.i32Const 3,.i32And,.i32Const 2,.i32Shl,getReg i,.i32Store 2 (scratch+16*j)]
   let load := frontier.zipIdx.flatMap fun (i,j) =>
     [WasmInstrV2.i32Const 0,.v128Load 2 (scratch+16*j),.localSet (start+i)]
@@ -144,7 +189,8 @@ private def strip (base scratch bytes start : Nat) (r : WordRegion)
   let stop := (r.card/4)*4
   let flush := [WasmInstrV2.localGet 1,.i32Const 3,.i32And,.i32Const 3,.i32Eq,
                 .ifElse (load ++ vector ++ stores) []]
-  return laneLoop 0 1 stop (scalar ++ spill ++ flush) ++ laneLoop stop 1 r.card tail
+  return (save ++ laneLoop 0 1 stop (scalar ++ spill ++ flush) ++ restore ++
+    laneLoop stop 1 r.card tail, frontier.length)
 
 /-- Eight packed lanes yield four adjacent words. Each parity reads the
     same entering word. Blend their low and high halves in one vector,
@@ -204,7 +250,8 @@ def wasmGate (r : WordRegion) (body : List WasmInstrV2) : List WasmInstrV2 :=
 
 /-- Local 0 holds the entering tick, local 1 the lane. The two disjoint
     register banks are reused across all the dynamics in the world. -/
-private def wasmRegion (state scratch bytes axis start : Nat) (vectorize : Bool) (r : WordRegion) : List WasmInstrV2 :=
+private def wasmRegion (state scratch bytes axis start backup : Nat) (vectorize : Bool)
+    (r : WordRegion) : List WasmInstrV2 × Nat :=
   let base := if r.copyBack then scratch else state
   -- The paired commit reads deltas from scratch. Both the scalar
   -- tail and the vector body add them to the same entering state.
@@ -243,7 +290,7 @@ private def wasmRegion (state scratch bytes axis start : Nat) (vectorize : Bool)
     | none => commits
     | some i => [getReg i,.ifElse commits []]
   let vectors := if !r.effect.stores.isEmpty || r.effect.guardReg.isSome || r.card < 4 || r.edges != 0 then none else r.ops.mapM vector
-  let body := if r.axes > 0 then
+  let (body, saved) := if r.axes > 0 then
       let addr := [WasmInstrV2.localGet 1, .i32Const 2, .i32Shl]
       let init := r.writes.zipIdx.flatMap fun ((off,_),i) =>
         if vectorize then [WasmInstrV2.i32Const 0, .localSet (axis+3+i)]
@@ -265,21 +312,22 @@ private def wasmRegion (state scratch bytes axis start : Nat) (vectorize : Bool)
           .localTee v, .i32Const r.width, .i32LtU, .brIf 0])]) (atDepth r.axes ++ adds)
       let save := r.writes.zipIdx.flatMap fun ((off,_),i) =>
         addr ++ [.localGet (axis+3+i), .i32Store 2 (scratch+off)]
-      laneLoop 0 1 r.card (init ++ body ++ save)
-    else if !vectorize then laneLoop 0 1 r.card (instructions ++ commits)
+      (laneLoop 0 1 r.card (init ++ body ++ save),0)
+    else if !vectorize then (laneLoop 0 1 r.card (instructions ++ commits),0)
     else match vectors with
     | none =>
       let code := instructions ++ commits
-      match packedStrip state scratch bytes r instructions commits <|> strip base scratch bytes start r code with
+      match (packedStrip state scratch bytes r instructions commits).map (·, 0) <|>
+          strip base scratch bytes start backup r code with
       | some optimized => optimized
-      | none => laneLoop 0 1 r.card code
+      | none => (laneLoop 0 1 r.card code,0)
     | some vs =>
       let ops := vs.zipIdx.flatMap fun (code,i) => code ++ [.localSet (start+i)]
       let writes := r.writes.flatMap fun (off,i) =>
         [WasmInstrV2.localGet 1, .i32Const 2, .i32Shl, .localGet (start+i), .v128Store 2 (state+off)]
       let stop := r.card / 4 * 4
-      laneLoop 0 4 stop (ops ++ writes) ++ laneLoop stop 1 r.card (instructions ++ stores)
-  wasmGate r body
+      (laneLoop 0 4 stop (ops ++ writes) ++ laneLoop stop 1 r.card (instructions ++ stores),0)
+  (wasmGate r body,saved)
 
 /-- Pointwise row code. The row parameter occupies local zero and the
     loop column occupies local one. There is no topology traversal or
@@ -289,7 +337,7 @@ def wasmRowCode (r : WordRegion) : Option (List WasmInstrV2) := do
          2 + r.ops.length < 65536 && r.always && !r.copyBack &&
          r.axes ≤ 1 && r.topology.isNone && r.holds.isEmpty &&
          r.effect.ports.isEmpty && r.effect.stream.isNone)
-  return wasmRegion 0 0 0 0 0 false {r with axes := 0}
+  return (wasmRegion 0 0 0 0 0 0 false {r with axes := 0}).1
 
 /-- Exact linear-scan local-slot allocator for pointwise `WordRegion` rows with
     a linear-time active-slot soundness validator. Recycles dead SSA register
@@ -480,9 +528,13 @@ def wasm (p : ParProg) (rs : List WordRegion) (vectorize : Bool := true) : Check
     count := max count r.ops.length
   let scratch := segBaseOf l .scratch
   let n := if rs.any (·.axes > 0) then count*2+4 else count+1
+  let vector := if vectorize then count else 0
+  let backup := n+1+vector -- one tick parameter before scalar and vector locals
+  let code := rs.map (wasmRegion base scratch l.scratchBytes (count+2) (n+1) backup vectorize)
+  let saved := code.foldl (fun hi region => max hi region.2) 0
   let m := { lowerParToWasmV2 {p with stmts := []} with
-    locals := List.replicate n .i32 ++ List.replicate (if vectorize then count else 0) .v128
-    body := rs.flatMap (wasmRegion base scratch l.scratchBytes (count+2) (n+1) vectorize) ++ emitWasmAdvanceTick ++ [.i32Const 0] }
+    locals := List.replicate n .i32 ++ List.replicate (vector+saved) .v128
+    body := code.flatMap Prod.fst ++ emitWasmAdvanceTick ++ [.i32Const 0] }
   unless !rs.isEmpty && wfWasmV2 m do CheckM.fail "E9111" p.prog.span "Invalid word-region Wasm"
   return m
 

@@ -2141,3 +2141,5 @@ import WrelaBackends.Scanout
 -- Logical visits of the opt-in dense-forward diagnostic, not an energy tariff.
 #print axioms WrelaBackends.ParADCode.DenseWork.count_fits_i32
 #print axioms WrelaBackends.ParADCode.DenseWork.unroll_visit_count
+#print axioms WrelaBackends.WordCode.strip_backup_fence
+#print axioms WrelaBackends.WordCode.strip_backup_block_bytes

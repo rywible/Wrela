@@ -768,7 +768,8 @@ pub(super) mod shadow {
                     );
                     let mut frame = Sample::new(before, vm, fuel);
                     if tamper {
-                        frame.after[vm.layout().scratch_offset()] ^= 1;
+                        // Independent mutant, outside the old first 48-byte spill.
+                        frame.after[vm.layout().total_bytes() - 1] ^= 1;
                     }
                     sample = Some(frame);
                     Ok(())
@@ -824,14 +825,15 @@ pub(super) mod shadow {
             };
             let mut original = bind(&old);
             let mut scout = Scanner::start(bind(&alt), 1, 0).unwrap();
-            let mut control = Scanner::start(bind(&old), 1, 0).unwrap();
+            let mut control = Scanner::start(bind(&alt), 1, 0).unwrap();
             let events: Vec<_> = [0x0027_2b01u32, 0x0f9b_1219, 0x1a3f_bb08]
                 .into_iter()
                 .enumerate()
-                .map(|(at, v)| json!({"at":at,"channel":"env_drive","bytes":v.to_le_bytes()}))
+                .map(|(at, v)| json!({"at":at+1,"channel":"env_drive","bytes":v.to_le_bytes()}))
                 .collect();
+            // Boundary one is the minimal cold, no-input regression.
             let tape: Tape =
-                serde_json::from_value(json!({"version":1,"ticks":3,"events":events})).unwrap();
+                serde_json::from_value(json!({"version":1,"ticks":5,"events":events})).unwrap();
             let plan = Plan {
                 linked: &src,
                 dependencies: &[],
@@ -842,7 +844,10 @@ pub(super) mod shadow {
             original.state_mut().copy_from_slice(live.world().state());
             original.input_mut().copy_from_slice(live.world().input());
             original.output_mut().copy_from_slice(live.world().output());
+            // Poison the private replica only; the checked world state is unchanged.
+            original.scratch_mut().fill(0xa5);
             let mut without_probe = Live::start(&mut unobserved, plan).unwrap();
+            assert!(scout.reserve(0).is_none());
             // A reserved, but rolled-back, boundary must not become a probe.
             let ticket = scout.reserve(1).unwrap();
             assert!(live
@@ -850,40 +855,44 @@ pub(super) mod shadow {
                 .is_err());
             assert_eq!(live.tick(), 0);
             drop(ticket);
-            assert!(pair(&mut scout, &mut live, &mut original, false));
-            without_probe.advance_one(|_, _| Ok(())).unwrap();
-            assert_frame(&without_probe, &original);
-            for i in 1..3 {
-                assert!(
-                    scout.reserve(u64::from(i + 1)).is_none(),
-                    "rejected scalar should stop"
-                );
+            for i in 0..3 {
                 without_probe.advance_one(|_, _| Ok(())).unwrap();
-                assert!(pair(&mut control, &mut live, &mut original, i == 2));
+                assert!(pair(&mut scout, &mut live, &mut original, false));
                 assert_frame(&without_probe, &original);
                 assert_eq!(live.tick(), i + 1);
             }
+            // The same alternative also has to stop on a mismatch *after*
+            // a valid sample, and the failed comparison still costs work.
+            without_probe.advance_one(|_, _| Ok(())).unwrap();
+            assert!(pair(&mut control, &mut live, &mut original, false));
+            assert_frame(&without_probe, &original);
+            without_probe.advance_one(|_, _| Ok(())).unwrap();
+            assert!(pair(&mut control, &mut live, &mut original, true));
+            assert_frame(&without_probe, &original);
+            assert!(control.reserve(6).is_none(), "rejected mutant must stop");
             let s = scout.finish();
             let c = control.finish();
-            assert_eq!(s["submittedCommittedSamples"], 1);
+            assert_eq!(s["submittedCommittedSamples"], 3);
             assert_eq!(s["firstAttemptedBoundary"], 1);
+            assert_eq!(s["lastMatchedBoundary"], 3);
             assert_eq!(s["deployed"], false);
-            assert_eq!(s["attempts"], 1);
-            assert_eq!(s["matched"], 0);
+            assert_eq!(s["attempts"], 3);
+            assert_eq!(s["matched"], 3);
+            assert!(s["firstRejectedProbe"].is_null());
+            let price = s["totalProbingGuestFuelCharge"].as_u64().unwrap();
+            assert!(price > 0 && price <= 3 * STEP_FUEL);
+            assert_eq!(c["matched"], 1);
+            assert_eq!(c["attempts"], 2);
+            assert_eq!(c["lastMatchedBoundary"], 4);
+            let cost = c["totalProbingGuestFuelCharge"].as_u64().unwrap();
+            assert!(cost > 0 && cost <= 2 * STEP_FUEL);
             assert_eq!(
-                s["firstRejectedProbe"],
+                c["firstRejectedProbe"],
                 json!({
-                    "boundary":1, "reason":"differentSuccessor", "segment":"scratch"
+                    "boundary":5, "reason":"differentSuccessor", "segment":"scratch"
                 })
             );
-            let price = s["totalProbingGuestFuelCharge"].as_u64().unwrap();
-            assert!(price > 0 && price <= STEP_FUEL);
-            assert_eq!(c["matched"], 1);
-            assert_eq!(c["firstRejectedProbe"]["segment"], "scratch");
-            assert_eq!(c["firstRejectedProbe"]["boundary"], 3);
-            println!(
-                "Frontier scalar retained incumbent at boundary 1; charged {price} guest fuel"
-            );
+            println!("Frontier scalar matched three fresh frames; independent scratch mutant rejected");
         }
 
         #[test]

@@ -1086,6 +1086,8 @@ required = {
     "WrelaVerify.LocalAperture.bounded_norm_word",
     "WrelaBackends.ParADCode.DenseWork.count_fits_i32",
     "WrelaBackends.ParADCode.DenseWork.unroll_visit_count",
+    "WrelaBackends.WordCode.strip_backup_fence",
+    "WrelaBackends.WordCode.strip_backup_block_bytes",
     "WrelaVerify.ProofDesk.sum_exact",
     "WrelaVerify.ProofDesk.multiple_exact",
     "WrelaVerify.SolarAccounting.byte_step_width",
@@ -1101,8 +1103,8 @@ required = {
 missing = required.difference(seen_names)
 if missing:
     sys.exit(f"FAIL: missing critical contracts {sorted(missing)}")
-if seen != 1967 or unique_seen != 1967:
-    print(f"FAIL: expected exactly 1967 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
+if seen != 1969 or unique_seen != 1969:
+    print(f"FAIL: expected exactly 1969 unique audited theorems in Audit.lean, saw {seen} ({unique_seen} unique)", file=sys.stderr)
     sys.exit(1)
 
 if bad:
